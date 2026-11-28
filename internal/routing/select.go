@@ -25,6 +25,15 @@ type Decision struct {
 	// SelectedProvider is the provider of the selected alias. Empty when no
 	// candidate is eligible.
 	SelectedProvider string `json:"selected_provider,omitempty"`
+	// SelectedReasonCode is the stable code of the policy result that chose
+	// the selected route. Empty when no candidate was eligible.
+	SelectedReasonCode ReasonCode `json:"selected_reason_code,omitempty"`
+	// SelectedReason explains why the selected route was chosen. It is set
+	// where the selector chooses the route, so it always describes the route
+	// that won — a rejected request leaves its own reason behind, but that
+	// reason says nothing about the route that was picked instead. Empty when
+	// no candidate was eligible.
+	SelectedReason string `json:"selected_reason,omitempty"`
 	// DecisionID is a stable identifier derived from the decision inputs and
 	// outcome. Identical inputs, state, and policy version produce the same ID.
 	DecisionID string `json:"decision_id"`
@@ -79,16 +88,6 @@ type RejectedCandidate struct {
 	Code      ReasonCode `json:"code"`
 	Reason    string     `json:"reason"`
 	Transient bool       `json:"transient,omitempty"`
-}
-
-// PrimaryReason is the one-line explanation of a decision: the first reason
-// the selector recorded. The full list stays in the decision; this is the line
-// an operator or a stored row reads first.
-func (d Decision) PrimaryReason() string {
-	if len(d.Reasons) == 0 {
-		return ""
-	}
-	return d.Reasons[0]
 }
 
 // StageOutcome summarizes one decision stage.
@@ -232,7 +231,9 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			d.SelectedAlias = selected.Alias
 			d.SelectedProvider = selected.Provider
 			d.OverrideApplied = true
-			d.Reasons = append(d.Reasons, fmt.Sprintf("manual override selected %q", target))
+			d.SelectedReasonCode = ReasonSelectedByOverride
+			d.SelectedReason = fmt.Sprintf("manual override selected %q", target)
+			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(selected.Alias); ok {
 				d.ConfiguredPriority = &cp
 			}
@@ -267,10 +268,12 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 				// expiry bounds how long that patience lasts; a durable exclusion
 				// ends it immediately.
 				note = "affinity held through transient exclusions"
-				d.Reasons = append(d.Reasons, fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why))
+				d.SelectedReason = fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why)
 			} else {
-				d.Reasons = append(d.Reasons, fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias))
+				d.SelectedReason = fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias)
 			}
+			d.SelectedReasonCode = ReasonSelectedByAffinity
+			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(affinityCandidate.Alias); ok {
 				d.ConfiguredPriority = &cp
 			}
@@ -283,7 +286,7 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	}
 	d.recordStage("session_affinity", candidates, nil, affinityStageNote(req, state, affinityApplies, d.Rejected))
 
-	ranked, prefInfluenced, perfInfluenced, rankReasons := s.rankCandidates(candidates, req, state)
+	ranked, prefInfluenced, perfInfluenced, rankReasons, selectionReason := s.rankCandidates(candidates, req, state)
 	if len(ranked) == 0 {
 		d.Reasons = append(d.Reasons, "no eligible candidate after all decision stages")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
@@ -293,6 +296,8 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	selected := ranked[0]
 	d.SelectedAlias = selected.Alias
 	d.SelectedProvider = selected.Provider
+	d.SelectedReasonCode = ReasonSelectedByPreference
+	d.SelectedReason = selectionReason
 	d.ConfiguredPreferenceInfluenced = prefInfluenced
 	d.PerformanceInfluenced = perfInfluenced
 	d.Reasons = append(d.Reasons, rankReasons...)

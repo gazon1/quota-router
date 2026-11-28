@@ -31,7 +31,7 @@ One row per completed decision, immutable once written.
 | `requested_alias` / `requested_provider` | What the request asked for (override first, then preference); NULL when it named neither |
 | `selected_alias` / `selected_provider` | The route that was chosen; NULL when no candidate was eligible |
 | `selected_reason_code` | The stable code of the policy result that chose the route |
-| `selected_reason` | The prose beside the code, for a human reader |
+| `selected_reason` | The prose beside the code, for a human reader; it always describes the route that won |
 | `affinity_expires_at` | When the session's route lease expires, when the decision was made under a pin; NULL otherwise |
 | `payload` | The decision JSON — the immutable snapshot of the whole decision, including the candidate set |
 | `created_at` | UTC, indexed |
@@ -40,6 +40,25 @@ One row per completed decision, immutable once written.
 arguments, credentials, authorization headers, raw provider responses. The
 decision payload is the routing decision and nothing else; the route request
 carries no prompt content by construction.
+
+### The selected route has its own explanation
+
+`selected_reason_code` and `selected_reason` are filled **where the selector
+chooses the route** — by the manual override, by the session pin, or by the
+preference ranking — and they always describe that route. They are not the
+decision's first reason.
+
+The decision's own `reasons` list explains the request as well as its
+outcome, so it may start with a request that was refused: a manual override
+whose target was ineligible records "manual override `mm-general` rejected"
+first. That reason describes the request, not the route that won. The
+selected route's explanation is a separate field for exactly this reason, and
+the selected candidate's row carries the same code and prose as
+`selected_reason_code` / `selected_reason`.
+
+A rejected manual override therefore leaves two truthful records: the
+decision's reason list says the override was refused, and `selected_reason`
+says why the route that won did win.
 
 ### The candidates (`routing_decision_candidates`)
 
@@ -162,6 +181,12 @@ Routing owns the vocabulary and the store shares it: a candidate whose
 `reason_code` is not one of these codes is refused before it is written, so
 the stored history cannot contain a code no consumer can interpret. The same
 check applies to the decision's `selected_reason_code`.
+
+The three `selected_by_*` codes are the codes that name the policy result which
+chose the route: they are what the decision's `selected_reason_code` carries,
+and what the selected candidate's `reason_code` carries beside the same prose
+as `selected_reason`. A candidate that merely lost carries `eligible_not_selected`
+or a `not_selected_by_*` code — never a `selected_by_*` one.
 
 `transient` marks an elimination that says nothing about the route itself: the
 observation was missing or stale. It is not the same as a durable exclusion — a

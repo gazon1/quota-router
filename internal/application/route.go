@@ -194,14 +194,16 @@ func (s *RouteService) persistDecision(ctx context.Context, d routing.Decision, 
 		// The task class and whether the route was an explicit override are the
 		// route-side facts a consumer of the event contract needs, without
 		// parsing the payload JSON.
-		TaskClass:          string(d.Request.TaskClass),
-		Explicit:           d.OverrideApplied,
-		RequestedAlias:     requestedAlias(d.Request),
-		RequestedProvider:  requestedProvider(d.Request),
-		SelectedAlias:      d.SelectedAlias,
-		SelectedProvider:   d.SelectedProvider,
-		SelectedReasonCode: selectedReasonCode(d),
-		SelectedReason:     d.PrimaryReason(),
+		TaskClass:         string(d.Request.TaskClass),
+		Explicit:          d.OverrideApplied,
+		RequestedAlias:    requestedAlias(d.Request),
+		RequestedProvider: requestedProvider(d.Request),
+		SelectedAlias:     d.SelectedAlias,
+		SelectedProvider:  d.SelectedProvider,
+		// The reason of the selected route, not the decision's first reason:
+		// a rejected override explains the request, not the route that won.
+		SelectedReasonCode: string(d.SelectedReasonCode),
+		SelectedReason:     d.SelectedReason,
 		Payload:            string(payload),
 		CreatedAt:          time.Now().UTC(),
 		Candidates:         decisionCandidates(d.Candidates),
@@ -234,18 +236,6 @@ func requestedProvider(req routing.RouteRequest) string {
 		return ""
 	}
 	return strings.TrimSpace(req.Preference.Provider)
-}
-
-// selectedReasonCode is the stable code of the policy result that chose the
-// route. It is taken from the selected candidate, so the decision row and the
-// candidate row cannot disagree about why the route was chosen.
-func selectedReasonCode(d routing.Decision) string {
-	for _, c := range d.Candidates {
-		if c.Selected {
-			return string(c.ReasonCode)
-		}
-	}
-	return ""
 }
 
 // decisionCandidates maps the evaluated candidate set onto the stored rows.

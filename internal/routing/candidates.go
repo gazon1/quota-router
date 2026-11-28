@@ -116,8 +116,11 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 		case alias == d.SelectedAlias:
 			ev.Selected = true
 			ev.Eligible = true
-			ev.ReasonCode = selectionCode(d)
-			ev.Reason = d.PrimaryReason()
+			// The selected candidate carries the explanation of why this route
+			// was chosen — not the decision's first reason, which may describe a
+			// rejected request that says nothing about this route.
+			ev.ReasonCode = d.SelectedReasonCode
+			ev.Reason = d.SelectedReason
 		default:
 			if r, ok := rejected[alias]; ok {
 				ev.EliminatedStage = r.Stage
@@ -142,18 +145,6 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 		out = append(out, ev)
 	}
 	return out
-}
-
-// selectionCode names the policy result that produced the chosen route.
-func selectionCode(d Decision) ReasonCode {
-	switch {
-	case d.OverrideApplied:
-		return ReasonSelectedByOverride
-	case d.AffinityInfluenced:
-		return ReasonSelectedByAffinity
-	default:
-		return ReasonSelectedByPreference
-	}
 }
 
 // fillObservations copies the quota and health values the decision acted on.

@@ -258,8 +258,9 @@ func TestCandidatesInvalidRequestEvaluatesNothing(t *testing.T) {
 	assert.Empty(t, d.SelectedAlias)
 }
 
-// The selected candidate carries the decision's explanation beside its code,
-// so a stored candidate row explains itself without the payload.
+// The selected candidate carries the decision's explanation of the chosen
+// route beside its code, so a stored candidate row explains itself without the
+// payload.
 func TestCandidatesSelectedCarriesTheExplanation(t *testing.T) {
 	cfg := testConfig()
 	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
@@ -274,5 +275,67 @@ func TestCandidatesSelectedCarriesTheExplanation(t *testing.T) {
 	selected, ok := candidateByAliasEval(d.Candidates, d.SelectedAlias)
 	require.True(t, ok)
 	assert.NotEmpty(t, selected.Reason, "the selected candidate must explain itself")
-	assert.Equal(t, d.PrimaryReason(), selected.Reason)
+	assert.Equal(t, d.SelectedReason, selected.Reason)
+	assert.Equal(t, d.SelectedReasonCode, selected.ReasonCode)
+}
+
+// A rejected manual override must not become the explanation of the route that
+// won instead. The candidate's reason says why this candidate was selected;
+// the rejected override stays in the decision's general reasons.
+func TestRejectedOverrideDoesNotExplainTheSelectedCandidate(t *testing.T) {
+	cfg := testConfig()
+	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	req := baseRequest()
+	req.Override = &ManualOverride{ModelAlias: "mm-general"}
+	// minimax is unavailable, so the override target fails a hard constraint
+	// and the normal ranking picks another candidate.
+	health := healthyProviders(selNow, "commandcode", "minimax")
+	health["minimax"] = quota.NewProviderState("minimax", quota.Unavailable, quota.ReasonServerError, selNow)
+	state := SelectState{
+		Now:         selNow,
+		Quota:       availableQuota(selNow, "commandcode", "minimax"),
+		Health:      health,
+		QuotaMaxAge: time.Hour,
+	}
+	d := sel.Select(req, state)
+
+	require.NotEqual(t, "mm-general", d.SelectedAlias, "the override target was ineligible")
+	selected, ok := candidateByAliasEval(d.Candidates, d.SelectedAlias)
+	require.True(t, ok)
+	assert.Equal(t, ReasonSelectedByPreference, selected.ReasonCode)
+	assert.NotContains(t, selected.Reason, "override", "the selected candidate explains the rejected override")
+	assert.NotContains(t, selected.Reason, "rejected")
+	assert.Contains(t, selected.Reason, d.SelectedAlias, "the explanation does not name the selected route")
+
+	// The rejection is still part of the decision: the general reason list
+	// explains the request, the selection reason explains the route.
+	assert.Contains(t, strings.Join(d.Reasons, " "), "rejected")
+	assert.Equal(t, d.SelectedReason, selected.Reason)
+}
+
+// The same holds when the rejected override is followed by an affinity
+// selection: the reason of the pin explains the route, not the override.
+func TestRejectedOverrideDoesNotExplainTheAffinitySelection(t *testing.T) {
+	cfg := testConfig()
+	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	req := baseRequest()
+	req.Override = &ManualOverride{ModelAlias: "mm-general"}
+	health := healthyProviders(selNow, "commandcode", "minimax")
+	health["minimax"] = quota.NewProviderState("minimax", quota.Unavailable, quota.ReasonServerError, selNow)
+	state := SelectState{
+		Now:         selNow,
+		Quota:       availableQuota(selNow, "commandcode", "minimax"),
+		Health:      health,
+		Affinity:    &Affinity{SessionID: req.SessionID, Alias: "cc-fast", ExpiresAt: selNow.Add(time.Hour)},
+		QuotaMaxAge: time.Hour,
+	}
+	d := sel.Select(req, state)
+
+	require.Equal(t, "cc-fast", d.SelectedAlias)
+	selected, ok := candidateByAliasEval(d.Candidates, d.SelectedAlias)
+	require.True(t, ok)
+	assert.Equal(t, ReasonSelectedByAffinity, selected.ReasonCode)
+	assert.Contains(t, selected.Reason, "affinity")
+	assert.NotContains(t, selected.Reason, "override")
+	assert.Equal(t, d.SelectedReason, selected.Reason)
 }
