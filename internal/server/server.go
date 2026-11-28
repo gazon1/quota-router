@@ -425,12 +425,14 @@ func (s *Server) statusProviders(cycles map[string]store.PollCycle) []statusProv
 			}
 		}
 		if h, ok := byHealth[n]; ok {
-			ps := providerStateFromStore(h)
+			ps := application.ProviderStateFromStore(h)
 			health := ps.Health
 			// Status reads apply the same freshness bound as the selector: an
-			// observation that is absent or older than the bound is not
-			// actionable, so the provider must not be reported healthy.
-			if ps.ObservedAt.IsZero() || now.Sub(ps.ObservedAt) > bound {
+			// observation that is absent, dated in the future or older than the
+			// bound is not actionable, so the provider must not be reported
+			// healthy.
+			age := now.Sub(ps.ObservedAt)
+			if ps.ObservedAt.IsZero() || age < 0 || age > bound {
 				health = quota.HealthUnknown
 			}
 			cooldown := ""
@@ -487,7 +489,7 @@ func staleAfter(interval time.Duration) time.Duration {
 // fresh either: it cannot prove an observation happened, so clock skew or a bad
 // write must not turn into actionable quota.
 func (s *Server) quotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Time, maxAge time.Duration) quota.Snapshot {
-	q := quotaSnapshotFromStore(snap, s.cfg.Routing.LowQuotaThreshold)
+	q := application.QuotaSnapshotFromStore(snap, s.cfg.Routing.LowQuotaThreshold)
 	if anchor.IsZero() {
 		q.Stale = true
 		return q
@@ -496,88 +498,6 @@ func (s *Server) quotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Ti
 		q.Stale = true
 	}
 	return q
-}
-
-// quotaSnapshotFromStore converts one persisted quota row for status use. An
-// unknown row keeps the closed reason it failed with; a stale-observation row
-// that still carries windows is re-opened as a last-known-good copy marked stale,
-// so the diagnostic stays observable without ever becoming actionable.
-func quotaSnapshotFromStore(s store.QuotaSnapshot, lowFraction float64) quota.Snapshot {
-	windows := make([]quota.Window, 0, len(s.Windows))
-	for _, w := range s.Windows {
-		win := quota.Window{Name: w.Window, Limit: w.Limit, Used: w.Used, Remaining: w.Remaining}
-		if w.ResetAt != nil {
-			win.ResetsAt = *w.ResetAt
-		}
-		windows = append(windows, win)
-	}
-	if s.State == store.QuotaUnknown {
-		reason := quotaUnknownReasonFromStore(s.UnknownReason)
-		snap := quota.Failed(s.Provider, s.Source, s.ObservedAt, reason)
-		if reason == quota.StaleObservation && len(windows) > 0 {
-			snap = quota.Observed(s.Provider, s.Source, s.ObservedAt, windows, lowFraction)
-			snap.Stale = true
-		}
-		return snap
-	}
-	snap := quota.Observed(s.Provider, s.Source, s.ObservedAt, windows, lowFraction)
-	return snap
-}
-
-// quotaUnknownReasonFromStore maps a stored unknown reason onto the actionable
-// one. A nil reason is treated as a malformed response: nothing was reported, so
-// the closed reason must not be guessed at.
-func quotaUnknownReasonFromStore(r *store.UnknownReason) quota.UnknownReason {
-	if r == nil {
-		return quota.MalformedResponse
-	}
-	switch *r {
-	case store.ReasonUnsupported:
-		return quota.UnsupportedNoQuotaAPI
-	case store.ReasonFetchFailed:
-		return quota.TransientFetchFailure
-	case store.ReasonStale:
-		return quota.StaleObservation
-	case store.ReasonMalformed:
-		return quota.MalformedResponse
-	case store.ReasonAuth:
-		return quota.AuthFailure
-	case store.ReasonNotObserved:
-		return quota.NotYetObserved
-	default:
-		return quota.MalformedResponse
-	}
-}
-
-// providerStateFromStore converts one persisted provider health row onto the
-// actionable provider state. A stored error may be a legacy free-form
-// description; it is mapped onto the closed reason set rather than echoed.
-func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
-	state := quota.Health(strings.ToUpper(string(h.State)))
-	reason := quota.ReasonNone
-	switch strings.ToUpper(h.Error) {
-	case string(quota.ReasonAuthFailed):
-		reason = quota.ReasonAuthFailed
-	case string(quota.ReasonTimeout):
-		reason = quota.ReasonTimeout
-	case string(quota.ReasonRateLimited):
-		reason = quota.ReasonRateLimited
-	case string(quota.ReasonServerError):
-		reason = quota.ReasonServerError
-	case string(quota.ReasonUnreachable):
-		reason = quota.ReasonUnreachable
-	case string(quota.ReasonNotProbed):
-		reason = quota.ReasonNotProbed
-	case "":
-		reason = quota.ReasonNone
-	default:
-		reason = quota.ReasonServerError
-	}
-	st := quota.NewProviderState(h.Provider, state, reason, h.ObservedAt)
-	if h.CooldownUntil != nil {
-		st.CooldownUntil = *h.CooldownUntil
-	}
-	return st
 }
 
 // Session release ends one agent session's route use: the pin is deleted, so the

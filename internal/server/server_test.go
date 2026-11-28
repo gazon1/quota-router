@@ -760,6 +760,45 @@ func TestStatusEndpointStaleHealthNotHealthy(t *testing.T) {
 	}
 }
 
+// A health observation dated in the future is not fresh either: the same
+// freshness bound that rejects an observation older than the bound rejects a
+// clock-skewed or miswritten one, so status must not read it as healthy.
+func TestStatusEndpointFutureHealthIsStale(t *testing.T) {
+	cfg := testRoutingConfig()
+	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: &fakeStore{
+		snaps: []store.QuotaSnapshot{quotaSnap("minimax", store.QuotaAvailable, 80)},
+		health: []store.HealthRecord{{
+			Provider:   "minimax",
+			State:      store.Healthy,
+			ObservedAt: time.Now().UTC().Add(2 * time.Minute),
+		}},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer "+testRoutingToken)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp statusResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	var found *statusProvider
+	for i := range resp.Providers {
+		if resp.Providers[i].Provider == "minimax" {
+			found = &resp.Providers[i]
+		}
+	}
+	if found == nil || found.Health == nil {
+		t.Fatalf("providers = %+v", resp.Providers)
+	}
+	if found.Health.State == "HEALTHY" {
+		t.Fatalf("future health reported as HEALTHY, want a non-healthy actionable state, got %q", found.Health.State)
+	}
+}
+
 // The freshness policy is applied in two steps: the read marks the row stale
 // when the poll anchor is missing or past the bound, and StateAt then derives the
 // actionable state from the observation itself, honouring an observation that is
