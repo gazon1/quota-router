@@ -1294,6 +1294,22 @@ func TestSavePollResultRollsBackTheCycleWhenAStatementFails(t *testing.T) {
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
 		t.Fatalf("after a failed cycle: PollState = %s/%s (err %v), want the previous %s/%s", attempt, success, err, first, first)
 	}
+
+	// The committed cycle is still readable as a whole: its snapshot keeps
+	// its window and the three rows still belong to one cycle.
+	snaps, err := s.LatestQuotaSnapshot(ctx)
+	require.NoError(t, err, "LatestQuotaSnapshot")
+	if len(snaps) != 1 || !snaps[0].ObservedAt.Equal(first) || len(snaps[0].Windows) != 1 {
+		t.Fatalf("after a failed cycle: snaps = %+v, want the committed snapshot with its window", snaps)
+	}
+	cycles, err := s.PollCycles(ctx)
+	require.NoError(t, err, "PollCycles")
+	if len(cycles) != 1 {
+		t.Fatalf("after a failed cycle: cycles = %v, want the one committed cycle", cycles)
+	}
+	if cycle, ok := cycles["minimax"]; !ok || !cycle.AttemptAt.Equal(first) {
+		t.Fatalf("after a failed cycle: cycle = %+v, want the committed cycle of %s", cycle, first)
+	}
 }
 
 // The batch cycle read returns the snapshot, the health observation and the
