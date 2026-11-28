@@ -739,6 +739,12 @@ type PollResult struct {
 // kind belongs to instead of re-deriving recency per table. last_success_at never
 // moves backwards: a cycle that does not establish quota keeps the success time of
 // the cycle before it.
+//
+// This is the only writer of quota_snapshots, provider_health and poll_state.
+// The store exposes no writer for a single row of a cycle, because a row
+// written on its own would carry no poll_cycle_id and would therefore be
+// invisible to PollCycles: it could neither be read as quota nor advance the
+// freshness anchor.
 func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
 	provider := result.Provider
 	snap := result.Snapshot

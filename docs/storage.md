@@ -63,6 +63,24 @@ The schema is versioned SQL migrations under
 exactly when `state = 'UNKNOWN'` and must be one of the documented reasons, so a
 missing or stale observation cannot be stored as `AVAILABLE`.
 
+### Poll cycles are written in one place (issue #94)
+
+The three rows of a poll cycle — the quota snapshot, the provider health
+observation and the poll-state anchor — are written by exactly one operation:
+`Store.SavePollResult`. The store exposes **no** writer for a single row: there
+is no `SaveQuotaSnapshot` and no `SaveProviderHealth`, and the polling path
+(`internal/poll`) persists only through `SavePollResult`, which is the single
+method its `Sink` interface owns.
+
+That is not a stylistic rule but the contract the read depends on. The three
+rows of a cycle share one `poll_cycle_id`, and `PollCycles` joins them on that
+id, so a row written on its own — without the other two rows of its cycle —
+carries no cycle and is invisible to every reader: it cannot become quota, it
+cannot make a provider look healthy, and it cannot advance the freshness
+anchor. A row of that kind can only come from a migration of pre-cycle data
+([internal/store/migrations](../internal/store/migrations)), and it stays
+invisible until a later, complete cycle supersedes it.
+
 ### Request usage is observational (issue #14, extended by #23)
 
 `usage_records` is a record of what this installation was told about requests it
