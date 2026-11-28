@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +89,25 @@ func unknownCycle(now time.Time) store.PollCycle {
 			ObservedAt:    now,
 		},
 		Health:    store.HealthRecord{Provider: "commandcode", State: store.Healthy, ObservedAt: now},
+		AttemptAt: now,
+	}
+}
+
+// observedCycle is a provider whose quota and health were observed at the
+// given moment, with a fresh poll attempt behind it.
+func observedCycle(now, observedAt time.Time) store.PollCycle {
+	limit := 100.0
+	remaining := 50.0
+	return store.PollCycle{
+		Provider: "minimax",
+		Snapshot: store.QuotaSnapshot{
+			Provider:   "minimax",
+			State:      store.QuotaAvailable,
+			Source:     "minimax_subscription",
+			ObservedAt: observedAt,
+			Windows:    []store.QuotaWindow{{Window: "5h", Limit: &limit, Remaining: &remaining}},
+		},
+		Health:    store.HealthRecord{Provider: "minimax", State: store.Healthy, ObservedAt: observedAt},
 		AttemptAt: now,
 	}
 }
@@ -219,6 +240,140 @@ func TestConcurrentScrapesSeeOneConsistentState(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// An observation dated in the future cannot be believed, so it has no age: a
+// negative age would be invalid operational information. The state stays
+// UNKNOWN, and the age series is left out rather than published as a number
+// nobody can interpret.
+func TestFutureDatedObservationHasNoNegativeAge(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(2 * time.Hour)
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{
+		"minimax": observedCycle(now, future),
+	}})
+
+	body := scrape(t, m)
+
+	assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="UNKNOWN"} 1`)
+	assert.Contains(t, body, `quota_router_provider_health_state{provider="minimax",state="UNKNOWN"} 1`)
+	assert.NotContains(t, body, "quota_router_provider_quota_snapshot_age_seconds",
+		"a future-dated observation published a quota age")
+	assert.NotContains(t, body, "quota_router_provider_health_age_seconds",
+		"a future-dated observation published a health age")
+}
+
+// A stale observation is still an observation: it keeps its real age, so a
+// monitoring system can tell a slightly stale provider from one that stopped
+// answering hours ago. An UNKNOWN quota still publishes no quota number.
+func TestStaleObservationKeepsItsAge(t *testing.T) {
+	now := time.Now().UTC()
+	observed := now.Add(-10 * time.Minute)
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{
+		"minimax": observedCycle(now, observed),
+	}})
+
+	body := scrape(t, m)
+
+	assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="UNKNOWN"} 1`)
+	assert.Contains(t, body, `quota_router_provider_quota_unknown_reason{provider="minimax",reason="stale"} 1`)
+	assert.Contains(t, body, `quota_router_provider_health_state{provider="minimax",state="UNKNOWN"} 1`)
+	assert.InDelta(t, 600, gaugeValue(t, body, "quota_router_provider_quota_snapshot_age_seconds", `provider="minimax"`), 5,
+		"the stale observation lost its age")
+	assert.InDelta(t, 600, gaugeValue(t, body, "quota_router_provider_health_age_seconds", `provider="minimax"`), 5,
+		"the stale observation lost its health age")
+	assert.NotContains(t, body, `quota_router_provider_quota_remaining{provider="minimax"`,
+		"an unknown quota published a remaining number")
+	assert.NotContains(t, body, `quota_router_provider_quota_limit{provider="minimax"`,
+		"an unknown quota published a limit")
+}
+
+// A provider nobody has observed yet has no age at all: the series is absent
+// rather than zero, and the quota is UNKNOWN without a number.
+func TestNeverObservedProviderHasNoAge(t *testing.T) {
+	reason := store.ReasonNotObserved
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{
+		"minimax": {
+			Provider: "minimax",
+			Snapshot: store.QuotaSnapshot{
+				Provider:      "minimax",
+				State:         store.QuotaUnknown,
+				UnknownReason: &reason,
+				Source:        "minimax_subscription",
+			},
+			Health: store.HealthRecord{Provider: "minimax", State: store.Unknown},
+		},
+	}})
+
+	body := scrape(t, m)
+
+	assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="UNKNOWN"} 1`)
+	assert.Contains(t, body, `quota_router_provider_quota_unknown_reason{provider="minimax",reason="not_observed"} 1`)
+	assert.Contains(t, body, `quota_router_provider_health_state{provider="minimax",state="UNKNOWN"} 1`)
+	assert.NotContains(t, body, "quota_router_provider_quota_snapshot_age_seconds",
+		"a provider that was never observed published a quota age")
+	assert.NotContains(t, body, "quota_router_provider_health_age_seconds",
+		"a provider that was never observed published a health age")
+	assert.NotContains(t, body, `quota_router_provider_quota_remaining{provider="minimax"`,
+		"an unknown quota published a remaining number")
+	assert.NotContains(t, body, `quota_router_provider_quota_limit{provider="minimax"`,
+		"an unknown quota published a limit")
+}
+
+// The counters and the state gauges are written by different goroutines and
+// read by the scrape, so the two must not corrupt each other.
+func TestConcurrentEventsAndScrapesAreSafe(t *testing.T) {
+	now := time.Now().UTC()
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{
+		"minimax": observedCycle(now, now),
+	}})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				m.PollAttempt("minimax", 1, true, "", "", time.Millisecond)
+				m.RouteDecision("selected", "minimax", "free-coding", "coding", time.Millisecond)
+				m.UsageReport(store.UsageRecord{Provider: "minimax", Outcome: store.OutcomeSuccess})
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				rec := httptest.NewRecorder()
+				m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				assert.Equal(t, http.StatusOK, rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+
+	body := scrape(t, m)
+	assert.Contains(t, body, "quota_router_poll_attempts_total")
+	assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="AVAILABLE"} 1`)
+}
+
+// gaugeValue reads one gauge value out of an exposition. An age moves while
+// the test runs, so a test compares it with a tolerance.
+func gaugeValue(t *testing.T, body, name, labels string) float64 {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, name+"{") || !strings.Contains(line, labels) {
+			continue
+		}
+		fields := strings.Fields(line)
+		require.Len(t, fields, 2, "line %q", line)
+		value, err := strconv.ParseFloat(fields[1], 64)
+		require.NoError(t, err, "value of %q", line)
+		return value
+	}
+	require.Fail(t, "no series %s{%s} in the exposition", name, labels)
+	return 0
 }
 
 // A failed read must not look like "no provider was ever observed": the last

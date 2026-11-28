@@ -43,10 +43,10 @@ reports this installation received. Neither is derived from the other.
 | `quota_router_provider_quota_unknown_reason` | `provider`, `reason` | why the quota is `UNKNOWN`: `unsupported`, `fetch_failed`, `stale`, `malformed`, `auth`, `not_observed` |
 | `quota_router_provider_quota_remaining` | `provider`, `window` | remaining quota of a window, in the provider's own unit |
 | `quota_router_provider_quota_limit` | `provider`, `window` | granted quota of a window |
-| `quota_router_provider_quota_snapshot_age_seconds` | `provider` | age of the observation the state was derived from |
+| `quota_router_provider_quota_snapshot_age_seconds` | `provider` | age of the observation the state was derived from; absent when there is no observation to age |
 | `quota_router_provider_health_state` | `provider`, `state` | `HEALTHY`, `DEGRADED`, `UNAVAILABLE`, `UNKNOWN` |
 | `quota_router_provider_health_reason` | `provider`, `reason` | `auth`, `timeout`, `rate_limited`, `provider_error`, `network`, `not_probed` |
-| `quota_router_provider_health_age_seconds` | `provider` | age of the health observation |
+| `quota_router_provider_health_age_seconds` | `provider` | age of the health observation; absent when there is no observation to age |
 | `quota_router_provider_cooldown_active` | `provider` | `1` while the provider is excluded from routing |
 | `quota_router_state_collection_errors_total` | — | scrapes that could not read the persisted poll state |
 
@@ -60,6 +60,13 @@ The state is the *actionable* one: it is judged at scrape time against the same
 freshness bound the selector and `GET /v1/status` apply (three polling
 intervals, anchored to the last poll attempt). A snapshot that is stale, dated
 in the future or never observed reads as `UNKNOWN`, never as current quota.
+
+The age series is published only for an observation that has one. A provider
+that was never observed and an observation dated in the future publish **no**
+age: a negative age would be invalid operational information, so the absence
+is the signal. An `UNKNOWN` quota still publishes the age of the observation it
+was derived from — that age is what tells a slightly stale provider from one
+that stopped answering hours ago — while it publishes no remaining quota.
 
 If the persisted state cannot be read, the endpoint keeps the state it
 published last and counts the failure in

@@ -171,6 +171,12 @@ func (c *stateCollector) quotaProvider(provider string, cycle store.PollCycle, n
 	state, reason := snap.StateAt(now, bound)
 
 	c.quotaState.WithLabelValues(p, sourceLabel(snap.Source), quotaStateLabel(state)).Set(1)
+	// The age of the observation is published before the unknown case: an
+	// unusable quota still has an age, and a monitoring system must be able to
+	// tell a slightly stale observation from one that is hours old.
+	if age, ok := observationAge(snap.ObservedAt, now); ok {
+		c.quotaAge.WithLabelValues(p).Set(age)
+	}
 	if state == quota.QuotaUnknown {
 		// An unknown quota has no usable number to report, and the reason is
 		// the whole content of the observation.
@@ -185,9 +191,6 @@ func (c *stateCollector) quotaProvider(provider string, cycle store.PollCycle, n
 		if w.Limit != nil {
 			c.quotaLimit.WithLabelValues(p, win).Set(*w.Limit)
 		}
-	}
-	if !snap.ObservedAt.IsZero() {
-		c.quotaAge.WithLabelValues(p).Set(now.Sub(snap.ObservedAt).Seconds())
 	}
 }
 
@@ -206,14 +209,30 @@ func (c *stateCollector) healthProvider(provider string, cycle store.PollCycle, 
 	if r := state.Reason(); r != "" {
 		c.healthReason.WithLabelValues(p, healthReasonLabel(r)).Set(1)
 	}
-	if !state.ObservedAt.IsZero() {
-		c.healthAge.WithLabelValues(p).Set(now.Sub(state.ObservedAt).Seconds())
+	// The age is published only for an observation that has one: a future
+	// timestamp is not an age of minus two hours, it is an observation that
+	// cannot be believed.
+	if age, ok := observationAge(state.ObservedAt, now); ok {
+		c.healthAge.WithLabelValues(p).Set(age)
 	}
 	cooldown := 0.0
 	if state.CooldownActive(now) {
 		cooldown = 1
 	}
 	c.cooldown.WithLabelValues(p).Set(cooldown)
+}
+
+// observationAge is the age of an observation in seconds.
+//
+// A zero timestamp was never observed and a future-dated one cannot be
+// believed: neither has an age to report, and a negative age would be invalid
+// operational information. The series is left out instead, so a monitoring
+// system reads the absence rather than a number it cannot interpret.
+func observationAge(observedAt, now time.Time) (float64, bool) {
+	if observedAt.IsZero() || observedAt.After(now) {
+		return 0, false
+	}
+	return now.Sub(observedAt).Seconds(), true
 }
 
 // staleAfter is the freshness bound of an observation: three polling

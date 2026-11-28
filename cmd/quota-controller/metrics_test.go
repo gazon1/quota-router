@@ -111,7 +111,8 @@ func TestMetricsListenerFailureDoesNotStopTheController(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logs := &synchronizedBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
 	go func() { done <- run(ctx, log, new(slog.LevelVar)) }()
 
 	waitForHTTP(t, "http://"+apiAddr+"/health", 5*time.Second)
@@ -122,6 +123,10 @@ func TestMetricsListenerFailureDoesNotStopTheController(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "run() did not exit after cancellation")
 	}
+
+	// The failure is observable: an operator has to be able to see that the
+	// endpoint is not running.
+	assert.Contains(t, logs.String(), "metrics endpoint failed", "the listener failure was not logged")
 }
 
 // An empty address disables the endpoint: no listener is started, and the
