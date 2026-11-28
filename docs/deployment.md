@@ -95,7 +95,7 @@ host reboot or a Docker daemon restart until you explicitly stop them.
 | Service | Published | Notes |
 |---|---|---|
 | `litellm` | `127.0.0.1:4000` | Only local API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
-| `quota-controller` | none | Reachable only as `http://quota-controller:8080` from inside the `internal` network. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
+| `quota-controller` | `127.0.0.1:8080` | The routing API, for an agent that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
 
 The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
 `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
@@ -106,8 +106,9 @@ A usage reporter running on the same compose network posts to
 `QUOTA_ROUTER_AUTH__TOKEN` (or its `_FILE` form) before enabling reports:
 with no token the route refuses every report, which is the intended default.
 
-Publish the controller's port when a real API consumer needs it, and bind it to
-`127.0.0.1` as well.
+An agent on the host posts to `http://127.0.0.1:8080` instead. The binding is
+loopback only, so the API stays off the LAN; a consumer that needs it from
+another machine needs a TLS terminator in front of it, exactly like the proxy.
 
 LiteLLM's admin UI lives on the same port under `/ui`. It is not a separate
 port, so the `127.0.0.1` binding covers it too.

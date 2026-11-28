@@ -1,0 +1,125 @@
+#!/bin/sh
+# Production-like end-to-end deployment smoke test (issue #76).
+#
+# It starts the real deployment - the production controller image and the pinned
+# LiteLLM image - with a provider double in place of a real provider, and drives
+# it through the scenarios the deployment has to survive: a successful
+# route/proxy/report, a controller outage, a manual route, a controller restart
+# with persisted state, the quota and provider failure states, and the network
+# boundary.
+#
+# Nothing here needs a provider key or a provider subscription: the double
+# answers the quota endpoint and the inference endpoint deterministically.
+#
+# The deployment runs under its own compose project (quota-router-e2e), so it
+# never touches the production deployment's containers, network or volume.
+#
+# Usage: deploy/e2e/run-e2e.sh [--keep]
+#
+#   --keep   leave the deployment running after the run, for inspection
+set -eu
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+DEPLOY="$REPO/deploy"
+STATE="$DEPLOY/e2e/.state"
+PROJECT=quota-router-e2e
+KEEP=${1:-}
+
+# The smoke deployment publishes on its own loopback ports, so a run never
+# collides with the production deployment on the same host.
+CONTROLLER_PORT=${E2E_CONTROLLER_PORT:-18080}
+PROXY_PORT=${E2E_PROXY_PORT:-14000}
+export E2E_CONTROLLER_PORT="$CONTROLLER_PORT"
+export E2E_PROXY_PORT="$PROXY_PORT"
+CONTROLLER_URL="http://127.0.0.1:$CONTROLLER_PORT"
+PROXY_URL="http://127.0.0.1:$PROXY_PORT"
+
+# The diagnostic output of a run goes to its own file: a shared log is
+# overwritten by the next run and read by the wrong one.
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+LOGDIR="$REPO/build/diagnostics"
+LOGFILE="$LOGDIR/e2e-smoke-$STAMP.log"
+mkdir -p "$LOGDIR"
+
+# A private temporary directory: the shared /tmp fills up and the tests that
+# need a temporary directory start failing for reasons that have nothing to do
+# with the deployment.
+export TMPDIR="${TMPDIR:-$HOME/.cache/quota-router-tmp}"
+mkdir -p "$TMPDIR"
+
+compose() {
+	docker compose -p "$PROJECT" -f "$DEPLOY/compose.yaml" -f "$DEPLOY/e2e/compose.e2e.yaml" "$@"
+}
+
+cleanup() {
+	if [ "$KEEP" = "--keep" ]; then
+		echo "==> deployment left running (project $PROJECT); remove it with:"
+		echo "    docker compose -p $PROJECT -f $DEPLOY/compose.yaml -f $DEPLOY/e2e/compose.e2e.yaml down -v"
+		return
+	fi
+	compose down -v --remove-orphans >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+echo "==> preparing the double's state directory"
+mkdir -p "$STATE"
+# The double runs as the container's unprivileged user, and the test writes the
+# mode file from the host, so the directory has to be writable by both.
+chmod 777 "$STATE"
+printf 'ok' >"$STATE/mode"
+rm -f "$STATE/calls.jsonl"
+
+echo "==> building the production controller image"
+docker build -f "$DEPLOY/Dockerfile.controller" -t quota-controller:local "$REPO"
+
+echo "==> building the smoke deployment image"
+compose build
+
+echo "==> starting the deployment"
+compose up -d --wait --wait-timeout 180
+
+echo "==> waiting for the two APIs"
+i=0
+while [ "$i" -lt 60 ]; do
+	if curl -fsS -o /dev/null "$CONTROLLER_URL/health" &&
+		curl -fsS -o /dev/null "$PROXY_URL/health/liveliness"; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 1
+done
+curl -fsS -o /dev/null "$CONTROLLER_URL/health" || {
+	echo "the controller did not become ready"
+	compose logs --no-color >"$LOGFILE" 2>&1 || true
+	exit 1
+}
+curl -fsS -o /dev/null "$PROXY_URL/health/liveliness" || {
+	echo "the proxy did not become ready"
+	compose logs --no-color >"$LOGFILE" 2>&1 || true
+	exit 1
+}
+
+echo "==> running the smoke scenarios"
+set +e
+(
+	cd "$REPO" &&
+		E2E_CONTROLLER_URL="$CONTROLLER_URL" \
+		E2E_PROXY_URL="$PROXY_URL" \
+		E2E_TOKEN=e2e-controller-token \
+		E2E_PROXY_KEY=sk-e2e-master-key \
+		E2E_STATE_DIR="$STATE" \
+		E2E_COMPOSE_PROJECT="$PROJECT" \
+		go test -tags e2e -count=1 -timeout 20m ./deploy/e2e/
+)
+STATUS=$?
+set -e
+
+compose logs --no-color >"$LOGFILE" 2>&1 || true
+
+if [ "$STATUS" -ne 0 ]; then
+	echo "FAIL: the smoke scenarios failed; container logs are in $LOGFILE"
+	exit "$STATUS"
+fi
+
+echo "PASS: the deployment served every scenario"
+echo "      container logs: $LOGFILE"

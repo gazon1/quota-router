@@ -57,9 +57,20 @@ func TestComposeContract(t *testing.T) {
 	got := publishedPorts(services["litellm"])
 	require.Len(t, got, 1, "compose.yaml: litellm must publish exactly one host port")
 	assert.Equal(t, "127.0.0.1:4000:4000", got[0], "compose.yaml: litellm must publish exactly 127.0.0.1:4000:4000")
-	// The controller must not publish a host port at all.
-	assert.NotContains(t, services["quota-controller"], "ports:",
-		"compose.yaml: quota-controller publishes a host port; it must stay internal")
+	// The controller publishes the routing API for an agent on the host
+	// (issue #76), and only on loopback: the API answers route decisions and
+	// takes usage reports. A published "8080:8080" would expose both to the
+	// network, so the mapping must name the loopback address.
+	got = publishedPorts(services["quota-controller"])
+	require.Len(t, got, 1, "compose.yaml: quota-controller must publish exactly one host port")
+	assert.Equal(t, "127.0.0.1:8080:8080", got[0], "compose.yaml: quota-controller must publish 127.0.0.1:8080:8080")
+	// No service may publish a port on every host interface.
+	for _, name := range []string{"quota-controller", "litellm"} {
+		for _, p := range publishedPorts(services[name]) {
+			assert.Contains(t, p, "127.0.0.1:",
+				"compose.yaml: %s publishes %q on every host interface", name, p)
+		}
+	}
 }
 
 // stripComments drops inline comments so a comment that mentions a value cannot

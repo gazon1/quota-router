@@ -1,0 +1,879 @@
+//go:build e2e
+
+// Package e2e drives the deployed quota-router the way an agent does and
+// asserts what the deployment has to guarantee (issue #76).
+//
+// The deployment under test is the production one - the production controller
+// image and the pinned LiteLLM image - with a provider double in place of a
+// real provider, so every answer is deterministic and no provider key is
+// needed. deploy/e2e/run-e2e.sh starts it and runs this package.
+//
+// The build tag keeps the scenarios out of the ordinary test run: they need
+// Docker and a running deployment.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/gazon1/quota-router/internal/agent"
+	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
+)
+
+const (
+	// alias is the catalogue alias the controller returns. The agent calls the
+	// proxy with the alias the controller returned (docs/agent-integration.md),
+	// so the proxy serves it as a model name of its own.
+	alias = "fast"
+	// providerName is the provider the alias belongs to.
+	providerName = "minimax"
+	// promptMarker is the marker the test looks for when it asserts that no
+	// prompt reached the controller, the logs or the database.
+	promptMarker = "e2e-secret-prompt-9f3a"
+	// dbPathInContainer is where the controller keeps its database.
+	dbPathInContainer = "/var/lib/quota-router"
+)
+
+var (
+	controllerURL string
+	proxyURL      string
+	// controllerAddr and proxyAddr are the host:port the two APIs are
+	// published on. The network boundary is about them.
+	controllerAddr string
+	proxyAddr      string
+	token          string
+	proxyKey       string
+	stateDir       string
+	project        string
+	baseFile       string
+	overrideFile   string
+	deployDir      string
+)
+
+func TestMain(m *testing.M) {
+	wd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "e2e: cannot determine the working directory:", err)
+		os.Exit(1)
+	}
+	deployDir = filepath.Join(wd, "..")
+	baseFile = filepath.Join(deployDir, "compose.yaml")
+	overrideFile = filepath.Join(wd, "compose.e2e.yaml")
+	stateDir = envOr("E2E_STATE_DIR", filepath.Join(wd, ".state"))
+	project = envOr("E2E_COMPOSE_PROJECT", "quota-router-e2e")
+	controllerURL = envOr("E2E_CONTROLLER_URL", "http://127.0.0.1:8080")
+	proxyURL = envOr("E2E_PROXY_URL", "http://127.0.0.1:4000")
+	token = envOr("E2E_TOKEN", "e2e-controller-token")
+	proxyKey = envOr("E2E_PROXY_KEY", "sk-e2e-master-key")
+	controllerAddr = hostPort(controllerURL)
+	proxyAddr = hostPort(proxyURL)
+	os.Exit(m.Run())
+}
+
+// hostPort is the address an endpoint is published on.
+func hostPort(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "e2e: parse the endpoint", raw, err)
+		os.Exit(1)
+	}
+	return u.Host
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// TestDeploymentSmoke walks the deployment through the scenarios it has to
+// survive. The subtests run in order, because each one leaves the deployment
+// in the state the next one expects.
+func TestDeploymentSmoke(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	var (
+		controllerRouted agent.Routed
+		manualRouted     agent.Routed
+		manualAttempt    agent.Attempt
+	)
+
+	t.Run("the routing request carries metadata only", func(t *testing.T) {
+		rec := newRecorder(t, controllerURL)
+		c := &agent.Client{ControllerURL: rec.server.URL, Token: settings.Secret(token)}
+		routed, err := c.Route(ctx, routeRequest("e2e-session-metadata"))
+		if err != nil {
+			t.Fatalf("route: %v", err)
+		}
+		if routed.DecisionID == "" {
+			t.Error("the route carried no decision id")
+		}
+		bodies := rec.bodies()
+		if len(bodies) == 0 {
+			t.Fatal("the recorder saw no routing request")
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(bodies[0], &fields); err != nil {
+			t.Fatalf("decode the routing request: %v", err)
+		}
+		allowed := map[string]bool{
+			"version": true, "session_id": true, "capabilities": true,
+			"task_class": true, "preference": true, "override": true,
+		}
+		for name := range fields {
+			if !allowed[name] {
+				t.Errorf("the routing request carried %q, which is not part of the routing contract", name)
+			}
+		}
+		if strings.Contains(string(bodies[0]), promptMarker) {
+			t.Error("the routing request carried the prompt")
+		}
+	})
+
+	t.Run("a route, a call and a report", func(t *testing.T) {
+		waitQuotaState(t, "AVAILABLE")
+		c := newClient(false)
+		routed, err := c.Route(ctx, routeRequest("e2e-session-success"))
+		if err != nil {
+			t.Fatalf("route: %v", err)
+		}
+		if routed.Alias != alias {
+			t.Errorf("the route selected %q, want %q", routed.Alias, alias)
+		}
+		if routed.Provider != providerName {
+			t.Errorf("the route selected provider %q, want %q", routed.Provider, providerName)
+		}
+		if routed.DecisionID == "" || routed.RequestID == "" {
+			t.Errorf("the route carried no ids: %+v", routed)
+		}
+		reply, attempt, err := c.ChatAttempt(ctx, routed, chatBody())
+		if err != nil {
+			t.Fatalf("chat: %v", err)
+		}
+		if reply.Status != http.StatusOK {
+			t.Fatalf("the proxy answered %d", reply.Status)
+		}
+		if reply.Outcome != agent.OutcomeSuccess {
+			t.Errorf("the attempt outcome is %q, want %q", reply.Outcome, agent.OutcomeSuccess)
+		}
+		if reply.Usage == nil || reply.Usage.InputTokens == nil || *reply.Usage.InputTokens != 11 {
+			t.Errorf("the proxy reported no prompt token count: %+v", reply.Usage)
+		}
+		if reply.Usage == nil || reply.Usage.OutputTokens == nil || *reply.Usage.OutputTokens != 7 {
+			t.Errorf("the proxy reported no completion token count: %+v", reply.Usage)
+		}
+		attempt.Number = 1
+		if err := c.Report(ctx, routed, attempt); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		// The same attempt reported twice is one stored event.
+		if err := c.Report(ctx, routed, attempt); err != nil {
+			t.Fatalf("repeat report: %v", err)
+		}
+		if !decisionOnRecord(t, routed.DecisionID) {
+			t.Errorf("the decision %q is not on record", routed.DecisionID)
+		}
+		controllerRouted = routed
+	})
+
+	t.Run("a controller outage fails closed", func(t *testing.T) {
+		mustCompose(t, "stop", "quota-controller")
+		waitController(t, false)
+		c := newClient(false)
+		if _, err := c.Route(ctx, routeRequest("e2e-session-outage")); !errors.Is(err, agent.ErrControllerUnavailable) {
+			t.Fatalf("an outage must fail closed, got %v", err)
+		}
+		// The proxy is independent: the deployment keeps serving traffic.
+		if !proxyServes(t) {
+			t.Fatal("the proxy stopped serving when the controller stopped")
+		}
+	})
+
+	t.Run("an explicit manual route serves the outage", func(t *testing.T) {
+		c := newClient(true)
+		routed, err := c.Route(ctx, routeRequest("e2e-session-manual"))
+		if err != nil {
+			t.Fatalf("the manual route must answer during an outage: %v", err)
+		}
+		if !routed.Manual {
+			t.Error("the manual route was not marked manual")
+		}
+		if routed.DecisionID != "" {
+			t.Errorf("a manual route carries no decision id, got %q", routed.DecisionID)
+		}
+		if routed.Alias != alias || routed.Provider != providerName {
+			t.Errorf("the manual route is %+v, want the configured alias and provider", routed)
+		}
+		reply, attempt, err := c.ChatAttempt(ctx, routed, chatBody())
+		if err != nil {
+			t.Fatalf("the proxy must serve during a controller outage: %v", err)
+		}
+		if reply.Status != http.StatusOK {
+			t.Fatalf("the proxy answered %d during the outage", reply.Status)
+		}
+		// The report cannot be delivered while the controller is down, and the
+		// client says so instead of pretending it was recorded.
+		attempt.Number = 1
+		if err := c.Report(ctx, routed, attempt); err == nil {
+			t.Error("a usage report to a stopped controller must fail")
+		}
+		manualRouted, manualAttempt = routed, attempt
+	})
+
+	t.Run("the controller restarts and keeps its state", func(t *testing.T) {
+		mustCompose(t, "start", "quota-controller")
+		waitController(t, true)
+		waitQuotaState(t, "AVAILABLE")
+		c := newClient(false)
+		routed, err := c.Route(ctx, routeRequest("e2e-session-restart"))
+		if err != nil {
+			t.Fatalf("routing must work again after the restart: %v", err)
+		}
+		if routed.DecisionID == "" {
+			t.Error("the route after the restart carried no decision id")
+		}
+		// The decision from before the restart is still on record: the state
+		// lives in SQLite, not in the process.
+		if !decisionOnRecord(t, controllerRouted.DecisionID) {
+			t.Errorf("the decision %q did not survive the restart", controllerRouted.DecisionID)
+		}
+		// The manual attempt is reported now that the controller is back, so
+		// the manual row becomes visible in the accounting.
+		if err := c.Report(ctx, manualRouted, manualAttempt); err != nil {
+			t.Fatalf("report the manual attempt: %v", err)
+		}
+	})
+
+	t.Run("an unusable quota does not route", func(t *testing.T) {
+		// The client carries a manual route, so this also proves that a policy
+		// answer is never replaced by the manual fallback.
+		c := newClient(true)
+		for _, tc := range []struct {
+			mode  string
+			state string
+			why   string
+		}{
+			{"exhausted", "EXHAUSTED", "the quota is exhausted"},
+			{"unknown", "UNKNOWN", "the quota is unknown"},
+			{"stale", "UNKNOWN", "the quota observation went stale"},
+		} {
+			setMode(t, tc.mode)
+			waitQuotaState(t, tc.state)
+			if _, err := c.Route(ctx, routeRequest("e2e-session-"+tc.mode)); !errors.Is(err, agent.ErrNoRoute) {
+				t.Fatalf("%s: the route must not be granted, got %v", tc.why, err)
+			}
+		}
+		setMode(t, "ok")
+		waitQuotaState(t, "AVAILABLE")
+	})
+
+	t.Run("a provider failure is bounded and is not retried blindly", func(t *testing.T) {
+		for _, mode := range []string{"auth", "down", "rate", "truncated"} {
+			t.Run(mode, func(t *testing.T) {
+				setMode(t, mode)
+				before := len(calls(t))
+				c := newClient(false)
+				routed, err := c.Route(ctx, routeRequest("e2e-session-"+mode))
+				if err != nil {
+					t.Fatalf("route: %v", err)
+				}
+				reply, attempt, err := c.ChatAttempt(ctx, routed, chatBody())
+				if err != nil && reply.Status == 0 {
+					t.Fatalf("chat: %v", err)
+				}
+				if reply.Status >= 200 && reply.Status < 300 {
+					t.Fatalf("the failed call was answered with %d", reply.Status)
+				}
+				if attempt.Outcome == agent.OutcomeSuccess {
+					t.Errorf("the failed attempt is recorded as %q", attempt.Outcome)
+				}
+				if !boundedClass(attempt.ErrorClass) {
+					t.Errorf("the failure class %q is not one of the documented classes", attempt.ErrorClass)
+				}
+				// Exactly one upstream call: the proxy must not repeat a
+				// request that already reached the provider.
+				upstream := 0
+				for _, c := range calls(t)[before:] {
+					if strings.HasSuffix(c.Path, "/chat/completions") {
+						upstream++
+					}
+				}
+				if upstream != 1 {
+					t.Errorf("the double saw %d upstream calls, want exactly 1", upstream)
+				}
+				attempt.Number = 1
+				if err := c.Report(ctx, routed, attempt); err != nil {
+					t.Fatalf("report: %v", err)
+				}
+			})
+		}
+		setMode(t, "ok")
+	})
+
+	t.Run("the network boundary holds", func(t *testing.T) {
+		// The API answers on the host's loopback.
+		if !reachable(t, controllerAddr) {
+			t.Fatal("the controller API is not reachable on the host's loopback")
+		}
+		// The proxy is published on the loopback as well.
+		if !reachable(t, proxyAddr) {
+			t.Error("the proxy is not reachable on the host's loopback")
+		}
+		// No other host address may reach the API.
+		_, port, err := net.SplitHostPort(controllerAddr)
+		if err != nil {
+			t.Fatalf("split the controller address %q: %v", controllerAddr, err)
+		}
+		for _, ip := range hostIPv4(t) {
+			if ip.IsLoopback() {
+				continue
+			}
+			if reachable(t, net.JoinHostPort(ip.String(), port)) {
+				t.Errorf("the controller API is reachable on %s, it must be loopback only", ip)
+			}
+		}
+		// The Prometheus endpoint is not published at all.
+		if reachable(t, "127.0.0.1:9100") {
+			t.Error("the Prometheus endpoint is published on the host")
+		}
+		// The deployment publishes the two API ports and nothing else: the
+		// Prometheus endpoint and the provider double stay inside the
+		// deployment.
+		for _, p := range publishedPorts(t) {
+			if !strings.HasPrefix(p.host, "127.0.0.1:") {
+				t.Errorf("the deployment publishes %q, it must be bound to the loopback", p.host)
+			}
+			switch p.container {
+			case "8080", "4000":
+			default:
+				t.Errorf("the deployment publishes %q, only the two API ports may be published", p.host)
+			}
+		}
+		// From the compose network the API answers and the metrics endpoint
+		// does not: the metrics endpoint carries no token, so it stays on the
+		// container's own loopback (docs/metrics.md).
+		out, err := compose(t, "exec", "-T", "litellm", "python3", "-c", networkProbe)
+		if err != nil {
+			t.Fatalf("the network probe failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "200 0") {
+			t.Errorf("the network probe returned %q, want the API reachable and the metrics endpoint not", strings.TrimSpace(out))
+		}
+	})
+
+	t.Run("no prompt and no key in the logs", func(t *testing.T) {
+		out, err := compose(t, "logs", "--no-color")
+		if err != nil {
+			t.Fatalf("read the logs: %v\n%s", err, out)
+		}
+		for _, secret := range []string{promptMarker, "sk-e2e-master-key", "sk-e2e-stub-key", "e2e-controller-token"} {
+			if strings.Contains(out, secret) {
+				t.Errorf("the container logs carry %q", secret)
+			}
+		}
+	})
+
+	t.Run("the accounting holds", func(t *testing.T) {
+		// The controller is stopped first, so the database is closed and its
+		// write-ahead log is checkpointed before it is read.
+		mustCompose(t, "stop", "quota-controller")
+		dir := t.TempDir()
+		if out, err := compose(t, "cp", "quota-controller:"+dbPathInContainer, dir); err != nil {
+			t.Fatalf("copy the database: %v\n%s", err, out)
+		}
+		dbPath := findFile(t, dir, "quota-router.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open the database: %v", err)
+		}
+		defer db.Close()
+
+		rows, err := db.Query(`SELECT request_id, attempt, provider, model, route_source, outcome,
+			error_class, decision_id, input_tokens, output_tokens FROM usage_records`)
+		if err != nil {
+			t.Fatalf("read the usage rows: %v", err)
+		}
+		defer rows.Close()
+		type row struct {
+			requestID, provider, model, routeSource, outcome string
+			attempt                                          int
+			// The failure class and the decision are absent on a row that has
+			// neither, and the database stores an absent value as NULL.
+			errorClass, decisionID sql.NullString
+			input, output          sql.NullInt64
+		}
+		var all []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.requestID, &r.attempt, &r.provider, &r.model, &r.routeSource,
+				&r.outcome, &r.errorClass, &r.decisionID, &r.input, &r.output); err != nil {
+				t.Fatalf("scan a usage row: %v", err)
+			}
+			all = append(all, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("read the usage rows: %v", err)
+		}
+		if len(all) == 0 {
+			t.Fatal("the deployment stored no usage at all")
+		}
+		byRequest := map[string][]row{}
+		for _, r := range all {
+			byRequest[r.requestID] = append(byRequest[r.requestID], r)
+		}
+		// One report, one row: the repeated report added nothing.
+		if got := len(byRequest[controllerRouted.RequestID]); got != 1 {
+			t.Errorf("the successful request has %d rows, want exactly 1", got)
+		}
+		for _, r := range byRequest[controllerRouted.RequestID] {
+			if r.routeSource != agent.RouteSourceController {
+				t.Errorf("the successful row says route_source %q, want %q", r.routeSource, agent.RouteSourceController)
+			}
+			if r.decisionID.String != controllerRouted.DecisionID {
+				t.Errorf("the successful row carries decision %q, want %q", r.decisionID.String, controllerRouted.DecisionID)
+			}
+			if r.outcome != agent.OutcomeSuccess {
+				t.Errorf("the successful row says %q", r.outcome)
+			}
+			if !r.input.Valid || r.input.Int64 != 11 || !r.output.Valid || r.output.Int64 != 7 {
+				t.Errorf("the successful row carries the token counts %v/%v, want 11/7", r.input, r.output)
+			}
+		}
+		// The manual attempt is on record as a manual route without a decision.
+		if got := len(byRequest[manualRouted.RequestID]); got != 1 {
+			t.Errorf("the manual request has %d rows, want exactly 1", got)
+		}
+		for _, r := range byRequest[manualRouted.RequestID] {
+			if r.routeSource != agent.RouteSourceManual {
+				t.Errorf("the manual row says route_source %q, want %q", r.routeSource, agent.RouteSourceManual)
+			}
+			if r.decisionID.Valid && r.decisionID.String != "" {
+				t.Errorf("the manual row carries decision %q, want none", r.decisionID.String)
+			}
+		}
+		// A failed attempt is never stored as a success.
+		for _, r := range all {
+			if r.errorClass.Valid && r.errorClass.String != "" && r.outcome == agent.OutcomeSuccess {
+				t.Errorf("the row for %q carries the failure class %q and the outcome %q", r.requestID, r.errorClass.String, r.outcome)
+			}
+		}
+		// No duplicate identity, and no prompt anywhere in the stored rows.
+		var duplicates int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM (
+			SELECT request_id, attempt FROM usage_records GROUP BY request_id, attempt HAVING COUNT(*) > 1
+		)`).Scan(&duplicates); err != nil {
+			t.Fatalf("count duplicates: %v", err)
+		}
+		if duplicates != 0 {
+			t.Errorf("the database holds %d duplicate (request_id, attempt) rows", duplicates)
+		}
+		for _, r := range all {
+			if strings.Contains(r.model, promptMarker) || strings.Contains(r.requestID, promptMarker) {
+				t.Errorf("a stored row carries the prompt marker")
+			}
+		}
+	})
+}
+
+// newClient is the agent's own client, pointed at the deployed endpoints.
+func newClient(withManual bool) *agent.Client {
+	c := &agent.Client{
+		ControllerURL: controllerURL,
+		ProxyURL:      proxyURL,
+		Token:         settings.Secret(token),
+		ProxyKey:      settings.Secret(proxyKey),
+		HTTP:          &http.Client{Timeout: 30 * time.Second},
+	}
+	if withManual {
+		c.Manual = agent.ManualRoute{Alias: alias, Provider: providerName}
+	}
+	return c
+}
+
+// routeRequest is one routing request: task metadata, never content.
+func routeRequest(session string) routing.RouteRequest {
+	return routing.RouteRequest{
+		Version:      routing.RouteRequestVersionV1,
+		SessionID:    session,
+		Capabilities: &routing.RequiredCapabilities{},
+		TaskClass:    routing.TaskRoutine,
+	}
+}
+
+// chatBody is the call the agent makes. The prompt marker proves where the
+// content went: to the proxy, and nowhere else.
+func chatBody() []byte {
+	return []byte(`{"model":"ignored-by-the-agent","messages":[{"role":"user","content":"` + promptMarker + `"}]}`)
+}
+
+// boundedClass reports whether the failure class is one of the classes the
+// usage contract accepts.
+func boundedClass(class string) bool {
+	switch class {
+	case agent.ErrorTimeout, agent.ErrorRateLimited, agent.ErrorAuth,
+		agent.ErrorInvalidRequest, agent.ErrorProvider, agent.ErrorNetwork, agent.ErrorUnknown:
+		return true
+	}
+	return false
+}
+
+// setMode tells the provider double how to behave next.
+func setMode(t *testing.T, mode string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(stateDir, "mode"), []byte(mode), 0o644); err != nil {
+		t.Fatalf("write the mode file: %v", err)
+	}
+}
+
+// call is one record of the double's call log. It carries no body: the log
+// proves how many calls happened, not what was in them.
+type call struct {
+	Path      string `json:"path"`
+	Mode      string `json:"mode"`
+	Model     string `json:"model"`
+	BodyBytes int    `json:"body_bytes"`
+	Stream    bool   `json:"stream"`
+}
+
+// calls reads the double's call log.
+func calls(t *testing.T) []call {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("read the call log: %v", err)
+	}
+	var out []call
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var c call
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			t.Fatalf("decode a call record: %v", err)
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// waitQuotaState waits until the controller reports the given quota state. The
+// controller polls the double every couple of seconds, so a scenario waits for
+// the observation instead of assuming it.
+func waitQuotaState(t *testing.T, state string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	last := ""
+	for time.Now().Before(deadline) {
+		last = quotaState(t)
+		if last == state {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("the controller did not report the quota state %q (last %q)", state, last)
+}
+
+// quotaState reads the provider's quota state from the status endpoint.
+func quotaState(t *testing.T) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, controllerURL+"/v1/status", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var out struct {
+		Providers []struct {
+			Provider string `json:"provider"`
+			Quota    *struct {
+				State string `json:"state"`
+			} `json:"quota"`
+		} `json:"providers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return ""
+	}
+	for _, p := range out.Providers {
+		if p.Provider == providerName && p.Quota != nil {
+			return p.Quota.State
+		}
+	}
+	return ""
+}
+
+// decisionOnRecord reports whether the controller still holds the decision.
+func decisionOnRecord(t *testing.T, id string) bool {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, controllerURL+"/v1/routing/decisions", nil)
+	if err != nil {
+		t.Fatalf("read the decisions: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("read the decisions: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Decisions []struct {
+			DecisionID string `json:"decision_id"`
+		} `json:"decisions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode the decisions: %v", err)
+	}
+	for _, d := range out.Decisions {
+		if d.DecisionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// waitController waits until the controller answers (or stops answering) on the
+// host's loopback.
+func waitController(t *testing.T, up bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		answering := reachable(t, controllerAddr)
+		if answering == up {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("the controller did not come %s in time", map[bool]string{true: "up", false: "down"}[up])
+}
+
+// proxyServes reports whether the proxy still answers a model call.
+func proxyServes(t *testing.T) bool {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/chat/completions", strings.NewReader(`{"model":"`+alias+`","messages":[]}`))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+proxyKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode == http.StatusOK
+}
+
+// reachable reports whether a TCP connection to the address succeeds.
+func reachable(t *testing.T, address string) bool {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// publisher is one published port as Compose prints it:
+// "8080/tcp -> 127.0.0.1:18080".
+type publisher struct {
+	// container is the port inside the container, "8080".
+	container string
+	// host is the host side of the binding, "127.0.0.1:18080". It is empty
+	// when the container only exposes the port without publishing it.
+	host string
+}
+
+// publishedPorts lists the host ports the running deployment publishes.
+func publishedPorts(t *testing.T) []publisher {
+	t.Helper()
+	out, err := compose(t, "ps", "--format", "{{.Publishers}}")
+	if err != nil {
+		t.Fatalf("read the published ports: %v\n%s", err, out)
+	}
+	var all []publisher
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.NewReplacer("[", "", "]", "").Replace(line)
+		for _, entry := range strings.Split(line, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			arrow := strings.Index(entry, "->")
+			if arrow < 0 {
+				t.Fatalf("unreadable publisher %q", entry)
+			}
+			container := strings.TrimSpace(entry[:arrow])
+			if slash := strings.Index(container, "/"); slash >= 0 {
+				container = container[:slash]
+			}
+			host := strings.TrimSpace(entry[arrow+2:])
+			// A container that exposes a port without publishing it has no
+			// host side: ":0" is the empty binding Compose prints.
+			if host == "" || strings.HasSuffix(host, ":0") {
+				continue
+			}
+			all = append(all, publisher{container: container, host: host})
+		}
+	}
+	return all
+}
+
+// hostIPv4 lists the host's IPv4 addresses.
+func hostIPv4(t *testing.T) []net.IP {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("read the host addresses: %v", err)
+	}
+	var out []net.IP
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok {
+			if ip4 := ipnet.IP.To4(); ip4 != nil {
+				out = append(out, ip4)
+			}
+		}
+	}
+	return out
+}
+
+// networkProbe runs inside the proxy container: it reports the status of the
+// controller's API and of its Prometheus endpoint.
+const networkProbe = `
+import urllib.request, urllib.error
+def code(url):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+print(code("http://quota-controller:8080/health"), code("http://quota-controller:9100/metrics"))
+`
+
+// compose runs a compose command against the smoke deployment.
+func compose(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	full := []string{"compose", "-p", project, "-f", baseFile, "-f", overrideFile}
+	cmd := exec.Command("docker", append(full, args...)...)
+	cmd.Dir = deployDir
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// mustCompose runs a compose command and fails the test when it does not work.
+func mustCompose(t *testing.T, args ...string) {
+	t.Helper()
+	out, err := compose(t, args...)
+	if err != nil {
+		t.Fatalf("docker compose %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+// findFile looks for a file by name below a directory.
+func findFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	var found string
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && info.Name() == name {
+			found = path
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("search for %s: %v", name, err)
+	}
+	if found == "" {
+		t.Fatalf("no %s below %s", name, dir)
+	}
+	return found
+}
+
+// recorder stands in front of the controller and records the request bodies it
+// forwards, so the test can prove what the controller was asked.
+type recorder struct {
+	mu      sync.Mutex
+	records [][]byte
+	server  *httptest.Server
+}
+
+func newRecorder(t *testing.T, target string) *recorder {
+	t.Helper()
+	r := &recorder{}
+	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			http.Error(w, "read the request", http.StatusBadRequest)
+			return
+		}
+		r.mu.Lock()
+		r.records = append(r.records, body)
+		r.mu.Unlock()
+		out, err := http.NewRequestWithContext(req.Context(), req.Method, target+req.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "build the request", http.StatusInternalServerError)
+			return
+		}
+		for name, values := range req.Header {
+			for _, v := range values {
+				out.Header.Add(name, v)
+			}
+		}
+		resp, err := http.DefaultClient.Do(out)
+		if err != nil {
+			http.Error(w, "forward the request", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for name, values := range resp.Header {
+			for _, v := range values {
+				w.Header().Add(name, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(r.server.Close)
+	return r
+}
+
+func (r *recorder) bodies() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.records...)
+}

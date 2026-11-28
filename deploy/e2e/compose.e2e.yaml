@@ -1,0 +1,63 @@
+# Overrides for the end-to-end deployment smoke test (issue #76).
+#
+# It runs the real deployment - the production controller image and the pinned
+# LiteLLM image - with two changes: a provider double instead of a real
+# provider, and fixed test credentials. The topology is the production one:
+# two containers, no dependency edge between them, the controller API published
+# on the host's loopback only.
+#
+# The project name is separate from the production one, so the smoke test never
+# touches the production deployment's containers, network or volume.
+name: quota-router-e2e
+
+services:
+  quota-controller:
+    build:
+      context: ..
+      dockerfile: deploy/e2e/Dockerfile.controller
+    image: quota-controller:e2e
+    # The smoke deployment publishes on its own loopback ports, so a run never
+    # collides with the production deployment (or anything else) on the host.
+    # The binding is the same one the production file uses: loopback only.
+    ports: !override
+      - "127.0.0.1:${E2E_CONTROLLER_PORT:-18080}:8080"
+    volumes:
+      - ./e2e/controller-config.yaml:/etc/quota-router/config.yaml:ro
+      # The state directory holds the double's mode and its call log. It is a
+      # bind mount so the test can read what the deployment did.
+      - ./e2e/.state:/state
+    environment:
+      QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      # Test credentials, not secrets: the double and the proxy both accept
+      # them, and no real key is in play.
+      QUOTA_ROUTER_AUTH__TOKEN: e2e-controller-token
+      QUOTA_ROUTER_LITELLM__API_KEY: sk-e2e-master-key
+      QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: sk-e2e-stub-key
+      STUB_STATE_DIR: /state
+
+  # The provider double that serves the inference calls. It is a container of
+  # its own, so the proxy keeps serving while the controller is stopped: the
+  # deployment has to survive a controller outage (issue #76). The quota
+  # surface the controller polls stays on the controller's own loopback,
+  # because the quota adapter accepts no other origin.
+  provider-double:
+    image: quota-controller:e2e
+    command: ["python3 /usr/local/share/quota-router/stub_provider.py 8081"]
+    volumes:
+      - ./e2e/.state:/state
+    environment:
+      STUB_STATE_DIR: /state
+    networks: [internal]
+
+  litellm:
+    # The production .env carries real provider keys. The smoke deployment must
+    # not read them, so the inherited env_file is cleared and the test values
+    # below are the only credentials in play.
+    env_file: !reset []
+    ports: !override
+      - "127.0.0.1:${E2E_PROXY_PORT:-14000}:4000"
+    volumes:
+      - ./e2e/litellm-config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: sk-e2e-master-key
+      STUB_PROVIDER_KEY: sk-e2e-stub-key

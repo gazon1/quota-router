@@ -22,9 +22,14 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
-    # No host port: /health is the only route today, so the controller stays
-    # reachable only inside the compose network. Publish one when a real API
-    # exists (issue #18).
+    # The routing API is published for an agent that runs on the host
+    # (issue #76). Loopback only: the API answers route decisions and takes
+    # usage reports, so it must not be reachable from the network. The
+    # Prometheus endpoint stays on the container's own loopback and is not
+    # published at all (docs/metrics.md). A container service name does not
+    # resolve on the host, so this mapping is the host access path.
+    ports:
+      - "127.0.0.1:8080:8080"
     # The controller writes quota snapshots, usage and health to SQLite, so its
     # database must survive a container restart. A named volume, not a bind mount:
     # Compose owns the path and the file stays owned by the container user.

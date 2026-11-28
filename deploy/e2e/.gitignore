@@ -1,0 +1,3 @@
+# Runtime state of the smoke deployment: the double's mode file and its call
+# log. The run creates them; they are not part of the repository.
+.state/

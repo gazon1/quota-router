@@ -457,9 +457,23 @@ $EDITOR .env                                      # fill in BOTH keys
 docker compose up -d --build --wait
 ```
 
-LiteLLM listens on `127.0.0.1:4000`; the controller is internal-only. See
+LiteLLM listens on `127.0.0.1:4000` and the controller API on `127.0.0.1:8080`;
+both are bound to the loopback, so neither is on the LAN. See
 [docs/deployment.md](./docs/deployment.md) for ports, limits, health checks, upgrade
 and rollback commands.
+
+## Smoke test
+
+```sh
+deploy/e2e/run-e2e.sh
+```
+
+One command starts the real deployment - the production controller image and the
+pinned LiteLLM image - with a deterministic provider double, drives it through
+the scenarios an agent hits in production (a route, a call and a report, a
+controller outage, a manual route, a restart with persisted state, the quota
+and provider failure states, the network boundary) and asserts what happened.
+No provider key is needed. See [docs/smoke-test.md](./docs/smoke-test.md).
 
 ## Development
 
