@@ -138,7 +138,7 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID string) (r
 		return routing.SelectState{}, err
 	}
 	for provider, c := range cycles {
-		state.Quota[provider] = s.quotaAt(c.Snapshot, c.AttemptAt, now, freshness)
+		state.Quota[provider] = QuotaAt(c.Snapshot, c.AttemptAt, now, freshness, s.cfg.Routing.LowQuotaThreshold)
 		state.Health[provider] = providerStateFromStore(c.Health)
 	}
 	if s.affinity == nil {
@@ -154,15 +154,18 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID string) (r
 	return state, nil
 }
 
-// quotaAt maps one persisted quota row onto the actionable domain snapshot at
+// QuotaAt maps one persisted quota row onto the actionable domain snapshot at
 // now, applying the freshness bound. The bound is anchored to the last poll
 // attempt behind the row, not only to the observation: a row written while quota
 // was fresh reads as stale once that attempt is past the bound, which is what a
 // process crash or a polling stop leaves behind. A row whose poll state is
 // missing is treated exactly like an expired one: no durably anchored attempt
 // backs it, so it stays stale instead of becoming current.
-func (s *RouteService) quotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Time, maxAge time.Duration) quota.Snapshot {
-	q := quotaSnapshotFromStore(snap, s.cfg.Routing.LowQuotaThreshold)
+//
+// This is the one freshness policy: routing and the status endpoint both call
+// it, so they cannot disagree about which observation is actionable.
+func QuotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Time, maxAge time.Duration, lowFraction float64) quota.Snapshot {
+	q := quotaSnapshotFromStore(snap, lowFraction)
 	if anchor.IsZero() {
 		// No durably anchored attempt backs the row, so no cycle ever committed
 		// for it: it must not be actionable.

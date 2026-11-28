@@ -393,6 +393,24 @@ func TestStaleTransitionIsPersistedAsUnknown(t *testing.T) {
 	assert.Len(t, snaps[0].Windows, 1, "the stale values are kept for diagnostics")
 }
 
+// A provider whose clock runs ahead of ours returns an observation dated in the
+// future. That must not turn a valid poll into a failed cycle: the observation
+// is stored, and the write is not rejected because of the timestamp.
+func TestFutureObservationStillCommitsTheCycle(t *testing.T) {
+	rec := newRecorder()
+	src := &scripted{}
+	src.answers = []answer{{
+		snap:  quota.Observed("minimax", "test", time.Now().Add(30*time.Second).UTC(), windows(80), 0.1),
+		state: healthy(),
+	}}
+	p := newTestPoller(rec, Target{Name: "minimax", Source: src})
+	p.poll(context.Background(), p.Targets[0], &loopState{})
+
+	snaps := rec.snapshots()
+	require.Len(t, snaps, 1, "the cycle must be committed: a clock skew is not a failed poll")
+	assert.Equal(t, store.QuotaAvailable, snaps[0].State)
+}
+
 // A stale observation — past the freshness bound or retained after a failed
 // refresh — is persisted as UNKNOWN and is not a success: it cannot become the
 // provider's last success or reset the failure history, because it proves nothing

@@ -389,10 +389,10 @@ func TestRouteServiceQuotaAtFutureAnchorIsStale(t *testing.T) {
 	used := 20.0
 	remaining := 80.0
 	reset := now.Add(time.Hour)
-	q := svc.quotaAt(store.QuotaSnapshot{
+	q := QuotaAt(store.QuotaSnapshot{
 		Provider: "minimax", State: store.QuotaAvailable, Source: "test", Confidence: store.Reported, ObservedAt: now,
 		Windows: []store.QuotaWindow{{Window: "5h", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-	}, now.Add(time.Minute), now, time.Hour)
+	}, now.Add(time.Minute), now, time.Hour, svc.cfg.Routing.LowQuotaThreshold)
 	if !q.Stale {
 		t.Fatalf("quotaAt stale = %t, want true for a future anchor", q.Stale)
 	}

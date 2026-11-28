@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
@@ -779,7 +780,7 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			q := srv.quotaAt(snapWith(tc.observedAt), tc.anchor, now, bound)
+			q := application.QuotaAt(snapWith(tc.observedAt), tc.anchor, now, bound, srv.cfg.Routing.LowQuotaThreshold)
 			state, reason := q.StateAt(now, bound)
 			if q.Stale != tc.wantStale {
 				t.Fatalf("quotaAt stale = %t, want %t", q.Stale, tc.wantStale)

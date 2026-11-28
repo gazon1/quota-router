@@ -1318,6 +1318,91 @@ func TestPollCyclesKeepsSnapshotHealthAndAnchorInOneCycle(t *testing.T) {
 	}
 }
 
+// A provider clock that runs ahead of ours must not turn a valid observation
+// into a failed write: the success time is clamped to the attempt it belongs
+// to, and the cycle is stored.
+func TestSavePollResultClampsASuccessAheadOfTheAttempt(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	at := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	ahead := at.Add(30 * time.Second)
+
+	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: ahead,
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: ahead}, at, ahead), "SavePollResult")
+
+	attempt, success, err := s.PollState(ctx, "minimax")
+	require.NoError(t, err, "PollState")
+	assert.WithinDuration(t, at, attempt, 0)
+	assert.WithinDuration(t, at, success, 0, "the success is clamped to the attempt it belongs to")
+}
+
+// A cycle is only a cycle when its three rows carry the same cycle id. Rows
+// that do not line up — a snapshot from one attempt, a health observation from
+// another, a missing anchor — must not be read as a cycle at all: the provider
+// is then absent, and readers treat absence as stale.
+func TestPollCyclesFailsClosedOnMismatchedCycleIDs(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	at := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+
+	// A committed cycle the reader may use.
+	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: at,
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: at}, at, at); err != nil {
+		t.Fatalf("SavePollResult: %v", err)
+	}
+
+	// Torn cycles, written directly because the store never commits one.
+	for _, tc := range []struct {
+		provider  string
+		snapshot  int64 // cycle id of the snapshot, 0 for none
+		health    int64 // cycle id of the health observation, 0 for none
+		pollState int64 // cycle id of the anchor, 0 for none
+	}{
+		{"torn", 1, 2, 1},        // the health observation belongs to another attempt
+		{"no-health", 1, 0, 1},   // the cycle has no health observation
+		{"no-anchor", 1, 1, 0},   // the cycle has no freshness anchor
+		{"no-snapshot", 0, 1, 1}, // the cycle has no snapshot
+	} {
+		if tc.snapshot != 0 {
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT INTO quota_snapshots (provider, poll_cycle_id, state, unknown_reason, source, confidence, observed_at, error)
+				 VALUES (?, ?, 'AVAILABLE', NULL, 'test', 'reported', ?, NULL)`,
+				tc.provider, tc.snapshot, ts(at)); err != nil {
+				t.Fatalf("insert snapshot of %s: %v", tc.provider, err)
+			}
+		}
+		if tc.health != 0 {
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT INTO provider_health (provider, poll_cycle_id, state, observed_at, error) VALUES (?, ?, 'HEALTHY', ?, NULL)`,
+				tc.provider, tc.health, ts(at)); err != nil {
+				t.Fatalf("insert health of %s: %v", tc.provider, err)
+			}
+		}
+		if tc.pollState != 0 {
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT INTO poll_state (provider, poll_cycle_id, last_attempt_at, last_success_at) VALUES (?, ?, ?, NULL)`,
+				tc.provider, tc.pollState, ts(at)); err != nil {
+				t.Fatalf("insert poll state of %s: %v", tc.provider, err)
+			}
+		}
+	}
+
+	cycles, err := s.PollCycles(ctx)
+	if err != nil {
+		t.Fatalf("PollCycles: %v", err)
+	}
+	if _, ok := cycles["minimax"]; !ok {
+		t.Fatalf("PollCycles = %v, want the committed cycle of minimax", cycles)
+	}
+	for _, provider := range []string{"torn", "no-health", "no-anchor", "no-snapshot"} {
+		if _, ok := cycles[provider]; ok {
+			t.Fatalf("PollCycles = %v, want no cycle for %s: its rows do not share one cycle id", cycles, provider)
+		}
+	}
+}
+
 // A cycle that reports an older observation must not move the durable last
 // success backwards: the last success only ever moves forward.
 func TestSavePollResultKeepsLastSuccessFromMovingBackwards(t *testing.T) {

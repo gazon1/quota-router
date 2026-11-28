@@ -413,7 +413,7 @@ func (s *Server) statusProviders(cycles map[string]store.PollCycle) []statusProv
 	for _, n := range names {
 		p := statusProvider{Provider: n}
 		if snap, ok := byQuota[n]; ok {
-			q := s.quotaAt(snap, cycles[n].AttemptAt, now, bound)
+			q := application.QuotaAt(snap, cycles[n].AttemptAt, now, bound, s.cfg.Routing.LowQuotaThreshold)
 			state, reason := q.StateAt(now, bound)
 			p.Quota = &statusQuota{
 				State:         string(state),
@@ -476,27 +476,6 @@ func staleAfter(interval time.Duration) time.Duration {
 		return 90 * time.Second
 	}
 	return 3 * interval
-}
-
-// quotaAt maps one persisted quota row onto the actionable domain snapshot at
-// now, applying the freshness bound. The bound is anchored to the last poll
-// attempt behind the row, not only to the observation: a row written while quota
-// was fresh reads as stale once that attempt is past the bound, which is what a
-// process crash or a polling stop leaves behind. A row whose poll state is
-// missing is treated exactly like an expired one: no durably anchored attempt
-// backs it, so it stays stale instead of becoming current. A future anchor is not
-// fresh either: it cannot prove an observation happened, so clock skew or a bad
-// write must not turn into actionable quota.
-func (s *Server) quotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Time, maxAge time.Duration) quota.Snapshot {
-	q := application.QuotaSnapshotFromStore(snap, s.cfg.Routing.LowQuotaThreshold)
-	if anchor.IsZero() {
-		q.Stale = true
-		return q
-	}
-	if age := now.Sub(anchor); age < 0 || age > maxAge {
-		q.Stale = true
-	}
-	return q
 }
 
 // Session release ends one agent session's route use: the pin is deleted, so the

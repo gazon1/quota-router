@@ -212,20 +212,22 @@ func (s *Store) PollStates(ctx context.Context) (map[string]time.Time, error) {
 // one poll_cycle_id, which is how the read picks them: the latest committed
 // cycle of a provider, not three independently "newest" rows.
 type PollCycle struct {
+	Provider  string
+	CycleID   int64
 	Snapshot  QuotaSnapshot
 	Health    HealthRecord
 	AttemptAt time.Time
 }
 
-// PollCycles returns the latest poll cycle per provider in one query. The
-// snapshot, the health observation and the freshness anchor of a cycle are read
-// inside a single read transaction, so a cycle that SavePollResult committed
-// atomically is observed atomically here too: a reader cannot pair a snapshot
-// with an anchor from a later cycle, which is what would let an older snapshot
-// look fresh again. The snapshot and the health observation are the rows of the
-// cycle with the highest poll_cycle_id for the provider, and the anchor is that
-// cycle's poll_state row, so all three belong to one cycle. A provider without a
-// committed cycle is absent from the map, and readers treat absence as stale.
+// PollCycles returns the latest poll cycle per provider. The snapshot, the
+// health observation and the freshness anchor of a cycle are read inside a
+// single read transaction and joined on the cycle id they share, so a cycle is
+// only ever read as the three rows it was written as. A snapshot whose health
+// observation or poll state carries a different cycle id is not a cycle and
+// yields no row at all: the provider is absent from the map and readers treat
+// absence as stale, so a mismatched or half-written cycle can never produce
+// actionable quota. A provider without a committed cycle is absent for the same
+// reason.
 func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -235,10 +237,25 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 
 	cycles := map[string]PollCycle{}
 
+	// One join, one cycle id: the snapshot, the health observation and the
+	// anchor must carry the same poll_cycle_id, and it must be the provider's
+	// highest committed cycle. The health observation is the newest row of that
+	// cycle, so a cycle that appended a second observation still reads as one.
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, provider, state, unknown_reason, source, confidence, observed_at, error
+		`SELECT s.id, s.provider, s.poll_cycle_id, s.state, s.unknown_reason, s.source, s.confidence, s.observed_at, s.error,
+		        h.state, h.observed_at, h.error, h.cooldown_until,
+		        p.last_attempt_at
 		 FROM quota_snapshots s
-		 WHERE s.poll_cycle_id = (SELECT MAX(c.poll_cycle_id) FROM quota_snapshots c WHERE c.provider = s.provider)`)
+		 JOIN provider_health h
+		   ON h.provider = s.provider
+		  AND h.poll_cycle_id = s.poll_cycle_id
+		  AND h.id = (SELECT MAX(h2.id) FROM provider_health h2
+		                WHERE h2.provider = h.provider AND h2.poll_cycle_id = h.poll_cycle_id)
+		 JOIN poll_state p
+		   ON p.provider = s.provider
+		  AND p.poll_cycle_id = s.poll_cycle_id
+		 WHERE s.poll_cycle_id IS NOT NULL
+		   AND s.poll_cycle_id = (SELECT MAX(c.poll_cycle_id) FROM quota_snapshots c WHERE c.provider = s.provider)`)
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -247,11 +264,20 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 	for rows.Next() {
 		var (
 			id              int64
+			cycleID         int64
 			snap            QuotaSnapshot
 			reason, errText sql.NullString
 			observedAt      string
+			health          HealthRecord
+			hErrText        sql.NullString
+			cooldownUntil   sql.NullString
+			hObservedAt     string
+			attemptAt       string
 		)
-		if err := rows.Scan(&id, &snap.Provider, &snap.State, &reason, &snap.Source, &snap.Confidence, &observedAt, &errText); err != nil {
+		if err := rows.Scan(&id, &snap.Provider, &cycleID, &snap.State, &reason, &snap.Source,
+			&snap.Confidence, &observedAt, &errText,
+			&health.State, &hObservedAt, &hErrText, &cooldownUntil,
+			&attemptAt); err != nil {
 			rows.Close()
 			return nil, classify(err)
 		}
@@ -264,7 +290,32 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 			snap.UnknownReason = &r
 		}
 		snap.Error = errText.String
-		cycles[snap.Provider] = PollCycle{Snapshot: snap}
+		health.Provider = snap.Provider
+		if health.ObservedAt, err = parseTS(hObservedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		health.Error = hErrText.String
+		if cooldownUntil.Valid {
+			t, err := parseTS(cooldownUntil.String)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			health.CooldownUntil = &t
+		}
+		attempt, err := parseTS(attemptAt)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		cycle := cycles[snap.Provider]
+		cycle.Provider = snap.Provider
+		cycle.CycleID = cycleID
+		cycle.Snapshot = snap
+		cycle.Health = health
+		cycle.AttemptAt = attempt
+		cycles[snap.Provider] = cycle
 		ids[snap.Provider] = id
 		order = append(order, snap.Provider)
 	}
@@ -322,75 +373,6 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 		cycles[p] = c
 	}
 
-	pollRows, err := tx.QueryContext(ctx, `SELECT provider, last_attempt_at FROM poll_state`)
-	if err != nil {
-		return nil, classify(err)
-	}
-	for pollRows.Next() {
-		var provider string
-		var at string
-		if err := pollRows.Scan(&provider, &at); err != nil {
-			pollRows.Close()
-			return nil, classify(err)
-		}
-		t, err := parseTS(at)
-		if err != nil {
-			pollRows.Close()
-			return nil, err
-		}
-		if c, ok := cycles[provider]; ok {
-			c.AttemptAt = t
-			cycles[provider] = c
-		}
-	}
-	if err := pollRows.Err(); err != nil {
-		pollRows.Close()
-		return nil, classify(err)
-	}
-	pollRows.Close()
-
-	healthRows, err := tx.QueryContext(ctx,
-		`SELECT h.provider, h.state, h.observed_at, h.error, h.cooldown_until
-		 FROM provider_health h
-		 WHERE h.poll_cycle_id = (SELECT MAX(c.poll_cycle_id) FROM provider_health c WHERE c.provider = h.provider)`)
-	if err != nil {
-		return nil, classify(err)
-	}
-	for healthRows.Next() {
-		var (
-			h             HealthRecord
-			observed      string
-			errText       sql.NullString
-			cooldownUntil sql.NullString
-		)
-		if err := healthRows.Scan(&h.Provider, &h.State, &observed, &errText, &cooldownUntil); err != nil {
-			healthRows.Close()
-			return nil, classify(err)
-		}
-		if h.ObservedAt, err = parseTS(observed); err != nil {
-			healthRows.Close()
-			return nil, err
-		}
-		h.Error = errText.String
-		if cooldownUntil.Valid {
-			t, err := parseTS(cooldownUntil.String)
-			if err != nil {
-				healthRows.Close()
-				return nil, err
-			}
-			h.CooldownUntil = &t
-		}
-		if c, ok := cycles[h.Provider]; ok {
-			c.Health = h
-			cycles[h.Provider] = c
-		}
-	}
-	if err := healthRows.Err(); err != nil {
-		healthRows.Close()
-		return nil, classify(err)
-	}
-	healthRows.Close()
-
 	return cycles, nil
 }
 
@@ -410,8 +392,14 @@ func (s *Store) SavePollResult(ctx context.Context, provider string, snap QuotaS
 	if attemptAt.IsZero() {
 		return errors.New("poll result: attempt time must be set")
 	}
-	if !successAt.IsZero() && successAt.After(attemptAt) {
-		return fmt.Errorf("poll result: success time %s is after the attempt time %s", successAt.UTC(), attemptAt.UTC())
+	// A success time after the attempt time cannot be a local success: it is a
+	// provider clock running ahead of ours. Clamping it to the attempt time
+	// keeps the cycle writable — a clock skew must not turn a valid observation
+	// into a failed transaction — while the stored success stays inside the
+	// attempt it belongs to. The reader treats a future-dated observation as
+	// untrusted on its own.
+	if successAt.After(attemptAt) {
+		successAt = attemptAt
 	}
 	if err := snap.Validate(); err != nil {
 		return fmt.Errorf("quota snapshot: %w", err)
@@ -438,9 +426,19 @@ func (s *Store) SavePollResult(ctx context.Context, provider string, snap QuotaS
 		cooldownUntil = &v
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
+		// The next cycle id is the highest one any of the provider's three
+		// tables still holds, so a cycle id is never reused while one of its
+		// rows survives: retention may delete a snapshot and keep its health
+		// observation, and a reused id would let the two be paired again.
 		var cycleID int64
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(poll_cycle_id), 0) + 1 FROM quota_snapshots WHERE provider = ?`, provider,
+			`SELECT MAX(c) + 1 FROM (
+				SELECT COALESCE(MAX(poll_cycle_id), 0) AS c FROM quota_snapshots WHERE provider = ?
+				UNION ALL
+				SELECT COALESCE(MAX(poll_cycle_id), 0) FROM provider_health WHERE provider = ?
+				UNION ALL
+				SELECT COALESCE(MAX(poll_cycle_id), 0) FROM poll_state WHERE provider = ?
+			)`, provider, provider, provider,
 		).Scan(&cycleID); err != nil {
 			return classify(err)
 		}

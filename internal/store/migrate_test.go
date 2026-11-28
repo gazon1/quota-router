@@ -139,71 +139,59 @@ func TestMigration0007BackfillsLegacyPollCycles(t *testing.T) {
 		t.Fatalf("migrate to version 7: %v", err)
 	}
 
-	// The pre-existing rows are pinned to one initial cycle, and the read picks
-	// them up again instead of comparing NULL against a NULL MAX.
-	for _, tc := range []struct {
-		provider string
-	}{
-		{"minimax"}, {"vertex"},
-	} {
-		var cycleID int
+	// The legacy rows stay unanchored: nothing in the old schema proves that the
+	// snapshot, the health observation and the poll state belong to the same
+	// polling attempt, so they must not be presented as a cycle.
+	for _, provider := range []string{"minimax", "vertex"} {
+		var cycleID sql.NullInt64
 		if err := s.db.QueryRow(
-			`SELECT poll_cycle_id FROM quota_snapshots WHERE provider = ?`, tc.provider).Scan(&cycleID); err != nil {
-			t.Fatalf("read backfilled cycle id for %s: %v", tc.provider, err)
+			`SELECT poll_cycle_id FROM quota_snapshots WHERE provider = ?`, provider).Scan(&cycleID); err != nil {
+			t.Fatalf("read cycle id of %s: %v", provider, err)
 		}
-		if cycleID != 1 {
-			t.Fatalf("cycle id of %s = %d, want the backfilled initial cycle 1", tc.provider, cycleID)
-		}
-		var attempt, success sql.NullString
-		if err := s.db.QueryRow(
-			`SELECT last_attempt_at, last_success_at FROM poll_state WHERE provider = ?`, tc.provider).Scan(&attempt, &success); err != nil {
-			t.Fatalf("read backfilled poll state of %s: %v", tc.provider, err)
-		}
-		if !attempt.Valid || !success.Valid {
-			t.Fatalf("backfilled poll state of %s is incomplete: %v/%v", tc.provider, attempt, success)
+		if cycleID.Valid {
+			t.Fatalf("legacy snapshot of %s is anchored to cycle %d, want it left unanchored", provider, cycleID.Int64)
 		}
 	}
 
 	cycles, err := s.PollCycles(ctx)
 	if err != nil {
-		t.Fatalf("PollCycles after backfill: %v", err)
+		t.Fatalf("PollCycles after the upgrade: %v", err)
 	}
-	minimax, ok := cycles["minimax"]
-	if !ok {
-		t.Fatalf("PollCycles = %v, want the backfilled legacy cycle of minimax", cycles)
-	}
-	if minimax.Snapshot.State != QuotaAvailable {
-		t.Fatalf("cycle snapshot state = %s, want AVAILABLE for the backfilled legacy cycle", minimax.Snapshot.State)
-	}
-	if !minimax.AttemptAt.Equal(first) {
-		t.Fatalf("cycle attempt_at = %s, want the legacy anchor %s", minimax.AttemptAt, first)
-	}
-	if minimax.Health.State != Healthy {
-		t.Fatalf("cycle health state = %s, want HEALTHY for the backfilled legacy cycle", minimax.Health.State)
-	}
-	vertex, ok := cycles["vertex"]
-	if !ok {
-		t.Fatalf("PollCycles = %v, want the backfilled legacy cycle of vertex", cycles)
-	}
-	if vertex.Snapshot.State != QuotaExhausted {
-		t.Fatalf("vertex cycle snapshot state = %s, want EXHAUSTED", vertex.Snapshot.State)
+	if len(cycles) != 0 {
+		t.Fatalf("PollCycles = %v, want no cycle for untrusted legacy rows", cycles)
 	}
 
-	// A provider without legacy rows stays without a cycle until it polls, so it
-	// is treated as stale rather than invented.
-	if _, ok := cycles["ghost"]; ok {
-		t.Fatalf("PollCycles = %v, want no cycle for a provider without legacy rows", cycles)
+	// The first committed cycle after the upgrade is a real cycle: it is
+	// readable, and it does not collide with the unanchored legacy rows.
+	now := first.Add(2 * time.Hour)
+	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: now,
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now); err != nil {
+		t.Fatalf("SavePollResult after the upgrade: %v", err)
 	}
-
-	// The first committed cycle after the backfill continues after the initial
-	// one instead of colliding with it.
-	var nextCycle int
-	if err := s.db.QueryRow(
-		`SELECT COALESCE(MAX(poll_cycle_id), 0) + 1 FROM quota_snapshots WHERE provider = 'minimax'`).Scan(&nextCycle); err != nil {
-		t.Fatalf("next cycle: %v", err)
+	cycles, err = s.PollCycles(ctx)
+	if err != nil {
+		t.Fatalf("PollCycles after the first cycle: %v", err)
 	}
-	if nextCycle != 2 {
-		t.Fatalf("next cycle = %d, want 2 after the backfilled initial cycle", nextCycle)
+	cycle, ok := cycles["minimax"]
+	if !ok {
+		t.Fatalf("PollCycles = %v, want the cycle committed after the upgrade", cycles)
+	}
+	if cycle.CycleID != 1 {
+		t.Fatalf("cycle id = %d, want 1: the unanchored legacy rows must not occupy it", cycle.CycleID)
+	}
+	if cycle.Snapshot.State != QuotaAvailable {
+		t.Fatalf("cycle snapshot state = %s, want AVAILABLE", cycle.Snapshot.State)
+	}
+	if cycle.Health.State != Healthy {
+		t.Fatalf("cycle health state = %s, want HEALTHY", cycle.Health.State)
+	}
+	if !cycle.AttemptAt.Equal(now) {
+		t.Fatalf("cycle attempt_at = %s, want %s", cycle.AttemptAt, now)
+	}
+	// A provider that never polled after the upgrade still has no cycle.
+	if _, ok := cycles["vertex"]; ok {
+		t.Fatalf("PollCycles = %v, want no cycle for a provider that has not polled since the upgrade", cycles)
 	}
 }
 
