@@ -146,6 +146,25 @@ func TestExpositionPublishesRegisteredMetrics(t *testing.T) {
 	}
 }
 
+// The exposition is served on GET /metrics only. Every other path and method
+// is refused, so the endpoint answers scrapes and nothing else.
+func TestExpositionIsServedOnGetMetricsOnly(t *testing.T) {
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{"minimax": exhaustedCycle(time.Now().UTC())}})
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "quota_router_")
+
+	rec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "another path must not carry the exposition")
+
+	rec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, "another method must not carry the exposition")
+}
+
 // An unknown quota and an exhausted quota are different facts: the unknown one
 // has no number at all, the exhausted one has a zero.
 func TestUnknownQuotaIsNotZeroRemaining(t *testing.T) {

@@ -257,29 +257,30 @@ const (
 	metricsShutdownTimeout   = 5 * time.Second
 )
 
-// scrapeTracker counts the scrapes that are in flight.
+// requestTracker counts the requests that are in flight on the metrics
+// endpoint.
 //
 // A scrape reads the persisted poll state, so the store must not be closed
 // while one is running. The tracker also knows when the endpoint stops taking
 // work: a handler that starts after that point is not served at all. Without
 // that, a scrape could begin between the check for a running handler and the
 // close of the store, and the store would close under it after all.
-type scrapeTracker struct {
+type requestTracker struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
 	running int
 	closed  bool
 }
 
-func newScrapeTracker() *scrapeTracker {
-	t := &scrapeTracker{}
+func newRequestTracker() *requestTracker {
+	t := &requestTracker{}
 	t.cond = sync.NewCond(&t.mu)
 	return t
 }
 
-// enter registers a scrape that is about to run. It reports false when the
-// endpoint is already closing, and the scrape must then not run at all.
-func (t *scrapeTracker) enter() bool {
+// enter registers a request that is about to run. It reports false when the
+// endpoint is already closing, and the request must then not run at all.
+func (t *requestTracker) enter() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -289,24 +290,24 @@ func (t *scrapeTracker) enter() bool {
 	return true
 }
 
-// leave deregisters a finished scrape.
-func (t *scrapeTracker) leave() {
+// leave deregisters a finished request.
+func (t *requestTracker) leave() {
 	t.mu.Lock()
 	t.running--
 	t.cond.Broadcast()
 	t.mu.Unlock()
 }
 
-// close stops the tracker from taking new scrapes.
-func (t *scrapeTracker) close() {
+// close stops the tracker from taking new requests.
+func (t *requestTracker) close() {
 	t.mu.Lock()
 	t.closed = true
 	t.cond.Broadcast()
 	t.mu.Unlock()
 }
 
-// wait blocks until every registered scrape has finished.
-func (t *scrapeTracker) wait() {
+// wait blocks until every registered request has finished.
+func (t *requestTracker) wait() {
 	t.mu.Lock()
 	for t.running > 0 {
 		t.cond.Wait()
@@ -314,8 +315,8 @@ func (t *scrapeTracker) wait() {
 	t.mu.Unlock()
 }
 
-// wrap counts the scrapes that run through the handler.
-func (t *scrapeTracker) wrap(next http.Handler) http.Handler {
+// wrap counts the requests that run through the handler.
+func (t *requestTracker) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !t.enter() {
 			// The endpoint is closing and the connection is already gone:
@@ -338,7 +339,7 @@ func (t *scrapeTracker) wrap(next http.Handler) http.Handler {
 // scrapes that are in flight, so the store is never closed under a scrape that
 // is still reading from it.
 func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) func() {
-	tracker := newScrapeTracker()
+	tracker := newRequestTracker()
 	httpServer := &http.Server{
 		Addr:    addr,
 		Handler: tracker.wrap(handler),

@@ -150,14 +150,22 @@ func New(cfg config.Config, state StateReader) *Metrics {
 	return m
 }
 
-// Handler returns the scrape handler. Every scrape refreshes the state gauges
-// from the persisted poll cycles first, so what a scraper reads is the same
-// observation the status endpoint reads.
+// Handler returns the scrape handler.
+//
+// The exposition is served on GET /metrics only. Every other path and method
+// gets the mux's own not-found and method-not-allowed reply, so the endpoint
+// answers scrapes and nothing else.
+//
+// Every scrape refreshes the state gauges from the persisted poll cycles
+// first, so what a scraper reads is the same observation the status endpoint
+// reads.
 func (m *Metrics) Handler() http.Handler {
 	h := promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		m.state.serve(r.Context(), w, r, h)
 	})
+	return mux
 }
 
 // PollAttempt records one quota poll attempt. It implements the observer of

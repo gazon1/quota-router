@@ -8,15 +8,17 @@ observability:
   metrics_addr: "127.0.0.1:9100"   # the default; empty disables the endpoint
 ```
 
-The endpoint is `GET /metrics` and serves the Prometheus text exposition. It
-binds the loopback interface by default, so it is reachable from the machine
-that runs the controller and not from the network the API is on. It carries no
-bearer token, because the routes it serves need none — which is exactly why it
-must not be published. In a container, where `127.0.0.1` is the container's own
-loopback, set `QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100` and
-publish the port to the internal network only. The controller logs a warning
-when the configured address is not loopback, because the endpoint carries no
-authentication of its own.
+The endpoint is `GET /metrics` and serves the Prometheus text exposition. Every
+other path and method is refused with not-found and method-not-allowed, so the
+listener answers scrapes and nothing else. It binds the loopback interface by
+default, so it is reachable from the machine that runs the controller and not
+from the network the API is on. It carries no bearer token, because the routes
+it serves need none — which is exactly why it must not be published. In a
+container, where `127.0.0.1` is the container's own loopback, set
+`QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100` and publish the port to
+the internal network only. The controller logs a warning when the configured
+address is not loopback, because the endpoint carries no authentication of its
+own.
 
 Nothing on this endpoint is a credential, a session id, a request id, a prompt
 or a provider payload. The values are states, counts and durations.

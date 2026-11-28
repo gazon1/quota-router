@@ -42,6 +42,13 @@ func TestMetricsEndpointServesScrapesAndStopsWithTheController(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, string(body), "quota_router_", "the exposition carries no metrics")
 
+	// The endpoint answers scrapes only: another path is not found and
+	// another method is not allowed.
+	assert.Equal(t, http.StatusNotFound, requestStatus(t, http.MethodGet, "http://"+metricsAddr+"/anything"),
+		"the endpoint served something else than the exposition")
+	assert.Equal(t, http.StatusMethodNotAllowed, requestStatus(t, http.MethodPost, "http://"+metricsAddr+"/metrics"),
+		"the endpoint served the exposition to a method that is not a scrape")
+
 	cancel()
 	select {
 	case code := <-done:
@@ -157,6 +164,20 @@ func TestMetricsListenerKeepsTheStoreOpenUntilAHandlerFinishes(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the stop did not return after the handler finished")
 	}
+}
+
+// requestStatus performs one request and returns the status code the
+// endpoint answered with.
+func requestStatus(t *testing.T, method, url string) int {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	require.NoError(t, err, "build the request")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err, "request")
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err, "read the response")
+	return resp.StatusCode
 }
 
 // fakeStore stands in for the SQLite store: a scrape reads it, and the
