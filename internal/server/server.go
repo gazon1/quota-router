@@ -42,6 +42,13 @@ type StateStore interface {
 	DeleteSessionAffinity(ctx context.Context, sessionID string) error
 }
 
+// ShadowStore reads what the shadow report is made of: the persisted shadow
+// evaluations and the request/outcome events of the routes that were used.
+type ShadowStore interface {
+	ShadowDecisions(ctx context.Context, since, until time.Time, limit int) ([]store.ShadowDecisionRecord, error)
+	QueryUsageRecords(ctx context.Context, q store.UsageQuery) ([]store.UsageRecord, error)
+}
+
 // Server wires HTTP routes and handlers.
 type Server struct {
 	log       *slog.Logger
@@ -52,6 +59,9 @@ type Server struct {
 	decisions DecisionStore
 	usage     UsageSink
 	routes    *application.RouteService
+	// shadowReport builds the bounded shadow comparison report. It is nil when
+	// the store cannot read the shadow evaluations.
+	shadowReport *application.ShadowReportService
 	// token is the bearer token the API routes require. Empty disables them:
 	// the health route stays open, every other route refuses.
 	token string
@@ -102,12 +112,16 @@ func New(log *slog.Logger, opts Options) *Server {
 		state = s.store
 		affinity = s.store
 	}
-	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions)
+	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
+	if ss, ok := opts.Store.(ShadowStore); ok {
+		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
+	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
 	s.mux.HandleFunc("GET /v1/routing/decisions", s.handleDecisions)
+	s.mux.HandleFunc("GET /v1/routing/shadow/report", s.handleShadowReport)
 	s.mux.HandleFunc("POST /v1/usage", s.handleUsage)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/release", s.handleRelease)
 	// Catch-all answers requests no registered route owns, so the mux's own
@@ -130,6 +144,13 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, id)))
 	})
+}
+
+// Close releases what the server owns: the shadow writer behind the route use
+// case. It waits for the queued shadow evaluations to be written, so it must
+// be called before the store closes.
+func (s *Server) Close() {
+	s.routes.Close()
 }
 
 type healthResponse struct {
@@ -517,13 +538,76 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
+// handleShadowReport returns the bounded shadow comparison report.
+//
+// The report is read-only: it reads the persisted shadow evaluations and the
+// observed events, and writes nothing. The window is bounded by the caller
+// (since/until) and by the report itself; a report never reads the whole
+// table.
+func (s *Server) handleShadowReport(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
+	if s.shadowReport == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "shadow report unavailable", true)
+		return
+	}
+	req, err := shadowReportRequest(r)
+	if err != nil {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, err.Error(), false)
+		return
+	}
+	report, err := s.shadowReport.Report(r.Context(), req)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "build shadow report", "error", err)
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to build the shadow report", false)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, report)
+}
+
+// shadowReportRequest reads the observation window from the query. Both bounds
+// are optional: an unset since means the default window, an unset until means
+// now. The bounds are UTC.
+func shadowReportRequest(r *http.Request) (application.ShadowReportRequest, error) {
+	var req application.ShadowReportRequest
+	query := r.URL.Query()
+	since, err := shadowReportBound(query.Get("since"))
+	if err != nil {
+		return req, fmt.Errorf("since must be an RFC3339 timestamp: %w", err)
+	}
+	until, err := shadowReportBound(query.Get("until"))
+	if err != nil {
+		return req, fmt.Errorf("until must be an RFC3339 timestamp: %w", err)
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return req, errors.New("since must not be after until")
+	}
+	req.Since = since
+	req.Until = until
+	return req, nil
+}
+
+// shadowReportBound parses one window bound. An empty bound is open.
+func shadowReportBound(value string) (time.Time, error) {
+	if strings.TrimSpace(value) == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)

@@ -56,6 +56,7 @@ The schema is versioned SQL migrations under
 | `controller_state` | key/value controller state, upserted |
 | `routing_decisions` | one row per routing decision: decision id, policy version, session, selected alias/provider, the task class it was made for and whether it was an explicit manual override, the requested alias/provider, the selected candidate's stable reason code and prose, the session pin's expiry, the decision payload and its creation time |
 | `routing_decision_candidates` | one row per evaluated candidate of a decision: evaluation order (1-based), alias, provider, whether it was selected, whether it was eligible, the stage that eliminated it, the stable reason code and its prose, and the quota/health values the hard checks read. Foreign key to its decision with `ON DELETE CASCADE`, so pruning a decision prunes its candidates ([docs/routing-decision-history.md](./routing-decision-history.md)) |
+| `shadow_decisions` | one row per shadow evaluation (issue #28): the shadow decision id, the correlated live decision id, the session, the policy version and configuration fingerprint, the requested task class, the suggested alias/provider (NULL when the policy found no candidate), the live alias/provider, the stable reason code and prose, the evaluation status (`ok` or `unavailable`) with its reason, the state snapshot instant and the evaluation payload. Stored apart from the live decisions, because a counterfactual result must never be read as a decision ([docs/shadow-routing.md](./shadow-routing.md)) |
 | `session_affinity` | one row per session: the route it is pinned to and its `created_at` / `updated_at` / `expires_at`. Rows past `expires_at` are deleted by every retention run regardless of the configured ages, because the TTL is what says they stopped being routing state ([docs/session-affinity.md](./session-affinity.md)) |
 
 `UNKNOWN` states are constrained by the schema: `unknown_reason` is required
@@ -212,7 +213,7 @@ retention failure is not, unless it is `ErrFull` — see [Retention](#retention)
 | `retention.quota_snapshots` | 30 days |
 | `retention.provider_health` | 30 days |
 | `retention.usage_records` | 90 days (hard-capped at 365 days) |
-| `retention.routing_decisions` | 30 days |
+| `retention.routing_decisions` | 30 days (also bounds the shadow evaluations) |
 
 Cleanup runs at startup and then **hourly while the controller serves**, so a
 long-running process cannot accumulate history the configuration says it dropped;
@@ -240,6 +241,10 @@ the configuration asks for more history than the controller holds. The conflict
 rows are removed with the events they belong to: a conflict is deleted when
 the event it is about is deleted, not when the conflicting report ages out, so
 it never outlives the observation it is about.
+
+The shadow evaluations are removed with the routing decisions they belong to:
+they are routing history, so a report never mixes evaluations of a
+configuration that is no longer stored.
 
 The candidate rows of a decision are removed with the decision: the foreign key
 cascades, so a cleanup never leaves a candidate behind without the decision it

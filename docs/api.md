@@ -16,6 +16,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
 | POST | `/v1/routing/select` | bearer | Route decision: versioned request → decision with explanation. |
 | GET | `/v1/routing/decisions` | bearer | Recent decision audit records. |
+| GET | `/v1/routing/shadow/report` | bearer | Bounded shadow evaluation report and its readiness status. |
 | POST | `/v1/usage` | bearer | Record one request attempt (tokens, provenance, outcome). |
 | POST | `/v1/sessions/{id}/release` | bearer | End one session's route use (deletes its route pin); safely repeatable. |
 
@@ -120,6 +121,32 @@ does not explain the chosen route. The quota and health
 values in a candidate are the snapshot the decision was made on, not the
 provider's current status. See
 [docs/routing-decision-history.md](./routing-decision-history.md).
+
+### `GET /v1/routing/shadow/report`
+
+Auth required. Returns the bounded shadow comparison report: the observation
+window (`?since=<RFC3339>&until=<RFC3339>`, both optional and both UTC) and the
+span the evaluations in it actually cover, the policy version and configuration
+fingerprint the evidence belongs to, the configured thresholds, the evaluation
+totals, the recommendation distribution including the no-route bucket,
+match/mismatch against the route actually used (an alias and the provider behind
+it), outcome summaries grouped only
+by the route that was actually used, the quota/health freshness and unknown
+coverage at decision time, the mismatches, what the shadow writer wrote, failed
+or dropped (process-local counters that reset on a restart, with the scope and
+the time the writer started), and a readiness status of `PASS`,
+`INSUFFICIENT_DATA` or `FAIL` with
+the exact gates behind it. The `window` section says when a read was cut short
+(`usage_truncated`, `evaluations_truncated`), and the readiness is
+`INSUFFICIENT_DATA` whenever the evidence has a hole in it — a dropped or failed
+write, a truncated read, an evaluation left unread, or a window that opens
+before the writer started.
+
+`400 invalid_request` for an unreadable window bound, `503 unavailable` when
+the store cannot read the shadow evaluations, `200` otherwise. The report is
+read-only: it writes nothing and never computes a winner. A suggestion is
+counterfactual metadata — the suggested route was never called. See
+[docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`
 

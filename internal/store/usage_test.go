@@ -170,6 +170,31 @@ func TestUsageDecisionStaysNullWhenUnreported(t *testing.T) {
 	assert.Nil(t, decision, "want NULL")
 }
 
+// The events of the decisions a report names are read by decision id: the
+// named decisions are returned and an unrelated event is not.
+func TestUsageQueryFiltersByDecisionID(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	for _, u := range []UsageRecord{
+		{RequestID: "req-1", Attempt: 1, Provider: "minimax", Source: "agent",
+			Outcome: OutcomeSuccess, DecisionID: "dec-1", ObservedAt: time.Now()},
+		{RequestID: "req-2", Attempt: 1, Provider: "minimax", Source: "agent",
+			Outcome: OutcomeSuccess, DecisionID: "dec-2", ObservedAt: time.Now()},
+		{RequestID: "req-3", Attempt: 1, Provider: "minimax", Source: "agent",
+			Outcome: OutcomeSuccess, ObservedAt: time.Now()},
+	} {
+		require.NoError(t, s.SaveUsageRecord(ctx, u), "SaveUsageRecord %s", u.RequestID)
+	}
+
+	recs, err := s.QueryUsageRecords(ctx, UsageQuery{DecisionIDs: []string{"dec-1", "dec-2"}})
+	require.NoError(t, err, "QueryUsageRecords")
+	require.Len(t, recs, 2, "the filter returned %d events, want 2", len(recs))
+	for _, rec := range recs {
+		assert.Contains(t, []string{"dec-1", "dec-2"}, rec.DecisionID, "an unrelated event was returned")
+	}
+}
+
 // The store rejects what the schema cannot represent, so a broken reporter gets
 // a named field instead of a constraint failure or a fabricated value.
 func TestUsageRejectsUnrepresentableValues(t *testing.T) {
@@ -273,6 +298,7 @@ func TestUsageMigrationDownKeepsFirstAttempts(t *testing.T) {
 		"0007_request_events.sql",
 		"0008_routing_decision_candidates.sql",
 		"0009_poll_cycle.sql",
+		"0010_shadow_decisions.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}
