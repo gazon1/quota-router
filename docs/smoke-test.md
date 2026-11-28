@@ -12,9 +12,15 @@ LiteLLM image - with a provider double in place of a real provider, drives it
 through the scenarios an agent hits in production, asserts what happened, and
 tears the deployment down again.
 
-No provider key, no provider subscription and no network access outside the
-machine are needed. The run takes a few minutes: most of it is building the
-controller image and waiting for LiteLLM to become ready.
+No provider key and no provider subscription are needed: the deployment never
+calls a real provider, the double answers instead. The build does need the
+network the first time, to pull the base images and the Go modules. The run
+takes a few minutes: most of it is building the controller image and waiting
+for LiteLLM to become ready.
+
+Nothing here verifies a real provider. The provider contract has its own gate
+([docs/minimax-api-verification.md](./minimax-api-verification.md)); the
+double only proves that the deployed pieces fit together.
 
 ## What it runs
 
@@ -25,10 +31,10 @@ controller image and waiting for LiteLLM to become ready.
 | A controller outage fails closed | With the controller stopped, the route fails with `ErrControllerUnavailable` and the proxy keeps serving: the two containers are independent |
 | An explicit manual route serves the outage | The operator's manual route answers, is marked manual, carries no decision id, and the call succeeds while the controller is down |
 | The controller restarts and keeps its state | Routing works again after the restart, the decision from before the restart is still on record, and the manual attempt is reported once the controller is back |
-| An unusable quota does not route | An exhausted quota, an unknown quota and a stale quota observation each produce a policy answer (`ErrNoRoute`), never a route and never the manual fallback |
+| An unusable quota does not route | An exhausted quota, an unknown quota and a stale quota observation each produce a policy answer (`ErrNoRoute`), never a route and never the manual fallback; the two unusable observations are told apart by the provider health behind them |
 | A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
-| The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches the API, the Prometheus endpoint and the double are not published, and from inside the compose network the API answers while the metrics endpoint does not |
-| No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs |
+| The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the Prometheus endpoint and the double are not published, and from inside the compose network the API answers while the metrics endpoint does not |
+| No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs or in the double's call log |
 | The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
 
 The scenarios run in order, because each one leaves the deployment in the state
@@ -73,6 +79,14 @@ scenarios:
 Every upstream request is recorded in `deploy/e2e/.state/calls.jsonl` without
 its body: the record proves how many calls happened and with which model, and
 it never holds a prompt, a key or a conversation.
+
+An unusable quota and a stale observation both read as `UNKNOWN` in the quota
+state, so the scenarios tell them apart by the provider health behind the
+observation: a business error leaves the provider `DEGRADED` with the reason
+`RATE_LIMITED`, while a failing quota endpoint leaves it `UNAVAILABLE` with
+the reason `PROVIDER_ERROR`. The health reason only changes after a poll in
+the new mode, so the scenario waits for it and proves the mode was really
+exercised.
 
 ## The deployment under test
 
@@ -137,6 +151,16 @@ override file, and the script says so before it starts anything.
 
 The run writes the container logs to
 `build/diagnostics/e2e-smoke-<timestamp>.log` and prints the path.
+
+One run at a time: the compose project, the published ports and the state
+directory are shared by every checkout on the machine, so the runner takes a
+machine-wide lock (`$HOME/.cache/quota-router-e2e.lock`) and refuses a second
+run instead of letting it tear down the deployment of the first one.
+
+Every run recreates the deployment's containers, even the ones whose image did
+not change. The proxy keeps its own connections to the provider double, and a
+double that was recreated under it leaves those connections pointing at a
+container that is gone, so the proxy hangs instead of answering.
 
 The scenarios live in `deploy/e2e/e2e_test.go` behind the `e2e` build tag, so
 the ordinary `go test ./...` run does not need Docker and does not run them:

@@ -280,16 +280,34 @@ func TestDeploymentSmoke(t *testing.T) {
 		// answer is never replaced by the manual fallback.
 		c := newClient(true)
 		for _, tc := range []struct {
-			mode  string
-			state string
-			why   string
+			mode string
+			want quotaStatus
+			why  string
 		}{
-			{"exhausted", "EXHAUSTED", "the quota is exhausted"},
-			{"unknown", "UNKNOWN", "the quota is unknown"},
-			{"stale", "UNKNOWN", "the quota observation went stale"},
+			{
+				mode: "exhausted",
+				want: quotaStatus{state: "EXHAUSTED", healthState: "HEALTHY"},
+				why:  "the quota is exhausted",
+			},
+			{
+				mode: "unknown",
+				want: quotaStatus{state: "UNKNOWN", healthState: "DEGRADED", healthReason: "RATE_LIMITED"},
+				why:  "the quota answer carries a business error",
+			},
+			{
+				mode: "stale",
+				want: quotaStatus{state: "UNKNOWN", healthState: "UNAVAILABLE", healthReason: "PROVIDER_ERROR"},
+				why:  "the quota endpoint fails, so the last observation goes stale",
+			},
 		} {
 			setMode(t, tc.mode)
-			waitQuotaState(t, tc.state)
+			// The quota state alone cannot tell the two failure modes apart:
+			// an unusable quota and a stale observation both read as
+			// UNKNOWN, because neither observation is usable. The provider
+			// health does tell them apart, and its reason only changes
+			// after a poll in the new mode, so waiting for it proves the
+			// mode was really exercised.
+			waitQuota(t, tc.want)
 			if _, err := c.Route(ctx, routeRequest("e2e-session-"+tc.mode)); !errors.Is(err, agent.ErrNoRoute) {
 				t.Fatalf("%s: the route must not be granted, got %v", tc.why, err)
 			}
@@ -364,6 +382,16 @@ func TestDeploymentSmoke(t *testing.T) {
 				t.Errorf("the controller API is reachable on %s, it must be loopback only", ip)
 			}
 		}
+		// The proxy is loopback only as well.
+		_, proxyPort, err := net.SplitHostPort(proxyAddr)
+		if err != nil {
+			t.Fatalf("split the proxy address %q: %v", proxyAddr, err)
+		}
+		for _, ip := range hostAddresses(t) {
+			if reachable(t, net.JoinHostPort(ip.String(), proxyPort)) {
+				t.Errorf("the proxy is reachable on %s, it must be loopback only", ip)
+			}
+		}
 		// The Prometheus endpoint is not published at all.
 		if reachable(t, "127.0.0.1:9100") {
 			t.Error("the Prometheus endpoint is published on the host")
@@ -398,9 +426,21 @@ func TestDeploymentSmoke(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read the logs: %v\n%s", err, out)
 		}
-		for _, secret := range []string{promptMarker, "sk-e2e-master-key", "sk-e2e-stub-key", "e2e-controller-token"} {
+		secrets := []string{promptMarker, "sk-e2e-master-key", "sk-e2e-stub-key", "e2e-controller-token"}
+		for _, secret := range secrets {
 			if strings.Contains(out, secret) {
 				t.Errorf("the container logs carry %q", secret)
+			}
+		}
+		// The double's own call log holds what it saw of every request, so
+		// it has to be clean as well.
+		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
+		if err != nil {
+			t.Fatalf("read the call log: %v", err)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(string(data), secret) {
+				t.Errorf("the call log carries %q", secret)
 			}
 		}
 	})
@@ -630,56 +670,96 @@ func calls(t *testing.T) []call {
 	return out
 }
 
-// waitQuotaState waits until the controller reports the given quota state. The
-// controller polls the double every couple of seconds, so a scenario waits for
-// the observation instead of assuming it.
-func waitQuotaState(t *testing.T, state string) {
+// quotaStatus is the provider's view as the status endpoint reports it: the
+// actionable quota state and the provider health behind it.
+type quotaStatus struct {
+	state         string
+	unknownReason string
+	healthState   string
+	healthReason  string
+}
+
+// matches reports whether the observed status carries everything the scenario
+// waits for. An empty field in the expectation is not checked.
+func (s quotaStatus) matches(want quotaStatus) bool {
+	return s.state == want.state &&
+		(want.unknownReason == "" || s.unknownReason == want.unknownReason) &&
+		(want.healthState == "" || s.healthState == want.healthState) &&
+		(want.healthReason == "" || s.healthReason == want.healthReason)
+}
+
+// waitQuota waits until the controller reports the given quota state and
+// provider health. The controller polls the double every couple of seconds, so
+// a scenario waits for the observation instead of assuming it.
+func waitQuota(t *testing.T, want quotaStatus) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
-	last := ""
+	last := quotaStatus{}
 	for time.Now().Before(deadline) {
-		last = quotaState(t)
-		if last == state {
+		last = readQuotaStatus(t)
+		if last.matches(want) {
 			return
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatalf("the controller did not report the quota state %q (last %q)", state, last)
+	t.Fatalf("the controller did not report the quota %+v (last %+v)", want, last)
 }
 
-// quotaState reads the provider's quota state from the status endpoint.
-func quotaState(t *testing.T) string {
+// waitQuotaState waits until the controller reports the given quota state.
+func waitQuotaState(t *testing.T, state string) {
+	t.Helper()
+	waitQuota(t, quotaStatus{state: state})
+}
+
+// readQuotaStatus reads the provider's quota and health state from the status
+// endpoint.
+func readQuotaStatus(t *testing.T) quotaStatus {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, controllerURL+"/v1/status", nil)
 	if err != nil {
-		return ""
+		return quotaStatus{}
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return ""
+		return quotaStatus{}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return quotaStatus{}
 	}
 	var out struct {
 		Providers []struct {
 			Provider string `json:"provider"`
 			Quota    *struct {
-				State string `json:"state"`
+				State         string `json:"state"`
+				UnknownReason string `json:"unknown_reason"`
 			} `json:"quota"`
+			Health *struct {
+				State  string `json:"state"`
+				Reason string `json:"reason"`
+			} `json:"health"`
 		} `json:"providers"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return ""
+		return quotaStatus{}
 	}
 	for _, p := range out.Providers {
-		if p.Provider == providerName && p.Quota != nil {
-			return p.Quota.State
+		if p.Provider != providerName {
+			continue
 		}
+		status := quotaStatus{}
+		if p.Quota != nil {
+			status.state = p.Quota.State
+			status.unknownReason = p.Quota.UnknownReason
+		}
+		if p.Health != nil {
+			status.healthState = p.Health.State
+			status.healthReason = p.Health.Reason
+		}
+		return status
 	}
-	return ""
+	return quotaStatus{}
 }
 
 // decisionOnRecord reports whether the controller still holds the decision.

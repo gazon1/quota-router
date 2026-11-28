@@ -47,6 +47,22 @@ mkdir -p "$LOGDIR"
 export TMPDIR="${TMPDIR:-$HOME/.cache/quota-router-tmp}"
 mkdir -p "$TMPDIR"
 
+# One run at a time. The compose project, the published ports and the state
+# directory are shared by every checkout on this machine, so two concurrent
+# runs would tear down each other's deployment and each other's state. The
+# lock is machine wide for that reason: a second run is refused, not queued.
+if ! command -v flock >/dev/null 2>&1; then
+	echo "the smoke runner needs flock to serialize the runs" >&2
+	exit 1
+fi
+LOCKFILE="$HOME/.cache/quota-router-e2e.lock"
+mkdir -p "$(dirname "$LOCKFILE")"
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+	echo "another smoke run is in progress; wait for it to finish" >&2
+	exit 1
+fi
+
 compose() {
 	docker compose -p "$PROJECT" -f "$DEPLOY/compose.yaml" -f "$DEPLOY/e2e/compose.e2e.yaml" "$@"
 }
@@ -85,7 +101,12 @@ echo "==> building the smoke deployment image"
 compose build
 
 echo "==> starting the deployment"
-compose up -d --wait --wait-timeout 180
+# Every container is recreated, not only the ones whose image changed. The
+# proxy keeps its own connections to the provider double, and a double that
+# was recreated under it leaves those connections pointing at a container that
+# is gone: the proxy then hangs instead of answering. A run owns the whole
+# project, so it starts it from scratch.
+compose up -d --force-recreate --wait --wait-timeout 180
 
 echo "==> waiting for the two APIs"
 i=0
