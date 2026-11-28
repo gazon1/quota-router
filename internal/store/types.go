@@ -250,7 +250,9 @@ type UsageRecord struct {
 	// EventID identifies this event. Empty means the store derives a stable one
 	// from (request_id, attempt); it is never a metric label.
 	EventID string
-	// SchemaVersion versions the event contract. Zero means the current one.
+	// SchemaVersion versions the event contract. The store owns it: a write
+	// always stores the current version, and an event stored under another
+	// version is a disagreement rather than a duplicate.
 	SchemaVersion int
 	Provider      string
 	Model         string

@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -87,9 +88,10 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 	if u.Outcome == "" {
 		u.Outcome = OutcomeUnknown
 	}
-	if u.SchemaVersion == 0 {
-		u.SchemaVersion = EventSchemaVersion
-	}
+	// The store owns the schema version: a report cannot put an event under a
+	// version this build does not speak. A stored event of another version is
+	// therefore a disagreement, not a duplicate.
+	u.SchemaVersion = EventSchemaVersion
 	observedAtSet := u.ObservedAtReported
 	if u.ObservedAt.IsZero() {
 		u.ObservedAt = time.Now().UTC()
@@ -245,6 +247,12 @@ func usageDiffs(ctx context.Context, tx *sql.Tx, u UsageRecord, observedAtSet bo
 	if existing.Provider != u.Provider {
 		add("provider", existing.Provider, u.Provider, "", "")
 	}
+	if existing.SchemaVersion != u.SchemaVersion {
+		// Two events of one identity that speak different versions are not the
+		// same event: the fields mean different things, so a duplicate must not
+		// swallow the difference.
+		add("schema_version", strconv.Itoa(existing.SchemaVersion), strconv.Itoa(u.SchemaVersion), "", "")
+	}
 	if existing.Model != u.Model {
 		add("model", existing.Model, u.Model, "", "")
 	}
@@ -369,13 +377,25 @@ func recordConflicts(ctx context.Context, tx *sql.Tx, u UsageRecord, diffs []con
 // conflictReportID is the identity of one conflicting report: the fields it
 // disagrees on and the values it claims. The same report redelivered has the
 // same id, so a retransmission does not count as another report.
+//
+// The parts are length-prefixed instead of joined with a delimiter: a value may
+// contain any character, so a joined form could give two different
+// disagreements the same id, and that id decides both the deduplication and the
+// bound on the history.
 func conflictReportID(diffs []conflictDiff) string {
 	sorted := append([]conflictDiff(nil), diffs...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].field < sorted[j].field })
 	sum := sha256.New()
+	var length [8]byte
 	for _, d := range sorted {
-		fmt.Fprintf(sum, "%s|%s|%s|%s|%s\n", d.field, d.originalValue, d.originalProvenance,
-			d.incomingValue, d.incomingProvenance)
+		for _, part := range []string{
+			d.field, d.originalValue, string(d.originalProvenance),
+			d.incomingValue, string(d.incomingProvenance),
+		} {
+			binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+			sum.Write(length[:])
+			sum.Write([]byte(part))
+		}
 	}
 	return hex.EncodeToString(sum.Sum(nil))[:16]
 }
@@ -729,6 +749,9 @@ const maxUsageRetention = 365 * 24 * time.Hour
 // keeps each statement short: a cleanup that ran as one huge delete would hold
 // the write lock long enough to make a request wait for it.
 //
+// Each batch is its own transaction, so the write lock is released between
+// batches (see deleteBatched).
+//
 // They are variables so a test can lower the bound and observe it; the
 // production values are the ones below.
 var (
@@ -742,6 +765,12 @@ var (
 // "Newest" means the same row LatestQuotaSnapshot reads — max observed_at per
 // provider, not max id — so an out-of-order write cannot make cleanup delete the
 // state routing depends on.
+//
+// The small tables are pruned in one transaction, because the rows that are
+// spared and the rows that go are decided together. The high-volume tables are
+// pruned in bounded batches, each in its own transaction: SQLite holds the write
+// lock until a transaction commits, so batches inside one transaction would
+// hold it for the whole run and make incoming writes wait for it.
 func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted map[string]int64, err error) {
 	deleted = map[string]int64{}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
@@ -791,42 +820,42 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 			}
 			deleted[p.table] = n
 		}
-
-		// The two high-volume tables are pruned in bounded batches, and the
-		// event table's age is clamped to the hard upper bound.
-		if age := r.UsageRecords; age > 0 {
-			if age > maxUsageRetention {
-				age = maxUsageRetention
-			}
-			n, err := deleteBatched(ctx, tx, "usage_records", "observed_at < ?", ts(now.Add(-age)))
-			if err != nil {
-				return err
-			}
-			deleted["usage_records"] = n
-			// The conflicts belong to the events: they go when the event they
-			// are about is gone, not when the conflicting report ages out. A
-			// conflict whose event survived stays readable, and a conflict
-			// never outlives the observation it is about.
-			n, err = deleteBatched(ctx, tx, "usage_conflicts",
-				`NOT EXISTS (SELECT 1 FROM usage_records u
-				            WHERE u.request_id = usage_conflicts.request_id
-				              AND u.attempt = usage_conflicts.attempt)`)
-			if err != nil {
-				return err
-			}
-			deleted["usage_conflicts"] = n
-		}
-		if age := r.RoutingDecisions; age > 0 {
-			n, err := deleteBatched(ctx, tx, "routing_decisions", "created_at < ?", ts(now.Add(-age)))
-			if err != nil {
-				return err
-			}
-			deleted["routing_decisions"] = n
-		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// The two high-volume tables are pruned in bounded batches, and the
+	// event table's age is clamped to the hard upper bound.
+	if age := r.UsageRecords; age > 0 {
+		if age > maxUsageRetention {
+			age = maxUsageRetention
+		}
+		n, err := s.deleteBatched(ctx, "usage_records", "observed_at < ?", ts(now.Add(-age)))
+		if err != nil {
+			return nil, err
+		}
+		deleted["usage_records"] = n
+		// The conflicts belong to the events: they go when the event they
+		// are about is gone, not when the conflicting report ages out. A
+		// conflict whose event survived stays readable, and a conflict
+		// never outlives the observation it is about.
+		n, err = s.deleteBatched(ctx, "usage_conflicts",
+			`NOT EXISTS (SELECT 1 FROM usage_records u
+			            WHERE u.request_id = usage_conflicts.request_id
+			              AND u.attempt = usage_conflicts.attempt)`)
+		if err != nil {
+			return nil, err
+		}
+		deleted["usage_conflicts"] = n
+	}
+	if age := r.RoutingDecisions; age > 0 {
+		n, err := s.deleteBatched(ctx, "routing_decisions", "created_at < ?", ts(now.Add(-age)))
+		if err != nil {
+			return nil, err
+		}
+		deleted["routing_decisions"] = n
 	}
 	return deleted, nil
 }
@@ -835,20 +864,30 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 // per statement and maxPruneBatches statements per run. The run is bounded, so
 // cleanup cannot grow without limit; whatever is left is removed by the next
 // run.
-func deleteBatched(ctx context.Context, tx *sql.Tx, table, where string, args ...any) (int64, error) {
+//
+// Every batch is its own transaction. SQLite holds the write lock until the
+// transaction commits, so batches that shared one transaction would keep the
+// lock for the whole run and make an incoming report wait for all of it; a
+// transaction per batch releases the lock between batches, and a report that
+// arrives meanwhile is stored instead of queued behind the whole cleanup.
+func (s *Store) deleteBatched(ctx context.Context, table, where string, args ...any) (int64, error) {
+	stmt := `DELETE FROM ` + table + ` WHERE id IN (SELECT id FROM ` + table + ` WHERE ` + where + ` LIMIT ?)`
+	params := make([]any, 0, len(args)+1)
+	params = append(params, args...)
+	params = append(params, int64(pruneBatch))
 	var total int64
 	for i := 0; i < maxPruneBatches; i++ {
-		stmt := `DELETE FROM ` + table + ` WHERE id IN (SELECT id FROM ` + table + ` WHERE ` + where + ` LIMIT ?)`
-		params := make([]any, 0, len(args)+1)
-		params = append(params, args...)
-		params = append(params, int64(pruneBatch))
-		res, err := tx.ExecContext(ctx, stmt, params...)
+		var n int64
+		err := s.tx(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, stmt, params...)
+			if err != nil {
+				return classify(err)
+			}
+			n, err = res.RowsAffected()
+			return classify(err)
+		})
 		if err != nil {
-			return 0, classify(err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, classify(err)
+			return 0, err
 		}
 		total += n
 		if n < int64(pruneBatch) {

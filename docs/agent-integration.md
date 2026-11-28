@@ -103,6 +103,13 @@ installation derived. The two are never promoted into each other, and a count
 without a provenance is refused — see
 [docs/request-telemetry.md](./request-telemetry.md).
 
+The agent's `Attempt` carries that per count: `Provenance` names the channel of
+the whole attempt, and `InputProvenance` / `OutputProvenance` name the channel
+of one count each. A count's own value wins; the common one is the fallback, so
+a reporter that cannot tell the two apart names one channel and stays simple,
+while one that can — a provider count beside a locally counted one — names
+both.
+
 ## When the controller is unavailable
 
 The rule is **fail closed, with one explicit and auditable exception**:
@@ -198,6 +205,24 @@ _ = client.Report(ctx, routed, reply.Attempt(1))
 
 The attempt carries no attempt number: only the caller knows which attempt of
 the request this is.
+
+A provider that **answers with an error status** is a failed attempt with a
+known reason. The status alone decides the class — the provider's own message
+is never read and never reported, because a class is what an operator
+aggregates on and a message is where a credential would end up:
+
+| Status | `ErrorClass` |
+|---|---|
+| `429` | `rate_limited` |
+| `401`, `403` | `auth` |
+| `408` | `timeout` |
+| `5xx` | `provider_error` |
+| other `4xx` | `invalid_request` |
+| other | `unknown` |
+
+The **outcome** does not change: a complete response cannot end in a partial
+stream, so a refused call stays `FAILED_BEFORE_FIRST_TOKEN`. The class is what
+tells apart a provider that refused from one that failed.
 
 The exchange on the wire, controller first:
 

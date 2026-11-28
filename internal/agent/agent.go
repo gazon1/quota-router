@@ -65,8 +65,12 @@ const (
 // failed. They are classes, never provider messages.
 const (
 	ErrorTimeout        = "timeout"
-	ErrorNetwork        = "network"
+	ErrorRateLimited    = "rate_limited"
+	ErrorAuth           = "auth"
 	ErrorInvalidRequest = "invalid_request"
+	ErrorProvider       = "provider_error"
+	ErrorNetwork        = "network"
+	ErrorUnknown        = "unknown"
 )
 
 // Source is the usage-report channel this client reports under.
@@ -158,6 +162,9 @@ type Reply struct {
 	// Outcome is SUCCESS for a 2xx response and FAILED_BEFORE_FIRST_TOKEN
 	// otherwise: a complete response cannot end in a partial stream.
 	Outcome string
+	// ErrorClass is the normalized reason the response failed, empty for a 2xx
+	// response. It is a bounded class, never a provider message.
+	ErrorClass string
 	// Latency is how long the call took, measured by this client.
 	Latency time.Duration
 }
@@ -182,6 +189,13 @@ type Attempt struct {
 	// ProvenanceEstimated only for a count this installation derived, for
 	// example by counting tokens on a stream that returned no usage object.
 	Provenance string
+	// InputProvenance and OutputProvenance say which channel produced one
+	// count each. Empty means the common Provenance applies to that count, so
+	// a reporter that cannot tell the two apart names one channel and stays
+	// simple, while one that can (a provider count beside a locally counted
+	// one) names both.
+	InputProvenance  string
+	OutputProvenance string
 	// TTFTMS and LatencyMS are the measured time to the first token and the
 	// total time. Nil means the measurement was not taken; it is not zero.
 	TTFTMS, LatencyMS *int64
@@ -189,7 +203,7 @@ type Attempt struct {
 
 // Attempt turns a complete reply into the attempt a report carries.
 func (r Reply) Attempt(number int) Attempt {
-	a := Attempt{Number: number, Outcome: r.Outcome}
+	a := Attempt{Number: number, Outcome: r.Outcome, ErrorClass: r.ErrorClass}
 	if r.Usage != nil {
 		a.InputTokens = r.Usage.InputTokens
 		a.OutputTokens = r.Usage.OutputTokens
@@ -373,17 +387,48 @@ func (c *Client) ChatAttempt(ctx context.Context, routed Routed, body []byte) (R
 		return Reply{}, failedAttempt(true, time.Since(started), err), fmt.Errorf("agent: read proxy response: %w", err)
 	}
 	outcome := OutcomeFailedBeforeFirstToken
+	errorClass := ""
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		outcome = OutcomeSuccess
+	} else {
+		// The provider answered and refused: the status says why, and the
+		// attempt says so in the same bounded vocabulary a transport failure
+		// uses. The outcome stays what it is: a complete response cannot end
+		// in a partial stream.
+		errorClass = statusErrorClass(resp.StatusCode)
 	}
 	reply := Reply{
-		Status:  resp.StatusCode,
-		Body:    payload,
-		Usage:   parseUsage(payload),
-		Outcome: outcome,
-		Latency: time.Since(started),
+		Status:     resp.StatusCode,
+		Body:       payload,
+		Usage:      parseUsage(payload),
+		Outcome:    outcome,
+		ErrorClass: errorClass,
+		Latency:    time.Since(started),
 	}
 	return reply, reply.Attempt(0), nil
+}
+
+// statusErrorClass names an unsuccessful HTTP response in the bounded
+// vocabulary the store accepts.
+//
+// Only the status code is read. The provider's own message is never inspected
+// and never persisted: a class is what an operator aggregates on, and a message
+// is where a credential or a prompt would end up.
+func statusErrorClass(status int) string {
+	switch {
+	case status == http.StatusTooManyRequests:
+		return ErrorRateLimited
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return ErrorAuth
+	case status == http.StatusRequestTimeout:
+		return ErrorTimeout
+	case status >= 500:
+		return ErrorProvider
+	case status >= 400:
+		return ErrorInvalidRequest
+	default:
+		return ErrorUnknown
+	}
 }
 
 // failedAttempt classifies a failed call. A failure after the request reached
@@ -455,6 +500,16 @@ func (c *Client) Report(ctx context.Context, routed Routed, attempt Attempt) err
 		// claiming the provider reported them.
 		attempt.Provenance = ProvenanceAgentReported
 	}
+	// A count's own provenance wins; the common one is the fallback for a
+	// reporter that names one channel for the whole attempt.
+	inputProvenance := attempt.InputProvenance
+	if inputProvenance == "" {
+		inputProvenance = attempt.Provenance
+	}
+	outputProvenance := attempt.OutputProvenance
+	if outputProvenance == "" {
+		outputProvenance = attempt.Provenance
+	}
 	body, err := json.Marshal(usageBody{
 		RequestID:        routed.RequestID,
 		Attempt:          attempt.Number,
@@ -464,8 +519,8 @@ func (c *Client) Report(ctx context.Context, routed Routed, attempt Attempt) err
 		RouteSource:      routeSource(routed),
 		InputTokens:      attempt.InputTokens,
 		OutputTokens:     attempt.OutputTokens,
-		InputProvenance:  attempt.Provenance,
-		OutputProvenance: attempt.Provenance,
+		InputProvenance:  inputProvenance,
+		OutputProvenance: outputProvenance,
 		Source:           Source,
 		Outcome:          attempt.Outcome,
 		ErrorClass:       attempt.ErrorClass,

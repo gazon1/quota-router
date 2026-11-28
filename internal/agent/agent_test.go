@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -481,20 +482,21 @@ func (h *harness) usageRows(t *testing.T) []store.UsageRecord {
 	db, err := sql.Open("sqlite", "file:"+h.path+"?mode=ro")
 	require.NoError(t, err, "open read-only")
 	defer db.Close()
-	rows, err := db.Query(`SELECT request_id, attempt, provider, model, input_tokens, output_tokens, input_provenance, output_provenance, source, outcome, decision_id, task_class, route_source, latency_ms FROM usage_records ORDER BY id`)
+	rows, err := db.Query(`SELECT request_id, attempt, provider, model, input_tokens, output_tokens, input_provenance, output_provenance, source, outcome, error_class, decision_id, task_class, route_source, latency_ms FROM usage_records ORDER BY id`)
 	require.NoError(t, err, "query usage_records")
 	defer rows.Close()
 	var out []store.UsageRecord
 	for rows.Next() {
 		var u store.UsageRecord
-		var reqID, model, inProv, outProv, source, outcome, decisionID, taskClass, routeSource *string
-		require.NoError(t, rows.Scan(&reqID, &u.Attempt, &u.Provider, &model, &u.InputTokens, &u.OutputTokens, &inProv, &outProv, &source, &outcome, &decisionID, &taskClass, &routeSource, &u.LatencyMS), "scan usage row")
+		var reqID, model, inProv, outProv, source, outcome, errorClass, decisionID, taskClass, routeSource *string
+		require.NoError(t, rows.Scan(&reqID, &u.Attempt, &u.Provider, &model, &u.InputTokens, &u.OutputTokens, &inProv, &outProv, &source, &outcome, &errorClass, &decisionID, &taskClass, &routeSource, &u.LatencyMS), "scan usage row")
 		u.RequestID = deref(reqID)
 		u.Model = deref(model)
 		u.InputProvenance = store.TokenProvenance(deref(inProv))
 		u.OutputProvenance = store.TokenProvenance(deref(outProv))
 		u.Source = deref(source)
 		u.Outcome = store.Outcome(deref(outcome))
+		u.ErrorClass = store.ErrorClass(deref(errorClass))
 		u.DecisionID = deref(decisionID)
 		u.TaskClass = deref(taskClass)
 		u.RouteSource = store.RouteSource(deref(routeSource))
@@ -643,4 +645,76 @@ func TestReportFailureDoesNotReplaceTheProxyError(t *testing.T) {
 	if !errors.Is(err, callErr) {
 		t.Fatalf("err = %v, want the proxy error to survive it", err)
 	}
+}
+
+// A provider that answers with an error status is a failed attempt with a
+// known reason: the status says why, and the attempt says so in the same
+// bounded vocabulary a transport failure uses. The provider's own message is
+// never read and never stored.
+func TestHTTPFailuresAreClassified(t *testing.T) {
+	h := newHarness(t)
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusTooManyRequests, agent.ErrorRateLimited},
+		{http.StatusUnauthorized, agent.ErrorAuth},
+		{http.StatusForbidden, agent.ErrorAuth},
+		{http.StatusInternalServerError, agent.ErrorProvider},
+		{http.StatusServiceUnavailable, agent.ErrorProvider},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":{"code":"provider_code","message":"sk-secret-key"}}`)
+			}))
+			defer srv.Close()
+
+			c := *h.client
+			c.ProxyURL = srv.URL
+			routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-" + strconv.Itoa(tc.status)}
+			reply, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
+			require.NoError(t, err, "an error status is an answer, not a transport failure")
+			assert.Equal(t, tc.want, attempt.ErrorClass, "want the class of the status")
+			assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome, "want the existing outcome")
+			assert.Equal(t, tc.want, reply.ErrorClass, "want the class on the reply too")
+
+			// The report carries the class, and nothing of the message.
+			require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
+			row := h.usageRow(t)
+			assert.Equal(t, store.ErrorClass(tc.want), row.ErrorClass, "want the class stored")
+		})
+	}
+}
+
+// The counts of one attempt can come from two different channels: the store
+// keeps them apart, and the agent must be able to say so.
+func TestMixedProvenanceSurvivesTheReport(t *testing.T) {
+	h := newHarness(t)
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-mixed"}
+	in, out := 11, 7
+
+	// One channel per count.
+	require.NoError(t, h.client.Report(context.Background(), routed, agent.Attempt{
+		Number: 1, Outcome: agent.OutcomeSuccess,
+		InputTokens: &in, OutputTokens: &out,
+		InputProvenance:  agent.ProvenanceProviderReported,
+		OutputProvenance: agent.ProvenanceProxyReported,
+	}), "Report")
+	row := h.usageRow(t)
+	assert.Equal(t, store.TokenProviderReported, row.InputProvenance, "want the input channel kept")
+	assert.Equal(t, store.TokenProxyReported, row.OutputProvenance, "want the output channel kept")
+
+	// One channel for the whole attempt is still the simple case.
+	require.NoError(t, h.client.Report(context.Background(),
+		agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-common"},
+		agent.Attempt{
+			Number: 1, Outcome: agent.OutcomeSuccess,
+			InputTokens: &in, OutputTokens: &out,
+			Provenance: agent.ProvenanceProxyReported,
+		}), "Report")
+	rows := h.usageRows(t)
+	last := rows[len(rows)-1]
+	assert.Equal(t, store.TokenProxyReported, last.InputProvenance, "want the common channel on the input count")
+	assert.Equal(t, store.TokenProxyReported, last.OutputProvenance, "want the common channel on the output count")
 }

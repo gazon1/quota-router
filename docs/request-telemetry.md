@@ -32,7 +32,7 @@ is `store.UsageRecord`.
 | Field | Type | Meaning | When it is missing |
 |---|---|---|---|
 | `event_id` | text | Stable id of this event. Derived from `(request_id, attempt)` when the reporter supplies none. | Never derived from request content; it is not a metric label. |
-| `schema_version` | int | Version of the event contract the row was written with (`1` today). | Always present. |
+| `schema_version` | int | Version of the event contract the row was written with (`1` today). The store owns it: a write always stores the version this build speaks. | Always present. |
 | `request_id` | text | Request identity from the agent (#20). | Empty means the reporter supplied none, so duplicates cannot be detected. |
 | `attempt` | int | 1-based attempt within the request. | `0` is stored as `1`. |
 | `provider` | text | Provider that served the attempt. | Required. |
@@ -131,6 +131,10 @@ Rules:
   routing decision — it is **never** a Prometheus label.
 - A report **without** a `request_id` cannot be deduplicated and is stored as
   sent.
+- The **schema version belongs to the store**: a report cannot put an event under
+  a version this build does not speak. Two events of one identity that carry
+  different versions are not the same event, so a report that meets a stored
+  event of another version is a conflict, not a silent duplicate.
 - A row that **predates the event id** gets one when the schema migrates: the
   id is derived from the row's identity, so it is the same id the store would
   have written. Migrating again, or rolling back and migrating once more,
@@ -164,7 +168,10 @@ conflicts, err := st.QueryUsageConflicts(ctx, store.UsageConflictQuery{
   nothing and records no disagreement.
 - The **same** conflict reported again is one row, not one per redelivery. The
   report identity is what makes this work: the same disagreement redelivered is
-  the same report, not a new one.
+  the same report, not a new one. The identity is derived from the
+  disagreement itself, with its parts length-prefixed, so two different
+  disagreements can never share it — the id decides both the deduplication and
+  the bound below.
 - A conflict is **bounded per event**: at most 8 distinct conflicting reports
   are kept for one attempt. The bound is on reports, not on fields: every field
   a kept report disagrees on is kept. A report that does not fit is not stored

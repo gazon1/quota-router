@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -422,5 +423,119 @@ func TestTimestampOriginIsPartOfTheEvent(t *testing.T) {
 		conflicts[0].OriginalValue != "server_stamped" ||
 		conflicts[0].IncomingValue != "reported" {
 		t.Fatalf("conflict = %+v, want the timestamp origin disagreement", conflicts[0])
+	}
+}
+
+// The report id decides both the deduplication and the bound on the history,
+// so two different disagreements must never share one. A value may contain any
+// character, which is why the parts are length-prefixed instead of joined with
+// a delimiter.
+func TestConflictReportIDIsUnambiguous(t *testing.T) {
+	// Joined with a delimiter, these two would be the same string.
+	one := []conflictDiff{{field: "a", originalValue: "b|c", incomingValue: "d"}}
+	two := []conflictDiff{{field: "a|b", originalValue: "c", incomingValue: "d"}}
+	if conflictReportID(one) == conflictReportID(two) {
+		t.Fatal("two different disagreements share a report id")
+	}
+
+	// The id does not depend on the order the differences came in.
+	forward := []conflictDiff{
+		{field: "model", originalValue: "a", incomingValue: "b"},
+		{field: "outcome", originalValue: "SUCCESS", incomingValue: "CANCELLED"},
+	}
+	backward := []conflictDiff{forward[1], forward[0]}
+	if conflictReportID(forward) != conflictReportID(backward) {
+		t.Fatal("the report id depends on the order of the differences")
+	}
+}
+
+// Two conflicting reports that disagree about different fields are two reports,
+// even when a value contains the character the old encoding joined on.
+func TestConflictingReportsAreKeptApart(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := UsageRecord{
+		RequestID: "req-1", Provider: "minimax", Model: "m", Source: "agent",
+		Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}
+	if err := s.SaveUsageRecord(ctx, base); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	for _, model := range []string{"a|b", "a"} {
+		conflict := base
+		conflict.Model = model
+		if err := s.SaveUsageRecord(ctx, conflict); !errors.Is(err, ErrUsageConflict) {
+			t.Fatalf("SaveUsageRecord conflict %q = %v, want ErrUsageConflict", model, err)
+		}
+	}
+
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	reports := map[string]bool{}
+	for _, c := range conflicts {
+		reports[c.ReportID] = true
+	}
+	if len(reports) != 2 {
+		t.Fatalf("reports = %d, want the two conflicting reports kept apart", len(reports))
+	}
+}
+
+// The bound on the conflict history holds when the conflicting reports arrive
+// at the same time: the store serializes the writes, so the count of kept
+// reports stays exact and the reports that did not fit are said out loud.
+func TestConflictCapHoldsUnderConcurrentSubmissions(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := UsageRecord{
+		RequestID: "req-1", Provider: "minimax", Source: "agent",
+		InputTokens: intPtr(100), InputProvenance: TokenProviderReported,
+		Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}
+	if err := s.SaveUsageRecord(ctx, base); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+
+	const reports = 12
+	var wg sync.WaitGroup
+	errs := make([]error, reports)
+	for i := 0; i < reports; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			conflict := base
+			conflict.InputTokens = intPtr(200 + i)
+			errs[i] = s.SaveUsageRecord(ctx, conflict)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if !errors.Is(err, ErrUsageConflict) {
+			t.Fatalf("report %d = %v, want ErrUsageConflict", i, err)
+		}
+	}
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	kept := map[string]bool{}
+	for _, c := range conflicts {
+		kept[c.ReportID] = true
+	}
+	if len(kept) != maxConflictReportsPerEvent {
+		t.Fatalf("reports = %d, want the %d kept reports", len(kept), maxConflictReportsPerEvent)
+	}
+	truncated := 0
+	for _, err := range errs {
+		if errors.Is(err, ErrUsageConflictTruncated) {
+			truncated++
+		}
+	}
+	if truncated != reports-maxConflictReportsPerEvent {
+		t.Fatalf("truncated = %d, want the %d reports that did not fit", truncated, reports-maxConflictReportsPerEvent)
 	}
 }

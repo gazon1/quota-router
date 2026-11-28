@@ -357,3 +357,51 @@ func TestEventRetentionIsClampedAndBatched(t *testing.T) {
 		t.Fatalf("deleted = %d, want one bounded batch of %d", deleted["usage_records"], pruneBatch)
 	}
 }
+
+// The schema version belongs to the store: a report cannot put an event under
+// a version this build does not speak, and an event stored under another
+// version is a disagreement rather than a duplicate of this one.
+func TestSchemaVersionIsStoreOwnedAndCompared(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	// A caller-supplied version is not stored: the store writes the version it
+	// speaks.
+	if err := s.SaveUsageRecord(ctx, UsageRecord{
+		RequestID: "req-1", Provider: "minimax", Source: "agent", SchemaVersion: 99,
+		Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	got, err := s.QueryUsageRecords(ctx, UsageQuery{Provider: "minimax"})
+	if err != nil {
+		t.Fatalf("QueryUsageRecords: %v", err)
+	}
+	if len(got) != 1 || got[0].SchemaVersion != EventSchemaVersion {
+		t.Fatalf("events = %+v, want the store's own version %d", got, EventSchemaVersion)
+	}
+
+	// An event of another version under the same identity is not the same
+	// event, so the report is a conflict instead of a silent duplicate.
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO usage_records (request_id, attempt, event_id, schema_version, provider,
+		    source, outcome, observed_at, observed_at_reported, received_at)
+		 VALUES ('req-2', 1, 'e2', 2, 'minimax', 'agent', 'SUCCESS', ?, 0, ?)`,
+		ts(time.Now()), ts(time.Now())); err != nil {
+		t.Fatalf("insert an event of another version: %v", err)
+	}
+	err = s.SaveUsageRecord(ctx, UsageRecord{
+		RequestID: "req-2", Attempt: 1, Provider: "minimax", Source: "agent",
+		Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	})
+	if !errors.Is(err, ErrUsageConflict) {
+		t.Fatalf("SaveUsageRecord = %v, want ErrUsageConflict for the other version", err)
+	}
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-2"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	if len(conflicts) != 1 || conflicts[0].Field != "schema_version" {
+		t.Fatalf("conflicts = %+v, want the schema version disagreement", conflicts)
+	}
+}

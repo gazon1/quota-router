@@ -91,10 +91,15 @@ routed. It is **not** a replica of a provider's quota or dashboard counter.
   Every field a kept report disagrees on is kept; the history is bounded per
   event at 8 distinct conflicting reports, and a report that does not fit is
   reported as dropped (`store.ErrUsageConflictTruncated`) rather than trimmed
-  in silence.
+  in silence. The identity of a report is derived from the disagreement itself,
+  with the parts length-prefixed so two different disagreements can never share
+  one id.
 - The origin of the observation timestamp (`observed_at_reported`) is part of
   the event: two reports naming the same instant but disagreeing about where
   it came from disagree about the event, and that is a conflict too.
+- `schema_version` belongs to the store: a write always stores the version this
+  build speaks, and an event stored under another version is a disagreement
+  rather than a duplicate of this one.
 - `task_class` is constrained to the routing vocabulary (`routine`, `coding`,
   `reasoning`) by the store and by a `CHECK` constraint in the schema, so a
   direct write cannot store a class nobody can aggregate on.
@@ -209,12 +214,21 @@ the interval is not configurable because a tick per hour is far cheaper than the
 polls that fill the tables. Cleanup never removes what routing reads: the newest
 snapshot per provider and the newest health row per provider always survive, even
 when they are older than the bound. Usage has no such rule because routing does
-not read it. Each run is one transaction.
+not read it.
 
 The two high-volume tables — `usage_records` and `routing_decisions` — are
 pruned in **bounded batches** (1000 rows per statement, at most 100 statements
 per run) so a cleanup never holds the write lock for the whole table; whatever
-is left over goes in the next run. The usage-record age is additionally
+is left over goes in the next run. **Each batch is its own transaction**:
+SQLite holds the write lock until a transaction commits, so batches that shared
+one transaction would keep the lock for the whole run and make an incoming
+report wait for all of it. With a transaction per batch the lock is released
+between batches, the rows deleted so far are visible while the cleanup runs, and
+a report that arrives meanwhile is stored instead of queued behind the cleanup.
+A batch that fails leaves the earlier batches deleted — cleanup is best-effort
+and the next run continues where this one stopped.
+The small tables are pruned in one transaction, because the rows that are spared
+and the rows that go are decided together. The usage-record age is additionally
 **clamped to 365 days** inside the store, so storage stays bounded even when
 the configuration asks for more history than the controller holds. The conflict
 rows are removed with the events they belong to: a conflict is deleted when
