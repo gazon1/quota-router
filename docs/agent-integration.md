@@ -294,6 +294,20 @@ attempt is `PARTIAL_STREAM` with the stream state `interrupted`: what is
 missing is the rest of the body. `AMBIGUOUS` keeps its one meaning — the
 attempt may or may not have been served.
 
+What stopped the body is a separate question, and the attempt answers it:
+
+| What stopped the body | Outcome | `error_class` |
+|---|---|---|
+| the provider's connection broke | `PARTIAL_STREAM` | `network` |
+| the caller cancelled the call | `CANCELLED` | absent |
+| the caller's deadline expired | `PARTIAL_STREAM` | `timeout` |
+| the response was too big to keep | `FAILED_BEFORE_FIRST_TOKEN` | `unknown` |
+
+A cancelled call is not an interrupted response: the caller stopped it, so no
+failure class applies. A response this client refuses to read is not an
+interrupted upstream response either — the provider answered, the attempt
+produced no output, and the refusal is ours, so it carries no class of its own.
+
 ## Testing your integration
 
 [agent_test.go](../internal/agent/agent_test.go) is the contract test: a real

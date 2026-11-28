@@ -133,7 +133,9 @@ What any reporter must do:
    rather than a success. A cancelled stream yields no usage object at all; that
    is a missing count, not zero. A response that stopped before its end is
    `PARTIAL_STREAM` with `stream_state` `interrupted`; `AMBIGUOUS` is reserved
-   for the case where nobody knows whether the request was served at all.
+   for the case where nobody knows whether the request was served at all. A
+   cancellation carries no `error_class`: the caller stopped it, so no failure
+   class applies.
 4. Send `decision_id` from the route decision the agent used, when it has one.
 5. Report the task class the request named and where the route came from
    (`route_source`), so the event says what was asked for and how it was routed.

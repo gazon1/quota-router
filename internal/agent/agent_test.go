@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -767,4 +768,146 @@ func TestTruncatedResponseIsServedButIncomplete(t *testing.T) {
 func TestReplyKnowsItDidNotStream(t *testing.T) {
 	reply := agent.Reply{Status: http.StatusOK, Outcome: agent.OutcomeSuccess}
 	assert.Equal(t, agent.StreamNotStreamed, reply.Attempt(1).StreamState, "want the known state")
+}
+
+// bodySignal reports when the client starts reading a response body, so a test
+// can act at a known point instead of guessing how long the header round trip
+// takes.
+type bodySignal struct {
+	base http.RoundTripper
+	read chan struct{}
+	once sync.Once
+}
+
+func (t *bodySignal) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &signalBody{ReadCloser: resp.Body, signal: t}
+	return resp, nil
+}
+
+type signalBody struct {
+	io.ReadCloser
+	signal *bodySignal
+}
+
+func (b *signalBody) Read(p []byte) (int, error) {
+	b.signal.once.Do(func() { close(b.signal.read) })
+	return b.ReadCloser.Read(p)
+}
+
+// A caller that walks away while the body is still arriving cancelled the
+// call: that is not an interrupted response, and it carries no failure class.
+func TestCancelledBodyReadIsCancelled(t *testing.T) {
+	h := newHarness(t)
+	release := make(chan struct{})
+	// The proxy answers and then stops, so the body never arrives.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "64")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	read := make(chan struct{})
+	c := *h.client
+	c.ProxyURL = srv.URL
+	c.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: &bodySignal{base: http.DefaultTransport, read: read}}
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-cancel"}
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		attempt agent.Attempt
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
+		done <- result{attempt: attempt, err: err}
+	}()
+	// The client has the headers and is waiting for the body: now the caller
+	// walks away.
+	<-read
+	cancel()
+	got := <-done
+
+	require.Error(t, got.err, "a cancelled call is a failed call")
+	assert.Equal(t, agent.OutcomeCancelled, got.attempt.Outcome, "want the cancellation, not an interrupted response")
+	assert.Equal(t, agent.StreamInterrupted, got.attempt.StreamState, "want the state of a response that stopped")
+	assert.Empty(t, got.attempt.ErrorClass, "a cancellation carries no failure class")
+
+	require.NoError(t, c.Report(context.Background(), routed, got.attempt), "Report")
+	row := h.usageRow(t)
+	assert.Equal(t, store.OutcomeCancelled, row.Outcome, "want the outcome stored")
+	assert.Empty(t, string(row.ErrorClass), "want no class stored")
+}
+
+// A deadline that expires while the body is arriving cuts the answer short,
+// and the reason is the deadline rather than the network.
+func TestDeadlineDuringBodyReadIsATimeout(t *testing.T) {
+	h := newHarness(t)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "64")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	read := make(chan struct{})
+	c := *h.client
+	c.ProxyURL = srv.URL
+	c.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: &bodySignal{base: http.DefaultTransport, read: read}}
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-deadline"}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	type result struct {
+		attempt agent.Attempt
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
+		done <- result{attempt: attempt, err: err}
+	}()
+	<-read
+	got := <-done
+
+	require.Error(t, got.err, "an expired deadline is a failed call")
+	assert.Equal(t, agent.OutcomePartialStream, got.attempt.Outcome, "want the outcome for an answer that stopped")
+	assert.Equal(t, agent.StreamInterrupted, got.attempt.StreamState, "want the state of a response that stopped")
+	assert.Equal(t, agent.ErrorTimeout, got.attempt.ErrorClass, "want the class of the deadline")
+}
+
+// A response this client refuses to read is not an interrupted upstream
+// response: the provider answered, and the attempt produced no output.
+func TestOversizedResponseIsRefusedNotInterrupted(t *testing.T) {
+	h := newHarness(t)
+	big := bytes.Repeat([]byte("x"), 9<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(big)
+	}))
+	defer srv.Close()
+
+	c := *h.client
+	c.ProxyURL = srv.URL
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-big"}
+	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
+	require.Error(t, err, "a refused response is a failed call")
+	assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome, "want the outcome of an attempt that produced no output")
+	assert.Equal(t, agent.StreamNotStreamed, attempt.StreamState, "want the state of a non-streaming response")
+	assert.Equal(t, agent.ErrorUnknown, attempt.ErrorClass, "want the class of a refusal of our own")
+
+	require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
+	row := h.usageRow(t)
+	assert.Equal(t, store.OutcomeFailedBeforeFirstToken, row.Outcome, "want the outcome stored")
+	assert.Equal(t, store.StreamNotStreamed, row.StreamState, "want the stream state stored")
+	assert.Equal(t, store.ErrorUnknown, row.ErrorClass, "want the class stored")
 }

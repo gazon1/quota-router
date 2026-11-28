@@ -391,8 +391,10 @@ func (c *Client) ChatAttempt(ctx context.Context, routed Routed, body []byte) (R
 		// request was served, and only the completeness of the answer is
 		// missing. That is not an ambiguous attempt - the provider did answer,
 		// so nobody has to guess whether it was served - it is a response that
-		// did not arrive whole.
-		return Reply{}, incompleteAttempt(time.Since(started), err), fmt.Errorf("agent: read proxy response: %w", err)
+		// did not arrive whole. What stopped it is another matter, and
+		// incompleteAttempt tells a cancelled call, an expired deadline and a
+		// refused oversized response apart.
+		return Reply{}, incompleteAttempt(ctx, time.Since(started), err), fmt.Errorf("agent: read proxy response: %w", err)
 	}
 	outcome := OutcomeFailedBeforeFirstToken
 	errorClass := ""
@@ -464,23 +466,47 @@ func failedAttempt(dispatched bool, elapsed time.Duration, err error) Attempt {
 	return a
 }
 
-// incompleteAttempt classifies a response that stopped before its end. The
-// provider answered, so the attempt is not ambiguous: nothing is unknown about
-// whether the request was served. What is missing is the rest of the body, and
-// the outcome says so.
-func incompleteAttempt(elapsed time.Duration, err error) Attempt {
+// incompleteAttempt classifies a response that stopped before its end.
+//
+// The provider answered, so the attempt is not ambiguous: nothing is unknown
+// about whether the request was served. What stopped the body differs, and so
+// does the classification:
+//
+//   - the caller cancelled the call: the caller stopped it, so the attempt is
+//     CANCELLED and no failure class applies;
+//   - the caller's deadline expired: the answer was cut short by the deadline;
+//   - the response was too big to keep: this client stopped reading, so the
+//     attempt produced no output and the provider's response was not cut;
+//   - the connection broke: the provider's answer was cut short.
+func incompleteAttempt(ctx context.Context, elapsed time.Duration, err error) Attempt {
 	a := Attempt{Outcome: OutcomePartialStream, StreamState: StreamInterrupted}
 	if elapsed > 0 {
 		ms := elapsed.Milliseconds()
 		a.LatencyMS = &ms
 	}
+	// The transport reports a cancelled body read as "request canceled", so the
+	// error alone does not say who stopped it. The context does.
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		// The caller walked away while the body was still arriving: the
+		// response was cut short by the cancellation, not by the provider.
+		a.Outcome = OutcomeCancelled
+		return a
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The deadline of the caller expired mid-body. The answer is
+		// incomplete, and the reason is the deadline.
+		a.ErrorClass = ErrorTimeout
+		return a
+	}
 	if errors.Is(err, errBodyTooLarge) {
-		// The response arrived whole and was too big to keep. The request was
-		// served and the answer is unusable, which is neither a network failure
-		// nor a provider failure.
-		// shortcut: an oversize response is reported as unknown, because the
-		// bounded vocabulary has no class for it and adding one is a wire
-		// change this client cannot make on its own.
+		// The response arrived whole and was too big to keep. This client
+		// stopped reading, so the attempt produced no output and the
+		// provider's response was not interrupted.
+		// shortcut: the class is unknown, because the bounded vocabulary has
+		// no class for a refusal of our own and adding one is a wire change
+		// this client cannot make on its own.
+		a.Outcome = OutcomeFailedBeforeFirstToken
+		a.StreamState = StreamNotStreamed
 		a.ErrorClass = ErrorUnknown
 		return a
 	}

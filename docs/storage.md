@@ -77,8 +77,10 @@ routed. It is **not** a replica of a provider's quota or dashboard counter.
   `CANCELLED`, `AMBIGUOUS` or `UNKNOWN`. It is never inferred: a reporter that
   does not say gets `UNKNOWN`. `AMBIGUOUS` means nobody knows whether the
   request was served; a served response that stopped before its end is
-  `PARTIAL_STREAM` with the stream state `interrupted`. `error_class` and
-  `stream_state` are bounded sets, so a raw provider message cannot be stored.
+  `PARTIAL_STREAM` with the stream state `interrupted`, a cancelled call is
+  `CANCELLED` without an error class, and a response the reporter refused to
+  read is a failure that produced no output. `error_class` and `stream_state`
+  are bounded sets, so a raw provider message cannot be stored.
 - `attempt` numbers the attempts of one request. A retry is a new row, so the
   failed attempt and the successful one are both visible and the usage is not
   duplicated.

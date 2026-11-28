@@ -87,7 +87,9 @@ not have been served (a timeout after dispatch, for example). It never implies
 that nothing was charged. A response that was served but stopped before its
 end is not ambiguous — that is `PARTIAL_STREAM` with the stream state
 `interrupted`, because what is unknown is the completeness of the answer, not
-whether the request was served.
+whether the request was served. A cancelled call is `CANCELLED` and carries no
+error class, and a response the reporter refused to read (too large, say) is a
+failure that produced no output, not a partial stream.
 
 ## Token provenance
 
@@ -302,8 +304,10 @@ A telemetry failure must not change behaviour:
   after it is `AMBIGUOUS`, because nothing in the failure says whether the
   provider served it. A response that was served but stopped before its end is
   `PARTIAL_STREAM`, not `AMBIGUOUS`: the provider answered, so only the
-  completeness of the answer is missing. A failed report never replaces the
-  proxy error — the caller learns both.
+  completeness of the answer is missing — unless the caller cancelled the call
+  (`CANCELLED`, no error class) or the client refused the body because it was
+  too large (a failure that produced no output). A failed report never
+  replaces the proxy error — the caller learns both.
 
 ## Boundaries
 
