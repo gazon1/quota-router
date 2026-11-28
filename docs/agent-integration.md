@@ -86,6 +86,13 @@ response to an outcome: `SUCCESS` for a 2xx, `FAILED_BEFORE_FIRST_TOKEN`
 otherwise. A complete response cannot be a partial stream, so those are the only
 two outcomes that path reports.
 
+A response that stops before its end is the third case, and it is not a
+`FAILED_BEFORE_FIRST_TOKEN`: the provider answered, so the attempt is
+`PARTIAL_STREAM` with the stream state `interrupted`. The reply also knows that
+nothing was streamed, so `Reply.Attempt` fills the state in as `not_streamed`
+rather than leaving it empty; an empty state stays reserved for reporters that
+really do not know it.
+
 A streaming caller finishes the stream and reports its own outcome:
 
 | What happened | Outcome |
@@ -96,9 +103,19 @@ A streaming caller finishes the stream and reports its own outcome:
 | caller walked away | `CANCELLED` |
 
 A cancelled stream yields **no** `usage` object. That is a missing count, not
-zero: leave `InputTokens`/`OutputTokens` nil. Only a count the response actually
-returned is `provenance: "reported"`; anything this installation counted itself
-is `provenance: "estimated"`, and the two are never promoted into each other.
+zero: leave `InputTokens`/`OutputTokens` nil. Each count names the channel that
+produced it: `proxy_reported` for a count the proxy returned, `agent_reported`
+for a count the agent itself observed, `estimated` for a count this
+installation derived. The two are never promoted into each other, and a count
+without a provenance is refused — see
+[docs/request-telemetry.md](./request-telemetry.md).
+
+The agent's `Attempt` carries that per count: `Provenance` names the channel of
+the whole attempt, and `InputProvenance` / `OutputProvenance` name the channel
+of one count each. A count's own value wins; the common one is the fallback, so
+a reporter that cannot tell the two apart names one channel and stays simple,
+while one that can — a provider count beside a locally counted one — names
+both.
 
 ## When the controller is unavailable
 
@@ -170,6 +187,52 @@ if err != nil {
 _ = client.Report(ctx, routed, reply.Attempt(1))
 ```
 
+### A failed call is an attempt too
+
+`Chat` returns the error and nothing else. When the failed call must also be
+reported — a timeout after the request was dispatched, for example — use
+`ChatAttempt`, which returns the attempt to report next to the error:
+
+```go
+reply, attempt, err := client.ChatAttempt(ctx, routed, body)
+if err != nil {
+    // attempt says how far the call got:
+    //   FAILED_BEFORE_FIRST_TOKEN — the request never left the agent
+    //   AMBIGUOUS                  — it did, and nothing says whether the
+    //                                provider served it
+    //   PARTIAL_STREAM             — the provider answered, but the answer
+    //                                stopped before its end
+    //   CANCELLED                  — the caller abandoned it
+    //
+    // A failed report never replaces the proxy error: ReportAttempt returns
+    // both, so the caller learns why the call failed and that the telemetry
+    // did not land.
+    return client.ReportAttempt(ctx, routed, attempt, err)
+}
+_ = client.Report(ctx, routed, reply.Attempt(1))
+```
+
+The attempt carries no attempt number: only the caller knows which attempt of
+the request this is.
+
+A provider that **answers with an error status** is a failed attempt with a
+known reason. The status alone decides the class — the provider's own message
+is never read and never reported, because a class is what an operator
+aggregates on and a message is where a credential would end up:
+
+| Status | `ErrorClass` |
+|---|---|
+| `429` | `rate_limited` |
+| `401`, `403` | `auth` |
+| `408` | `timeout` |
+| `5xx` | `provider_error` |
+| other `4xx` | `invalid_request` |
+| other | `unknown` |
+
+The **outcome** does not change: a complete response cannot end in a partial
+stream, so a refused call stays `FAILED_BEFORE_FIRST_TOKEN`. The class is what
+tells apart a provider that refused from one that failed.
+
 The exchange on the wire, controller first:
 
 ```sh
@@ -191,8 +254,11 @@ then the proxy with that alias, then:
 curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
   -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
   -d '{"request_id":"4c1f…","attempt":1,"provider":"commandcode","model":"free-coding",
-       "input_tokens":1200,"output_tokens":34,"provenance":"reported",
-       "source":"agent.usage_report","outcome":"SUCCESS","decision_id":"dec-…"}'
+       "task_class":"coding","route_source":"controller",
+       "input_tokens":1200,"input_provenance":"proxy_reported",
+       "output_tokens":34,"output_provenance":"proxy_reported",
+       "source":"agent.usage_report","outcome":"SUCCESS","latency_ms":1900,
+       "decision_id":"dec-…"}'
 ```
 
 `model` is the routing alias, not the provider's model id: it is what the agent
@@ -211,6 +277,38 @@ A `Report` that fails on transport is ambiguous: the row may or may not have bee
 stored. Redelivery is safe because `(request_id, attempt)` deduplicates, so retry
 with the same ids rather than minting new ones — a fresh `request_id` would store
 a second row for the same attempt.
+
+The same is true of the *call* that failed. A timeout after the request was
+dispatched is reported as `AMBIGUOUS`: the provider may well have served it, and
+the failure says nothing about that. A failure before the request was written
+never reached the provider and is reported as `FAILED_BEFORE_FIRST_TOKEN`.
+
+The line between the two is drawn where the bytes went: once the request line
+and the headers are on the wire, the provider has seen the request and may
+have acted on it, so a failure from then on is `AMBIGUOUS` — including a
+request whose body never arrived.
+
+A response that *arrived* and then broke is not that case. The provider
+answered, so nothing is unknown about whether the request was served, and the
+attempt is `PARTIAL_STREAM` with the stream state `interrupted`: what is
+missing is the rest of the body. `AMBIGUOUS` keeps its one meaning — the
+attempt may or may not have been served.
+
+What stopped the body is a separate question, and the attempt answers it:
+
+| What stopped the body | Outcome | `error_class` |
+|---|---|---|
+| the provider's connection broke | `PARTIAL_STREAM` | `network` |
+| the caller cancelled the call | `CANCELLED` | absent |
+| the caller's deadline expired | `PARTIAL_STREAM` | `timeout` |
+| the response was too big to keep | `FAILED_BEFORE_FIRST_TOKEN` | `unknown` |
+
+A cancelled call is not an interrupted response: the caller stopped it, so no
+failure class applies. A response this client refuses to read is not an
+interrupted upstream response either — the provider answered, the attempt
+produced no output, and the refusal is ours, so it carries no class of its own.
+The client stopped reading at its own limit, so whether the upstream response
+ended is unknown.
 
 ## Testing your integration
 

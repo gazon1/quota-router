@@ -49,28 +49,38 @@ The schema is versioned SQL migrations under
 |---|---|
 | `quota_snapshots` | provider, quota state, UNKNOWN reason, source, confidence, observed-at, reset-at (via windows), safe error text |
 | `quota_windows` | one row per quota window (`5h`, `weekly`, …) with limit/used/remaining/reset-at, each nullable so "not reported" ≠ `0` |
-| `usage_records` | one row per request attempt: provider, model, nullable input/output tokens, `reported` vs `estimated` provenance, reporting source, outcome, optional routing `decision_id`. Deduplicated on `(request_id, attempt)`, so a retry is a new row and a repeated report is ignored |
+| `usage_records` | one row per request attempt — the canonical request/outcome event ([docs/request-telemetry.md](./request-telemetry.md)): provider, model, task class, route source, nullable input/output tokens each with its own provenance, reporting source, outcome, error class, stream state, measured latencies, optional routing `decision_id`, source observation time and server arrival time. Deduplicated on `(request_id, attempt)`, so a retry is a new row and a repeated report is ignored |
+| `usage_conflicts` | one row per disagreement between two reports of the same attempt: the identity of the conflicting report, the field name and the two values with the channel that produced each. The event keeps the first observation; this keeps the evidence of the disagreement. Holds no provider payload |
 | `provider_health` | reachability state, independent of quota |
 | `poll_state` | per-provider `last_attempt_at` and `last_success_at`, kept separately so a failure never erases when quota was last known good |
 | `controller_state` | key/value controller state, upserted |
+| `routing_decisions` | one row per routing decision: decision id, policy version, session, selected alias/provider, the task class it was made for and whether it was an explicit manual override, the decision payload and its creation time |
 | `session_affinity` | one row per session: the route it is pinned to and its `created_at` / `updated_at` / `expires_at`. Rows past `expires_at` are deleted by every retention run regardless of the configured ages, because the TTL is what says they stopped being routing state ([docs/session-affinity.md](./session-affinity.md)) |
 
 `UNKNOWN` states are constrained by the schema: `unknown_reason` is required
 exactly when `state = 'UNKNOWN'` and must be one of the documented reasons, so a
 missing or stale observation cannot be stored as `AVAILABLE`.
 
-### Request usage is observational (issue #14)
+### Request usage is observational (issue #14, extended by #23)
 
 `usage_records` is a record of what this installation was told about requests it
 routed. It is **not** a replica of a provider's quota or dashboard counter.
 
 - `input_tokens`/`output_tokens` are NULL unless the response or usage report
   supplied them. Nothing is estimated to zero, and there is no local tokenizer.
-- `provenance` says whether the counts are the provider's own (`reported`) or
-  this installation's estimate (`estimated`). An estimate is never promoted.
+- Each count carries its own `input_provenance`/`output_provenance`
+  (`provider_reported`, `proxy_reported`, `agent_reported`, `estimated`), so an
+  estimate is never promoted and counts from two channels are never merged. A
+  count without a provenance is rejected; a provenance without a count is
+  dropped.
 - `outcome` is `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`,
-  `CANCELLED` or `UNKNOWN`. It is never inferred: a reporter that does not say
-  gets `UNKNOWN`.
+  `CANCELLED`, `AMBIGUOUS` or `UNKNOWN`. It is never inferred: a reporter that
+  does not say gets `UNKNOWN`. `AMBIGUOUS` means nobody knows whether the
+  request was served; a served response that stopped before its end is
+  `PARTIAL_STREAM` with the stream state `interrupted`, a cancelled call is
+  `CANCELLED` without an error class, and a response the reporter refused to
+  read is a failure that produced no output. `error_class` and `stream_state`
+  are bounded sets, so a raw provider message cannot be stored.
 - `attempt` numbers the attempts of one request. A retry is a new row, so the
   failed attempt and the successful one are both visible and the usage is not
   duplicated.
@@ -79,6 +89,32 @@ routed. It is **not** a replica of a provider's quota or dashboard counter.
 - `(request_id, attempt)` is the ingestion identity. A repeated report of an
   already-stored attempt writes nothing, so a retry of the HTTP call is safe. A
   report without a `request_id` cannot be deduplicated and is stored as sent.
+- A report that disagrees with a stored attempt is a **conflict**: the stored
+  event keeps the first observation, the API answers `409`, and the
+  disagreement is recorded in `usage_conflicts` so both sides stay visible.
+  Every field a kept report disagrees on is kept; the history is bounded per
+  event at 8 distinct conflicting reports, and a report that does not fit is
+  reported as dropped (`store.ErrUsageConflictTruncated`) rather than trimmed
+  in silence. The identity of a report is derived from the disagreement itself,
+  with the parts length-prefixed so two different disagreements can never share
+  one id.
+- The origin of the observation timestamp (`observed_at_reported`) is part of
+  the event: two reports naming the same instant but disagreeing about where
+  it came from disagree about the event, and that is a conflict too.
+- `schema_version` belongs to the store: a write always stores the version this
+  build speaks, and an event stored under another version is a disagreement
+  rather than a duplicate of this one.
+- `task_class` is constrained to the routing vocabulary (`routine`, `coding`,
+  `reasoning`) by the store and by a `CHECK` constraint in the schema, so a
+  direct write cannot store a class nobody can aggregate on.
+- `event_id` is derived from `(request_id, attempt)`, and the store owns that
+  identity: an id a report brings along is not used, so two reports of one
+  attempt can never name two different events. Rows that predate the
+  column get one when the schema migrates — SQLite has no hashing function, so
+  the id is computed by a helper registered with the driver — and the id is
+  the same on every migration, so identities never silently change.
+- `observed_at` is the source's clock and `received_at` is the server's; the
+  two are never reconciled, and the gap between them is the report delay.
 - No prompt, message or conversation field is accepted: the route rejects
   unknown JSON fields, so such a body fails instead of being silently dropped.
 
@@ -174,7 +210,7 @@ retention failure is not, unless it is `ErrFull` — see [Retention](#retention)
 |---|---|
 | `retention.quota_snapshots` | 30 days |
 | `retention.provider_health` | 30 days |
-| `retention.usage_records` | 90 days |
+| `retention.usage_records` | 90 days (hard-capped at 365 days) |
 
 Cleanup runs at startup and then **hourly while the controller serves**, so a
 long-running process cannot accumulate history the configuration says it dropped;
@@ -182,7 +218,26 @@ the interval is not configurable because a tick per hour is far cheaper than the
 polls that fill the tables. Cleanup never removes what routing reads: the newest
 snapshot per provider and the newest health row per provider always survive, even
 when they are older than the bound. Usage has no such rule because routing does
-not read it. Each run is one transaction.
+not read it.
+
+The two high-volume tables — `usage_records` and `routing_decisions` — are
+pruned in **bounded batches** (1000 rows per statement, at most 100 statements
+per run) so a cleanup never holds the write lock for the whole table; whatever
+is left over goes in the next run. **Each batch is its own transaction**:
+SQLite holds the write lock until a transaction commits, so batches that shared
+one transaction would keep the lock for the whole run and make an incoming
+report wait for all of it. With a transaction per batch the lock is released
+between batches, the rows deleted so far are visible while the cleanup runs, and
+a report that arrives meanwhile is stored instead of queued behind the cleanup.
+A batch that fails leaves the earlier batches deleted — cleanup is best-effort
+and the next run continues where this one stopped.
+The small tables are pruned in one transaction, because the rows that are spared
+and the rows that go are decided together. The usage-record age is additionally
+**clamped to 365 days** inside the store, so storage stays bounded even when
+the configuration asks for more history than the controller holds. The conflict
+rows are removed with the events they belong to: a conflict is deleted when
+the event it is about is deleted, not when the conflicting report ages out, so
+it never outlives the observation it is about.
 
 `session_affinity` is not governed by a configured age at all: a pin whose
 `expires_at` has passed is deleted by every run, including one where every
