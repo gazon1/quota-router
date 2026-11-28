@@ -289,5 +289,13 @@ func (s Snapshot) StateAt(now time.Time, maxAge time.Duration) (QuotaState, Unkn
 // the future, or older than maxAge. Either way this is a clock or freshness
 // problem, not fresh quota.
 func untrusted(observedAt, now time.Time, maxAge time.Duration) bool {
-	return observedAt.After(now.Add(clockSkewTolerance)) || now.Sub(observedAt) > maxAge
+	return FutureObservation(observedAt, now) || now.Sub(observedAt) > maxAge
+}
+
+// FutureObservation reports whether an observation is dated so far ahead of now
+// that it cannot be believed. A provider clock a little ahead is normal and is
+// tolerated; a clock an hour ahead is not, and such an observation is stale
+// whatever the attempt that fetched it says.
+func FutureObservation(observedAt, now time.Time) bool {
+	return observedAt.After(now.Add(clockSkewTolerance))
 }

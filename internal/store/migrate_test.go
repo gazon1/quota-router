@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io/fs"
 	"os"
@@ -35,7 +36,8 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0006_session_affinity.sql", readMigration(t, "0006_session_affinity.sql"))
 	apply(t, mig, "0007_request_events.sql", readMigration(t, "0007_request_events.sql"))
 	apply(t, mig, "0008_routing_decision_candidates.sql", readMigration(t, "0008_routing_decision_candidates.sql"))
-	apply(t, mig, "0009_broken.sql", `
+	apply(t, mig, "0009_poll_cycle.sql", readMigration(t, "0009_poll_cycle.sql"))
+	apply(t, mig, "0010_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -54,16 +56,145 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 9 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 10 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(8), v, "version after a failed migration")
+	assert.Equal(t, int64(9), v, "version after a failed migration")
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
 		"the database is not usable after a rolled-back migration")
+}
+
+// Upgrading from a pre-cycle-id schema must keep the observations a controller
+// already persisted, and must not present them as a cycle: migration 0009
+// leaves the legacy rows unanchored, so only a fresh committed poll is
+// actionable after the upgrade.
+func TestMigration0009LeavesLegacyPollCyclesUnanchored(t *testing.T) {
+	ctx := context.Background()
+	mig := t.TempDir()
+	for _, m := range []string{
+		"0001_persistence.sql", "0002_poll_state.sql", "0003_usage_attempts.sql",
+		"0004_routing_decisions.sql", "0005_provider_cooldown.sql", "0006_session_affinity.sql",
+	} {
+		apply(t, mig, m, readMigration(t, m))
+	}
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "legacy.db"), BusyTimeout: 5e9}, testLog())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	provider, err := goose.NewProvider(goose.DialectSQLite3, s.db, os.DirFS(mig),
+		goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("migrate to version 6: %v", err)
+	}
+
+	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO quota_snapshots (provider, state, unknown_reason, source, confidence, observed_at, error)
+		 VALUES ('minimax', 'AVAILABLE', NULL, 'test', 'reported', ?, NULL)`,
+		ts(first)); err != nil {
+		t.Fatalf("insert legacy snapshot: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO quota_windows (snapshot_id, window, unit, limit_value, used_value, remaining_value, reset_at)
+		 VALUES (1, '5h', 'tokens', 100, 20, 80, ?)`,
+		ts(first.Add(time.Hour))); err != nil {
+		t.Fatalf("insert legacy window: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO provider_health (provider, state, observed_at, error) VALUES ('minimax', 'HEALTHY', ?, NULL)`,
+		ts(first)); err != nil {
+		t.Fatalf("insert legacy health: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO poll_state (provider, last_attempt_at, last_success_at) VALUES ('minimax', ?, ?)`,
+		ts(first), ts(first)); err != nil {
+		t.Fatalf("insert legacy poll state: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO quota_snapshots (provider, state, unknown_reason, source, confidence, observed_at, error)
+		 VALUES ('vertex', 'EXHAUSTED', NULL, 'test', 'reported', ?, NULL)`,
+		ts(first)); err != nil {
+		t.Fatalf("insert legacy vertex snapshot: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO provider_health (provider, state, observed_at, error) VALUES ('vertex', 'UNAVAILABLE', ?, 'provider error')`,
+		ts(first)); err != nil {
+		t.Fatalf("insert legacy vertex health: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO poll_state (provider, last_attempt_at, last_success_at) VALUES ('vertex', ?, ?)`,
+		ts(first), ts(first)); err != nil {
+		t.Fatalf("insert legacy vertex poll state: %v", err)
+	}
+
+	// The real upgrade path: the store migrates its embedded migration set, which
+	// now includes the cycle-id migration.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("migrate to version 9: %v", err)
+	}
+
+	// The legacy rows stay unanchored: nothing in the old schema proves that the
+	// snapshot, the health observation and the poll state belong to the same
+	// polling attempt, so they must not be presented as a cycle.
+	for _, provider := range []string{"minimax", "vertex"} {
+		var cycleID sql.NullInt64
+		if err := s.db.QueryRow(
+			`SELECT poll_cycle_id FROM quota_snapshots WHERE provider = ?`, provider).Scan(&cycleID); err != nil {
+			t.Fatalf("read cycle id of %s: %v", provider, err)
+		}
+		if cycleID.Valid {
+			t.Fatalf("legacy snapshot of %s is anchored to cycle %d, want it left unanchored", provider, cycleID.Int64)
+		}
+	}
+
+	cycles, err := s.PollCycles(ctx)
+	if err != nil {
+		t.Fatalf("PollCycles after the upgrade: %v", err)
+	}
+	if len(cycles) != 0 {
+		t.Fatalf("PollCycles = %v, want no cycle for untrusted legacy rows", cycles)
+	}
+
+	// The first committed cycle after the upgrade is a real cycle: it is
+	// readable, and it does not collide with the unanchored legacy rows.
+	now := first.Add(2 * time.Hour)
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: now,
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now)); err != nil {
+		t.Fatalf("SavePollResult after the upgrade: %v", err)
+	}
+	cycles, err = s.PollCycles(ctx)
+	if err != nil {
+		t.Fatalf("PollCycles after the first cycle: %v", err)
+	}
+	cycle, ok := cycles["minimax"]
+	if !ok {
+		t.Fatalf("PollCycles = %v, want the cycle committed after the upgrade", cycles)
+	}
+	if cycle.CycleID != 1 {
+		t.Fatalf("cycle id = %d, want 1: the unanchored legacy rows must not occupy it", cycle.CycleID)
+	}
+	if cycle.Snapshot.State != QuotaAvailable {
+		t.Fatalf("cycle snapshot state = %s, want AVAILABLE", cycle.Snapshot.State)
+	}
+	if cycle.Health.State != Healthy {
+		t.Fatalf("cycle health state = %s, want HEALTHY", cycle.Health.State)
+	}
+	if !cycle.AttemptAt.Equal(now) {
+		t.Fatalf("cycle attempt_at = %s, want %s", cycle.AttemptAt, now)
+	}
+	// A provider that never polled after the upgrade still has no cycle.
+	if _, ok := cycles["vertex"]; ok {
+		t.Fatalf("PollCycles = %v, want no cycle for a provider that has not polled since the upgrade", cycles)
+	}
 }
 
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a
