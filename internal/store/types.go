@@ -308,6 +308,10 @@ type UsageConflict struct {
 	Attempt   int
 	// Field is the name of the field the two reports disagreed on.
 	Field string
+	// ReportID identifies the conflicting report this row belongs to. The same
+	// report redelivered has the same id, so the history of one event counts
+	// reports, not redeliveries.
+	ReportID string
 	// OriginalValue and IncomingValue are the two values, as text. An absent
 	// value is the empty string: a conflict never invents one.
 	OriginalValue, IncomingValue string
@@ -337,8 +341,8 @@ func (c UsageConflict) Validate() error {
 	if c.Source == "" {
 		errs = append(errs, errors.New("source must not be empty"))
 	}
-	if len(c.RequestID) > maxKey || len(c.Field) > maxKey || len(c.Source) > maxKey {
-		errs = append(errs, fmt.Errorf("request_id, field and source must be at most %d bytes", maxKey))
+	if len(c.RequestID) > maxKey || len(c.Field) > maxKey || len(c.Source) > maxKey || len(c.ReportID) > maxKey {
+		errs = append(errs, fmt.Errorf("request_id, field, source and report_id must be at most %d bytes", maxKey))
 	}
 	return errors.Join(errs...)
 }

@@ -110,6 +110,73 @@ func TestLegacyRowsGetStableEventIDs(t *testing.T) {
 	}
 }
 
+// The round trip through the old schema keeps the legacy data: the old shape
+// cannot hold what the new one says, and migrating back and forth must not
+// lose the rows or change their identities.
+func TestUpgradeDowngradeUpgradeKeepsLegacyRows(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO usage_records (request_id, attempt, provider, model, input_tokens,
+		    output_tokens, provenance, source, outcome, observed_at)
+		 VALUES ('req-old', 1, 'minimax', 'mm-fast', 10, 5, 'estimated', 'legacy', 'SUCCESS', ?)`,
+		ts(time.Now().UTC())); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	var in, out int
+	var inProv, outProv string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT input_tokens, output_tokens, input_provenance, output_provenance
+		   FROM usage_records WHERE request_id = 'req-old'`).
+		Scan(&in, &out, &inProv, &outProv); err != nil {
+		t.Fatalf("query event: %v", err)
+	}
+	if in != 10 || out != 5 || inProv != "estimated" || outProv != "estimated" {
+		t.Fatalf("event = %d/%d %s/%s, want 10/5 estimated on both counts", in, out, inProv, outProv)
+	}
+
+	// The old shape holds one provenance for both counts, so the estimate stays
+	// an estimate on the way down.
+	if _, err := provider.Down(ctx); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+	var provenance string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT provenance FROM usage_records WHERE request_id = 'req-old'`).Scan(&provenance); err != nil {
+		t.Fatalf("query downgraded row: %v", err)
+	}
+	if provenance != "estimated" {
+		t.Fatalf("provenance = %q after the downgrade, want estimated", provenance)
+	}
+
+	// And up again: the row is still there, with the same identity.
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("Up again: %v", err)
+	}
+	var id string
+	var tokens int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT event_id, input_tokens FROM usage_records WHERE request_id = 'req-old'`).
+		Scan(&id, &tokens); err != nil {
+		t.Fatalf("query event again: %v", err)
+	}
+	if tokens != 10 {
+		t.Fatalf("input_tokens = %d after the round trip, want 10", tokens)
+	}
+	if want := eventID("req-old", 1); id != want {
+		t.Fatalf("event id = %q after the round trip, want the derived %q", id, want)
+	}
+}
+
 // Rolling back to the single-provenance shape must not promote an estimate: the
 // old shape can hold one provenance for both counts, so it has to degrade to
 // the weaker of the two.

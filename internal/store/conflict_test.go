@@ -238,3 +238,189 @@ func TestConflictsArePrunedWithTheEvents(t *testing.T) {
 		t.Fatalf("conflicts = %+v, want none after cleanup", conflicts)
 	}
 }
+
+// A conflict belongs to the event it is about, so it goes when the event goes:
+// a conflict that arrives today does not keep an event of last year alive.
+func TestConflictDoesNotOutliveItsEvent(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	old := time.Now().UTC().Add(-400 * 24 * time.Hour)
+	rec := UsageRecord{
+		RequestID: "req-1", Provider: "minimax", Source: "agent",
+		Outcome: OutcomeSuccess, ObservedAt: old,
+	}
+	if err := s.SaveUsageRecord(ctx, rec); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	// The conflicting report is observed today: it is younger than the event.
+	conflict := rec
+	conflict.Outcome = OutcomeCancelled
+	conflict.ObservedAt = time.Now().UTC()
+	if err := s.SaveUsageRecord(ctx, conflict); !errors.Is(err, ErrUsageConflict) {
+		t.Fatalf("SaveUsageRecord conflict = %v, want ErrUsageConflict", err)
+	}
+
+	deleted, err := s.Prune(ctx, Retention{UsageRecords: 365 * 24 * time.Hour}, time.Now())
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if deleted["usage_records"] != 1 {
+		t.Fatalf("deleted = %v, want the expired event", deleted)
+	}
+	if deleted["usage_conflicts"] != 1 {
+		t.Fatalf("deleted = %v, want the conflict of the expired event", deleted)
+	}
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none after the event was pruned", conflicts)
+	}
+}
+
+// One report that disagrees about many fields is kept whole: the bound on the
+// conflict history is on reports, not on the fields of a report.
+func TestOneReportKeepsEveryDisagreement(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := UsageRecord{
+		RequestID: "req-1", Attempt: 1, Provider: "minimax", Model: "mm-fast",
+		TaskClass: "coding", RouteSource: RouteController,
+		InputTokens: intPtr(100), InputProvenance: TokenProviderReported,
+		OutputTokens: intPtr(20), OutputProvenance: TokenProxyReported,
+		Source: "agent", Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}
+	if err := s.SaveUsageRecord(ctx, base); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	conflict := base
+	conflict.Provider = "commandcode"
+	conflict.Model = "mm-slow"
+	conflict.TaskClass = "reasoning"
+	conflict.RouteSource = RouteManual
+	conflict.InputTokens = intPtr(101)
+	conflict.InputProvenance = TokenEstimated
+	conflict.OutputTokens = intPtr(21)
+	conflict.Outcome = OutcomePartialStream
+	conflict.LatencyMS = int64Ptr(42)
+	if err := s.SaveUsageRecord(ctx, conflict); !errors.Is(err, ErrUsageConflict) {
+		t.Fatalf("SaveUsageRecord conflict = %v, want ErrUsageConflict", err)
+	}
+
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	fields := map[string]bool{}
+	for _, c := range conflicts {
+		fields[c.Field] = true
+	}
+	want := []string{"provider", "model", "task_class", "route_source", "input_tokens",
+		"input_provenance", "output_tokens", "outcome", "latency_ms"}
+	for _, field := range want {
+		if !fields[field] {
+			t.Fatalf("conflicts = %+v, want a row for %q", conflicts, field)
+		}
+	}
+	if len(conflicts) != len(want) {
+		t.Fatalf("conflicts = %d, want %d: one row per disagreeing field", len(conflicts), len(want))
+	}
+}
+
+// The conflict history of an event is bounded, and the bound is said out loud:
+// a report that does not fit is reported as dropped, never silently trimmed.
+func TestConflictHistoryIsBoundedAndSaysSo(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := UsageRecord{
+		RequestID: "req-1", Provider: "minimax", Source: "agent",
+		InputTokens: intPtr(100), InputProvenance: TokenProviderReported,
+		Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}
+	if err := s.SaveUsageRecord(ctx, base); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	for i := 0; i < maxConflictReportsPerEvent; i++ {
+		conflict := base
+		conflict.InputTokens = intPtr(200 + i)
+		if err := s.SaveUsageRecord(ctx, conflict); !errors.Is(err, ErrUsageConflict) {
+			t.Fatalf("SaveUsageRecord conflict %d = %v, want ErrUsageConflict", i, err)
+		}
+	}
+	// The next report does not fit, and the caller is told that it was dropped.
+	overflow := base
+	overflow.InputTokens = intPtr(999)
+	err := s.SaveUsageRecord(ctx, overflow)
+	if !errors.Is(err, ErrUsageConflict) {
+		t.Fatalf("SaveUsageRecord overflow = %v, want ErrUsageConflict", err)
+	}
+	if !errors.Is(err, ErrUsageConflictTruncated) {
+		t.Fatalf("SaveUsageRecord overflow = %v, want the truncation to be said", err)
+	}
+
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	if len(conflicts) != maxConflictReportsPerEvent {
+		t.Fatalf("conflicts = %d, want the %d kept reports", len(conflicts), maxConflictReportsPerEvent)
+	}
+	for _, c := range conflicts {
+		if c.IncomingValue == "999" {
+			t.Fatalf("conflicts = %+v, want the dropped report to be absent", conflicts)
+		}
+	}
+}
+
+// The origin of an observation timestamp is part of the event: the same instant
+// reported by the source and stamped by this installation are two claims.
+func TestTimestampOriginIsPartOfTheEvent(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	// The event was stamped by this installation: the report said nothing
+	// about when it was observed.
+	base := UsageRecord{
+		RequestID: "req-1", Attempt: 1, Provider: "minimax", Source: "agent",
+		Outcome: OutcomeSuccess,
+	}
+	if err := s.SaveUsageRecord(ctx, base); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	stored, err := s.QueryUsageRecords(ctx, UsageQuery{Provider: "minimax"})
+	if err != nil {
+		t.Fatalf("QueryUsageRecords: %v", err)
+	}
+	if len(stored) != 1 {
+		t.Fatalf("events = %d, want 1", len(stored))
+	}
+	if stored[0].ObservedAtReported {
+		t.Fatal("the stamped event says the source observed it")
+	}
+
+	// The same instant, now claimed as a source observation: the value agrees,
+	// the origin does not.
+	conflict := base
+	conflict.ObservedAt = stored[0].ObservedAt
+	conflict.ObservedAtReported = true
+	if err := s.SaveUsageRecord(ctx, conflict); !errors.Is(err, ErrUsageConflict) {
+		t.Fatalf("SaveUsageRecord conflict = %v, want ErrUsageConflict", err)
+	}
+
+	conflicts, err := s.QueryUsageConflicts(ctx, UsageConflictQuery{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("QueryUsageConflicts: %v", err)
+	}
+	if len(conflicts) != 1 {
+		t.Fatalf("conflicts = %+v, want the one disagreeing field", conflicts)
+	}
+	if conflicts[0].Field != "observed_at_reported" ||
+		conflicts[0].OriginalValue != "server_stamped" ||
+		conflicts[0].IncomingValue != "reported" {
+		t.Fatalf("conflict = %+v, want the timestamp origin disagreement", conflicts[0])
+	}
+}

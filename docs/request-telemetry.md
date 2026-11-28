@@ -125,8 +125,10 @@ Rules:
   token count, a changed outcome and a changed provenance. The disagreement
   itself is kept — see [Conflicts](#conflicts).
 - `event_id` is derived from the identity, so the same attempt always has the
-  same id and two attempts never share one. It exists to correlate a row with
-  logs and with the routing decision — it is **never** a Prometheus label.
+  same id and two attempts never share one. The store owns the identity: an id
+  a report brings along is not used, so two reports of one attempt can never
+  name two different events. It exists to correlate a row with logs and with the
+  routing decision — it is **never** a Prometheus label.
 - A report **without** a `request_id` cannot be deduplicated and is stored as
   sent.
 - A row that **predates the event id** gets one when the schema migrates: the
@@ -141,11 +143,12 @@ Two sources may disagree about the same attempt. The disagreement is not
 dropped: the stored event keeps the **first** observation, and the conflict is
 recorded next to it, so both sides of the disagreement stay visible.
 
-A conflict row holds the identity of the attempt, the name of the field the
-sources disagreed on, and the two values with the channel that produced each
-one (the provenance of a token count). It holds **no provider payload**: a
-conflict is not a second copy of the report that caused it, so no prompt, no
-transcript and no raw provider response can reach this table.
+A conflict row holds the identity of the attempt, the identity of the
+conflicting report that caused it, the name of the field the sources disagreed
+on, and the two values with the channel that produced each one (the provenance
+of a token count). It holds **no provider payload**: a conflict is not a second
+copy of the report that caused it, so no prompt, no transcript and no raw
+provider response can reach this table.
 
 `store.QueryUsageConflicts` is the read interface, next to
 `store.QueryUsageRecords`:
@@ -159,9 +162,17 @@ conflicts, err := st.QueryUsageConflicts(ctx, store.UsageConflictQuery{
 
 - A **repeated report with identical content** is not a conflict: it writes
   nothing and records no disagreement.
-- The **same** conflict reported again is one row, not one per redelivery.
-- A conflict is **bounded**: at most 8 rows per attempt, and the rows are
-  removed by the same retention run that removes the events they belong to.
+- The **same** conflict reported again is one row, not one per redelivery. The
+  report identity is what makes this work: the same disagreement redelivered is
+  the same report, not a new one.
+- A conflict is **bounded per event**: at most 8 distinct conflicting reports
+  are kept for one attempt. The bound is on reports, not on fields: every field
+  a kept report disagrees on is kept. A report that does not fit is not stored
+  silently — `SaveUsageRecord` returns `store.ErrUsageConflictTruncated`
+  together with `store.ErrUsageConflict`, so the gap is visible to the caller.
+- The rows are removed by the same retention run that removes the events they
+  belong to: a conflict never outlives the observation it is about, however
+  recent the conflicting report was.
 - The API still answers `409` for a conflicting report. The caller learns that
   its report did not land; the store keeps the evidence of why.
 
@@ -178,6 +189,10 @@ The gap between them is the report delay. A report that supplied no
 `observed_at` gets the arrival time and is marked
 `observed_at_reported = false`, so a reader can tell a source observation from
 arrival bookkeeping.
+
+The origin is part of the event, not bookkeeping around it: two reports that
+name the same instant but disagree about where it came from disagree about
+the event, and the disagreement is a conflict like any other.
 
 A **delayed** report is still an observation of its own moment: it is stored,
 and the query API orders by observation time, so a late report does not appear

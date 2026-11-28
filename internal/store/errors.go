@@ -28,6 +28,12 @@ var ErrIO = errors.New("sqlite: I/O failure")
 // caller must resolve rather than silently overwrite the stored attempt.
 var ErrUsageConflict = errors.New("usage: conflicting reuse of an event id")
 
+// ErrUsageConflictTruncated reports that the conflict history of an event is
+// full and this report was not kept. It is joined with ErrUsageConflict: the
+// report was a conflict, and the history of it is bounded, so the gap is said
+// out loud instead of being silent.
+var ErrUsageConflictTruncated = errors.New("usage: conflict history truncated")
+
 // ErrReadOnly reports the database file is not writable.
 var ErrReadOnly = errors.New("sqlite: database is read-only")
 

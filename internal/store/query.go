@@ -145,7 +145,7 @@ func (s *Store) QueryUsageConflicts(ctx context.Context, q UsageConflictQuery) (
 		where = append(where, "observed_at <= ?")
 		args = append(args, ts(q.Until))
 	}
-	query := `SELECT request_id, attempt, field, original_value, original_provenance,
+	query := `SELECT request_id, attempt, report_id, field, original_value, original_provenance,
 	                 incoming_value, incoming_provenance, source, observed_at, received_at
 	          FROM usage_conflicts`
 	if len(where) > 0 {
@@ -167,7 +167,7 @@ func (s *Store) QueryUsageConflicts(ctx context.Context, q UsageConflictQuery) (
 			originalProv, incomingProv sql.NullString
 			observedAt, receivedAt     string
 		)
-		if err := rows.Scan(&c.RequestID, &c.Attempt, &c.Field, &c.OriginalValue, &originalProv,
+		if err := rows.Scan(&c.RequestID, &c.Attempt, &c.ReportID, &c.Field, &c.OriginalValue, &originalProv,
 			&c.IncomingValue, &incomingProv, &c.Source, &observedAt, &receivedAt); err != nil {
 			return nil, classify(err)
 		}

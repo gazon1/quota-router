@@ -553,6 +553,36 @@ func TestFailedCallAfterDispatchIsAmbiguousAndReportable(t *testing.T) {
 	}
 }
 
+// A request that was only partly written is a maybe: the provider saw the
+// request line and the headers, so it may have acted on them. The
+// classification stays conservative.
+func TestPartiallyWrittenRequestIsAmbiguous(t *testing.T) {
+	h := newHarness(t)
+	// The proxy takes the request line and the headers and then closes: the
+	// body never arrives.
+	partial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	defer partial.Close()
+
+	c := *h.client
+	c.ProxyURL = partial.URL
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-4"}
+	// A body larger than the socket buffers, so the write cannot finish.
+	body := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("x", 4<<20) + `"}]}`)
+	_, attempt, err := c.ChatAttempt(context.Background(), routed, body)
+	if err == nil {
+		t.Fatal("the failed call was reported as a success")
+	}
+	if attempt.Outcome != agent.OutcomeAmbiguous {
+		t.Fatalf("outcome = %q, want %q", attempt.Outcome, agent.OutcomeAmbiguous)
+	}
+}
+
 // A failure that happened before the request was sent is not a maybe: nothing
 // was dispatched, so the attempt failed.
 func TestFailureBeforeDispatchIsNotAmbiguous(t *testing.T) {

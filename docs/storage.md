@@ -50,7 +50,7 @@ The schema is versioned SQL migrations under
 | `quota_snapshots` | provider, quota state, UNKNOWN reason, source, confidence, observed-at, reset-at (via windows), safe error text |
 | `quota_windows` | one row per quota window (`5h`, `weekly`, …) with limit/used/remaining/reset-at, each nullable so "not reported" ≠ `0` |
 | `usage_records` | one row per request attempt — the canonical request/outcome event ([docs/request-telemetry.md](./request-telemetry.md)): provider, model, task class, route source, nullable input/output tokens each with its own provenance, reporting source, outcome, error class, stream state, measured latencies, optional routing `decision_id`, source observation time and server arrival time. Deduplicated on `(request_id, attempt)`, so a retry is a new row and a repeated report is ignored |
-| `usage_conflicts` | one row per disagreement between two reports of the same attempt: the field name and the two values with the channel that produced each. The event keeps the first observation; this keeps the evidence of the disagreement. Holds no provider payload |
+| `usage_conflicts` | one row per disagreement between two reports of the same attempt: the identity of the conflicting report, the field name and the two values with the channel that produced each. The event keeps the first observation; this keeps the evidence of the disagreement. Holds no provider payload |
 | `provider_health` | reachability state, independent of quota |
 | `poll_state` | per-provider `last_attempt_at` and `last_success_at`, kept separately so a failure never erases when quota was last known good |
 | `controller_state` | key/value controller state, upserted |
@@ -88,10 +88,19 @@ routed. It is **not** a replica of a provider's quota or dashboard counter.
 - A report that disagrees with a stored attempt is a **conflict**: the stored
   event keeps the first observation, the API answers `409`, and the
   disagreement is recorded in `usage_conflicts` so both sides stay visible.
+  Every field a kept report disagrees on is kept; the history is bounded per
+  event at 8 distinct conflicting reports, and a report that does not fit is
+  reported as dropped (`store.ErrUsageConflictTruncated`) rather than trimmed
+  in silence.
+- The origin of the observation timestamp (`observed_at_reported`) is part of
+  the event: two reports naming the same instant but disagreeing about where
+  it came from disagree about the event, and that is a conflict too.
 - `task_class` is constrained to the routing vocabulary (`routine`, `coding`,
   `reasoning`) by the store and by a `CHECK` constraint in the schema, so a
   direct write cannot store a class nobody can aggregate on.
-- `event_id` is derived from `(request_id, attempt)`. Rows that predate the
+- `event_id` is derived from `(request_id, attempt)`, and the store owns that
+  identity: an id a report brings along is not used, so two reports of one
+  attempt can never name two different events. Rows that predate the
   column get one when the schema migrates — SQLite has no hashing function, so
   the id is computed by a helper registered with the driver — and the id is
   the same on every migration, so identities never silently change.
@@ -208,7 +217,9 @@ per run) so a cleanup never holds the write lock for the whole table; whatever
 is left over goes in the next run. The usage-record age is additionally
 **clamped to 365 days** inside the store, so storage stays bounded even when
 the configuration asks for more history than the controller holds. The conflict
-rows are removed with the events they belong to.
+rows are removed with the events they belong to: a conflict is deleted when
+the event it is about is deleted, not when the conflicting report ages out, so
+it never outlives the observation it is about.
 
 `session_affinity` is not governed by a configured age at all: a pin whose
 `expires_at` has passed is deleted by every run, including one where every

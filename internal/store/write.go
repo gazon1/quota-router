@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"time"
 
@@ -96,9 +97,10 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 	if u.ReceivedAt.IsZero() {
 		u.ReceivedAt = time.Now().UTC()
 	}
-	if u.EventID == "" {
-		u.EventID = eventID(u.RequestID, u.Attempt)
-	}
+	// The store owns the event identity: the id is derived from the attempt,
+	// never taken from the report, so two reports of one attempt cannot name
+	// two different events.
+	u.EventID = eventID(u.RequestID, u.Attempt)
 	if err := u.Validate(); err != nil {
 		return fmt.Errorf("usage record: %w", err)
 	}
@@ -147,8 +149,15 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 		if len(diffs) == 0 {
 			return nil
 		}
-		if err := recordConflicts(ctx, tx, u, diffs); err != nil {
+		truncated, err := recordConflicts(ctx, tx, u, diffs)
+		if err != nil {
 			return err
+		}
+		if truncated {
+			// The report was a conflict, but the history of this event is
+			// full: say so instead of dropping the disagreement in silence.
+			conflict = errors.Join(ErrUsageConflict, ErrUsageConflictTruncated)
+			return nil
 		}
 		conflict = ErrUsageConflict
 		return nil
@@ -280,10 +289,27 @@ func usageDiffs(ctx context.Context, tx *sql.Tx, u UsageRecord, observedAtSet bo
 	if existing.DecisionID != u.DecisionID {
 		add("decision_id", existing.DecisionID, u.DecisionID, "", "")
 	}
-	if observedAtSet && !existing.ObservedAt.Equal(u.ObservedAt) {
-		add("observed_at", ts(existing.ObservedAt), ts(u.ObservedAt), "", "")
+	if observedAtSet {
+		if !existing.ObservedAt.Equal(u.ObservedAt) {
+			add("observed_at", ts(existing.ObservedAt), ts(u.ObservedAt), "", "")
+		}
+		// The origin of the timestamp is part of the event: the same instant
+		// observed by the source and stamped by this installation are two
+		// different claims, so they disagree.
+		if existing.ObservedAtReported != u.ObservedAtReported {
+			add("observed_at_reported", timestampOrigin(existing.ObservedAtReported),
+				timestampOrigin(u.ObservedAtReported), "", "")
+		}
 	}
 	return diffs, nil
+}
+
+// timestampOrigin names where an observation timestamp came from.
+func timestampOrigin(reported bool) string {
+	if reported {
+		return "reported"
+	}
+	return "server_stamped"
 }
 
 // conflictDiff is one field the two reports disagreed on.
@@ -295,45 +321,63 @@ type conflictDiff struct {
 	incomingProvenance TokenProvenance
 }
 
-// maxConflictsPerEvent bounds how many conflict rows one event identity keeps.
-// The number of fields is finite, so the bound is never reached by one
-// disagreement; it stops a repeated, differently-worded conflict from growing
-// the table without limit.
-const maxConflictsPerEvent = 8
+// maxConflictReportsPerEvent bounds how many distinct conflicting reports one
+// event identity keeps. The bound is on reports, not on fields: every field a
+// kept report disagrees on is kept, and a report that does not fit is said to
+// be dropped rather than silently truncated.
+const maxConflictReportsPerEvent = 8
 
 // recordConflicts keeps the disagreement. Only the field name and the two
 // values are stored: a conflict is not a place for the report that caused it,
 // so no provider payload, prompt or transcript can reach this table.
-func recordConflicts(ctx context.Context, tx *sql.Tx, u UsageRecord, diffs []conflictDiff) error {
-	var kept int
+//
+// It reports whether the report was dropped because the history of the event
+// is full.
+func recordConflicts(ctx context.Context, tx *sql.Tx, u UsageRecord, diffs []conflictDiff) (bool, error) {
+	reportID := conflictReportID(diffs)
+	var reports int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM usage_conflicts WHERE request_id = ? AND attempt = ?`,
-		u.RequestID, u.Attempt).Scan(&kept); err != nil {
-		return classify(err)
+		`SELECT COUNT(DISTINCT report_id) FROM usage_conflicts WHERE request_id = ? AND attempt = ?`,
+		u.RequestID, u.Attempt).Scan(&reports); err != nil {
+		return false, classify(err)
+	}
+	var known int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM usage_conflicts WHERE request_id = ? AND attempt = ? AND report_id = ?`,
+		u.RequestID, u.Attempt, reportID).Scan(&known); err != nil {
+		return false, classify(err)
+	}
+	if known == 0 && reports >= maxConflictReportsPerEvent {
+		return true, nil
 	}
 	for _, d := range diffs {
-		if kept >= maxConflictsPerEvent {
-			break
-		}
-		res, err := tx.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO usage_conflicts
-			   (request_id, attempt, field, original_value, original_provenance,
+			   (request_id, attempt, report_id, field, original_value, original_provenance,
 			    incoming_value, incoming_provenance, source, observed_at, received_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (request_id, attempt, field, incoming_value) DO NOTHING`,
-			u.RequestID, u.Attempt, d.field, d.originalValue, nullString(string(d.originalProvenance)),
+			u.RequestID, u.Attempt, reportID, d.field, d.originalValue, nullString(string(d.originalProvenance)),
 			d.incomingValue, nullString(string(d.incomingProvenance)),
-			u.Source, ts(u.ObservedAt), ts(u.ReceivedAt))
-		if err != nil {
-			return classify(err)
+			u.Source, ts(u.ObservedAt), ts(u.ReceivedAt)); err != nil {
+			return false, classify(err)
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return classify(err)
-		}
-		kept += int(n)
 	}
-	return nil
+	return false, nil
+}
+
+// conflictReportID is the identity of one conflicting report: the fields it
+// disagrees on and the values it claims. The same report redelivered has the
+// same id, so a retransmission does not count as another report.
+func conflictReportID(diffs []conflictDiff) string {
+	sorted := append([]conflictDiff(nil), diffs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].field < sorted[j].field })
+	sum := sha256.New()
+	for _, d := range sorted {
+		fmt.Fprintf(sum, "%s|%s|%s|%s|%s\n", d.field, d.originalValue, d.originalProvenance,
+			d.incomingValue, d.incomingProvenance)
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16]
 }
 
 // countText renders an optional count for a conflict record. An absent count
@@ -759,9 +803,14 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 				return err
 			}
 			deleted["usage_records"] = n
-			// The conflicts belong to the events: they go with them, or a
-			// conflict would outlive the observation it is about.
-			n, err = deleteBatched(ctx, tx, "usage_conflicts", "observed_at < ?", ts(now.Add(-age)))
+			// The conflicts belong to the events: they go when the event they
+			// are about is gone, not when the conflicting report ages out. A
+			// conflict whose event survived stays readable, and a conflict
+			// never outlives the observation it is about.
+			n, err = deleteBatched(ctx, tx, "usage_conflicts",
+				`NOT EXISTS (SELECT 1 FROM usage_records u
+				            WHERE u.request_id = usage_conflicts.request_id
+				              AND u.attempt = usage_conflicts.attempt)`)
 			if err != nil {
 				return err
 			}

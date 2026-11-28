@@ -171,6 +171,30 @@ func TestEventIdentityAndVersionAreStable(t *testing.T) {
 	}
 }
 
+// The store owns the event identity: an id the report brings along cannot name
+// an event of its own, or two reports of one attempt would be two events.
+func TestEventIDComesFromTheIdentityNotTheReport(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	if err := s.SaveUsageRecord(ctx, UsageRecord{
+		RequestID: "req-1", Attempt: 1, EventID: "an-id-the-report-made-up",
+		Provider: "minimax", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("SaveUsageRecord: %v", err)
+	}
+	got, err := s.QueryUsageRecords(ctx, UsageQuery{Provider: "minimax"})
+	if err != nil {
+		t.Fatalf("QueryUsageRecords: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("events = %d, want 1", len(got))
+	}
+	if want := eventID("req-1", 1); got[0].EventID != want {
+		t.Fatalf("event id = %q, want the derived %q", got[0].EventID, want)
+	}
+}
+
 // A delayed report is still an observation of its own moment: it is stored,
 // and it is read in observation order, not in arrival order. The source clock
 // is never reconciled with the server clock.

@@ -249,6 +249,11 @@ dispatched is reported as `AMBIGUOUS`: the provider may well have served it, and
 the failure says nothing about that. A failure before the request was written
 never reached the provider and is reported as `FAILED_BEFORE_FIRST_TOKEN`.
 
+The line between the two is drawn where the bytes went: once the request line
+and the headers are on the wire, the provider has seen the request and may
+have acted on it, so a failure from then on is `AMBIGUOUS` — including a
+request whose body never arrived.
+
 ## Testing your integration
 
 [agent_test.go](../internal/agent/agent_test.go) is the contract test: a real

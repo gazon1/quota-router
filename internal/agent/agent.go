@@ -350,9 +350,12 @@ func (c *Client) ChatAttempt(ctx context.Context, routed Routed, body []byte) (R
 		return Reply{}, Attempt{Outcome: OutcomeFailedBeforeFirstToken, ErrorClass: ErrorInvalidRequest}, err
 	}
 	// The trace tells a failure that happened on the wire apart from one that
-	// happened before the request was written.
+	// happened before the request was written. Headers count: a request whose
+	// headers were written reached the provider, so a failure after that is
+	// ambiguous even when the body never arrived.
 	var dispatched atomic.Bool
 	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { dispatched.Store(true) },
 		WroteRequest: func(httptrace.WroteRequestInfo) { dispatched.Store(true) },
 	}
 	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))

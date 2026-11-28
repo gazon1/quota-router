@@ -107,6 +107,10 @@ CREATE TABLE usage_conflicts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id    TEXT NOT NULL,
     attempt       INTEGER NOT NULL CHECK (attempt >= 1),
+    -- Identity of the conflicting report the row belongs to. The same report
+    -- redelivered has the same id, so the history of an event counts reports
+    -- rather than redeliveries.
+    report_id     TEXT NOT NULL,
     field         TEXT NOT NULL,
     original_value TEXT NOT NULL DEFAULT '',
     original_provenance TEXT,
