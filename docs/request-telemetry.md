@@ -84,7 +84,10 @@ on either.
 
 `AMBIGUOUS` is neither success nor failure: it says the attempt may or may
 not have been served (a timeout after dispatch, for example). It never implies
-that nothing was charged.
+that nothing was charged. A response that was served but stopped before its
+end is not ambiguous — that is `PARTIAL_STREAM` with the stream state
+`interrupted`, because what is unknown is the completeness of the answer, not
+whether the request was served.
 
 ## Token provenance
 
@@ -297,8 +300,10 @@ A telemetry failure must not change behaviour:
   hands the caller an attempt that can be reported: a failure before the
   request was sent is a failure (`FAILED_BEFORE_FIRST_TOKEN`), and a failure
   after it is `AMBIGUOUS`, because nothing in the failure says whether the
-  provider served it. A failed report never replaces the proxy error — the
-  caller learns both.
+  provider served it. A response that was served but stopped before its end is
+  `PARTIAL_STREAM`, not `AMBIGUOUS`: the provider answered, so only the
+  completeness of the answer is missing. A failed report never replaces the
+  proxy error — the caller learns both.
 
 ## Boundaries
 

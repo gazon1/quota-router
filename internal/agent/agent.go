@@ -28,7 +28,8 @@ import (
 )
 
 // Outcomes the usage endpoint accepts, for the caller that finishes a stream
-// itself. Chat only distinguishes the two a complete response can prove.
+// itself. Chat distinguishes the three a response can prove: it completed, it
+// carried no usable output, or it stopped before its end.
 const (
 	OutcomeSuccess                = "SUCCESS"
 	OutcomeFailedBeforeFirstToken = "FAILED_BEFORE_FIRST_TOKEN"
@@ -203,7 +204,9 @@ type Attempt struct {
 
 // Attempt turns a complete reply into the attempt a report carries.
 func (r Reply) Attempt(number int) Attempt {
-	a := Attempt{Number: number, Outcome: r.Outcome, ErrorClass: r.ErrorClass}
+	// A Reply is a non-streaming response by definition, so the state is known:
+	// nothing was streamed, whatever the outcome says.
+	a := Attempt{Number: number, Outcome: r.Outcome, ErrorClass: r.ErrorClass, StreamState: StreamNotStreamed}
 	if r.Usage != nil {
 		a.InputTokens = r.Usage.InputTokens
 		a.OutputTokens = r.Usage.OutputTokens
@@ -352,7 +355,9 @@ func (c *Client) Chat(ctx context.Context, routed Routed, body []byte) (Reply, e
 // would show a request that apparently never happened, while the provider may
 // well have served it. The attempt says how far the call got: a failure before
 // the request left this process is not ambiguous, and a failure after it is,
-// because nothing in the failure says whether the provider answered.
+// because nothing in the failure says whether the provider answered. A
+// response that stopped before its end is not ambiguous either: the provider
+// answered, so only the completeness of the answer is missing.
 //
 // The returned attempt carries no number: only the caller knows which attempt
 // of the request this is.
@@ -382,9 +387,12 @@ func (c *Client) ChatAttempt(ctx context.Context, routed Routed, body []byte) (R
 	defer resp.Body.Close()
 	payload, err := readBody(resp.Body)
 	if err != nil {
-		// The provider answered and the body broke halfway: the request was
-		// served, and nothing says how much of the answer arrived.
-		return Reply{}, failedAttempt(true, time.Since(started), err), fmt.Errorf("agent: read proxy response: %w", err)
+		// The provider answered and the body stopped before its end: the
+		// request was served, and only the completeness of the answer is
+		// missing. That is not an ambiguous attempt - the provider did answer,
+		// so nobody has to guess whether it was served - it is a response that
+		// did not arrive whole.
+		return Reply{}, incompleteAttempt(time.Since(started), err), fmt.Errorf("agent: read proxy response: %w", err)
 	}
 	outcome := OutcomeFailedBeforeFirstToken
 	errorClass := ""
@@ -451,6 +459,30 @@ func failedAttempt(dispatched bool, elapsed time.Duration, err error) Attempt {
 		a.Outcome = OutcomeAmbiguous
 	} else {
 		a.Outcome = OutcomeFailedBeforeFirstToken
+	}
+	a.ErrorClass = transportErrorClass(err)
+	return a
+}
+
+// incompleteAttempt classifies a response that stopped before its end. The
+// provider answered, so the attempt is not ambiguous: nothing is unknown about
+// whether the request was served. What is missing is the rest of the body, and
+// the outcome says so.
+func incompleteAttempt(elapsed time.Duration, err error) Attempt {
+	a := Attempt{Outcome: OutcomePartialStream, StreamState: StreamInterrupted}
+	if elapsed > 0 {
+		ms := elapsed.Milliseconds()
+		a.LatencyMS = &ms
+	}
+	if errors.Is(err, errBodyTooLarge) {
+		// The response arrived whole and was too big to keep. The request was
+		// served and the answer is unusable, which is neither a network failure
+		// nor a provider failure.
+		// shortcut: an oversize response is reported as unknown, because the
+		// bounded vocabulary has no class for it and adding one is a wire
+		// change this client cannot make on its own.
+		a.ErrorClass = ErrorUnknown
+		return a
 	}
 	a.ErrorClass = transportErrorClass(err)
 	return a
@@ -659,13 +691,17 @@ func errorDetail(payload []byte) string {
 	return env.Error.Code + ": " + env.Error.Message
 }
 
+// errBodyTooLarge means a response exceeded the body cap. It is its own error
+// so the caller can tell an unusable response from a broken connection.
+var errBodyTooLarge = errors.New("response exceeds the body cap")
+
 func readBody(r io.Reader) ([]byte, error) {
 	payload, err := io.ReadAll(io.LimitReader(r, maxBody+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(payload) > maxBody {
-		return nil, fmt.Errorf("response exceeds %d bytes", maxBody)
+		return nil, fmt.Errorf("%w: %d bytes", errBodyTooLarge, len(payload))
 	}
 	return payload, nil
 }

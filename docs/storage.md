@@ -75,8 +75,10 @@ routed. It is **not** a replica of a provider's quota or dashboard counter.
   dropped.
 - `outcome` is `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`,
   `CANCELLED`, `AMBIGUOUS` or `UNKNOWN`. It is never inferred: a reporter that
-  does not say gets `UNKNOWN`. `error_class` and `stream_state` are bounded
-  sets, so a raw provider message cannot be stored.
+  does not say gets `UNKNOWN`. `AMBIGUOUS` means nobody knows whether the
+  request was served; a served response that stopped before its end is
+  `PARTIAL_STREAM` with the stream state `interrupted`. `error_class` and
+  `stream_state` are bounded sets, so a raw provider message cannot be stored.
 - `attempt` numbers the attempts of one request. A retry is a new row, so the
   failed attempt and the successful one are both visible and the usage is not
   duplicated.

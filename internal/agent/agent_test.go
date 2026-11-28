@@ -77,6 +77,7 @@ func TestAgentContract(t *testing.T) {
 	require.NotNil(t, row.OutputTokens)
 	assert.Equal(t, 34, *row.OutputTokens, "want the reported 1200/34")
 	assert.Equal(t, store.OutcomeSuccess, row.Outcome, "usage row provenance")
+	assert.Equal(t, store.StreamNotStreamed, row.StreamState, "usage row stream state")
 	assert.Equal(t, store.TokenProxyReported, row.InputProvenance, "usage row provenance")
 	assert.Equal(t, agent.Source, row.Source, "usage row provenance")
 
@@ -482,14 +483,14 @@ func (h *harness) usageRows(t *testing.T) []store.UsageRecord {
 	db, err := sql.Open("sqlite", "file:"+h.path+"?mode=ro")
 	require.NoError(t, err, "open read-only")
 	defer db.Close()
-	rows, err := db.Query(`SELECT request_id, attempt, provider, model, input_tokens, output_tokens, input_provenance, output_provenance, source, outcome, error_class, decision_id, task_class, route_source, latency_ms FROM usage_records ORDER BY id`)
+	rows, err := db.Query(`SELECT request_id, attempt, provider, model, input_tokens, output_tokens, input_provenance, output_provenance, source, outcome, error_class, stream_state, decision_id, task_class, route_source, latency_ms FROM usage_records ORDER BY id`)
 	require.NoError(t, err, "query usage_records")
 	defer rows.Close()
 	var out []store.UsageRecord
 	for rows.Next() {
 		var u store.UsageRecord
-		var reqID, model, inProv, outProv, source, outcome, errorClass, decisionID, taskClass, routeSource *string
-		require.NoError(t, rows.Scan(&reqID, &u.Attempt, &u.Provider, &model, &u.InputTokens, &u.OutputTokens, &inProv, &outProv, &source, &outcome, &errorClass, &decisionID, &taskClass, &routeSource, &u.LatencyMS), "scan usage row")
+		var reqID, model, inProv, outProv, source, outcome, errorClass, streamState, decisionID, taskClass, routeSource *string
+		require.NoError(t, rows.Scan(&reqID, &u.Attempt, &u.Provider, &model, &u.InputTokens, &u.OutputTokens, &inProv, &outProv, &source, &outcome, &errorClass, &streamState, &decisionID, &taskClass, &routeSource, &u.LatencyMS), "scan usage row")
 		u.RequestID = deref(reqID)
 		u.Model = deref(model)
 		u.InputProvenance = store.TokenProvenance(deref(inProv))
@@ -497,6 +498,7 @@ func (h *harness) usageRows(t *testing.T) []store.UsageRecord {
 		u.Source = deref(source)
 		u.Outcome = store.Outcome(deref(outcome))
 		u.ErrorClass = store.ErrorClass(deref(errorClass))
+		u.StreamState = store.StreamState(deref(streamState))
 		u.DecisionID = deref(decisionID)
 		u.TaskClass = deref(taskClass)
 		u.RouteSource = store.RouteSource(deref(routeSource))
@@ -717,4 +719,52 @@ func TestMixedProvenanceSurvivesTheReport(t *testing.T) {
 	last := rows[len(rows)-1]
 	assert.Equal(t, store.TokenProxyReported, last.InputProvenance, "want the common channel on the input count")
 	assert.Equal(t, store.TokenProxyReported, last.OutputProvenance, "want the common channel on the output count")
+}
+
+// A response that stops before its end is not a maybe: the provider answered
+// the request, so nobody has to guess whether it was served. Only the
+// completeness of the answer is missing, and that is what the attempt says.
+func TestTruncatedResponseIsServedButIncomplete(t *testing.T) {
+	h := newHarness(t)
+	// A proxy that answers 200 and then cuts the body off.
+	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "128")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"he`)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	defer cut.Close()
+
+	c := *h.client
+	c.ProxyURL = cut.URL
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-cut"}
+	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
+	require.Error(t, err, "a cut body is a failed call")
+	assert.NotEqual(t, agent.OutcomeAmbiguous, attempt.Outcome, "the provider answered, so the attempt is not a maybe")
+	assert.Equal(t, agent.OutcomePartialStream, attempt.Outcome, "want the outcome for an answer that stopped")
+	assert.Equal(t, agent.StreamInterrupted, attempt.StreamState, "want the stream state of a stopped response")
+	assert.Equal(t, agent.ErrorNetwork, attempt.ErrorClass, "want the class of a broken connection")
+	require.NotNil(t, attempt.LatencyMS, "the failed attempt carries no measurement")
+
+	// The report keeps that meaning.
+	require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
+	row := h.usageRow(t)
+	assert.Equal(t, store.OutcomePartialStream, row.Outcome, "want the outcome stored")
+	assert.Equal(t, store.StreamInterrupted, row.StreamState, "want the stream state stored")
+}
+
+// A reply is a non-streaming response, so the attempt knows it: the state is
+// not a guess, and an empty state stays reserved for reporters that really do
+// not know.
+func TestReplyKnowsItDidNotStream(t *testing.T) {
+	reply := agent.Reply{Status: http.StatusOK, Outcome: agent.OutcomeSuccess}
+	assert.Equal(t, agent.StreamNotStreamed, reply.Attempt(1).StreamState, "want the known state")
 }

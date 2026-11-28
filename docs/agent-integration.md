@@ -86,6 +86,13 @@ response to an outcome: `SUCCESS` for a 2xx, `FAILED_BEFORE_FIRST_TOKEN`
 otherwise. A complete response cannot be a partial stream, so those are the only
 two outcomes that path reports.
 
+A response that stops before its end is the third case, and it is not a
+`FAILED_BEFORE_FIRST_TOKEN`: the provider answered, so the attempt is
+`PARTIAL_STREAM` with the stream state `interrupted`. The reply also knows that
+nothing was streamed, so `Reply.Attempt` fills the state in as `not_streamed`
+rather than leaving it empty; an empty state stays reserved for reporters that
+really do not know it.
+
 A streaming caller finishes the stream and reports its own outcome:
 
 | What happened | Outcome |
@@ -193,6 +200,8 @@ if err != nil {
     //   FAILED_BEFORE_FIRST_TOKEN — the request never left the agent
     //   AMBIGUOUS                  — it did, and nothing says whether the
     //                                provider served it
+    //   PARTIAL_STREAM             — the provider answered, but the answer
+    //                                stopped before its end
     //   CANCELLED                  — the caller abandoned it
     //
     // A failed report never replaces the proxy error: ReportAttempt returns
@@ -278,6 +287,12 @@ The line between the two is drawn where the bytes went: once the request line
 and the headers are on the wire, the provider has seen the request and may
 have acted on it, so a failure from then on is `AMBIGUOUS` — including a
 request whose body never arrived.
+
+A response that *arrived* and then broke is not that case. The provider
+answered, so nothing is unknown about whether the request was served, and the
+attempt is `PARTIAL_STREAM` with the stream state `interrupted`: what is
+missing is the rest of the body. `AMBIGUOUS` keeps its one meaning — the
+attempt may or may not have been served.
 
 ## Testing your integration
 
