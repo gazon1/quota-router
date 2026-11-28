@@ -21,6 +21,8 @@ import (
 	"time"
 
 	sqlite3 "modernc.org/sqlite"
+
+	"github.com/gazon1/quota-router/internal/store/sqlc"
 )
 
 // tsLayout is the fixed-width UTC layout every timestamp column uses, so
@@ -486,21 +488,18 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // PollState reports when a provider was last polled and last succeeded. A zero
 // success time means no attempt has established quota yet.
 func (s *Store) PollState(ctx context.Context, provider string) (attemptAt, successAt time.Time, err error) {
-	var attempt, success sql.NullString
-	err = s.db.QueryRowContext(ctx,
-		`SELECT last_attempt_at, last_success_at FROM poll_state WHERE provider = ?`, provider).
-		Scan(&attempt, &success)
+	row, err := s.q.GetPollState(ctx, provider)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, time.Time{}, classify(err)
 	}
-	if attemptAt, err = parseTS(attempt.String); err != nil {
+	if attemptAt, err = parseTS(row.LastAttemptAt); err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	if success.Valid {
-		if successAt, err = parseTS(success.String); err != nil {
+	if row.LastSuccessAt != nil {
+		if successAt, err = parseTS(*row.LastSuccessAt); err != nil {
 			return time.Time{}, time.Time{}, err
 		}
 	}
@@ -512,25 +511,19 @@ func (s *Store) PollState(ctx context.Context, provider string) (attemptAt, succ
 // zero time, which readers treat as stale, so callers that hold several
 // providers avoid one query per provider just to learn the same absence.
 func (s *Store) PollStates(ctx context.Context) (map[string]time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT provider, last_attempt_at FROM poll_state`)
+	rows, err := s.q.ListPollStates(ctx)
 	if err != nil {
 		return nil, classify(err)
 	}
-	defer rows.Close()
 	out := map[string]time.Time{}
-	for rows.Next() {
-		var provider string
-		var at string
-		if err := rows.Scan(&provider, &at); err != nil {
-			return nil, classify(err)
-		}
-		t, err := parseTS(at)
+	for _, row := range rows {
+		at, err := parseTS(row.LastAttemptAt)
 		if err != nil {
 			return nil, err
 		}
-		out[provider] = t
+		out[row.Provider] = at
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // PollCycle is one provider's latest poll cycle: the snapshot the poller
@@ -794,30 +787,29 @@ func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
 		cooldownUntil = &v
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
+		// The generated queries run inside this transaction, but the
+		// transaction itself stays handwritten: sqlc writes the statements,
+		// this method owns the commit and the rollback.
+		q := s.q.WithTx(tx)
+
 		// The next cycle id is the highest one any of the provider's three
 		// tables still holds, so a cycle id is never reused while one of its
 		// rows survives: retention may delete a snapshot and keep its health
 		// observation, and a reused id would let the two be paired again.
-		var cycleID int64
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MAX(c) + 1 FROM (
-				SELECT COALESCE(MAX(poll_cycle_id), 0) AS c FROM quota_snapshots WHERE provider = ?
-				UNION ALL
-				SELECT COALESCE(MAX(poll_cycle_id), 0) FROM provider_health WHERE provider = ?
-				UNION ALL
-				SELECT COALESCE(MAX(poll_cycle_id), 0) FROM poll_state WHERE provider = ?
-			)`, provider, provider, provider,
-		).Scan(&cycleID); err != nil {
-			return classify(err)
-		}
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO quota_snapshots (provider, poll_cycle_id, state, unknown_reason, source, confidence, observed_at, error)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			snap.Provider, cycleID, snap.State, reason, snap.Source, snap.Confidence, ts(snap.ObservedAt), nullString(snap.Error))
+		cycleID, err := q.NextPollCycleID(ctx, provider)
 		if err != nil {
 			return classify(err)
 		}
-		id, err := res.LastInsertId()
+		id, err := q.InsertQuotaSnapshot(ctx, sqlc.InsertQuotaSnapshotParams{
+			Provider:      snap.Provider,
+			PollCycleID:   &cycleID,
+			State:         string(snap.State),
+			UnknownReason: reason,
+			Source:        snap.Source,
+			Confidence:    string(snap.Confidence),
+			ObservedAt:    ts(snap.ObservedAt),
+			Error:         nullString(snap.Error),
+		})
 		if err != nil {
 			return classify(err)
 		}
@@ -827,34 +819,37 @@ func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
 				r := ts(*w.ResetAt)
 				resetAt = &r
 			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO quota_windows (snapshot_id, window, unit, limit_value, used_value, remaining_value, reset_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				id, w.Window, nullString(w.Unit), w.Limit, w.Used, w.Remaining, resetAt); err != nil {
+			if err := q.InsertQuotaWindow(ctx, sqlc.InsertQuotaWindowParams{
+				SnapshotID:     id,
+				Window:         w.Window,
+				Unit:           nullString(w.Unit),
+				LimitValue:     w.Limit,
+				UsedValue:      w.Used,
+				RemainingValue: w.Remaining,
+				ResetAt:        resetAt,
+			}); err != nil {
 				return classify(err)
 			}
 		}
 		if err := health.Validate(); err != nil {
 			return fmt.Errorf("provider health: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO provider_health (provider, poll_cycle_id, state, observed_at, error, cooldown_until) VALUES (?, ?, ?, ?, ?, ?)`,
-			health.Provider, cycleID, health.State, ts(health.ObservedAt), nullString(health.Error), cooldownUntil); err != nil {
+		if err := q.InsertProviderHealth(ctx, sqlc.InsertProviderHealthParams{
+			Provider:      health.Provider,
+			PollCycleID:   &cycleID,
+			State:         string(health.State),
+			ObservedAt:    ts(health.ObservedAt),
+			Error:         nullString(health.Error),
+			CooldownUntil: cooldownUntil,
+		}); err != nil {
 			return classify(err)
 		}
-		_, err = tx.ExecContext(ctx,
-			`INSERT INTO poll_state (provider, poll_cycle_id, last_attempt_at, last_success_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT (provider) DO UPDATE SET
-			   poll_cycle_id = excluded.poll_cycle_id,
-			   last_attempt_at = excluded.last_attempt_at,
-			   last_success_at = CASE
-				   WHEN excluded.last_success_at IS NULL THEN poll_state.last_success_at
-				   WHEN poll_state.last_success_at IS NULL OR excluded.last_success_at > poll_state.last_success_at
-					   THEN excluded.last_success_at
-				   ELSE poll_state.last_success_at
-			   END`,
-			provider, cycleID, ts(attemptAt), success)
-		return classify(err)
+		return classify(q.UpsertPollState(ctx, sqlc.UpsertPollStateParams{
+			Provider:      provider,
+			PollCycleID:   &cycleID,
+			LastAttemptAt: ts(attemptAt),
+			LastSuccessAt: success,
+		}))
 	})
 }
 
@@ -864,18 +859,21 @@ func (s *Store) SaveControllerState(ctx context.Context, key, value string, upda
 		return errors.New("controller state: key must not be empty")
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, ?)
-			 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-			key, value, ts(updatedAt))
+		// The generated query runs inside this transaction, but the
+		// transaction itself stays handwritten: sqlc writes the statement,
+		// this method owns the commit and the rollback.
+		err := s.q.WithTx(tx).UpsertControllerState(ctx, sqlc.UpsertControllerStateParams{
+			Key:       key,
+			Value:     value,
+			UpdatedAt: ts(updatedAt),
+		})
 		return classify(err)
 	})
 }
 
 // ControllerState reads one controller key; ok is false when it was never written.
 func (s *Store) ControllerState(ctx context.Context, key string) (value string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx,
-		`SELECT value FROM controller_state WHERE key = ?`, key).Scan(&value)
+	value, err = s.q.GetControllerState(ctx, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
