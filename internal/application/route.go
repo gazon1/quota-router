@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -54,20 +55,40 @@ type RouteService struct {
 	state     StateReader
 	affinity  AffinityStore
 	decisions DecisionWriter
+	shadow    *shadowWriter
 	sessions  sessionLocks
 	// observer receives one report per decision. Nil records nothing.
 	observer Observer
+	log      *slog.Logger
 }
 
 // NewRouteService creates a route use-case service.
+//
+// The shadow branch is optional: when the decision writer also persists shadow
+// evaluations, the shadow branch is available; otherwise it stays off. The
+// shadow switch in the configuration decides whether it runs at all.
+//
+// The shadow evaluations are written by a bounded writer, not by the request:
+// the live route never waits for the store.
 func NewRouteService(cfg config.Config, selector routing.Selector, state StateReader, affinity AffinityStore, decisions DecisionWriter) *RouteService {
-	return &RouteService{
+	s := &RouteService{
 		cfg:       cfg,
 		selector:  selector,
 		state:     state,
 		affinity:  affinity,
 		decisions: decisions,
 	}
+	if sw, ok := decisions.(ShadowRecorder); ok && cfg.Shadow.Enabled {
+		s.shadow = newShadowWriter(sw, shadowQueueCapacity)
+	}
+	return s
+}
+
+// WithLogger attaches the operational logger. Without one, shadow failures are
+// silent: the live route is unaffected either way.
+func (s *RouteService) WithLogger(log *slog.Logger) *RouteService {
+	s.log = log
+	return s
 }
 
 // sessionAffinityTTL is how long a pin outlives its last use. Long enough that a
@@ -82,23 +103,49 @@ func (s *RouteService) SetObserver(o Observer) {
 	s.observer = o
 }
 
+// errRoutingStateUnavailable is returned when the state snapshot a decision
+// needs could not be obtained. It is a sentinel so the shadow branch can
+// record an unavailable evaluation without inspecting error text.
+var errRoutingStateUnavailable = errors.New("routing state unavailable")
+
 // Route performs the whole session-routing operation under the session's lock:
 // read state, decide, audit the decision, pin the route. It returns the
 // decision and a user-safe error message on failure.
 func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (routing.Decision, error) {
-	started := time.Now()
 	unlock := s.sessions.lock(req.SessionID)
-	defer unlock()
+	decision, state, err := s.decide(ctx, req)
+	unlock()
+	if err != nil {
+		if errors.Is(err, errRoutingStateUnavailable) {
+			// No consistent snapshot means no comparable evaluation. The
+			// shadow record says so instead of guessing; the live route
+			// still fails with the error it fails with without shadow mode.
+			s.recordShadowUnavailable(req, "routing state unavailable")
+		}
+		return routing.Decision{}, err
+	}
+	// The shadow branch runs after the live lifecycle is complete and outside
+	// the session lock: the decision is audited and the pin is written. It
+	// re-evaluates the same policy on the same snapshot, on a branch of its
+	// own, and cannot change what the agent was told above.
+	s.evaluateShadow(req, decision, state)
+	return decision, nil
+}
 
+// decide runs the live routing lifecycle for one session: read state, decide,
+// audit the decision, pin the route. It is the part of the route use case that
+// affects live state; everything the shadow branch does happens outside it.
+func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (routing.Decision, routing.SelectState, error) {
+	started := time.Now()
 	state, err := s.loadSelectState(ctx, req.SessionID)
 	if err != nil {
 		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, errors.New("routing state unavailable")
+		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
 	if err := s.persistDecision(ctx, decision, state); err != nil {
 		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, errors.New("routing decision audit persistence failed")
+		return routing.Decision{}, routing.SelectState{}, errors.New("routing decision audit persistence failed")
 	}
 	// The pin is written after the decision is audited: a decision that cannot be
 	// stored is not returned as success, and a route that was never recorded must
@@ -110,7 +157,7 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 	// not lose its route while it is still being used.
 	if err := s.pinAffinity(ctx, req.SessionID, decision, state.Now); err != nil {
 		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, errors.New("session affinity could not be stored")
+		return routing.Decision{}, routing.SelectState{}, errors.New("session affinity could not be stored")
 	}
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
@@ -118,7 +165,7 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
-	return decision, nil
+	return decision, state, nil
 }
 
 // observeDecision reports one decision to the observer, if there is one.

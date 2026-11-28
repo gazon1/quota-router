@@ -27,6 +27,9 @@ var configEnvKeys = []string{
 	"QUOTA_ROUTER_POLLING__INTERVAL",
 	"QUOTA_ROUTER_POLLING__REQUEST_TIMEOUT",
 	"QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD",
+	"QUOTA_ROUTER_SHADOW__ENABLED",
+	"QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION",
+	"QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS",
 	"QUOTA_ROUTER_SQLITE__PATH",
 	"QUOTA_ROUTER_SQLITE__BUSY_TIMEOUT",
 	"QUOTA_ROUTER_AUTH__TOKEN",
@@ -199,6 +202,9 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"threshold above one", setEnv("QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD", "1.5"), "low_quota_threshold"},
 		{"threshold zero", setEnv("QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD", "0"), "low_quota_threshold"},
 		{"non-numeric threshold", setEnv("QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD", "lots"), "low_quota_threshold"},
+		{"zero shadow observation duration", setEnv("QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION", "0s"), "min_observation_duration must be > 0"},
+		{"negative shadow observation duration", setEnv("QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION", "-1h"), "min_observation_duration must be > 0"},
+		{"zero shadow correlated observations", setEnv("QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS", "0"), "min_correlated_observations must be > 0"},
 		{"empty sqlite path", func(t *testing.T) {
 			t.Setenv(ConfigFileEnv, writeConfig(t, "sqlite:\n  path: \"\""))
 		}, "sqlite.path must not be empty"},
@@ -427,4 +433,35 @@ func cleanEnv(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
+}
+
+// Shadow routing is off by default: a deployment that never mentions it
+// behaves exactly as it did before.
+func TestLoadShadowDefaultsToDisabled(t *testing.T) {
+	cleanEnv(t)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.False(t, cfg.Shadow.Enabled)
+	assert.Equal(t, 24*time.Hour, cfg.Shadow.MinObservationDuration)
+	assert.Equal(t, 100, cfg.Shadow.MinCorrelatedObservations)
+}
+
+// The shadow switch and its thresholds are ordinary settings: a file sets
+// them, the environment overrides them.
+func TestLoadShadowSettings(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, "shadow:\n  enabled: true\n  min_observation_duration: 48h\n  min_correlated_observations: 250"))
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.True(t, cfg.Shadow.Enabled)
+	assert.Equal(t, 48*time.Hour, cfg.Shadow.MinObservationDuration)
+	assert.Equal(t, 250, cfg.Shadow.MinCorrelatedObservations)
+
+	t.Setenv("QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS", "10")
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.Equal(t, 10, cfg.Shadow.MinCorrelatedObservations)
+	assert.Equal(t, 48*time.Hour, cfg.Shadow.MinObservationDuration, "the file value survives")
 }

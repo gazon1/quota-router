@@ -1,0 +1,1134 @@
+package application
+
+// The shadow report is the evidence the active-mode decision (#29) is read
+// against. It compares what the routing policy would have selected with the
+// route that was actually used, and it says plainly when the evidence is too
+// thin to act on.
+//
+// The report is read-only and bounded: it reads a window of persisted shadow
+// evaluations plus the request/outcome events of the routes that were actually
+// used, and aggregates them into a fixed set of sections. It computes no
+// prediction and picks no winner: a suggestion was never called, so nothing
+// here says how the suggested route would have performed.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/gazon1/quota-router/internal/config"
+	"github.com/gazon1/quota-router/internal/quota"
+	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/store"
+)
+
+// ShadowReader reads the persisted shadow evaluations of a window.
+type ShadowReader interface {
+	ShadowDecisions(ctx context.Context, since, until time.Time, limit int) ([]store.ShadowDecisionRecord, error)
+}
+
+// UsageReader reads the request/outcome events of the routes that were used.
+type UsageReader interface {
+	QueryUsageRecords(ctx context.Context, q store.UsageQuery) ([]store.UsageRecord, error)
+}
+
+// ShadowWriterStatsProvider reports the state of the shadow writer that
+// produced the evaluations.
+type ShadowWriterStatsProvider interface {
+	ShadowWriterState() ShadowWriterState
+}
+
+const (
+	// shadowReportDefaultWindow is the observation window a report uses when
+	// the caller names none.
+	shadowReportDefaultWindow = 24 * time.Hour
+	// shadowReportMaxRecords bounds how many evaluations one report reads.
+	shadowReportMaxRecords = 1000
+	// shadowReportMaxMismatches bounds how many mismatches one report lists.
+	// The counts are always complete; only the list is bounded.
+	shadowReportMaxMismatches = 50
+	// shadowReportUsageBatchSize is how many decision ids one usage query
+	// names. The ids are read in batches, so a query stays inside the
+	// store's row cap, and an unrelated request cannot crowd out the events
+	// of a decision the report is about.
+	shadowReportUsageBatchSize = 50
+	// shadowReportMaxUsageEvents bounds how many request/outcome events one
+	// report reads in total.
+	shadowReportMaxUsageEvents = 5000
+	// shadowCorrelationGrace is how much later than the window end a usage
+	// report may arrive and still be correlated to an evaluation. The report
+	// arrives after the request it describes.
+	shadowCorrelationGrace = time.Hour
+)
+
+// Shadow readiness statuses.
+const (
+	// ShadowReadinessPASS means every gate is met: the evidence is sufficient
+	// for an operator to consider the policy in production traffic. It is
+	// evidence, never an authorization.
+	ShadowReadinessPASS = "PASS"
+	// ShadowReadinessInsufficientData means a gate is not met: the evidence
+	// does not yet support a conclusion.
+	ShadowReadinessInsufficientData = "INSUFFICIENT_DATA"
+	// ShadowReadinessFAIL means the evidence contradicts the policy's own
+	// behaviour: the policy did not reproduce the live decision.
+	ShadowReadinessFAIL = "FAIL"
+)
+
+// Mismatch categories. They say why the suggestion and the route that was used
+// differ, in a form a consumer can branch on.
+const (
+	// MismatchNoCandidate means the policy found no eligible candidate at all.
+	MismatchNoCandidate = "no_eligible_candidate"
+	// MismatchRouteRejected means the route that was used was eliminated by
+	// the policy.
+	MismatchRouteRejected = "actual_route_rejected"
+	// MismatchOtherCandidate means the policy chose a different eligible
+	// candidate.
+	MismatchOtherCandidate = "different_candidate"
+)
+
+// ShadowReportRequest asks for a report over an observation window.
+type ShadowReportRequest struct {
+	// Since and Until bound the observation window, in UTC. A zero Since
+	// defaults to one default window before Until, a zero Until to now.
+	Since, Until time.Time
+	// Limit bounds how many evaluations the report reads.
+	Limit int
+}
+
+// ShadowReport is the bounded comparison report of the shadow evaluations.
+type ShadowReport struct {
+	// GeneratedAt is when the report was produced, in UTC.
+	GeneratedAt time.Time `json:"generated_at"`
+	// Window is the observation window the report covers.
+	Window ShadowReportWindow `json:"window"`
+	// Policy names the policy and configuration the evidence belongs to.
+	Policy ShadowReportPolicy `json:"policy"`
+	// Thresholds are the configured evidence thresholds, as they were applied.
+	Thresholds ShadowReportThresholds `json:"thresholds"`
+	// Totals counts the evaluations.
+	Totals ShadowReportTotals `json:"totals"`
+	// Recommendations is the distribution of the suggestions.
+	Recommendations []ShadowRecommendation `json:"recommendations"`
+	// Comparison counts the suggestions against the route actually used.
+	Comparison ShadowComparison `json:"comparison"`
+	// ActualRoutes summarizes the observed outcomes, grouped by the route that
+	// was actually used.
+	ActualRoutes []ShadowActualRoute `json:"actual_routes"`
+	// Observations describes the quota and health observations the decisions
+	// were made from.
+	Observations ShadowObservations `json:"observations"`
+	// Mismatches lists the disagreements, bounded.
+	Mismatches []ShadowMismatch `json:"mismatches"`
+	// Writer says what the shadow writer did with the evaluations: how many
+	// it wrote, how many failed and how many it dropped. A dropped or failed
+	// evaluation is a hole in the evidence. The counters are process-local:
+	// they reset on a restart and say nothing about a window that predates
+	// the process.
+	Writer ShadowWriterState `json:"writer"`
+	// Readiness is the summary an operator reads first.
+	Readiness ShadowReadiness `json:"readiness"`
+}
+
+// ShadowReportWindow is the observation window of a report.
+type ShadowReportWindow struct {
+	Since time.Time `json:"since"`
+	Until time.Time `json:"until"`
+	// DurationSeconds is the length of the requested window in seconds. It is
+	// not the length of the evidence: the observations may cover a fraction
+	// of it.
+	DurationSeconds int64 `json:"duration_seconds"`
+	// ObservationStartedAt and ObservationEndedAt bound the evaluations the
+	// window actually holds.
+	ObservationStartedAt *time.Time `json:"observation_started_at,omitempty"`
+	ObservationEndedAt   *time.Time `json:"observation_ended_at,omitempty"`
+	// ObservationSpanSeconds is how long the evaluations in the window are
+	// spread over. The readiness gate measures the evidence on this span,
+	// not on the requested window: a day-long window with ten minutes of
+	// observations is ten minutes of evidence.
+	ObservationSpanSeconds int64 `json:"observation_span_seconds"`
+	// EvaluationLimit is how many evaluations the report was allowed to read.
+	EvaluationLimit int `json:"evaluation_limit"`
+	// EvaluationsRead is how many it actually read. A number below the limit
+	// means the window held fewer evaluations than the limit allows.
+	EvaluationsRead int `json:"evaluations_read"`
+	// EvaluationsTruncated says the window holds more evaluations than the
+	// report read: it read the newest ones and left the rest unexamined.
+	// The evidence is then a sample of the window, not the window.
+	EvaluationsTruncated bool `json:"evaluations_truncated"`
+	// UsageEventsRead is how many request/outcome events the report read.
+	UsageEventsRead int `json:"usage_events_read"`
+	// UsageTruncated says the events read may be incomplete: a query hit its
+	// row cap or the report ran out of event budget, so the observed
+	// attempts of some decisions may be missing.
+	UsageTruncated bool `json:"usage_truncated"`
+	// UsageTruncatedDecisions is how many decisions may be missing observed
+	// attempts.
+	UsageTruncatedDecisions int `json:"usage_truncated_decisions,omitempty"`
+}
+
+// ShadowReportPolicy names the policy and configuration behind the evidence.
+type ShadowReportPolicy struct {
+	// ShadowEnabled says whether shadow evaluation was on for this report.
+	ShadowEnabled bool `json:"shadow_enabled"`
+	// PolicyVersions are the policy versions the evaluations were made under.
+	// More than one means the window mixes policy versions.
+	PolicyVersions []string `json:"policy_versions"`
+	// ConfigFingerprints are the configuration fingerprints the evaluations
+	// were made under. More than one means the window mixes configurations.
+	ConfigFingerprints []string `json:"config_fingerprints"`
+}
+
+// ShadowReportThresholds are the configured evidence thresholds.
+type ShadowReportThresholds struct {
+	// MinObservationDurationSeconds is the minimum span the observations must
+	// cover before the evidence can be called sufficient.
+	MinObservationDurationSeconds int64 `json:"min_observation_duration_seconds"`
+	// MinCorrelatedObservations is the minimum number of evaluations that must
+	// be correlated to an observed request.
+	MinCorrelatedObservations int `json:"min_correlated_observations"`
+}
+
+// ShadowReportTotals counts the evaluations of the window.
+type ShadowReportTotals struct {
+	// Evaluations is every evaluation in the window.
+	Evaluations int `json:"evaluations"`
+	// Completed is the evaluations that ran against a consistent snapshot.
+	Completed int `json:"completed"`
+	// Unavailable is the evaluations that could not run: no consistent
+	// snapshot was available, so they carry no suggestion.
+	Unavailable int `json:"unavailable"`
+	// Uncorrelated is the completed evaluations no observed request could be
+	// tied to. They are excluded from the matched comparison.
+	Uncorrelated int `json:"uncorrelated"`
+	// Correlated is the completed evaluations tied to an observed request.
+	Correlated int `json:"correlated"`
+	// Ambiguous is the correlated evaluations whose observed requests cannot
+	// be tied to one route: they used more than one route, or their observed
+	// attempts may be missing. They are excluded from the matched comparison
+	// and from the actual-route summaries: the route actually used cannot be
+	// named.
+	Ambiguous int `json:"ambiguous"`
+}
+
+// ShadowRecommendation is one bucket of the recommendation distribution.
+type ShadowRecommendation struct {
+	// Alias is the suggested alias, empty for the no-route bucket.
+	Alias string `json:"alias,omitempty"`
+	// Provider is the suggested provider, empty for the no-route bucket.
+	Provider string `json:"provider,omitempty"`
+	// NoRoute marks the bucket of evaluations that found no eligible
+	// candidate.
+	NoRoute bool `json:"no_route,omitempty"`
+	// Count is how many evaluations suggested this route.
+	Count int `json:"count"`
+	// Share is the fraction of the completed evaluations, 0 to 1.
+	Share float64 `json:"share"`
+}
+
+// ShadowComparison counts the suggestions against the route actually used.
+type ShadowComparison struct {
+	// Matched is the evaluations whose suggestion was the route that was
+	// used.
+	Matched int `json:"matched"`
+	// Mismatched is the evaluations whose suggestion was not the route that
+	// was used.
+	Mismatched int `json:"mismatched"`
+	// MatchRate is the fraction of the compared evaluations that matched.
+	MatchRate float64 `json:"match_rate"`
+	// ReasonCounts counts the mismatches by category.
+	ReasonCounts map[string]int `json:"reason_counts,omitempty"`
+	// Basis says what the comparison is between, so a reader cannot mistake
+	// it for a performance comparison.
+	Basis string `json:"basis"`
+}
+
+// ShadowActualRoute summarizes the observed outcomes of one route that was
+// actually used. Nothing here says anything about a route that was suggested
+// but not used.
+type ShadowActualRoute struct {
+	Alias    string `json:"alias"`
+	Provider string `json:"provider,omitempty"`
+	// Attempts is how many observed attempts used this route.
+	Attempts int `json:"attempts"`
+	// Outcomes counts the observed outcomes. An unknown or ambiguous outcome
+	// is counted as such, never as a success.
+	Outcomes map[string]int `json:"outcomes"`
+	// ErrorClasses counts the normalized failure reasons.
+	ErrorClasses map[string]int `json:"error_classes,omitempty"`
+	// RouteSources says where the route came from: the controller's decision
+	// or the agent's manual fallback.
+	RouteSources map[string]int `json:"route_sources,omitempty"`
+	// LatencyMS and TTFTMS summarize the measured times of the attempts. They
+	// carry their sample counts: a measurement that was not taken is absent,
+	// never zero.
+	LatencyMS ShadowMetric `json:"latency_ms"`
+	TTFTMS    ShadowMetric `json:"ttft_ms"`
+	// Tokens are the token counts of the attempts, with their provenance.
+	Tokens ShadowTokenTotals `json:"tokens"`
+	// Confidence says how much the sample count supports a conclusion.
+	Confidence string `json:"confidence"`
+}
+
+// ShadowMetric is a bounded summary of one measured quantity.
+type ShadowMetric struct {
+	// Samples is how many attempts carried the measurement.
+	Samples int `json:"samples"`
+	// MeanMS, MinMS and MaxMS are in milliseconds. They are absent when
+	// nothing was measured.
+	MeanMS int64 `json:"mean_ms,omitempty"`
+	MinMS  int64 `json:"min_ms,omitempty"`
+	MaxMS  int64 `json:"max_ms,omitempty"`
+}
+
+// ShadowTokenTotals sums the token counts of the observed attempts.
+type ShadowTokenTotals struct {
+	Input  int `json:"input"`
+	Output int `json:"output"`
+	// InputProvenance and OutputProvenance count the channels the counts came
+	// from, so a summed count is never read as a provider-reported one.
+	InputProvenance  map[string]int `json:"input_provenance,omitempty"`
+	OutputProvenance map[string]int `json:"output_provenance,omitempty"`
+}
+
+// ShadowObservations describes the quota and health observations the decisions
+// were made from. An unknown observation is counted as unknown, never as zero
+// and never as a healthy provider.
+type ShadowObservations struct {
+	// Evaluations is the completed evaluations the observations come from.
+	Evaluations int `json:"evaluations"`
+	// CandidateObservations is how many candidate observations were read.
+	CandidateObservations int `json:"candidate_observations"`
+	// QuotaKnown and QuotaUnknown count the candidate quota observations.
+	QuotaKnown   int `json:"quota_known"`
+	QuotaUnknown int `json:"quota_unknown"`
+	// QuotaUnknownReasons counts the reasons an unknown quota observation had.
+	QuotaUnknownReasons map[string]int `json:"quota_unknown_reasons,omitempty"`
+	// StaleQuota counts the candidate quota observations that were stale.
+	StaleQuota int `json:"stale_quota"`
+	// HealthKnown and HealthUnknown count the candidate health observations.
+	HealthKnown   int `json:"health_known"`
+	HealthUnknown int `json:"health_unknown"`
+	// HealthUnknownReasons counts the reasons an unknown health observation
+	// had.
+	HealthUnknownReasons map[string]int `json:"health_unknown_reasons,omitempty"`
+	// OldestQuotaObservedAt and NewestQuotaObservedAt bound the quota
+	// observations, and the health ones likewise. They label the timing
+	// difference between the decision-time snapshot and this report.
+	OldestQuotaObservedAt  *time.Time `json:"oldest_quota_observed_at,omitempty"`
+	NewestQuotaObservedAt  *time.Time `json:"newest_quota_observed_at,omitempty"`
+	OldestHealthObservedAt *time.Time `json:"oldest_health_observed_at,omitempty"`
+	NewestHealthObservedAt *time.Time `json:"newest_health_observed_at,omitempty"`
+	// MaxSnapshotAgeSeconds is how old the oldest observation in a snapshot
+	// was when the decision was made.
+	MaxSnapshotAgeSeconds int64 `json:"max_snapshot_age_seconds"`
+}
+
+// ShadowMismatch is one disagreement between the suggestion and the route that
+// was used.
+type ShadowMismatch struct {
+	// At is when the evaluation was recorded, in UTC.
+	At time.Time `json:"at"`
+	// ShadowID identifies the evaluation.
+	ShadowID string `json:"shadow_id"`
+	// DecisionID is the live decision the evaluation belongs to.
+	DecisionID string `json:"decision_id,omitempty"`
+	// SuggestedAlias and SuggestedProvider are what the policy would have
+	// selected. They are empty when the policy found no candidate.
+	SuggestedAlias    string `json:"suggested_alias,omitempty"`
+	SuggestedProvider string `json:"suggested_provider,omitempty"`
+	// ActualAlias and ActualProvider are the route that was used.
+	ActualAlias    string `json:"actual_alias"`
+	ActualProvider string `json:"actual_provider,omitempty"`
+	// ReasonCode is the policy's reason code behind the suggestion.
+	ReasonCode string `json:"reason_code,omitempty"`
+	// Category is the machine-readable kind of disagreement.
+	Category string `json:"category"`
+	// Detail explains the disagreement in one line.
+	Detail string `json:"detail"`
+}
+
+// ShadowReadiness is the readiness summary of the evidence.
+type ShadowReadiness struct {
+	// Status is PASS, INSUFFICIENT_DATA or FAIL.
+	Status string `json:"status"`
+	// Summary is one sentence saying what the status rests on.
+	Summary string `json:"summary"`
+	// Gates are the exact checks the status rests on.
+	Gates []ShadowGate `json:"gates"`
+	// Reasons list what keeps the evidence from being sufficient.
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+// ShadowGate is one readiness check.
+type ShadowGate struct {
+	// Name identifies the gate.
+	Name string `json:"name"`
+	// Required is what the gate demands.
+	Required string `json:"required"`
+	// Observed is what the evidence shows.
+	Observed string `json:"observed"`
+	// Met says whether the demand is satisfied.
+	Met bool `json:"met"`
+	// Detail explains the gate in one line.
+	Detail string `json:"detail,omitempty"`
+}
+
+// ShadowReportService builds the shadow comparison report.
+type ShadowReportService struct {
+	cfg    config.Config
+	shadow ShadowReader
+	usage  UsageReader
+	writer ShadowWriterStatsProvider
+}
+
+// NewShadowReportService creates the report service. It reads the persisted
+// evaluations and the observed events; it never writes.
+func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageReader) *ShadowReportService {
+	return &ShadowReportService{cfg: cfg, shadow: shadow, usage: usage}
+}
+
+// WithWriterStats attaches the shadow writer whose state the report shows. The
+// writer is optional: a report without it says nothing about dropped or failed
+// evaluations, and cannot certify that the evidence of its window is complete.
+func (s *ShadowReportService) WithWriterStats(w ShadowWriterStatsProvider) *ShadowReportService {
+	s.writer = w
+	return s
+}
+
+// Report builds the bounded comparison report for the requested window.
+//
+// The report is never an error for missing data: an empty window, an
+// uncorrelated evaluation or an unknown observation is reported as such, not
+// turned into a zero, a success or a winner.
+func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportRequest) (ShadowReport, error) {
+	now := time.Now().UTC()
+	until := req.Until
+	if until.IsZero() {
+		until = now
+	}
+	since := req.Since
+	if since.IsZero() {
+		since = until.Add(-shadowReportDefaultWindow)
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > shadowReportMaxRecords {
+		limit = shadowReportMaxRecords
+	}
+	report := ShadowReport{
+		GeneratedAt: now,
+		Window: ShadowReportWindow{
+			Since:           since.UTC(),
+			Until:           until.UTC(),
+			DurationSeconds: int64(until.Sub(since).Seconds()),
+			EvaluationLimit: limit,
+		},
+		Policy: ShadowReportPolicy{ShadowEnabled: s.cfg.Shadow.Enabled},
+		Thresholds: ShadowReportThresholds{
+			MinObservationDurationSeconds: int64(s.cfg.Shadow.MinObservationDuration.Seconds()),
+			MinCorrelatedObservations:     s.cfg.Shadow.MinCorrelatedObservations,
+		},
+	}
+	if s.writer != nil {
+		report.Writer = s.writer.ShadowWriterState()
+	}
+	if s.shadow == nil {
+		report.Readiness = insufficient("shadow evaluation is not available in this deployment")
+		return report, nil
+	}
+	// The report reads one evaluation more than it analyses: a window that
+	// holds more evaluations than the limit is then visible instead of being
+	// silently cut down to the newest ones.
+	records, err := s.shadow.ShadowDecisions(ctx, since, until, limit+1)
+	if err != nil {
+		return report, err
+	}
+	if len(records) > limit {
+		report.Window.EvaluationsTruncated = true
+		records = records[:limit]
+	}
+	report.Window.EvaluationsRead = len(records)
+
+	// The usage events are read over a slightly wider window than the
+	// evaluations: a usage report arrives after the request it describes, so
+	// an evaluation at the end of the window is correlated by an event that
+	// lands after it.
+	usage, err := s.readUsage(ctx, records, since, until.Add(shadowCorrelationGrace))
+	if err != nil {
+		return report, err
+	}
+	report.Window.UsageEventsRead = len(usage.events)
+	report.Window.UsageTruncated = usage.cut
+	report.Window.UsageTruncatedDecisions = len(usage.decisions)
+
+	agg := newShadowAggregation(report.Thresholds)
+	agg.add(records, usage.events, usage.decisions)
+	agg.fill(&report)
+	if !s.cfg.Shadow.Enabled && report.Totals.Evaluations == 0 {
+		report.Readiness = insufficient("shadow evaluation is disabled: no evaluations were recorded")
+	}
+	return report, nil
+}
+
+// usageRead is what one report read of the observed events: the events
+// themselves, the decisions whose events may be incomplete, and whether the
+// read was cut short.
+type usageRead struct {
+	events []store.UsageRecord
+	// decisions names the decisions whose observed attempts may be missing: a
+	// query hit its row cap, or the report ran out of event budget before it
+	// queried them, so the route they used cannot be named.
+	decisions map[string]bool
+	// cut says the read was cut short and the evidence is incomplete.
+	cut bool
+}
+
+// readUsage reads the observed events of the decisions the evaluations name.
+//
+// The events are read by decision id, not by a flat scan of the window: an
+// unrelated request must not crowd out the events of a decision the report is
+// about. The ids are read in bounded batches, so a query stays inside the
+// store's row cap, and the report says so when a batch hit that cap.
+func (s *ShadowReportService) readUsage(ctx context.Context, records []store.ShadowDecisionRecord, since, until time.Time) (usageRead, error) {
+	out := usageRead{decisions: map[string]bool{}}
+	if s.usage == nil {
+		return out, nil
+	}
+	ids := decisionIDs(records)
+	for start := 0; start < len(ids); start += shadowReportUsageBatchSize {
+		end := min(start+shadowReportUsageBatchSize, len(ids))
+		batch, err := s.usage.QueryUsageRecords(ctx, store.UsageQuery{
+			Since:       since,
+			Until:       until,
+			DecisionIDs: ids[start:end],
+			Limit:       store.MaxUsageQueryLimit,
+		})
+		if err != nil {
+			return out, err
+		}
+		if len(batch) >= store.MaxUsageQueryLimit {
+			// The query may have held more events than it returned: the
+			// attempts of these decisions may be missing, so the route they
+			// used cannot be named.
+			for _, id := range ids[start:end] {
+				out.decisions[id] = true
+			}
+			out.cut = true
+		}
+		out.events = append(out.events, batch...)
+		if len(out.events) >= shadowReportMaxUsageEvents {
+			// The read ran out of event budget. The decisions that were
+			// never queried are not known to be uncorrelated: their attempts
+			// were never read, so they are incomplete, and incomplete means
+			// ambiguous.
+			out.cut = true
+			for _, id := range ids[end:] {
+				out.decisions[id] = true
+			}
+			break
+		}
+	}
+	return out, nil
+}
+
+// decisionIDs are the live decisions the evaluations name, without repeats.
+func decisionIDs(records []store.ShadowDecisionRecord) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(records))
+	for _, rec := range records {
+		if rec.DecisionID == "" || seen[rec.DecisionID] {
+			continue
+		}
+		seen[rec.DecisionID] = true
+		out = append(out, rec.DecisionID)
+	}
+	return out
+}
+
+// shadowRoute is the identity of a route: an alias and the provider behind
+// it. The same alias served by two providers is two routes, and the report
+// never merges them.
+type shadowRoute struct {
+	Alias    string
+	Provider string
+}
+
+// shadowAggregation accumulates the evidence of one report.
+type shadowAggregation struct {
+	thresholds ShadowReportThresholds
+
+	totals    ShadowReportTotals
+	recommend map[string]*ShadowRecommendation
+	compare   ShadowComparison
+	obs       ShadowObservations
+	routes    map[shadowRoute]*ShadowActualRoute
+	mismatch  []ShadowMismatch
+
+	policyVersions []string
+	fingerprints   []string
+
+	// observationStart and observationEnd bound the evaluations the window
+	// holds. The span between them is how long the evidence covers.
+	observationStart *time.Time
+	observationEnd   *time.Time
+
+	// policyViolations counts the evaluations whose suggestion did not
+	// reproduce the live decision.
+	policyViolations int
+}
+
+// newShadowAggregation starts an empty aggregation.
+func newShadowAggregation(thresholds ShadowReportThresholds) *shadowAggregation {
+	return &shadowAggregation{
+		thresholds: thresholds,
+		recommend:  map[string]*ShadowRecommendation{},
+		compare: ShadowComparison{
+			ReasonCounts: map[string]int{},
+			Basis: "the policy's suggestion against the alias and provider the request actually used; " +
+				"the suggested route was never called, so no outcome is attributed to it",
+		},
+		obs: ShadowObservations{
+			QuotaUnknownReasons:  map[string]int{},
+			HealthUnknownReasons: map[string]int{},
+		},
+		routes: map[shadowRoute]*ShadowActualRoute{},
+	}
+}
+
+// add folds the evaluations and the observed events into the aggregation.
+//
+// incomplete names the decisions whose observed attempts may be missing: the
+// route they used cannot be named, so they are compared with nothing.
+func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []store.UsageRecord, incomplete map[string]bool) {
+	eventsByDecision := map[string][]store.UsageRecord{}
+	for _, ev := range events {
+		if ev.DecisionID == "" {
+			continue
+		}
+		eventsByDecision[ev.DecisionID] = append(eventsByDecision[ev.DecisionID], ev)
+	}
+	correlatedDecisions := map[string]bool{}
+
+	for _, rec := range records {
+		a.totals.Evaluations++
+		a.policyVersions = appendUnique(a.policyVersions, rec.PolicyVersion)
+		a.fingerprints = appendUnique(a.fingerprints, rec.ConfigFingerprint)
+		a.observationStart = earlier(a.observationStart, rec.CreatedAt)
+		a.observationEnd = later(a.observationEnd, rec.CreatedAt)
+		if rec.Status != store.ShadowStatusOK {
+			// An evaluation that could not run against a consistent snapshot
+			// is a failed evaluation. It suggests nothing and is compared
+			// with nothing.
+			a.totals.Unavailable++
+			continue
+		}
+		a.totals.Completed++
+		a.addRecommendation(rec)
+		a.addObservations(rec)
+		suggested := shadowRoute{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
+		live := shadowRoute{Alias: rec.LiveAlias, Provider: rec.LiveProvider}
+		if suggested != live {
+			a.policyViolations++
+		}
+
+		usage := eventsByDecision[rec.DecisionID]
+		if incomplete[rec.DecisionID] {
+			// The observed attempts of this decision may be missing, so the
+			// route actually used cannot be named. The report did not
+			// establish that the request was uncorrelated: it stopped reading,
+			// so the decision is ambiguous, not uncorrelated.
+			a.totals.Ambiguous++
+			continue
+		}
+		if len(usage) == 0 {
+			// No observed request could be tied to this evaluation: it is
+			// excluded from the matched comparison rather than counted as a
+			// match.
+			a.totals.Uncorrelated++
+			continue
+		}
+		actual, ok := actualRoute(usage)
+		if !ok {
+			// The observed requests used more than one route: the route
+			// actually used cannot be named, so the evaluation is ambiguous
+			// and compared with nothing.
+			a.totals.Ambiguous++
+			continue
+		}
+		a.totals.Correlated++
+		// Only an unambiguous evaluation contributes its observed attempts
+		// to the outcome summaries: the outcomes belong to the route that
+		// was actually used, and that route is named here.
+		correlatedDecisions[rec.DecisionID] = true
+		if actual.Alias == suggested.Alias && actual.Provider == suggested.Provider {
+			a.compare.Matched++
+		} else {
+			a.compare.Mismatched++
+			a.compare.ReasonCounts[mismatchCategory(rec, actual)]++
+			if len(a.mismatch) < shadowReportMaxMismatches {
+				a.mismatch = append(a.mismatch, shadowMismatch(rec, actual))
+			}
+		}
+	}
+
+	// The observed outcomes are summarized for the routes that were actually
+	// used, and only for the requests the evaluations could be tied to.
+	for _, ev := range events {
+		if ev.DecisionID == "" || !correlatedDecisions[ev.DecisionID] {
+			continue
+		}
+		a.addEvent(ev)
+	}
+	if a.compare.Matched+a.compare.Mismatched > 0 {
+		a.compare.MatchRate = float64(a.compare.Matched) / float64(a.compare.Matched+a.compare.Mismatched)
+	}
+}
+
+// addRecommendation counts one suggestion in the distribution.
+func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
+	key := rec.SuggestedAlias + "\x00" + rec.SuggestedProvider
+	bucket, ok := a.recommend[key]
+	if !ok {
+		bucket = &ShadowRecommendation{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
+		if rec.SuggestedAlias == "" {
+			bucket.NoRoute = true
+		}
+		a.recommend[key] = bucket
+	}
+	bucket.Count++
+}
+
+// addObservations counts the quota and health observations one evaluation was
+// made from.
+func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord) {
+	decision, ok := shadowPayload(rec)
+	if !ok {
+		return
+	}
+	a.obs.Evaluations++
+	for _, c := range decision.Candidates {
+		a.obs.CandidateObservations++
+		switch {
+		case c.QuotaState == "":
+			a.obs.QuotaUnknown++
+			a.obs.QuotaUnknownReasons["not_observed"]++
+		case c.QuotaState == string(quota.QuotaUnknown):
+			a.obs.QuotaUnknown++
+			reason := c.QuotaUnknownReason
+			if reason == "" {
+				reason = "unknown"
+			}
+			a.obs.QuotaUnknownReasons[reason]++
+			if reason == string(quota.StaleObservation) {
+				a.obs.StaleQuota++
+			}
+		default:
+			a.obs.QuotaKnown++
+		}
+		if c.HealthState == "" {
+			a.obs.HealthUnknown++
+			a.obs.HealthUnknownReasons["not_observed"]++
+		} else if c.HealthState == string(quota.HealthUnknown) {
+			a.obs.HealthUnknown++
+			reason := c.HealthReason
+			if reason == "" {
+				reason = "unknown"
+			}
+			a.obs.HealthUnknownReasons[reason]++
+		} else {
+			a.obs.HealthKnown++
+		}
+		if c.QuotaObservedAt != nil {
+			a.obs.OldestQuotaObservedAt = earlier(a.obs.OldestQuotaObservedAt, *c.QuotaObservedAt)
+			a.obs.NewestQuotaObservedAt = later(a.obs.NewestQuotaObservedAt, *c.QuotaObservedAt)
+			if rec.SnapshotAt != nil {
+				if age := rec.SnapshotAt.Sub(*c.QuotaObservedAt).Seconds(); age > float64(a.obs.MaxSnapshotAgeSeconds) {
+					a.obs.MaxSnapshotAgeSeconds = int64(age)
+				}
+			}
+		}
+		if c.HealthObservedAt != nil {
+			a.obs.OldestHealthObservedAt = earlier(a.obs.OldestHealthObservedAt, *c.HealthObservedAt)
+			a.obs.NewestHealthObservedAt = later(a.obs.NewestHealthObservedAt, *c.HealthObservedAt)
+		}
+	}
+}
+
+// addEvent folds one observed attempt into the summary of its route.
+func (a *shadowAggregation) addEvent(ev store.UsageRecord) {
+	// The route is an alias and the provider behind it: two providers serving
+	// the same alias are two routes and are never merged.
+	key := shadowRoute{Alias: ev.Model, Provider: ev.Provider}
+	route, ok := a.routes[key]
+	if !ok {
+		route = &ShadowActualRoute{
+			Alias:    ev.Model,
+			Provider: ev.Provider,
+			Outcomes: map[string]int{},
+		}
+		a.routes[key] = route
+	}
+	route.Attempts++
+	route.Outcomes[string(ev.Outcome)]++
+	if ev.ErrorClass != "" {
+		if route.ErrorClasses == nil {
+			route.ErrorClasses = map[string]int{}
+		}
+		route.ErrorClasses[string(ev.ErrorClass)]++
+	}
+	if ev.RouteSource != "" {
+		if route.RouteSources == nil {
+			route.RouteSources = map[string]int{}
+		}
+		route.RouteSources[string(ev.RouteSource)]++
+	}
+	if ev.LatencyMS != nil {
+		addMetric(&route.LatencyMS, *ev.LatencyMS)
+	}
+	if ev.TTFTMS != nil {
+		addMetric(&route.TTFTMS, *ev.TTFTMS)
+	}
+	if ev.InputTokens != nil {
+		route.Tokens.Input += *ev.InputTokens
+		addProvenance(&route.Tokens.InputProvenance, string(ev.InputProvenance))
+	}
+	if ev.OutputTokens != nil {
+		route.Tokens.Output += *ev.OutputTokens
+		addProvenance(&route.Tokens.OutputProvenance, string(ev.OutputProvenance))
+	}
+}
+
+// fill writes the aggregation into the report.
+func (a *shadowAggregation) fill(report *ShadowReport) {
+	report.Totals = a.totals
+	report.Policy.PolicyVersions = a.policyVersions
+	report.Policy.ConfigFingerprints = a.fingerprints
+	report.Window.ObservationStartedAt = a.observationStart
+	report.Window.ObservationEndedAt = a.observationEnd
+	if a.observationStart != nil && a.observationEnd != nil {
+		report.Window.ObservationSpanSeconds = int64(a.observationEnd.Sub(*a.observationStart).Seconds())
+	}
+	report.Comparison.Matched = a.compare.Matched
+	report.Comparison.Mismatched = a.compare.Mismatched
+	report.Comparison.MatchRate = a.compare.MatchRate
+	report.Comparison.Basis = a.compare.Basis
+	if len(a.compare.ReasonCounts) > 0 {
+		report.Comparison.ReasonCounts = a.compare.ReasonCounts
+	}
+	report.Observations = a.obs
+	report.Mismatches = a.mismatch
+
+	recommendations := make([]ShadowRecommendation, 0, len(a.recommend))
+	for _, bucket := range a.recommend {
+		if a.totals.Completed > 0 {
+			bucket.Share = float64(bucket.Count) / float64(a.totals.Completed)
+		}
+		recommendations = append(recommendations, *bucket)
+	}
+	sort.Slice(recommendations, func(i, j int) bool {
+		if recommendations[i].Count != recommendations[j].Count {
+			return recommendations[i].Count > recommendations[j].Count
+		}
+		return recommendations[i].Alias < recommendations[j].Alias
+	})
+	report.Recommendations = recommendations
+
+	routes := make([]ShadowActualRoute, 0, len(a.routes))
+	for _, route := range a.routes {
+		route.Confidence = confidence(route.Attempts, a.thresholds.MinCorrelatedObservations)
+		routes = append(routes, *route)
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Attempts != routes[j].Attempts {
+			return routes[i].Attempts > routes[j].Attempts
+		}
+		if routes[i].Alias != routes[j].Alias {
+			return routes[i].Alias < routes[j].Alias
+		}
+		return routes[i].Provider < routes[j].Provider
+	})
+	report.ActualRoutes = routes
+
+	report.Readiness = a.readiness(report)
+}
+
+// readiness applies the gates. A gate that is not met holds the status at
+// INSUFFICIENT_DATA; a policy that does not reproduce its own live decisions
+// fails.
+func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
+	covered, coverage := writerCoverage(report)
+	gates := []ShadowGate{
+		{
+			Name:     "observation_duration",
+			Required: fmt.Sprintf("the evaluations span at least %d seconds", a.thresholds.MinObservationDurationSeconds),
+			Observed: fmt.Sprintf("%d seconds of evaluations across %d evaluations", report.Window.ObservationSpanSeconds, a.totals.Evaluations),
+			Met:      report.Window.ObservationSpanSeconds >= a.thresholds.MinObservationDurationSeconds,
+			Detail:   "the configured minimum observation duration, measured on the evaluations the window holds and not on the requested window",
+		},
+		{
+			Name:     "correlated_observations",
+			Required: fmt.Sprintf("at least %d evaluations are correlated to an observed request", a.thresholds.MinCorrelatedObservations),
+			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous", a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous),
+			Met:      a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
+			Detail:   "the configured minimum number of correlated observations",
+		},
+		{
+			Name:     "evaluation_failures",
+			Required: "no evaluation failed for want of a consistent snapshot",
+			Observed: fmt.Sprintf("%d unavailable", a.totals.Unavailable),
+			Met:      a.totals.Unavailable == 0,
+			Detail:   "an evaluation without a consistent snapshot suggests nothing and proves nothing",
+		},
+		{
+			Name:     "evidence_completeness",
+			Required: "no evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s%s",
+				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions,
+				evaluationTruncationNote(report.Window), coverage),
+			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 &&
+				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
+			Detail: "a hole in the evidence is a hole in the conclusion",
+		},
+		{
+			Name:     "policy_reproduction",
+			Required: "every completed evaluation suggests the same route (alias and provider) its live decision returned",
+			Observed: fmt.Sprintf("%d deviations", a.policyViolations),
+			Met:      a.policyViolations == 0,
+			Detail:   "the shadow branch re-evaluates the same policy, so this gate is a self-consistency check: the branch must reproduce the live decision",
+		},
+	}
+	var reasons []string
+	for _, g := range gates {
+		if !g.Met {
+			reasons = append(reasons, g.Name+": "+g.Required+", observed "+g.Observed)
+		}
+	}
+	status := ShadowReadinessPASS
+	summary := "every gate is met: the evidence is sufficient for an operator to review the policy in production traffic"
+	failed := false
+	for _, g := range gates {
+		if g.Met {
+			continue
+		}
+		if g.Name == "policy_reproduction" {
+			failed = true
+			continue
+		}
+		status = ShadowReadinessInsufficientData
+	}
+	if failed {
+		status = ShadowReadinessFAIL
+		summary = "the shadow evaluations did not reproduce the live decisions: the evidence does not describe the deployed policy"
+	} else if status == ShadowReadinessInsufficientData {
+		summary = "the evidence is too thin to act on: one or more gates are not met"
+	}
+	return ShadowReadiness{Status: status, Summary: summary, Gates: gates, Reasons: reasons}
+}
+
+// evaluationTruncationNote says that the window holds evaluations the report
+// did not read.
+func evaluationTruncationNote(window ShadowReportWindow) string {
+	if !window.EvaluationsTruncated {
+		return ""
+	}
+	return fmt.Sprintf(", the window holds more evaluations than the %d the report read", window.EvaluationLimit)
+}
+
+// writerCoverage says whether the writer observed the whole requested window,
+// and why not when it did not.
+//
+// The writer counters are process-local: they cover the evaluations this
+// process wrote and nothing before it. A window that opens before the writer
+// started holds evaluations this process never saw, and their counters cannot
+// speak about them — so the evidence of such a window is not certified
+// complete.
+func writerCoverage(report *ShadowReport) (bool, string) {
+	writer := report.Writer
+	switch {
+	case writer.Scope == "":
+		return false, ", no writer information: the report cannot tell whether the evaluations were stored completely"
+	case writer.StartedAt.IsZero():
+		return false, ", the writer does not say when it started, so it cannot be said to have covered the window"
+	case report.Window.Since.Before(writer.StartedAt):
+		gap := writer.StartedAt.Sub(report.Window.Since).Truncate(time.Second)
+		return false, fmt.Sprintf(", the window opened %s before the writer started: the counters cannot speak about those evaluations", gap)
+	default:
+		return true, fmt.Sprintf(", the writer covered the window (its counters run since %s)", writer.StartedAt.Format(time.RFC3339))
+	}
+}
+
+// insufficient is the readiness of a report that has no evidence at all.
+func insufficient(reason string) ShadowReadiness {
+	return ShadowReadiness{
+		Status:  ShadowReadinessInsufficientData,
+		Summary: "the evidence is too thin to act on: " + reason,
+		Reasons: []string{reason},
+	}
+}
+
+// actualRoute is the route the observed attempts used. It fails when the
+// attempts used more than one route: then the route actually used cannot be
+// named, and the request is ambiguous rather than matched.
+//
+// A route is an alias and the provider behind it: the same alias served by two
+// providers is two routes.
+func actualRoute(usage []store.UsageRecord) (ShadowActualRoute, bool) {
+	var (
+		out      ShadowActualRoute
+		alias    string
+		provider string
+	)
+	for _, ev := range usage {
+		if ev.Model == "" {
+			return ShadowActualRoute{}, false
+		}
+		if alias == "" {
+			alias, provider = ev.Model, ev.Provider
+			continue
+		}
+		if ev.Model != alias || ev.Provider != provider {
+			return ShadowActualRoute{}, false
+		}
+	}
+	if alias == "" {
+		return ShadowActualRoute{}, false
+	}
+	out.Alias = alias
+	out.Provider = provider
+	return out, true
+}
+
+// mismatchCategory names the kind of disagreement. A route is an alias and the
+// provider behind it, so a candidate the policy eliminated counts as the route
+// that was used only when both name the same provider.
+func mismatchCategory(rec store.ShadowDecisionRecord, actual ShadowActualRoute) string {
+	if rec.SuggestedAlias == "" {
+		return MismatchNoCandidate
+	}
+	decision, ok := shadowPayload(rec)
+	if !ok {
+		return MismatchOtherCandidate
+	}
+	for _, rej := range decision.Rejected {
+		if rej.Alias == actual.Alias && rej.Provider == actual.Provider {
+			return MismatchRouteRejected
+		}
+	}
+	return MismatchOtherCandidate
+}
+
+// shadowMismatch describes one disagreement.
+func shadowMismatch(rec store.ShadowDecisionRecord, actual ShadowActualRoute) ShadowMismatch {
+	m := ShadowMismatch{
+		At:                rec.CreatedAt.UTC(),
+		ShadowID:          rec.ShadowID,
+		DecisionID:        rec.DecisionID,
+		SuggestedAlias:    rec.SuggestedAlias,
+		SuggestedProvider: rec.SuggestedProvider,
+		ActualAlias:       actual.Alias,
+		ActualProvider:    actual.Provider,
+		ReasonCode:        rec.ReasonCode,
+		Category:          mismatchCategory(rec, actual),
+	}
+	switch m.Category {
+	case MismatchNoCandidate:
+		m.Detail = "the policy found no eligible candidate for the request"
+	case MismatchRouteRejected:
+		m.Detail = "the route actually used was eliminated by the policy"
+	default:
+		m.Detail = fmt.Sprintf("the policy selected %s instead of the route actually used", routeName(rec.SuggestedAlias, rec.SuggestedProvider))
+	}
+	return m
+}
+
+// routeName names a route the way the report names it: the alias, with the
+// provider behind it when there is one.
+func routeName(alias, provider string) string {
+	if provider == "" {
+		return alias
+	}
+	return alias + " (" + provider + ")"
+}
+
+// shadowPayload reads the persisted evaluation. A payload that cannot be read
+// is treated as absent: the report says what it knows and nothing more.
+func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
+	if rec.Payload == "" {
+		return routing.Decision{}, false
+	}
+	var decision routing.Decision
+	if err := json.Unmarshal([]byte(rec.Payload), &decision); err != nil {
+		return routing.Decision{}, false
+	}
+	return decision, true
+}
+
+// confidence says how much a sample count supports a conclusion.
+func confidence(samples, threshold int) string {
+	if threshold > 0 && samples >= threshold {
+		return "sufficient"
+	}
+	return "insufficient_data"
+}
+
+// addMetric folds one measurement into a metric summary.
+func addMetric(m *ShadowMetric, value int64) {
+	m.Samples++
+	if m.Samples == 1 {
+		m.MinMS = value
+		m.MaxMS = value
+	} else {
+		if value < m.MinMS {
+			m.MinMS = value
+		}
+		if value > m.MaxMS {
+			m.MaxMS = value
+		}
+	}
+	m.MeanMS = (m.MeanMS*int64(m.Samples-1) + value) / int64(m.Samples)
+}
+
+// addProvenance counts the channel a token count came from.
+func addProvenance(counts *map[string]int, provenance string) {
+	if provenance == "" {
+		return
+	}
+	if *counts == nil {
+		*counts = map[string]int{}
+	}
+	(*counts)[provenance]++
+}
+
+// appendUnique adds a value when it is not in the list yet.
+func appendUnique(list []string, value string) []string {
+	if value == "" {
+		return list
+	}
+	for _, v := range list {
+		if v == value {
+			return list
+		}
+	}
+	return append(list, value)
+}
+
+// earlier keeps the earlier of two instants.
+func earlier(current *time.Time, candidate time.Time) *time.Time {
+	if current == nil || candidate.Before(*current) {
+		t := candidate.UTC()
+		return &t
+	}
+	return current
+}
+
+// later keeps the later of two instants.
+func later(current *time.Time, candidate time.Time) *time.Time {
+	if current == nil || candidate.After(*current) {
+		t := candidate.UTC()
+		return &t
+	}
+	return current
+}

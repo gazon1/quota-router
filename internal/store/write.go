@@ -1136,6 +1136,14 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 			return nil, err
 		}
 		deleted["routing_decisions"] = n
+		// Shadow evaluations are routing history as well: they age out with
+		// the decisions they belong to, so a report never mixes evaluations
+		// of a configuration that is no longer stored.
+		n, err = s.deleteBatched(ctx, "shadow_decisions", "created_at < ?", ts(now.Add(-age)))
+		if err != nil {
+			return nil, err
+		}
+		deleted["shadow_decisions"] = n
 	}
 	return deleted, nil
 }
@@ -1322,6 +1330,40 @@ func boolInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// SaveShadowDecision appends one shadow evaluation.
+//
+// The write is best-effort by contract: a shadow record that cannot be stored
+// must never change the live route, so the caller treats a failure here as a
+// diagnostic, not as a routing error. A repeated evaluation of the same
+// decision is ignored rather than counted twice.
+func (s *Store) SaveShadowDecision(ctx context.Context, r ShadowDecisionRecord) error {
+	if err := r.Validate(); err != nil {
+		return fmt.Errorf("shadow decision: %w", err)
+	}
+	var snapshotAt *string
+	if r.SnapshotAt != nil && !r.SnapshotAt.IsZero() {
+		v := ts(*r.SnapshotAt)
+		snapshotAt = &v
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO shadow_decisions
+			   (shadow_id, decision_id, session_id, policy_version, config_fingerprint, task_class,
+			    requested_alias, requested_provider, suggested_alias, suggested_provider,
+			    live_alias, live_provider, reason_code, reason, status, status_reason,
+			    snapshot_at, payload, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (shadow_id) DO NOTHING`,
+			r.ShadowID, nullString(r.DecisionID), r.SessionID, r.PolicyVersion, r.ConfigFingerprint,
+			nullString(r.TaskClass), nullString(r.RequestedAlias), nullString(r.RequestedProvider),
+			nullString(r.SuggestedAlias), nullString(r.SuggestedProvider),
+			nullString(r.LiveAlias), nullString(r.LiveProvider),
+			nullString(r.ReasonCode), nullString(r.Reason), r.Status, nullString(r.StatusReason),
+			snapshotAt, r.Payload, ts(r.CreatedAt))
+		return classify(err)
+	})
 }
 
 // SaveSessionAffinity pins a session to a route. The latest write wins, except

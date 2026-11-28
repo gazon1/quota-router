@@ -23,6 +23,7 @@ The server listens on `:8080` by default and exposes:
 | `POST /v1/route` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision (the issue-named alias of `POST /v1/routing/select`). |
 | `POST /v1/routing/select` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision: versioned request → decision with explanation. See [docs/routing-request.md](./docs/routing-request.md) |
 | `GET /v1/routing/decisions` | `QUOTA_ROUTER_AUTH__TOKEN` | Recent decision audit records, with the evaluated candidate set. See [docs/routing-decision-history.md](./docs/routing-decision-history.md) |
+| `GET /v1/routing/shadow/report` | `QUOTA_ROUTER_AUTH__TOKEN` | Bounded shadow evaluation report and its readiness status. See [docs/shadow-routing.md](./docs/shadow-routing.md) |
 | `POST /v1/usage` | `QUOTA_ROUTER_AUTH__TOKEN` | Record one request attempt (tokens, provenance, outcome). See [docs/request-usage.md](./docs/request-usage.md) and the canonical event contract in [docs/request-telemetry.md](./docs/request-telemetry.md) |
 | `POST /v1/sessions/{id}/release` | `QUOTA_ROUTER_AUTH__TOKEN` | End one session's route use: deletes its route pin; safely repeatable. See [docs/session-affinity.md](./docs/session-affinity.md) |
 
@@ -131,6 +132,34 @@ health and the session's route pin, never a previous decision or an outcome.
 Decision and candidates are written in one transaction, so a partially persisted
 decision does not exist. See
 [docs/routing-decision-history.md](./docs/routing-decision-history.md).
+
+## Shadow routing
+
+Shadow routing evaluates the deterministic routing policy on the same request
+and the same state snapshot the live decision was made from, keeps the
+hypothetical result in its own table, and reports how it lines up with the
+route that was actually used. It is off by default
+(`shadow.enabled`), and it never changes the alias the agent receives: the
+branch calls the same selector again, makes no provider request, polls no
+quota, probes no health, and touches no affinity, cooldown or quota state. The
+evaluation is written off the response path, by a bounded writer, so a slow
+store cannot delay a live route: a shadow write that fails is logged and
+dropped — it cannot fail or change the live route.
+
+`GET /v1/routing/shadow/report` (bearer token) returns the bounded report:
+the observation window and the span the evaluations actually cover, the policy
+version and configuration fingerprint the evidence belongs to, the configured
+thresholds, the totals, the recommendation distribution including the no-route
+bucket, match/mismatch against the route actually used, outcome summaries
+grouped only by the route that was actually used, quota/health freshness and
+unknown coverage at decision time, what the shadow writer wrote, failed or
+dropped, and
+a readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with the exact
+gates behind it. A window whose evidence has a hole — a dropped or failed write,
+a truncated read, an evaluation left unread, or a period that predates the
+writer — is never `PASS`. A suggestion is counterfactual metadata: the suggested route
+was never called, so no outcome is ever attributed to it. See
+[docs/shadow-routing.md](./docs/shadow-routing.md).
 
 ## Routing priorities
 
@@ -331,6 +360,9 @@ environment is a startup error too.
 | `QUOTA_ROUTER_ROUTING__RESERVE_FRACTION` | `0` | Remaining-quota fraction reserved for reasoning/coding workloads, in `[0, 1]`; `0` disables it. Must be `0` or `>= low_quota_threshold`. |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__PRIORITY` | unset | Static provider preference rank; lower positive integer means higher preference |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__MODELS__<ALIAS>` | unset | Per-provider model alias preference rank; lower positive integer means higher preference, scoped to that provider. The alias may be written with literal hyphens, with the `_H_` escape (`FREE_H_CODING` for alias `free-coding`) or with underscores (`FREE_CODING`), which the loader maps to the hyphenated catalogue alias only when unambiguous. Two variables that address one alias are rejected at startup. |
+| `QUOTA_ROUTER_SHADOW__ENABLED` | `false` | Evaluate the routing policy on a read-only shadow branch and persist the hypothetical result (#28) |
+| `QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION` | `24h` | Minimum span the observations must cover before the report may call the evidence sufficient |
+| `QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS` | `100` | Minimum number of evaluations correlated to an observed request before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_SQLITE__PATH` | `quota-router.db` | SQLite file path |
 | `QUOTA_ROUTER_SQLITE__BUSY_TIMEOUT` | `5s` | SQLite busy timeout |
 | `QUOTA_ROUTER_SQLITE__RETENTION__QUOTA_SNAPSHOTS` | `720h` | Keep quota snapshots this long (`0` keeps all) |
