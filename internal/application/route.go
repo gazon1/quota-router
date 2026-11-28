@@ -130,8 +130,17 @@ func (s *RouteService) observeDecision(req routing.RouteRequest, outcome, provid
 }
 
 // observeSwitch reports a provider switch: the session was pinned to one
-// route and this decision selected another. Keeping the same route is not a
-// switch, and a session that was not pinned yet is not one either.
+// provider and this decision selected another.
+//
+// The switch is a provider switch, so the providers are compared and not the
+// aliases: two aliases of one provider are not a failover, and counting them
+// as one would make a failover dashboard lie about a failover. Keeping the
+// same provider is not a switch, and a session that was not pinned yet is not
+// one either.
+//
+// A pin whose alias is no longer in the catalogue names no provider, so there
+// is no source to report and no switch to count: an unknown source is not
+// counted as one.
 func (s *RouteService) observeSwitch(state routing.SelectState, d routing.Decision) {
 	if s.observer == nil || state.Affinity == nil || d.SelectedAlias == "" {
 		return
@@ -139,11 +148,25 @@ func (s *RouteService) observeSwitch(state routing.SelectState, d routing.Decisi
 	if state.Affinity.Alias == d.SelectedAlias {
 		return
 	}
-	from := ""
-	if m, ok := s.cfg.Catalogue().Model(state.Affinity.Alias); ok {
-		from = m.Provider()
+	from, ok := s.aliasProvider(state.Affinity.Alias)
+	if !ok || from == "" || d.SelectedProvider == "" {
+		return
+	}
+	if from == d.SelectedProvider {
+		return
 	}
 	s.observer.RouteSwitch(from, d.SelectedProvider)
+}
+
+// aliasProvider is the provider a catalogue alias belongs to. An alias that is
+// not in the catalogue has no provider, and a switch cannot be counted
+// without one.
+func (s *RouteService) aliasProvider(alias string) (string, bool) {
+	m, ok := s.cfg.Catalogue().Model(alias)
+	if !ok {
+		return "", false
+	}
+	return m.Provider(), true
 }
 
 // Release ends one session's route use: the pin is deleted, so the next decision

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
 )
@@ -84,6 +85,56 @@ func TestRouteReportsProviderSwitch(t *testing.T) {
 	require.Len(t, obs.switches, 1)
 	assert.Equal(t, "minimax", obs.switches[0].from)
 	assert.Equal(t, "commandcode", obs.switches[0].to)
+}
+
+// A switch is a provider switch, and the four cases below are the whole rule:
+// the providers are compared, not the aliases.
+func TestProviderSwitchIsCountedByProvider(t *testing.T) {
+	cfg := testConfig()
+	// A second alias of the same provider, so an alias change that keeps the
+	// provider can be told apart from a failover.
+	cfg.LiteLLM.ModelAliases["cc-writing"] = config.Model{Model: "commandcode/glyph:free"}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, &fakeState{}, &fakeAffinity{}, &fakeDecisions{})
+
+	cases := []struct {
+		name       string
+		affinity   *routing.Affinity
+		decision   routing.Decision
+		wantSwitch []observerSwitch
+	}{
+		{
+			name:     "another alias of the same provider is not a switch",
+			affinity: &routing.Affinity{Alias: "cc-writing"},
+			decision: routing.Decision{SelectedAlias: "cc-coding", SelectedProvider: "commandcode"},
+		},
+		{
+			name:       "another provider is one switch",
+			affinity:   &routing.Affinity{Alias: "mm-fast"},
+			decision:   routing.Decision{SelectedAlias: "cc-coding", SelectedProvider: "commandcode"},
+			wantSwitch: []observerSwitch{{from: "minimax", to: "commandcode"}},
+		},
+		{
+			name:     "a first route is not a switch",
+			affinity: nil,
+			decision: routing.Decision{SelectedAlias: "cc-coding", SelectedProvider: "commandcode"},
+		},
+		{
+			name:     "a pin whose alias is gone names no provider",
+			affinity: &routing.Affinity{Alias: "gone-alias"},
+			decision: routing.Decision{SelectedAlias: "cc-coding", SelectedProvider: "commandcode"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := &fakeObserver{}
+			svc.SetObserver(obs)
+
+			svc.observeSwitch(routing.SelectState{Affinity: tc.affinity}, tc.decision)
+
+			assert.Equal(t, tc.wantSwitch, obs.switches)
+		})
+	}
 }
 
 // A route that failed is reported as an error, not as a decision without a

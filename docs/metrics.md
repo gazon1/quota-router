@@ -116,9 +116,11 @@ usage vocabulary (`timeout`, `rate_limited`, `auth`, `invalid_request`,
 `provider_error`, `network`, `unknown`, `none`, `other`): a report describes a
 request, a poll error describes an observation.
 
-A provider switch is a session that was pinned to one route and was routed
-elsewhere; a session that kept its route is not one, and a session that was
-not pinned yet is not one either.
+A provider switch is a session that was pinned to one provider and was routed
+to another; a session that kept its provider is not one — not even when the
+model alias changed — and a session that was not pinned yet is not one either.
+A pin whose alias is no longer in the catalogue names no provider, so there is
+no source to report and no switch to count.
 
 The local usage counters count what the database holds: a repeated report of an
 attempt that is already stored is accepted, but it wrote nothing, so it is not

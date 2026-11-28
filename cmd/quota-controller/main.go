@@ -247,6 +247,15 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 	return nil
 }
 
+// The timings of the Prometheus endpoint. The header timeout is what a scrape
+// has to send its request in, and the shutdown budget is what the endpoint may
+// take to stop. The first has to stay below the second, or a connection that
+// never sends a request makes the shutdown run out of time.
+const (
+	metricsReadHeaderTimeout = 2 * time.Second
+	metricsShutdownTimeout   = 5 * time.Second
+)
+
 // startMetrics runs the Prometheus endpoint until the returned function is
 // called.
 //
@@ -258,9 +267,15 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 // flight is finished before the caller closes the store underneath it.
 func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) func() {
 	httpServer := &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		Addr:    addr,
+		Handler: handler,
+		// A scrape sends its request as soon as it connects, so the header
+		// timeout only has to cover a slow client. It also has to stay below
+		// the shutdown budget: a client that connects and never sends a
+		// request holds the graceful shutdown until its header timeout
+		// expires, and a shutdown that waits for the whole budget is a
+		// shutdown that fails.
+		ReadHeaderTimeout: metricsReadHeaderTimeout,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -271,7 +286,7 @@ func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler ht
 	go func() {
 		defer wg.Done()
 		<-metricsCtx.Done()
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
 		defer shutdownCancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			log.Error("metrics endpoint shutdown failed", "error", err)
