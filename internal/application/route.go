@@ -45,7 +45,7 @@ type RouteService struct {
 	state     StateReader
 	affinity  AffinityStore
 	decisions DecisionWriter
-	shadow    ShadowRecorder
+	shadow    *shadowWriter
 	sessions  sessionLocks
 	log       *slog.Logger
 }
@@ -55,6 +55,9 @@ type RouteService struct {
 // The shadow branch is optional: when the decision writer also persists shadow
 // evaluations, the shadow branch is available; otherwise it stays off. The
 // shadow switch in the configuration decides whether it runs at all.
+//
+// The shadow evaluations are written by a bounded writer, not by the request:
+// the live route never waits for the store.
 func NewRouteService(cfg config.Config, selector routing.Selector, state StateReader, affinity AffinityStore, decisions DecisionWriter) *RouteService {
 	s := &RouteService{
 		cfg:       cfg,
@@ -63,8 +66,8 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 		affinity:  affinity,
 		decisions: decisions,
 	}
-	if sw, ok := decisions.(ShadowRecorder); ok {
-		s.shadow = sw
+	if sw, ok := decisions.(ShadowRecorder); ok && cfg.Shadow.Enabled {
+		s.shadow = newShadowWriter(sw, shadowQueueCapacity)
 	}
 	return s
 }
@@ -99,7 +102,7 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 			// No consistent snapshot means no comparable evaluation. The
 			// shadow record says so instead of guessing; the live route
 			// still fails with the error it fails with without shadow mode.
-			s.recordShadowUnavailable(ctx, req, "routing state unavailable")
+			s.recordShadowUnavailable(req, "routing state unavailable")
 		}
 		return routing.Decision{}, err
 	}
@@ -107,7 +110,7 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 	// the session lock: the decision is audited and the pin is written. It
 	// re-evaluates the same policy on the same snapshot, on a branch of its
 	// own, and cannot change what the agent was told above.
-	s.evaluateShadow(ctx, req, decision, state)
+	s.evaluateShadow(req, decision, state)
 	return decision, nil
 }
 

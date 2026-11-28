@@ -32,8 +32,9 @@ type UsageQuery struct {
 const (
 	// defaultUsageQueryLimit is what a query without a limit returns.
 	defaultUsageQueryLimit = 100
-	// maxUsageQueryLimit is the hard cap on one query.
-	maxUsageQueryLimit = 1000
+	// MaxUsageQueryLimit is the hard cap on one query. It is exported so a
+	// consumer that reads in batches knows where the cap of one query is.
+	MaxUsageQueryLimit = 1000
 )
 
 // QueryUsageRecords returns the matching events, newest observation first.
@@ -46,8 +47,8 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 	if limit <= 0 {
 		limit = defaultUsageQueryLimit
 	}
-	if limit > maxUsageQueryLimit {
-		limit = maxUsageQueryLimit
+	if limit > MaxUsageQueryLimit {
+		limit = MaxUsageQueryLimit
 	}
 	var (
 		where []string
@@ -131,8 +132,8 @@ func (s *Store) QueryUsageConflicts(ctx context.Context, q UsageConflictQuery) (
 	if limit <= 0 {
 		limit = defaultUsageQueryLimit
 	}
-	if limit > maxUsageQueryLimit {
-		limit = maxUsageQueryLimit
+	if limit > MaxUsageQueryLimit {
+		limit = MaxUsageQueryLimit
 	}
 	var (
 		where []string
@@ -237,8 +238,8 @@ func (s *Store) ShadowDecisions(ctx context.Context, since, until time.Time, lim
 	if limit <= 0 {
 		limit = defaultUsageQueryLimit
 	}
-	if limit > maxUsageQueryLimit {
-		limit = maxUsageQueryLimit
+	if limit > MaxUsageQueryLimit {
+		limit = MaxUsageQueryLimit
 	}
 	var (
 		where []string

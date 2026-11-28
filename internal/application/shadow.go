@@ -3,7 +3,10 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/routing"
@@ -16,13 +19,150 @@ type ShadowRecorder interface {
 	SaveShadowDecision(ctx context.Context, r store.ShadowDecisionRecord) error
 }
 
-// shadowWriteTimeout bounds the shadow write. The shadow branch is
-// best-effort by contract: a slow or failing store must not hold a live route
-// open, so the write gets a deadline of its own and its failure is logged.
-const shadowWriteTimeout = 2 * time.Second
+const (
+	// shadowQueueCapacity is how many evaluations may wait to be written. The
+	// queue is bounded on purpose: a slow store must not become a slow live
+	// route, and it must not become unbounded memory either.
+	shadowQueueCapacity = 1024
+	// shadowWriteTimeout bounds one shadow write. The write is off the
+	// response path, so the bound may be generous: a write should finish,
+	// but a stuck store must not block the queue forever.
+	shadowWriteTimeout = 5 * time.Second
+)
+
+// ShadowWriterState is what the shadow writer reports about itself: how many
+// evaluations it wrote, how many failed, how many it dropped for want of a
+// queue slot, and how big the queue is.
+type ShadowWriterState struct {
+	// QueueCapacity is how many evaluations may wait to be written.
+	QueueCapacity int `json:"queue_capacity"`
+	// Stored is how many evaluations were written.
+	Stored int64 `json:"stored"`
+	// Failed is how many evaluations the store refused.
+	Failed int64 `json:"failed"`
+	// Dropped is how many evaluations were dropped because the queue was
+	// full. A dropped evaluation is a hole in the evidence.
+	Dropped int64 `json:"dropped"`
+}
+
+// shadowWriter persists shadow evaluations off the live response path.
+//
+// One worker drains a bounded queue, so the number of goroutines does not grow
+// with the traffic and the live route never waits for the store. A full queue
+// drops the evaluation and counts it: the shadow branch is evidence, and
+// evidence that cannot be stored must never hold a live route open.
+type shadowWriter struct {
+	rec   ShadowRecorder
+	queue chan store.ShadowDecisionRecord
+
+	// start runs the worker on the first evaluation, so a service that never
+	// routes keeps no goroutine.
+	start sync.Once
+	// mu guards the closed flag and the send on the queue.
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+
+	log     *slog.Logger
+	stored  atomic.Int64
+	failed  atomic.Int64
+	dropped atomic.Int64
+}
+
+// newShadowWriter creates a writer with a bounded queue.
+func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
+	return &shadowWriter{rec: rec, queue: make(chan store.ShadowDecisionRecord, capacity)}
+}
+
+// enqueue hands one evaluation to the writer. It never blocks and never waits
+// for the store: a full queue drops the evaluation and counts it.
+func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
+	w.start.Do(func() {
+		w.log = log
+		w.wg.Add(1)
+		go w.run()
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		w.dropped.Add(1)
+		return
+	}
+	select {
+	case w.queue <- rec:
+	default:
+		w.dropped.Add(1)
+		w.logWarn("the write queue is full")
+	}
+}
+
+// run writes the queued evaluations one at a time.
+func (w *shadowWriter) run() {
+	defer w.wg.Done()
+	for rec := range w.queue {
+		// The write runs on its own context: the request that produced the
+		// evaluation is over by now, and its cancellation must not take the
+		// evidence with it.
+		ctx, cancel := context.WithTimeout(context.Background(), shadowWriteTimeout)
+		err := w.rec.SaveShadowDecision(ctx, rec)
+		cancel()
+		if err != nil {
+			w.failed.Add(1)
+			w.logError("store shadow evaluation", err)
+			continue
+		}
+		w.stored.Add(1)
+	}
+}
+
+// close drains the queue and waits for the worker to stop, so the store is
+// never closed under a write in flight.
+func (w *shadowWriter) close() {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	w.mu.Unlock()
+	close(w.queue)
+	w.wg.Wait()
+}
+
+// state reports what the writer has done.
+func (w *shadowWriter) state() ShadowWriterState {
+	if w == nil {
+		return ShadowWriterState{}
+	}
+	return ShadowWriterState{
+		QueueCapacity: cap(w.queue),
+		Stored:        w.stored.Load(),
+		Failed:        w.failed.Load(),
+		Dropped:       w.dropped.Load(),
+	}
+}
+
+// logError surfaces a shadow failure in the operational log. The shadow
+// branch has no other channel: its failures must be visible without touching
+// the live route.
+func (w *shadowWriter) logError(msg string, err error) {
+	if w.log == nil {
+		return
+	}
+	w.log.Error("shadow evaluation failed", "error", err, "detail", msg)
+}
+
+// logWarn surfaces an evaluation that was dropped: the evidence has a hole
+// and the operator has to know about it.
+func (w *shadowWriter) logWarn(reason string) {
+	if w.log == nil {
+		return
+	}
+	w.log.Warn("shadow evaluation dropped", "detail", "the evaluation was not stored", "reason", reason)
+}
 
 // evaluateShadow re-evaluates the routing policy on a branch of its own and
-// persists the hypothetical result next to the live decision.
+// hands the hypothetical result to the shadow writer.
 //
 // The branch is read-only with respect to live routing. It reuses the same
 // request and the same state snapshot the live decision was made from, calls no
@@ -31,9 +171,9 @@ const shadowWriteTimeout = 2 * time.Second
 // cannot change what the live decision saw. Nothing here writes the affinity
 // pin, a cooldown, a health state or a quota snapshot.
 //
-// The write is best-effort. A shadow failure is logged and never fails, delays
-// materially, or changes the live route.
-func (s *RouteService) evaluateShadow(ctx context.Context, req routing.RouteRequest, live routing.Decision, state routing.SelectState) {
+// The evaluation is written off the response path: the live route does not wait
+// for the store. A shadow failure is a diagnostic, never a routing error.
+func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Decision, state routing.SelectState) {
 	if !s.cfg.Shadow.Enabled || s.shadow == nil {
 		return
 	}
@@ -46,7 +186,7 @@ func (s *RouteService) evaluateShadow(ctx context.Context, req routing.RouteRequ
 		return
 	}
 	snapshotAt := state.Now
-	s.saveShadow(ctx, store.ShadowDecisionRecord{
+	s.shadow.enqueue(store.ShadowDecisionRecord{
 		ShadowID:          shadowID(live.DecisionID),
 		DecisionID:        live.DecisionID,
 		SessionID:         req.SessionID,
@@ -65,7 +205,7 @@ func (s *RouteService) evaluateShadow(ctx context.Context, req routing.RouteRequ
 		SnapshotAt:        &snapshotAt,
 		Payload:           string(payload),
 		CreatedAt:         time.Now().UTC(),
-	})
+	}, s.log)
 }
 
 // recordShadowUnavailable records an evaluation that could not be made.
@@ -74,7 +214,7 @@ func (s *RouteService) evaluateShadow(ctx context.Context, req routing.RouteRequ
 // obtained: no consistent snapshot means no comparable suggestion, so the
 // evaluation is stored as unavailable with its reason rather than compared
 // against decisions made from unrelated state.
-func (s *RouteService) recordShadowUnavailable(ctx context.Context, req routing.RouteRequest, reason string) {
+func (s *RouteService) recordShadowUnavailable(req routing.RouteRequest, reason string) {
 	if !s.cfg.Shadow.Enabled || s.shadow == nil || req.SessionID == "" {
 		return
 	}
@@ -83,7 +223,7 @@ func (s *RouteService) recordShadowUnavailable(ctx context.Context, req routing.
 		s.logShadow("encode shadow evaluation", err)
 		return
 	}
-	s.saveShadow(ctx, store.ShadowDecisionRecord{
+	s.shadow.enqueue(store.ShadowDecisionRecord{
 		ShadowID:          "shadow-unavailable-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 		SessionID:         req.SessionID,
 		PolicyVersion:     routing.PolicyVersion,
@@ -93,18 +233,7 @@ func (s *RouteService) recordShadowUnavailable(ctx context.Context, req routing.
 		StatusReason:      reason,
 		Payload:           string(payload),
 		CreatedAt:         time.Now().UTC(),
-	})
-}
-
-// saveShadow writes one evaluation. A failure is a diagnostic, never a
-// routing error: the live route has already been decided by the time this
-// runs, and a shadow record that cannot be stored must not undo it.
-func (s *RouteService) saveShadow(ctx context.Context, rec store.ShadowDecisionRecord) {
-	writeCtx, cancel := context.WithTimeout(ctx, shadowWriteTimeout)
-	defer cancel()
-	if err := s.shadow.SaveShadowDecision(writeCtx, rec); err != nil {
-		s.logShadow("store shadow evaluation", err)
-	}
+	}, s.log)
 }
 
 // logShadow surfaces a shadow failure in the operational log. The shadow
@@ -115,6 +244,27 @@ func (s *RouteService) logShadow(msg string, err error) {
 		return
 	}
 	s.log.Error("shadow evaluation failed", "error", err, "detail", msg)
+}
+
+// ShadowWriterState reports what the shadow writer has done: how many
+// evaluations it wrote, how many failed, how many it dropped for want of a
+// queue slot, and how big the queue is.
+func (s *RouteService) ShadowWriterState() ShadowWriterState {
+	if s.shadow == nil {
+		return ShadowWriterState{}
+	}
+	return s.shadow.state()
+}
+
+// Close stops the shadow writer and waits for the queued evaluations to be
+// written. It must be called before the store closes, so no shadow write lands
+// on a closed database. The live route is unaffected: the writer holds nothing
+// but shadow records.
+func (s *RouteService) Close() {
+	if s.shadow == nil {
+		return
+	}
+	s.shadow.close()
 }
 
 // shadowID names an evaluation apart from the decision it belongs to, so a

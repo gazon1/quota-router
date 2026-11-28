@@ -39,8 +39,29 @@ func (f *fakeShadowStore) ShadowDecisions(_ context.Context, since, until time.T
 	return out, nil
 }
 
-func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, _ store.UsageQuery) ([]store.UsageRecord, error) {
-	return f.usage, nil
+// QueryUsageRecords serves the events of the decisions the report names, the
+// way the store does.
+func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, q store.UsageQuery) ([]store.UsageRecord, error) {
+	out := make([]store.UsageRecord, 0, len(f.usage))
+	for _, ev := range f.usage {
+		if len(q.DecisionIDs) > 0 {
+			found := false
+			for _, id := range q.DecisionIDs {
+				if ev.DecisionID == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		out = append(out, ev)
+	}
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
 }
 
 func shadowReportServer(t *testing.T, st *fakeShadowStore) *Server {

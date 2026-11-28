@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -24,9 +26,29 @@ type fakeShadowDecisions struct {
 	shadowMu   sync.Mutex
 	shadowRecs []store.ShadowDecisionRecord
 	shadowErr  error
+	// delay is how long one write takes, and release holds a write back
+	// until it is closed.
+	delay   time.Duration
+	release chan struct{}
 }
 
-func (f *fakeShadowDecisions) SaveShadowDecision(_ context.Context, r store.ShadowDecisionRecord) error {
+func (f *fakeShadowDecisions) SaveShadowDecision(ctx context.Context, r store.ShadowDecisionRecord) error {
+	if f.release != nil {
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if f.delay > 0 {
+		timer := time.NewTimer(f.delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.shadowMu.Lock()
 	defer f.shadowMu.Unlock()
 	if f.shadowErr != nil {
@@ -45,8 +67,10 @@ func (f *fakeShadowDecisions) shadow() []store.ShadowDecisionRecord {
 }
 
 // newShadowService builds a route service whose decision store can also record
-// shadow evaluations.
-func newShadowService(enabled bool) (*RouteService, *fakeShadowDecisions, *fakeAffinity) {
+// shadow evaluations. The service is closed when the test ends, so the shadow
+// writer leaves no goroutine behind.
+func newShadowService(t *testing.T, enabled bool) (*RouteService, *fakeShadowDecisions, *fakeAffinity) {
+	t.Helper()
 	cfg := testConfig()
 	cfg.Shadow = config.Shadow{
 		Enabled:                   enabled,
@@ -67,13 +91,14 @@ func newShadowService(enabled bool) (*RouteService, *fakeShadowDecisions, *fakeA
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	t.Cleanup(svc.Close)
 	return svc, dec, aff
 }
 
 // Shadow mode is off by default: a deployment that never mentions shadow
 // behaves exactly as it did before.
 func TestShadowDisabledRecordsNothing(t *testing.T) {
-	svc, dec, _ := newShadowService(false)
+	svc, dec, _ := newShadowService(t, false)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -85,8 +110,8 @@ func TestShadowDisabledRecordsNothing(t *testing.T) {
 // the decision and the affinity lifecycle are the same with shadow on and
 // shadow off.
 func TestShadowEnabledKeepsLiveRouteIdentical(t *testing.T) {
-	off, _, offAff := newShadowService(false)
-	on, dec, onAff := newShadowService(true)
+	off, _, offAff := newShadowService(t, false)
+	on, dec, onAff := newShadowService(t, true)
 
 	offDecision, err := off.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -99,6 +124,9 @@ func TestShadowEnabledKeepsLiveRouteIdentical(t *testing.T) {
 	assert.Equal(t, offAff.m["s1"].Alias, onAff.m["s1"].Alias, "the shadow branch changed the session pin")
 	assert.Len(t, onAff.m, 1, "the shadow branch wrote a second pin")
 
+	// The evaluation is written off the response path: closing the service
+	// waits for the writer to drain the queue.
+	on.Close()
 	records := dec.shadow()
 	require.Len(t, records, 1, "the shadow branch wrote %d evaluations, want 1", len(records))
 	rec := records[0]
@@ -114,7 +142,7 @@ func TestShadowEnabledKeepsLiveRouteIdentical(t *testing.T) {
 
 // A shadow write that fails is a diagnostic, not a routing error.
 func TestShadowFailureDoesNotFailLiveRoute(t *testing.T) {
-	svc, dec, aff := newShadowService(true)
+	svc, dec, aff := newShadowService(t, true)
 	dec.shadowErr = errors.New("boom")
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
@@ -123,15 +151,52 @@ func TestShadowFailureDoesNotFailLiveRoute(t *testing.T) {
 	assert.Len(t, aff.m, 1, "the failed shadow write changed the affinity lifecycle")
 }
 
+// A slow store must not slow the live route down: the evaluation is written
+// off the response path, so the agent is answered while the store is still
+// busy.
+func TestShadowSlowStoreDoesNotDelayTheLiveRoute(t *testing.T) {
+	svc, dec, _ := newShadowService(t, true)
+	dec.delay = time.Second
+
+	start := time.Now()
+	got, err := svc.Route(context.Background(), routeReq("s1"))
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.Equal(t, "cc-coding", got.SelectedAlias)
+	assert.Less(t, elapsed, 500*time.Millisecond, "the live route waited for the shadow store")
+
+	require.Eventually(t, func() bool { return len(dec.shadow()) == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was never written")
+}
+
+// A full queue drops the evaluation instead of waiting: the live route never
+// blocks on the store, and the drop is counted.
+func TestShadowWriterDropsWhenTheQueueIsFull(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 1)
+	for i := range 5 {
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: fmt.Sprintf("shadow-%d", i)}, nil)
+	}
+
+	state := w.state()
+	assert.Greater(t, state.Dropped, int64(0), "a full queue did not drop the evaluation")
+	assert.Equal(t, 1, state.QueueCapacity)
+
+	close(release)
+	w.close()
+}
+
 // Without a consistent snapshot there is nothing to suggest: the evaluation is
 // recorded as unavailable, with its reason and without a suggestion.
 func TestShadowRecordsUnavailableEvaluationWithoutSuggestion(t *testing.T) {
-	svc, dec, _ := newShadowService(true)
+	svc, dec, _ := newShadowService(t, true)
 	svc.state.(*fakeState).pollErr = errors.New("boom")
 
 	_, err := svc.Route(context.Background(), routeReq("s1"))
 	require.Error(t, err, "the live route succeeded without a state snapshot")
 
+	svc.Close()
 	records := dec.shadow()
 	require.Len(t, records, 1, "the unavailable evaluation was not recorded")
 	rec := records[0]
@@ -144,7 +209,7 @@ func TestShadowRecordsUnavailableEvaluationWithoutSuggestion(t *testing.T) {
 // The shadow branch stores routing metadata only: no prompt, no transcript, no
 // credential.
 func TestShadowPersistsNoPromptOrSecret(t *testing.T) {
-	svc, dec, _ := newShadowService(true)
+	svc, dec, _ := newShadowService(t, true)
 
 	req := routeReq("s1")
 	req.TaskClass = routing.TaskCoding
@@ -152,6 +217,7 @@ func TestShadowPersistsNoPromptOrSecret(t *testing.T) {
 	_, err := svc.Route(context.Background(), req)
 	require.NoError(t, err)
 
+	svc.Close()
 	records := dec.shadow()
 	require.Len(t, records, 1)
 	forbidden := []string{"prompt", "history", "messages", "tool_args", "api_key", "sk-"}
@@ -186,6 +252,9 @@ func (f *fakeShadowStore) ShadowDecisions(_ context.Context, since, until time.T
 	return out, nil
 }
 
+// QueryUsageRecords mirrors the store: the decision filter and the row limit
+// are applied by the query, so an unrelated event cannot crowd out the events
+// of a decision that was named.
 func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, q store.UsageQuery) ([]store.UsageRecord, error) {
 	out := make([]store.UsageRecord, 0, len(f.usage))
 	for _, ev := range f.usage {
@@ -202,6 +271,10 @@ func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, q store.UsageQuer
 			}
 		}
 		out = append(out, ev)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ObservedAt.After(out[j].ObservedAt) })
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
 	}
 	return out, nil
 }
@@ -374,25 +447,224 @@ func TestShadowReportCountsUnknownObservations(t *testing.T) {
 // With enough evidence and no failures the report says the evidence is
 // sufficient for an operator to review — nothing more.
 func TestShadowReportReadinessPassesWithSufficientEvidence(t *testing.T) {
-	at := time.Now().UTC().Add(-time.Minute)
-	first := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
-	second := shadowFixture(t, "d2", "cc-coding", "cc-coding", at)
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
 	fake := &fakeShadowStore{
-		records: []store.ShadowDecisionRecord{first, second},
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+		},
 		usage: []store.UsageRecord{
-			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
-			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: at},
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
 		},
 	}
 	svc := NewShadowReportService(shadowConfig(), fake, fake)
 
 	report, err := svc.Report(context.Background(), ShadowReportRequest{
-		Since: at.Add(-2 * time.Hour),
-		Until: at.Add(time.Hour),
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, ShadowReadinessPASS, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
 	assert.Empty(t, report.Readiness.Reasons)
+	assert.InDelta(t, 7200, report.Window.ObservationSpanSeconds, 1)
+}
+
+// A window that asks for a day but holds ten minutes of evaluations holds ten
+// minutes of evidence: the requested window is not the observation span.
+func TestShadowReportThinWindowIsInsufficientData(t *testing.T) {
+	first := time.Now().UTC().Add(-30 * time.Minute)
+	last := first.Add(10 * time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", last),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: last},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-24 * time.Hour),
+		Until: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	assert.InDelta(t, 600, report.Window.ObservationSpanSeconds, 1, "the report measured the requested window, not the evidence")
+	assert.Equal(t, 2, report.Totals.Correlated, "the evidence was not correlated")
+}
+
+// An evaluation whose observed attempts used more than one route is ambiguous:
+// its attempts are excluded from the outcome summaries too, because the route
+// that was actually used cannot be named.
+func TestShadowReportExcludesAmbiguousAttemptsFromActualRoutes(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r1", Attempt: 2, Provider: "minimax", Model: "mm-fast", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Ambiguous)
+	assert.Equal(t, 0, report.Totals.Correlated)
+	assert.Empty(t, report.ActualRoutes, "an ambiguous evaluation contributed its attempts to the route summaries")
+}
+
+// The attempts of one decision that used the same route are aggregated: the
+// route is named, so its outcomes belong to it.
+func TestShadowReportAggregatesAttemptsOfOneRoute(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r1", Attempt: 2, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomePartialStream, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r1", Attempt: 3, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Correlated)
+	require.Len(t, report.ActualRoutes, 1)
+	assert.Equal(t, "cc-coding", report.ActualRoutes[0].Alias)
+	assert.Equal(t, 3, report.ActualRoutes[0].Attempts)
+	assert.Equal(t, 2, report.ActualRoutes[0].Outcomes[string(store.OutcomeSuccess)])
+}
+
+// The same alias served by two providers is two routes: the route that was
+// actually used cannot be named.
+func TestShadowReportClassifiesAttemptsOfDifferentProvidersAsAmbiguous(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r1", Attempt: 2, Provider: "minimax", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Ambiguous)
+	assert.Empty(t, report.ActualRoutes, "an ambiguous evaluation contributed its attempts to the route summaries")
+}
+
+// An unrelated request must not crowd out the events of the decision the
+// report is about: the events are read by decision id.
+func TestShadowReportFindsTheRelevantEventsAmongManyUnrelated(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	usage := make([]store.UsageRecord, 0, 1201)
+	for i := range 1200 {
+		usage = append(usage, store.UsageRecord{
+			RequestID:  fmt.Sprintf("other-%d", i),
+			Attempt:    1,
+			Provider:   "minimax",
+			Model:      "mm-fast",
+			Outcome:    store.OutcomeSuccess,
+			DecisionID: fmt.Sprintf("other-decision-%d", i),
+			ObservedAt: at.Add(time.Duration(i) * time.Second),
+		})
+	}
+	usage = append(usage, store.UsageRecord{
+		RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding",
+		Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at,
+	})
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage:   usage,
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Correlated, "the relevant events were crowded out by unrelated ones")
+	assert.Equal(t, 0, report.Totals.Uncorrelated)
+	assert.False(t, report.Window.UsageTruncated)
+}
+
+// A read that ran into the row cap says so: the evidence is incomplete and
+// the report must not present it as complete.
+func TestShadowReportMarksTruncatedEvents(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	usage := make([]store.UsageRecord, 0, store.MaxUsageQueryLimit+1)
+	for i := range store.MaxUsageQueryLimit + 1 {
+		usage = append(usage, store.UsageRecord{
+			RequestID: "r1", Attempt: i + 1, Provider: "commandcode", Model: "cc-coding",
+			Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at,
+		})
+	}
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage:   usage,
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.True(t, report.Window.UsageTruncated, "the report did not say that the events were truncated")
+	assert.Equal(t, 1, report.Window.UsageTruncatedDecisions)
+	assert.Equal(t, 1, report.Totals.Ambiguous, "a decision with missing attempts was compared as if it were complete")
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status)
+}
+
+// A window without a completed evaluation cannot pass: there is no evidence.
+func TestShadowReportCannotPassWithoutEvaluations(t *testing.T) {
+	svc := NewShadowReportService(shadowConfig(), &fakeShadowStore{}, &fakeShadowStore{})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status)
+	assert.Equal(t, 0, report.Totals.Evaluations)
+}
+
+// A window that mixes configurations is visible: the fingerprints are named
+// instead of being blended into one conclusion.
+func TestShadowReportShowsMixedFingerprints(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	first := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	first.ConfigFingerprint = "fingerprint-a"
+	second := shadowFixture(t, "d2", "cc-coding", "cc-coding", at)
+	second.ConfigFingerprint = "fingerprint-b"
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{first, second}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fingerprint-a", "fingerprint-b"}, report.Policy.ConfigFingerprints)
+}
+
+// fakeWriterState reports what a shadow writer did.
+type fakeWriterState struct {
+	dropped int64
+}
+
+func (f fakeWriterState) ShadowWriterState() ShadowWriterState {
+	return ShadowWriterState{QueueCapacity: shadowQueueCapacity, Dropped: f.dropped}
+}
+
+// An evaluation the writer could not store is a hole in the evidence: the
+// report says how many there are and refuses to call the evidence sufficient.
+func TestShadowReportShowsDroppedEvaluations(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).WithWriterStats(fakeWriterState{dropped: 3})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), report.Writer.Dropped)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status)
 }
 
 // An evaluation the policy did not reproduce fails the report: the evidence

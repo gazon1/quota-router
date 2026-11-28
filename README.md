@@ -141,19 +141,21 @@ hypothetical result in its own table, and reports how it lines up with the
 route that was actually used. It is off by default
 (`shadow.enabled`), and it never changes the alias the agent receives: the
 branch calls the same selector again, makes no provider request, polls no
-quota, probes no health, and touches no affinity, cooldown or quota state. A
-shadow write that fails is logged and dropped — it cannot fail or change the
-live route.
+quota, probes no health, and touches no affinity, cooldown or quota state. The
+evaluation is written off the response path, by a bounded writer, so a slow
+store cannot delay a live route: a shadow write that fails is logged and
+dropped — it cannot fail or change the live route.
 
 `GET /v1/routing/shadow/report` (bearer token) returns the bounded report:
-the observation window, the policy version and configuration fingerprint the
-evidence belongs to, the configured thresholds, the totals, the recommendation
-distribution including the no-route bucket, match/mismatch against the route
-actually used, outcome summaries grouped only by the route that was actually
-used, quota/health freshness and unknown coverage at decision time, and a
-readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with the exact gates
-behind it. A suggestion is counterfactual metadata: the suggested route was
-never called, so no outcome is ever attributed to it. See
+the observation window and the span the evaluations actually cover, the policy
+version and configuration fingerprint the evidence belongs to, the configured
+thresholds, the totals, the recommendation distribution including the no-route
+bucket, match/mismatch against the route actually used, outcome summaries
+grouped only by the route that was actually used, quota/health freshness and
+unknown coverage at decision time, what the shadow writer wrote or dropped, and
+a readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with the exact
+gates behind it. A suggestion is counterfactual metadata: the suggested route
+was never called, so no outcome is ever attributed to it. See
 [docs/shadow-routing.md](./docs/shadow-routing.md).
 
 ## Routing priorities

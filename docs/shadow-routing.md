@@ -49,10 +49,17 @@ Because the branch is read-only with respect to live routing:
   quota is polled and no callback reaches the agent;
 - no affinity pin, lease, cooldown, health state, quota state or configured
   priority is written or renewed;
+- the evaluation is written **off the response path**: a bounded queue and one
+  writer goroutine persist it, so the agent is never delayed by the store. A
+  queue that is full drops the evaluation and counts it — a live route is
+  never held open for evidence;
 - a shadow write that fails is logged and dropped: it cannot fail, delay
   materially or change the live route;
 - no prompt, conversation history, model response, tool argument or secret is
   persisted — only the routing metadata the request contract already carries.
+
+The writer drains its queue on shutdown, before the database closes, so a
+queued evaluation is not lost to a closed store.
 
 Shadow evaluations are stored in their own table, `shadow_decisions`, apart
 from the live `routing_decisions` and from the affinity tables. They age out
@@ -88,7 +95,7 @@ used, and aggregates them into fixed sections:
 
 | Section | What it says |
 |---|---|
-| `window` | The observation window, its length, and how many evaluations and events were read |
+| `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read |
 | `policy` | Whether shadow was enabled, and the policy versions and configuration fingerprints the evidence belongs to |
 | `thresholds` | The configured minimum duration and minimum correlated observations |
 | `totals` | Evaluations, completed, unavailable (failures), correlated, uncorrelated, ambiguous |
@@ -97,16 +104,31 @@ used, and aggregates them into fixed sections:
 | `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
 | `observations` | Quota and health coverage at decision time, with the unknown reasons and the observation timestamps |
 | `mismatches` | The disagreements themselves, bounded to 50 entries, with a machine-readable category |
+| `writer` | What the shadow writer did: how many evaluations it wrote, how many failed, how many it dropped |
 | `readiness` | `PASS`, `INSUFFICIENT_DATA` or `FAIL`, with the exact gates and what was observed |
+
+The observed events are read **by decision id**, in bounded batches: an
+unrelated request cannot crowd out the events of a decision the report is
+about. When a read runs into the store's row cap or the report's event
+budget, the `window` section says so (`usage_truncated`), the affected
+decisions are counted as ambiguous rather than compared with a partial
+evidence, and the `evidence_completeness` gate fails. An incomplete read is
+never presented as a complete one.
 
 ### Readiness gates
 
 | Gate | Demand | Not met |
 |---|---|---|
-| `observation_duration` | The window covers at least the configured minimum duration | `INSUFFICIENT_DATA` |
+| `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
+| `evidence_completeness` | No evaluation was dropped and no observed event was truncated | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every completed evaluation suggests the route its live decision returned | `FAIL` |
+
+The duration gate is measured on the **evaluations**, not on the requested
+window: a day-long window that holds ten minutes of evaluations is ten
+minutes of evidence, and the report says so in `window.observation_span_seconds`
+however wide the window was.
 
 A threshold is never treated as satisfied by records that are missing,
 uncorrelated, stale or failed: only evaluations that completed and correlated
@@ -130,7 +152,9 @@ was used, and it never computes a winner from the suggestion distribution.
 grouped by the alias the request really used. A request that cannot be tied to
 an evaluation is `uncorrelated` and is excluded from the matched comparison; a
 request whose attempts used more than one route is `ambiguous` and is excluded
-too, because the route actually used cannot be named.
+too, because the route actually used cannot be named — and its observed
+attempts are excluded from the outcome summaries as well, because an attempt
+whose route cannot be named belongs to no route.
 
 **Unknown is unknown.** A missing, stale, unsupported or ambiguous observation
 is counted as unknown, with its reason. It is never turned into a zero, a
@@ -149,8 +173,13 @@ answer for a thin window; it is not a failure of the policy.
   would have selected and whether the traffic that ran matches it. It says
   nothing about how a suggested provider would have performed — the system did
   not call it.
-- The comparison is only as good as the correlation. A request whose usage
-  report arrives late, is duplicated or names no decision stays uncorrelated.
+- The correlation is only as good as the reports that arrive. A request whose
+  usage report arrives late, is duplicated or names no decision stays
+  uncorrelated.
+- The evidence can have holes. An evaluation the writer could not store — a
+  full queue — and an observed event the report could not read are holes in
+  the window. Both are counted, both are shown, and the
+  `evidence_completeness` gate fails while they are there.
 - The evidence is per configuration. The report names the policy version and
   the configuration fingerprint the evaluations were made under, so a window
   that mixes configurations is visible rather than blended.

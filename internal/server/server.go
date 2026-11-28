@@ -114,7 +114,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
 	if ss, ok := opts.Store.(ShadowStore); ok {
-		s.shadowReport = application.NewShadowReportService(cfg, ss, ss)
+		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
@@ -144,6 +144,13 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, id)))
 	})
+}
+
+// Close releases what the server owns: the shadow writer behind the route use
+// case. It waits for the queued shadow evaluations to be written, so it must
+// be called before the store closes.
+func (s *Server) Close() {
+	s.routes.Close()
 }
 
 type healthResponse struct {
