@@ -934,6 +934,22 @@ func TestShadowWriterCloseRacesTheFirstEnqueue(t *testing.T) {
 	}
 }
 
+// An evaluation that arrives after the writer has closed starts no worker and
+// is counted as dropped: the shutdown must not be undone by a late arrival.
+func TestShadowWriterEnqueueAfterCloseStartsNoWorker(t *testing.T) {
+	for range 200 {
+		rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
+		w := newShadowWriter(rec, 4)
+		w.close()
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+
+		state := w.state()
+		assert.Equal(t, int64(1), state.Dropped, "the late evaluation was not counted as dropped")
+		assert.Equal(t, int64(0), state.Stored, "the late evaluation was written after the shutdown")
+		assert.Empty(t, rec.shadow(), "the late evaluation reached the store")
+	}
+}
+
 // The recommendation distribution counts the decisions that found no eligible
 // candidate as their own bucket.
 func TestShadowReportCountsNoRouteRecommendations(t *testing.T) {

@@ -88,6 +88,12 @@ func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
 func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// A closed writer starts nothing: the worker would outlive the shutdown
+	// and its wait group would be raised after the wait had begun.
+	if w.closed {
+		w.dropped.Add(1)
+		return
+	}
 	// The worker starts under the lock that close() takes, so the wait group
 	// is raised before any wait for it can begin.
 	w.start.Do(func() {
@@ -95,10 +101,6 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 		w.wg.Add(1)
 		go w.run()
 	})
-	if w.closed {
-		w.dropped.Add(1)
-		return
-	}
 	select {
 	case w.queue <- rec:
 	default:
