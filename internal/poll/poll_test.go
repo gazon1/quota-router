@@ -708,3 +708,29 @@ func TestOutcomesSurviveStoreValidation(t *testing.T) {
 		})
 	}
 }
+
+// The polling path persists its cycle through SavePollResult, and the
+// committed cycle must be visible through the cycle read the routing and
+// status paths use: the snapshot, the health observation and the freshness
+// anchor belong to one cycle, so a reader never sees a half-written cycle.
+func TestPolledCycleIsVisibleThroughPollCycles(t *testing.T) {
+	st, err := store.Open(store.Config{Path: filepath.Join(t.TempDir(), "test.db"), BusyTimeout: 5 * time.Second}, testLog())
+	require.NoError(t, err, "Open")
+	defer st.Close()
+	require.NoError(t, st.Migrate(context.Background()), "Migrate")
+
+	p := New(time.Hour, 3*time.Hour, testLog(), st, Target{Name: "minimax", Source: SourceFunc(func(context.Context) (quota.Snapshot, quota.ProviderState) {
+		return good(), healthy()
+	})})
+	p.Attempts = 1
+	p.poll(context.Background(), p.Targets[0], &loopState{})
+
+	cycles, err := st.PollCycles(context.Background())
+	require.NoError(t, err, "PollCycles")
+	cycle, ok := cycles["minimax"]
+	require.True(t, ok, "the polled cycle is not visible through PollCycles: %+v", cycles)
+	assert.Equal(t, store.QuotaAvailable, cycle.Snapshot.State)
+	assert.Equal(t, store.Healthy, cycle.Health.State)
+	assert.False(t, cycle.AttemptAt.IsZero(), "the committed cycle has no freshness anchor")
+	assert.Positive(t, cycle.CycleID, "the committed cycle has no cycle id")
+}

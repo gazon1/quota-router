@@ -21,37 +21,124 @@ type fakeState struct {
 	snaps       []store.QuotaSnapshot
 	health      []store.HealthRecord
 	lastAttempt map[string]time.Time
-	pollErr     error
+	// cycleIDs names the poll_cycle_id of the rows a provider holds. The
+	// SQLite contract surfaces a provider only when its snapshot, its health
+	// observation and its poll-state anchor carry the same id, so rows of
+	// different cycles must not be combined into one.
+	cycleIDs map[string]fakeCycleIDs
+	pollErr  error
 }
 
+// fakeCycleIDs are the poll_cycle_ids of one provider's rows. A zero id means
+// the row belongs to the default cycle.
+type fakeCycleIDs struct {
+	snapshot int64
+	health   int64
+	anchor   int64
+}
+
+// defaultCycleID is the poll_cycle_id of a row the fake does not assign one
+// to.
+const defaultCycleID = 1
+
 // PollCycles maps the fake store's snapshot, health and last-attempt rows onto
-// the batch cycle read the route use case performs. A provider without a
-// snapshot row is absent from the map, like an absent poll cycle: nothing may be
-// fresh without one.
+// the batch cycle read the route use case performs. It mirrors the SQLite
+// contract: a provider is present only when its snapshot, its health
+// observation and its poll-state anchor all exist and carry the same
+// poll_cycle_id. A half-written or mismatched cycle is absent from the map, so
+// a reader treats it as stale instead of acting on rows that were never
+// committed together. The fake holds one cycle per provider, so a newer
+// incomplete cycle hiding an older complete one is not modelled.
 func (f *fakeState) PollCycles(context.Context) (map[string]store.PollCycle, error) {
 	if f.pollErr != nil {
 		return nil, f.pollErr
 	}
 	out := map[string]store.PollCycle{}
 	for _, sn := range f.snaps {
-		c := out[sn.Provider]
-		c.Snapshot = sn
-		// A snapshot in the fake stands for a committed cycle, and a committed
-		// cycle always carries an anchor: without one the row is not actionable.
-		// A test that wants another anchor sets it; a test that wants no anchor
-		// at all calls QuotaAt directly.
-		c.AttemptAt = sn.ObservedAt
-		if at, ok := f.lastAttempt[sn.Provider]; ok {
-			c.AttemptAt = at
+		ids := f.rowCycles(sn.Provider)
+		health, ok := f.healthOf(sn.Provider)
+		if !ok {
+			continue
 		}
-		out[sn.Provider] = c
-	}
-	for _, h := range f.health {
-		c := out[h.Provider]
-		c.Health = h
-		out[h.Provider] = c
+		attemptAt, ok := f.lastAttempt[sn.Provider]
+		if !ok {
+			continue
+		}
+		if ids.snapshot != ids.health || ids.snapshot != ids.anchor {
+			continue
+		}
+		out[sn.Provider] = store.PollCycle{
+			Provider:  sn.Provider,
+			CycleID:   ids.snapshot,
+			Snapshot:  sn,
+			Health:    health,
+			AttemptAt: attemptAt,
+		}
 	}
 	return out, nil
+}
+
+// rowCycles are the poll_cycle_ids of a provider's rows, with the default
+// cycle filled in for the rows the fake does not assign one to.
+func (f *fakeState) rowCycles(provider string) fakeCycleIDs {
+	ids := f.cycleIDs[provider]
+	if ids.snapshot == 0 {
+		ids.snapshot = defaultCycleID
+	}
+	if ids.health == 0 {
+		ids.health = defaultCycleID
+	}
+	if ids.anchor == 0 {
+		ids.anchor = defaultCycleID
+	}
+	return ids
+}
+
+// healthOf is the newest health observation of a provider.
+func (f *fakeState) healthOf(provider string) (store.HealthRecord, bool) {
+	var out store.HealthRecord
+	found := false
+	for _, h := range f.health {
+		if h.Provider == provider {
+			out, found = h, true
+		}
+	}
+	return out, found
+}
+
+// The SQLite contract surfaces a provider only when its snapshot, its health
+// observation and its poll-state anchor were committed as one cycle. A health
+// row without a matching snapshot is not a cycle, so the provider must be
+// absent from the batch read instead of appearing with an empty snapshot.
+func TestPollCyclesOmitsHealthWithoutSnapshot(t *testing.T) {
+	state := &fakeState{
+		health:      []store.HealthRecord{healthRec("commandcode", store.Healthy)},
+		lastAttempt: map[string]time.Time{"commandcode": time.Now().UTC()},
+	}
+
+	cycles, err := state.PollCycles(context.Background())
+	require.NoError(t, err)
+	assert.NotContains(t, cycles, "commandcode", "a health row without a snapshot was read as a cycle")
+}
+
+// Rows of different cycles are not combined: a snapshot of one cycle and a
+// health observation of another do not make a cycle, so the provider is
+// absent. A provider whose three rows share a cycle is still read.
+func TestPollCyclesDoesNotCombineDifferentCycleIDs(t *testing.T) {
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
+		cycleIDs: map[string]fakeCycleIDs{"commandcode": {snapshot: 1, health: 2, anchor: 1}},
+	}
+
+	cycles, err := state.PollCycles(context.Background())
+	require.NoError(t, err)
+	assert.NotContains(t, cycles, "commandcode", "rows of different cycles were combined into a cycle")
+	require.Contains(t, cycles, "minimax", "a provider with one committed cycle is missing")
 }
 
 type fakeAffinity struct {
@@ -476,6 +563,9 @@ func TestRouteMissingDependenciesReturnErrors(t *testing.T) {
 	state := &fakeState{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+		},
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
@@ -526,6 +616,9 @@ func TestRouteDependencyFailuresReturnErrors(t *testing.T) {
 		return &fakeState{
 			snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80)},
 			health: []store.HealthRecord{healthRec("commandcode", store.Healthy)},
+			lastAttempt: map[string]time.Time{
+				"commandcode": time.Now().UTC(),
+			},
 		}
 	}
 
@@ -607,6 +700,10 @@ func TestRouteWithoutEligibleCandidateRecordsNoSelection(t *testing.T) {
 	state := &fakeState{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaExhausted, 0), quotaSnap("minimax", store.QuotaExhausted, 0)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
@@ -661,6 +758,10 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	state := &fakeState{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
@@ -699,6 +800,10 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	state := &fakeState{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	now := time.Now().UTC()
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{

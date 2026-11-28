@@ -44,6 +44,10 @@ func TestReleaseIsNotUndoneByInFlightSelection(t *testing.T) {
 		snaps:    []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
 		health:   []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
 		affinity: map[string]store.SessionAffinity{"sess-1": pin("sess-1", "cc-coding", time.Now().UTC())},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	gated := &gatedStore{fakeStore: base, read: make(chan struct{}), gate: make(chan struct{})}
 	cfg := testRoutingConfig()
