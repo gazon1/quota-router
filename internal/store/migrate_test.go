@@ -35,8 +35,9 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0005_provider_cooldown.sql", readMigration(t, "0005_provider_cooldown.sql"))
 	apply(t, mig, "0006_session_affinity.sql", readMigration(t, "0006_session_affinity.sql"))
 	apply(t, mig, "0007_request_events.sql", readMigration(t, "0007_request_events.sql"))
-	apply(t, mig, "0008_poll_cycle.sql", readMigration(t, "0008_poll_cycle.sql"))
-	apply(t, mig, "0009_broken.sql", `
+	apply(t, mig, "0008_routing_decision_candidates.sql", readMigration(t, "0008_routing_decision_candidates.sql"))
+	apply(t, mig, "0009_poll_cycle.sql", readMigration(t, "0009_poll_cycle.sql"))
+	apply(t, mig, "0010_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -55,23 +56,23 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 9 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 10 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(8), v, "version after a failed migration")
+	assert.Equal(t, int64(9), v, "version after a failed migration")
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
 		"the database is not usable after a rolled-back migration")
 }
 
 // Upgrading from a pre-cycle-id schema must keep the observations a controller
-// already persisted, and must not present them as a cycle: migration 0008
+// already persisted, and must not present them as a cycle: migration 0009
 // leaves the legacy rows unanchored, so only a fresh committed poll is
 // actionable after the upgrade.
-func TestMigration0008LeavesLegacyPollCyclesUnanchored(t *testing.T) {
+func TestMigration0009LeavesLegacyPollCyclesUnanchored(t *testing.T) {
 	ctx := context.Background()
 	mig := t.TempDir()
 	for _, m := range []string{
@@ -137,7 +138,7 @@ func TestMigration0008LeavesLegacyPollCyclesUnanchored(t *testing.T) {
 	// The real upgrade path: the store migrates its embedded migration set, which
 	// now includes the cycle-id migration.
 	if err := s.Migrate(ctx); err != nil {
-		t.Fatalf("migrate to version 8: %v", err)
+		t.Fatalf("migrate to version 9: %v", err)
 	}
 
 	// The legacy rows stay unanchored: nothing in the old schema proves that the

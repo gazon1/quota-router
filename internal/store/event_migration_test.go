@@ -94,8 +94,11 @@ func TestLegacyRowsGetStableEventIDs(t *testing.T) {
 	}
 
 	// Rolling back and migrating again must not change the identities.
-	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("Down: %v", err)
+	// Down to the shape before the event contract: both the candidate history
+	// and the event table go away, and what is left is the single-provenance
+	// shape the old build could hold.
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("Up again: %v", err)
@@ -145,9 +148,8 @@ func TestUpgradeDowngradeUpgradeKeepsLegacyRows(t *testing.T) {
 	}
 
 	// The old shape holds one provenance for both counts, so the estimate stays
-	// an estimate on the way down. The downgrade goes to version 6, the shape
-	// before the event migration: the poll-cycle migration sits above it and
-	// only adds columns.
+	// an estimate on the way down. Down to the shape before the event contract:
+	// the candidate history and the event table go away together.
 	if _, err := provider.DownTo(ctx, 6); err != nil {
 		t.Fatalf("DownTo 6: %v", err)
 	}
@@ -207,6 +209,9 @@ func TestDownMigrationKeepsTheWeakerProvenance(t *testing.T) {
 			}
 		})
 	}
+	// Down to the shape before the event contract: the candidate history and
+	// the event table go away, and what is left is the single-provenance shape
+	// the old build could hold.
 	if _, err := provider.DownTo(ctx, 6); err != nil {
 		t.Fatalf("DownTo 6: %v", err)
 	}

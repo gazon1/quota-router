@@ -206,6 +206,48 @@ func TestAgentControllerDownFailsClosedAndManual(t *testing.T) {
 	assert.Nil(t, row.OutputTokens, "cancelled attempt stored token counts")
 }
 
+// A transport failure is an attempt too: the usage history must learn that
+// the call never reached the provider, and under which class, without the
+// transport error itself being stored.
+func TestAgentNamesTransportFailures(t *testing.T) {
+	h := newHarness(t)
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
+
+	t.Run("connection refused", func(t *testing.T) {
+		c := *h.client
+		// Nothing listens there: the connection fails before the request is
+		// written.
+		c.ProxyURL = "http://127.0.0.1:1"
+		_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
+		require.Error(t, err, "the failed call was reported as a success")
+		assert.Equal(t, agent.ErrorNetwork, attempt.ErrorClass, "a refused connection is a network failure")
+		assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome)
+		assert.NotNil(t, attempt.LatencyMS, "the failed attempt carries no measurement")
+	})
+
+	t.Run("transport timeout", func(t *testing.T) {
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(2 * time.Second)
+		}))
+		defer slow.Close()
+		c := *h.client
+		c.ProxyURL = slow.URL
+		c.HTTP = &http.Client{Timeout: 50 * time.Millisecond}
+		_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
+		require.Error(t, err, "the timed out call was reported as a success")
+		assert.Equal(t, agent.ErrorTimeout, attempt.ErrorClass, "a transport timeout is a timeout")
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		c := *h.client
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
+		require.Error(t, err, "the cancelled call was reported as a success")
+		assert.Equal(t, agent.OutcomeCancelled, attempt.Outcome, "the caller abandoned the attempt")
+	})
+}
+
 // TestAgentRejectsInvalidRequest keeps validation at the contract boundary, so a
 // malformed request never reaches the controller.
 func TestAgentRejectsInvalidRequest(t *testing.T) {

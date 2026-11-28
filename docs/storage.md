@@ -54,7 +54,8 @@ The schema is versioned SQL migrations under
 | `provider_health` | reachability state, independent of quota |
 | `poll_state` | per-provider `last_attempt_at` and `last_success_at`, kept separately so a failure never erases when quota was last known good |
 | `controller_state` | key/value controller state, upserted |
-| `routing_decisions` | one row per routing decision: decision id, policy version, session, selected alias/provider, the task class it was made for and whether it was an explicit manual override, the decision payload and its creation time |
+| `routing_decisions` | one row per routing decision: decision id, policy version, session, selected alias/provider, the task class it was made for and whether it was an explicit manual override, the requested alias/provider, the selected candidate's stable reason code and prose, the session pin's expiry, the decision payload and its creation time |
+| `routing_decision_candidates` | one row per evaluated candidate of a decision: evaluation order (1-based), alias, provider, whether it was selected, whether it was eligible, the stage that eliminated it, the stable reason code and its prose, and the quota/health values the hard checks read. Foreign key to its decision with `ON DELETE CASCADE`, so pruning a decision prunes its candidates ([docs/routing-decision-history.md](./routing-decision-history.md)) |
 | `session_affinity` | one row per session: the route it is pinned to and its `created_at` / `updated_at` / `expires_at`. Rows past `expires_at` are deleted by every retention run regardless of the configured ages, because the TTL is what says they stopped being routing state ([docs/session-affinity.md](./session-affinity.md)) |
 
 `UNKNOWN` states are constrained by the schema: `unknown_reason` is required
@@ -211,6 +212,7 @@ retention failure is not, unless it is `ErrFull` — see [Retention](#retention)
 | `retention.quota_snapshots` | 30 days |
 | `retention.provider_health` | 30 days |
 | `retention.usage_records` | 90 days (hard-capped at 365 days) |
+| `retention.routing_decisions` | 30 days |
 
 Cleanup runs at startup and then **hourly while the controller serves**, so a
 long-running process cannot accumulate history the configuration says it dropped;
@@ -238,6 +240,12 @@ the configuration asks for more history than the controller holds. The conflict
 rows are removed with the events they belong to: a conflict is deleted when
 the event it is about is deleted, not when the conflicting report ages out, so
 it never outlives the observation it is about.
+
+The candidate rows of a decision are removed with the decision: the foreign key
+cascades, so a cleanup never leaves a candidate behind without the decision it
+was evaluated for. The outcome side of the correlation stays in
+`usage_records` and is removed on its own age — usage outlives the decision it
+was routed by, so `decision_id` there stays a soft reference.
 
 `session_affinity` is not governed by a configured age at all: a pin whose
 `expires_at` has passed is deleted by every run, including one where every

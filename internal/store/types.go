@@ -542,19 +542,74 @@ func (h HealthRecord) Validate() error {
 // RoutingDecisionRecord is one persisted routing decision: the route telemetry
 // side of the event contract (issue #23).
 type RoutingDecisionRecord struct {
-	DecisionID       string
-	PolicyVersion    string
-	SessionID        string
-	SelectedAlias    string
-	SelectedProvider string
+	DecisionID    string
+	PolicyVersion string
+	SessionID     string
 	// TaskClass is the class of work the decision was made for, when the
 	// request named one.
 	TaskClass string
 	// Explicit says the selected route was an explicit manual override rather
 	// than the result of normal selection.
-	Explicit  bool
-	Payload   string
-	CreatedAt time.Time
+	Explicit bool
+	// RequestedAlias is the alias the request asked for — an override or a
+	// preference — and RequestedProvider the provider it named. Both are empty
+	// when the request named neither.
+	RequestedAlias    string
+	RequestedProvider string
+	SelectedAlias     string
+	SelectedProvider  string
+	// SelectedReasonCode is the stable code of the policy result that chose
+	// the route; SelectedReason is the prose beside it.
+	SelectedReasonCode string
+	SelectedReason     string
+	// AffinityExpiresAt is when the session's route pin expires, when the
+	// decision was made under a pin. Nil when the session was not pinned.
+	AffinityExpiresAt *time.Time
+	Payload           string
+	// Candidates is the evaluated candidate set, in evaluation order. It is
+	// written in the same transaction as the decision: a decision without its
+	// candidates is not valid history.
+	Candidates []RoutingDecisionCandidate
+	CreatedAt  time.Time
+}
+
+// RoutingDecisionCandidate is one evaluated candidate of a decision: what it
+// was, whether it was eligible and whether it was chosen, the stable reason
+// code of that outcome, and the quota/health values the hard checks read.
+//
+// The values are copies of what the decision acted on, not references to
+// observation rows: a pruned observation must not make a decision unreadable.
+// A value that was not observed stays empty.
+type RoutingDecisionCandidate struct {
+	// Ordinal is the evaluation order, 1-based.
+	Ordinal int
+	Alias   string
+	// Provider is the provider the alias belongs to.
+	Provider string
+	// Selected reports whether the decision chose this candidate.
+	Selected bool
+	// Eligible reports whether the candidate satisfied every hard constraint.
+	Eligible bool
+	// EliminatedStage is the stage that eliminated the candidate, empty when
+	// it was not eliminated.
+	EliminatedStage string
+	// ReasonCode is the stable code of the decision about this candidate.
+	ReasonCode string
+	// Reason is the prose beside the code. It is a short description, never a
+	// raw provider message.
+	Reason string
+	// Transient marks an elimination that says nothing about the route itself.
+	Transient bool
+	// The quota values the decision acted on.
+	QuotaState         string
+	QuotaUnknownReason string
+	QuotaObservedAt    *time.Time
+	QuotaResetAt       *time.Time
+	// The health values the decision acted on.
+	HealthState      string
+	HealthReason     string
+	HealthObservedAt *time.Time
+	CooldownUntil    *time.Time
 }
 
 // Validate checks the routing decision record fields.
@@ -579,6 +634,54 @@ func (r RoutingDecisionRecord) Validate() error {
 	// decision cannot carry a class the events refuse.
 	if r.TaskClass != "" && !routing.TaskClass(r.TaskClass).Known() {
 		errs = append(errs, fmt.Errorf("task_class %q is not a known task class", r.TaskClass))
+	}
+	// The selected reason code comes from the same closed vocabulary as the
+	// candidates' codes: a consumer branches on it.
+	if r.SelectedReasonCode != "" && !routing.ReasonCode(r.SelectedReasonCode).Known() {
+		errs = append(errs, fmt.Errorf("selected_reason_code %q is not one of the documented reason codes", r.SelectedReasonCode))
+	}
+	if len(r.DecisionID) > maxKey || len(r.SessionID) > maxKey {
+		errs = append(errs, fmt.Errorf("decision_id and session_id must be at most %d bytes", maxKey))
+	}
+	for i, c := range r.Candidates {
+		if err := c.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("candidate %d: %w", i, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Validate checks one candidate row. The uniqueness of the ordinal and of the
+// alias inside one decision is a storage invariant, not a field check: the
+// database enforces it, so an injected duplicate fails the write and rolls the
+// decision back.
+func (c RoutingDecisionCandidate) Validate() error {
+	var errs []error
+	if c.Ordinal <= 0 {
+		errs = append(errs, fmt.Errorf("ordinal must be >= 1, got %d", c.Ordinal))
+	}
+	if c.Alias == "" {
+		errs = append(errs, errors.New("alias must not be empty"))
+	}
+	if c.Provider == "" {
+		errs = append(errs, errors.New("provider must not be empty"))
+	}
+	if c.ReasonCode == "" {
+		errs = append(errs, errors.New("reason_code must not be empty"))
+	}
+	// The reason code is a contract, not a free text: routing owns the
+	// vocabulary, and a code outside it is a bug in the producer rather than
+	// a new reason.
+	if !routing.ReasonCode(c.ReasonCode).Known() {
+		errs = append(errs, fmt.Errorf("reason_code %q is not one of the documented reason codes", c.ReasonCode))
+	}
+	if len(c.Alias) > maxKey || len(c.Provider) > maxKey || len(c.ReasonCode) > maxKey {
+		errs = append(errs, fmt.Errorf("alias, provider and reason_code must be at most %d bytes", maxKey))
+	}
+	// The reason is written into a column an operator reads and a backup
+	// carries, so it must be a short description like every other error text.
+	if err := checkSafeError(c.Reason); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
