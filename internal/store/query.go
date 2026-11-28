@@ -193,7 +193,36 @@ func (s *Store) LatestRoutingDecisions(ctx context.Context, limit int) ([]Routin
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
+	// One read transaction: a decision and its candidate set are one historical
+	// record. A prune running between the two reads would delete the decision
+	// and cascade its candidates, and the caller would get a decision with an
+	// incomplete candidate set — a record that never existed.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer tx.Rollback()
+
+	out, err := latestRoutingDecisions(ctx, tx, limit)
+	if err != nil {
+		return nil, err
+	}
+	// The candidates are read for the decisions this call returned, in one
+	// query: a candidate row belongs to the decision it was evaluated for, and
+	// a decision without its candidates is not valid history.
+	candidates, err := decisionCandidates(ctx, tx, out)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Candidates = candidates[out[i].DecisionID]
+	}
+	return out, nil
+}
+
+// latestRoutingDecisions reads the newest decisions, newest first.
+func latestRoutingDecisions(ctx context.Context, tx *sql.Tx, limit int) ([]RoutingDecisionRecord, error) {
+	rows, err := tx.QueryContext(ctx,
 		`SELECT decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
 		        requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
 		        payload, created_at
@@ -245,23 +274,12 @@ func (s *Store) LatestRoutingDecisions(ctx context.Context, limit int) ([]Routin
 		return nil, classify(err)
 	}
 	rows.Close()
-
-	// The candidates are read for the decisions this call returned, in one
-	// query: a candidate row belongs to the decision it was evaluated for, and
-	// a decision without its candidates is not valid history.
-	candidates, err := s.decisionCandidates(ctx, out)
-	if err != nil {
-		return nil, err
-	}
-	for i := range out {
-		out[i].Candidates = candidates[out[i].DecisionID]
-	}
 	return out, nil
 }
 
 // decisionCandidates reads the candidate rows of the given decisions, grouped
 // by the decision id they belong to.
-func (s *Store) decisionCandidates(ctx context.Context, recs []RoutingDecisionRecord) (map[string][]RoutingDecisionCandidate, error) {
+func decisionCandidates(ctx context.Context, tx *sql.Tx, recs []RoutingDecisionRecord) (map[string][]RoutingDecisionCandidate, error) {
 	out := map[string][]RoutingDecisionCandidate{}
 	if len(recs) == 0 {
 		return out, nil
@@ -271,7 +289,7 @@ func (s *Store) decisionCandidates(ctx context.Context, recs []RoutingDecisionRe
 	for _, rec := range recs {
 		args = append(args, rec.DecisionID)
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage, reason_code,
 		        reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
 		        health_state, health_reason, health_observed_at, cooldown_until
@@ -282,7 +300,7 @@ func (s *Store) decisionCandidates(ctx context.Context, recs []RoutingDecisionRe
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			decisionID                       string
+			decisionID                      string
 			c                               RoutingDecisionCandidate
 			selected, eligible, transient   int
 			eliminatedStage                 sql.NullString

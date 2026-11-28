@@ -1,6 +1,9 @@
 package routing
 
 import (
+	"os"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +12,46 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Every stage the selector can emit must be classified as a hard constraint or
+// as a preference. A stage nobody classified would make its candidates look
+// eligible (or ineligible) without anyone deciding, and the stored history
+// would be wrong without anything failing.
+//
+// The stages are read from the package source, so a stage added to the
+// selector fails this test until it is classified.
+func TestEveryEliminationStageIsClassified(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err, "read the package directory")
+	// The elimination stages are the ones a rejected candidate carries. The
+	// stage list of a decision also names the ranking stages, and those never
+	// eliminate a candidate.
+	re := regexp.MustCompile(`Stage:\s*"([^"]+)"`)
+
+	stages := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(e.Name())
+		require.NoError(t, err, "read %s", e.Name())
+		for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+			stages[m[1]] = true
+		}
+	}
+	require.NotEmpty(t, stages, "no elimination stage was found in the package")
+
+	for stage := range stages {
+		_, known := stageEligibility(stage)
+		assert.True(t, known, "stage %q has no eligibility classification", stage)
+	}
+
+	// A stage the table does not know is not eligible: an elimination nobody
+	// classified must never read as a preference.
+	eligible, known := stageEligibility("stage_that_does_not_exist")
+	assert.False(t, known)
+	assert.False(t, eligible)
+}
 
 // candidateByAliasEval finds one evaluated candidate.
 func candidateByAliasEval(ev []CandidateEvaluation, alias string) (CandidateEvaluation, bool) {

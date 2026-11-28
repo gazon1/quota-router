@@ -508,6 +508,62 @@ func TestRoutePersistsCandidatesAndReasonCode(t *testing.T) {
 	assert.Equal(t, "eligible_not_selected", rec.Candidates[1].ReasonCode)
 }
 
+// The decision records what the request asked for: the alias the override
+// named and the provider the preference named. An operator reading the history
+// sees the request, not only the outcome of it.
+func TestRouteRecordsRequestedMetadata(t *testing.T) {
+	svc, _, _, dec := newTestService()
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{ModelAlias: "cc-coding"}
+	// The preference names a provider only: it does not contradict the
+	// override, and it is the only place a provider was asked for.
+	req.Preference = &routing.RoutePreference{Provider: "commandcode"}
+	_, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "cc-coding", rec.RequestedAlias, "the requested alias is not recorded")
+	assert.Equal(t, "commandcode", rec.RequestedProvider, "the requested provider is not recorded")
+	assert.True(t, rec.Explicit, "the override is not recorded as explicit")
+
+	// A request that names nothing records nothing: an absent request is not
+	// an empty preference.
+	_, err = svc.Route(context.Background(), routeReq("s2"))
+	require.NoError(t, err)
+	require.Len(t, dec.records, 2)
+	assert.Empty(t, dec.records[1].RequestedAlias)
+	assert.Empty(t, dec.records[1].RequestedProvider)
+}
+
+// A decision that selected nothing records nothing about a selection: the
+// history must not claim a route that was never chosen.
+func TestRouteWithoutEligibleCandidateRecordsNoSelection(t *testing.T) {
+	cfg := testConfig()
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaExhausted, 0), quotaSnap("minimax", store.QuotaExhausted, 0)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+	}
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeDecisions{}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+
+	got, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Empty(t, got.SelectedAlias, "a route was selected although nothing was eligible")
+
+	require.Len(t, dec.records, 1)
+	rec := dec.records[0]
+	assert.Empty(t, rec.SelectedAlias, "the decision record names a route that was not chosen")
+	assert.Empty(t, rec.SelectedProvider)
+	assert.Empty(t, rec.SelectedReasonCode, "the decision record explains a selection that did not happen")
+	assert.Len(t, rec.Candidates, 2, "the candidates that were evaluated are still recorded")
+	for _, c := range rec.Candidates {
+		assert.False(t, c.Selected)
+	}
+}
+
 // The decision payload carries the candidate set too, so a reader of the
 // immutable snapshot sees the same set as the candidate rows.
 func TestRoutePersistsCandidateSetInPayload(t *testing.T) {

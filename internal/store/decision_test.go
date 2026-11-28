@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -222,6 +226,128 @@ func TestOutcomeCorrelatesWithTheDecisionItWasRoutedBy(t *testing.T) {
 	var usage int
 	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM usage_records").Scan(&usage), "count usage")
 	assert.Equal(t, 1, usage, "the outcome outlives the decision it references")
+}
+
+// A decision and its candidate set are one historical record. A prune running
+// between the two reads must not be able to hand out a decision whose
+// candidates are already gone.
+func TestDecisionReadIsConsistentWithConcurrentPruning(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	stop := make(chan struct{})
+	var churn sync.WaitGroup
+
+	// Decisions keep arriving, so the table is never empty and the reader
+	// always has something to read.
+	churn.Add(1)
+	go func() {
+		defer churn.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			rec := decisionRecord(time.Now().UTC(),
+				candidate("cc-coding", "commandcode", 1),
+				candidate("cc-fast", "commandcode", 2),
+			)
+			rec.DecisionID = fmt.Sprintf("dec-%d", i)
+			_ = s.SaveRoutingDecision(ctx, rec)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	// And they keep being pruned, so the decision a reader holds can disappear
+	// while it reads.
+	churn.Add(1)
+	go func() {
+		defer churn.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = s.Prune(ctx, Retention{RoutingDecisions: time.Millisecond}, time.Now().UTC())
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		recs, err := s.LatestRoutingDecisions(ctx, 20)
+		require.NoError(t, err, "LatestRoutingDecisions")
+		for _, rec := range recs {
+			assert.Len(t, rec.Candidates, 2, "decision %s came back without its candidates", rec.DecisionID)
+		}
+	}
+	close(stop)
+	churn.Wait()
+}
+
+// A decision written before the candidate table existed has no candidate rows.
+// It still reads: the history keeps the decisions that were made before the
+// candidate set was stored.
+func TestDecisionWithoutCandidatesStillReads(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	_, err := s.db.Exec(
+		`INSERT INTO routing_decisions (decision_id, policy_version, session_id, selected_alias, selected_provider, payload, created_at)
+		 VALUES ('dec-legacy', 'routing.v1', 's1', 'cc-coding', 'commandcode', '{}', '2026-01-01T00:00:00.000000000Z')`)
+	require.NoError(t, err, "insert a decision without candidates")
+
+	recs, err := s.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err, "LatestRoutingDecisions")
+	require.Len(t, recs, 1)
+	assert.Equal(t, "dec-legacy", recs[0].DecisionID)
+	assert.Empty(t, recs[0].Candidates, "a legacy decision has no candidate rows")
+}
+
+// The downgrade drops the candidate set and the structured decision columns —
+// the documented information loss — and keeps the decisions themselves.
+func TestDecisionCandidateMigrationDownDropsTheCandidateSet(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	now := time.Now().UTC()
+
+	require.NoError(t, s.SaveRoutingDecision(ctx, decisionRecord(now, candidate("cc-coding", "commandcode", 1))), "SaveRoutingDecision")
+
+	dir := t.TempDir()
+	for _, f := range []string{
+		"0001_persistence.sql",
+		"0002_poll_state.sql",
+		"0003_usage_attempts.sql",
+		"0004_routing_decisions.sql",
+		"0005_provider_cooldown.sql",
+		"0006_session_affinity.sql",
+		"0007_request_events.sql",
+		"0008_routing_decision_candidates.sql",
+	} {
+		apply(t, dir, f, readMigration(t, f))
+	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, s.db, os.DirFS(dir),
+		goose.WithDisableGlobalRegistry(true))
+	require.NoError(t, err, "NewProvider")
+	_, err = provider.DownTo(ctx, 7)
+	require.NoError(t, err, "DownTo")
+
+	var tables int
+	require.NoError(t, s.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='routing_decision_candidates'`).Scan(&tables),
+		"table check")
+	assert.Equal(t, 0, tables, "the candidate table survives the downgrade")
+
+	var columns int
+	require.NoError(t, s.db.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('routing_decisions') WHERE name IN ('requested_alias', 'requested_provider', 'selected_reason_code', 'selected_reason', 'affinity_expires_at')`).Scan(&columns),
+		"column check")
+	assert.Equal(t, 0, columns, "the decision columns survive the downgrade")
+
+	var decisions int
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM routing_decisions").Scan(&decisions), "count decisions")
+	assert.Equal(t, 1, decisions, "the decision itself survives the downgrade")
 }
 
 // The migration upgrades a database that already holds #12 data: the existing

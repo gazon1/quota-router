@@ -62,3 +62,21 @@ const (
 	// ReasonProviderCooldown means routing policy cooled the provider down.
 	ReasonProviderCooldown ReasonCode = "provider_cooldown"
 )
+
+// Known reports whether the code is one of the documented reason codes.
+//
+// It is the single place that decides what a code is: the store validates a
+// persisted code against it, so routing and storage cannot drift into two
+// vocabularies that only look alike.
+func (c ReasonCode) Known() bool {
+	switch c {
+	case ReasonSelectedByPreference, ReasonSelectedByOverride, ReasonSelectedByAffinity,
+		ReasonEligibleNotSelected, ReasonNotSelectedByOverride, ReasonNotSelectedByAffinity,
+		ReasonModelDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
+		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
+		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
+		ReasonQuotaIneligible, ReasonProviderCooldown:
+		return true
+	}
+	return false
+}

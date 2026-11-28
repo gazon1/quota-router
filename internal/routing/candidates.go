@@ -23,7 +23,9 @@ type CandidateEvaluation struct {
 	// Provider is the provider the alias belongs to.
 	Provider string `json:"provider"`
 	// Ordinal is the evaluation order, 1-based, in the catalogue's stable alias
-	// order — the order the selector considered the candidates in.
+	// order — the order the selector considered the candidates in. It is not the
+	// preference ranking: which candidate won is the Selected flag and the
+	// reason code.
 	Ordinal int `json:"ordinal"`
 	// Selected reports whether this candidate is the route the decision chose.
 	Selected bool `json:"selected"`
@@ -64,15 +66,24 @@ type CandidateEvaluation struct {
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
-// hardStages are the stages that decide eligibility. A candidate eliminated at
-// one of them is not eligible; one eliminated at a preference stage was.
-var hardStages = map[string]bool{
-	"configuration":        true,
-	"capabilities":         true,
-	"model_availability":   true,
-	"provider_health":      true,
-	"subscription_quota":   true,
-	"temporary_exclusions": true,
+// stageEligibility says what an elimination at one stage means for the
+// candidate: a hard stage means the candidate was not eligible, a preference
+// stage means it was eligible and merely not chosen.
+//
+// The classification is explicit in both directions. An unknown stage is
+// reported as unknown rather than assumed to be a preference: a stage nobody
+// classified cannot be called "eligible", and history that claims a candidate
+// was eligible because its stage was missing from a table is worse than
+// history that says the opposite.
+func stageEligibility(stage string) (eligible bool, known bool) {
+	switch stage {
+	case "configuration", "capabilities", "model_availability", "provider_health",
+		"subscription_quota", "temporary_exclusions":
+		return false, true
+	case "manual_override", "session_affinity":
+		return true, true
+	}
+	return false, false
 }
 
 // evaluateCandidates assembles the evaluated candidate set of one decision.
@@ -113,7 +124,15 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 				ev.ReasonCode = r.Code
 				ev.Reason = r.Reason
 				ev.Transient = r.Transient
-				ev.Eligible = !hardStages[r.Stage]
+				eligible, known := stageEligibility(r.Stage)
+				if !known {
+					// A stage the classification table does not know is a bug
+					// in the selector, and the tests fail on it. Until then the
+					// candidate counts as not eligible: an elimination nobody
+					// classified must not read as a preference.
+					eligible = false
+				}
+				ev.Eligible = eligible
 			} else {
 				ev.Eligible = true
 				ev.ReasonCode = ReasonEligibleNotSelected

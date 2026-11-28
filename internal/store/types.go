@@ -635,6 +635,11 @@ func (r RoutingDecisionRecord) Validate() error {
 	if r.TaskClass != "" && !routing.TaskClass(r.TaskClass).Known() {
 		errs = append(errs, fmt.Errorf("task_class %q is not a known task class", r.TaskClass))
 	}
+	// The selected reason code comes from the same closed vocabulary as the
+	// candidates' codes: a consumer branches on it.
+	if r.SelectedReasonCode != "" && !routing.ReasonCode(r.SelectedReasonCode).Known() {
+		errs = append(errs, fmt.Errorf("selected_reason_code %q is not one of the documented reason codes", r.SelectedReasonCode))
+	}
 	if len(r.DecisionID) > maxKey || len(r.SessionID) > maxKey {
 		errs = append(errs, fmt.Errorf("decision_id and session_id must be at most %d bytes", maxKey))
 	}
@@ -663,6 +668,12 @@ func (c RoutingDecisionCandidate) Validate() error {
 	}
 	if c.ReasonCode == "" {
 		errs = append(errs, errors.New("reason_code must not be empty"))
+	}
+	// The reason code is a contract, not a free text: routing owns the
+	// vocabulary, and a code outside it is a bug in the producer rather than
+	// a new reason.
+	if !routing.ReasonCode(c.ReasonCode).Known() {
+		errs = append(errs, fmt.Errorf("reason_code %q is not one of the documented reason codes", c.ReasonCode))
 	}
 	if len(c.Alias) > maxKey || len(c.Provider) > maxKey || len(c.ReasonCode) > maxKey {
 		errs = append(errs, fmt.Errorf("alias, provider and reason_code must be at most %d bytes", maxKey))

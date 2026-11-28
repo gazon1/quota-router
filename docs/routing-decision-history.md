@@ -65,9 +65,26 @@ A value that was not observed stays NULL — never `0`, never `AVAILABLE`, never
 `HEALTHY`. A stale observation is recorded as the `UNKNOWN` it actually was, with
 its reason.
 
+Those values are a **snapshot of the decision time**, not the current provider
+status: `quota_state = EXHAUSTED` in a decision from yesterday says what the
+selector saw yesterday. The current state lives in `/v1/status`.
+
+`ordinal` is the **catalogue's sorted alias order**, not the preference
+ranking. It says in which order the candidates were evaluated and listed; the
+ranking that chose the route is the `selected` flag together with
+`selected_reason_code`. An operator reading "why did this alias win" looks at
+the selected flag and the reason code, not at the ordinal.
+
 `eligible` means "passed every hard-eligibility stage". A candidate dropped by a
 preference stage (a manual override, the session pin) was eligible and merely
 not chosen — those carry the `not_selected_by_*` codes.
+
+The stages are classified explicitly: a hard stage
+(`configuration`, `capabilities`, `model_availability`, `provider_health`,
+`subscription_quota`, `temporary_exclusions`) means the candidate was not
+eligible, a preference stage (`manual_override`, `session_affinity`) means it
+was. A stage that is not classified is never read as a preference, and the
+package's tests fail when the selector emits a stage nobody classified.
 
 ### The outcome (`usage_records`)
 
@@ -84,7 +101,25 @@ measured it, never `0`), the closed normalized `error_class`
 `network`, `unknown` — never raw error text, because a provider message can
 carry a credential) and the outcome vocabulary. This issue reuses that
 contract and adds nothing to it: a timeout is reported as a failed attempt with
-`error_class = timeout`, and the agent names a `408`/`504` answer that way too.
+`error_class = timeout`.
+
+The agent names the failure class, never the failure:
+
+| Failure | Class |
+|---|---|
+| `401`, `403` | `auth` |
+| `408`, `504` | `timeout` |
+| `429` | `rate_limited` |
+| other `4xx` | `invalid_request` |
+| `5xx` | `provider_error` |
+| transport failure (connection refused, reset) | `network` |
+| transport timeout | `timeout` |
+| cancelled by the caller | `CANCELLED` outcome, no class |
+
+A transport failure is an attempt too: it is reported with its measured
+latency and its class, so the history shows a request that never reached the
+provider instead of a request that apparently never happened. The transport
+error itself is never stored.
 
 `decision_id` stays a **soft reference** — no foreign key to `routing_decisions`.
 Usage outlives decisions: the decision row may be pruned by retention while the
@@ -123,6 +158,11 @@ A consumer must be able to treat an unknown code as "some other reason" without
 guessing what it means. A code that is not in this list is a bug, not an
 extension point.
 
+Routing owns the vocabulary and the store shares it: a candidate whose
+`reason_code` is not one of these codes is refused before it is written, so
+the stored history cannot contain a code no consumer can interpret. The same
+check applies to the decision's `selected_reason_code`.
+
 `transient` marks an elimination that says nothing about the route itself: the
 observation was missing or stale. It is not the same as a durable exclusion — a
 provider cooldown is durable, because holding a session on a cooled provider
@@ -154,7 +194,10 @@ Each retention run is one transaction.
 ## Reading the history
 
 - **In-process**: `Store.LatestRoutingDecisions(ctx, limit)` returns the newest
-  decisions, each with its candidate set.
+  decisions, each with its candidate set. The decisions and their candidates are
+  read in **one read transaction**: a decision and its candidate set are one
+  historical record, and a prune running between two reads must not be able to
+  return a decision whose candidates are already gone.
 - **HTTP**: `GET /v1/routing/decisions` returns the same records. The candidate
   set is inside the stored decision payload, so no endpoint was added and the
   #18 DTOs were not extended. See [docs/api.md](./api.md).
@@ -181,18 +224,24 @@ internal database rows.
 order, selected and rejected codes, an override that skips a preference stage
 but not a hard constraint, UNKNOWN/stale observations, a provider with no
 observation at all, the no-eligible-candidate case, and an invalid request that
-evaluates nothing.
+evaluates nothing. It also checks that every stage the selector emits is
+classified, so a new stage cannot slip into the history unclassified.
 
 `internal/store/decision_test.go` covers persistence: the atomic commit (an
 injected duplicate ordinal leaves no decision and no candidates), the read path,
 NULL for unobserved values, retention pruning decisions and cascading their
 candidates, restart persistence, the redaction boundary (a credential-looking
 reason is refused and nothing is written), the outcome correlation (the usage
-row names the decision, and the outcome outlives the pruned decision), and the
-upgrade of a database that already holds older data.
+row names the decision, and the outcome outlives the pruned decision), the
+upgrade of a database that already holds older data, a decision written before
+the candidate table existed, the downgrade (the candidate set and the decision
+columns go away, the decisions stay), and a read that runs while the retention
+prune deletes decisions underneath it.
 
-`internal/agent/agent_test.go` covers the timeout classification: a `504` answer
-is named with the `timeout` error class.
+`internal/agent/agent_test.go` covers the failure classification: a `504`
+answer is named with the `timeout` error class, a refused connection with
+`network`, a transport timeout with `timeout`, and a cancelled call with the
+`CANCELLED` outcome.
 
 `internal/application/route_test.go` covers the wiring: the persisted record
 carries the candidate set and the selected reason code, and so does the payload.
