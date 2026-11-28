@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +98,88 @@ func TestMetricsListenerWaitsForAnInFlightScrape(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the stop did not return after the scrape finished")
 	}
+}
+
+// A scrape that outlives the graceful shutdown must not see the store closed
+// underneath it: the stop closes the connection, waits for the handler and
+// only then lets the caller close the store.
+func TestMetricsListenerKeepsTheStoreOpenUntilAHandlerFinishes(t *testing.T) {
+	addr := freeAddr(t)
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	st := &fakeStore{}
+	var once sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(blocked) })
+		<-release
+		// The store read is what a scrape really does, and it is the read
+		// that must not happen on a closed database.
+		assert.NoError(t, st.read(), "the store was closed under a running scrape")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	logs := &synchronizedBuffer{}
+	stop := startMetrics(context.Background(), slog.New(slog.NewTextHandler(logs, nil)), addr, handler)
+	waitForTCP(t, addr, 2*time.Second)
+
+	go func() {
+		resp, err := http.Get("http://" + addr + "/metrics")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the scrape never reached the handler")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		// This mirrors run(): the store closes right after the listener stops.
+		stop()
+		st.close()
+		close(stopped)
+	}()
+
+	// The graceful shutdown runs out of time while the handler is blocked, so
+	// the stop must not have returned by then.
+	select {
+	case <-stopped:
+		require.Fail(t, "the stop returned while a scrape was still running")
+	case <-time.After(metricsShutdownTimeout + 2*time.Second):
+	}
+	assert.Contains(t, logs.String(), "metrics endpoint shutdown failed", "the shutdown timeout was not reported")
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the stop did not return after the handler finished")
+	}
+}
+
+// fakeStore stands in for the SQLite store: a scrape reads it, and the
+// controller closes it right after the metrics listener stops.
+type fakeStore struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+// read is the read a scrape does on the persisted poll state.
+func (s *fakeStore) read() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("the store is closed")
+	}
+	return nil
+}
+
+func (s *fakeStore) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 }
 
 // A busy metrics port must not take the router down: the listener failure is

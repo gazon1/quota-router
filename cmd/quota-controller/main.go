@@ -125,7 +125,8 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		stopMetrics := startMetrics(ctx, log, cfg.Observability.MetricsAddr, obs.Handler())
 		// The metrics listener is stopped before the store closes: a scrape
 		// reads the persisted poll state, and it must not read it from a
-		// closed database.
+		// closed database. The stop waits for the scrapes in flight, so the
+		// store stays open until they are done.
 		defer stopMetrics()
 	}
 
@@ -256,6 +257,76 @@ const (
 	metricsShutdownTimeout   = 5 * time.Second
 )
 
+// scrapeTracker counts the scrapes that are in flight.
+//
+// A scrape reads the persisted poll state, so the store must not be closed
+// while one is running. The tracker also knows when the endpoint stops taking
+// work: a handler that starts after that point is not served at all. Without
+// that, a scrape could begin between the check for a running handler and the
+// close of the store, and the store would close under it after all.
+type scrapeTracker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	running int
+	closed  bool
+}
+
+func newScrapeTracker() *scrapeTracker {
+	t := &scrapeTracker{}
+	t.cond = sync.NewCond(&t.mu)
+	return t
+}
+
+// enter registers a scrape that is about to run. It reports false when the
+// endpoint is already closing, and the scrape must then not run at all.
+func (t *scrapeTracker) enter() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.running++
+	return true
+}
+
+// leave deregisters a finished scrape.
+func (t *scrapeTracker) leave() {
+	t.mu.Lock()
+	t.running--
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// close stops the tracker from taking new scrapes.
+func (t *scrapeTracker) close() {
+	t.mu.Lock()
+	t.closed = true
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// wait blocks until every registered scrape has finished.
+func (t *scrapeTracker) wait() {
+	t.mu.Lock()
+	for t.running > 0 {
+		t.cond.Wait()
+	}
+	t.mu.Unlock()
+}
+
+// wrap counts the scrapes that run through the handler.
+func (t *scrapeTracker) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !t.enter() {
+			// The endpoint is closing and the connection is already gone:
+			// there is nothing to serve, and nothing may read the store.
+			return
+		}
+		defer t.leave()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // startMetrics runs the Prometheus endpoint until the returned function is
 // called.
 //
@@ -263,12 +334,14 @@ const (
 // is logged and leaves the controller serving, because a busy metrics port
 // must not take the router down.
 //
-// The returned function stops the listener and waits for it, so a scrape in
-// flight is finished before the caller closes the store underneath it.
+// The returned function stops the listener and waits for it, and for the
+// scrapes that are in flight, so the store is never closed under a scrape that
+// is still reading from it.
 func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) func() {
+	tracker := newScrapeTracker()
 	httpServer := &http.Server{
 		Addr:    addr,
-		Handler: handler,
+		Handler: tracker.wrap(handler),
 		// A scrape sends its request as soon as it connects, so the header
 		// timeout only has to cover a slow client. It also has to stay below
 		// the shutdown budget: a client that connects and never sends a
@@ -289,8 +362,19 @@ func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler ht
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
 		defer shutdownCancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			// The graceful shutdown ran out of time, so a scrape may still be
+			// running and the endpoint cannot claim that it is finished. The
+			// connection is closed to tear the scrape down — that cancels the
+			// request context, so a scrape that waits on the store returns —
+			// and the stop below waits for the handler to be done.
 			log.Error("metrics endpoint shutdown failed", "error", err)
+			if cerr := httpServer.Close(); cerr != nil {
+				log.Error("metrics endpoint close failed", "error", cerr)
+			}
 		}
+		// From here on no scrape can start, so the wait below cannot be
+		// overtaken by a scrape that begins afterwards.
+		tracker.close()
 	}()
 	go func() {
 		defer wg.Done()
@@ -302,6 +386,9 @@ func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler ht
 	return func() {
 		cancel()
 		wg.Wait()
+		// The caller closes the store right after this function returns, so a
+		// scrape that is still running has to finish first.
+		tracker.wait()
 	}
 }
 
