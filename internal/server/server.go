@@ -83,7 +83,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		log:      log,
 		mux:      http.NewServeMux(),
 		cfg:      cfg,
-		selector: routing.Selector{Config: cfg},
+		selector: routing.Selector{Catalogue: cfg.Catalogue()},
 		usage:    opts.Usage,
 		token:    opts.AuthToken,
 	}
@@ -402,7 +402,7 @@ func (s *Server) statusProviders(cycles map[string]store.PollCycle) []statusProv
 		byHealth[provider] = c.Health
 		add(provider)
 	}
-	for _, m := range s.cfg.LiteLLM.ModelAliases {
+	for _, m := range s.selector.Catalogue.ModelAliases {
 		add(m.Provider())
 	}
 	sort.Strings(names)
@@ -427,12 +427,11 @@ func (s *Server) statusProviders(cycles map[string]store.PollCycle) []statusProv
 		if h, ok := byHealth[n]; ok {
 			ps := application.ProviderStateFromStore(h)
 			health := ps.Health
-			// Status reads apply the same freshness bound as the selector: an
-			// observation that is absent, dated in the future or older than the
-			// bound is not actionable, so the provider must not be reported
-			// healthy.
-			age := now.Sub(ps.ObservedAt)
-			if ps.ObservedAt.IsZero() || age < 0 || age > bound {
+			// Status reads apply the same freshness rule as the selector: an
+			// observation that is absent, dated in the future or older than
+			// the bound is not actionable, so the provider must not be
+			// reported healthy.
+			if quota.ClassifyHealth(ps.ObservedAt, now, bound) != quota.HealthFresh {
 				health = quota.HealthUnknown
 			}
 			cooldown := ""
