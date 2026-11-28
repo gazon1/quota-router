@@ -64,10 +64,19 @@ trap cleanup EXIT INT TERM
 echo "==> preparing the double's state directory"
 mkdir -p "$STATE"
 # The double runs as the container's unprivileged user, and the test writes the
-# mode file from the host, so the directory has to be writable by both.
+# mode file from the host, so the directory has to be writable by both. It holds
+# the mode and the call log and nothing else: no credential, no prompt.
 chmod 777 "$STATE"
 printf 'ok' >"$STATE/mode"
 rm -f "$STATE/calls.jsonl"
+
+echo "==> checking that compose reads the override file"
+if ! out=$(compose config 2>&1); then
+	echo "$out" >&2
+	echo "the smoke deployment needs a Docker Compose plugin that understands the" >&2
+	echo "!override and !reset tags of deploy/e2e/compose.e2e.yaml (v5.6.0 works)" >&2
+	exit 1
+fi
 
 echo "==> building the production controller image"
 docker build -f "$DEPLOY/Dockerfile.controller" -t quota-controller:local "$REPO"

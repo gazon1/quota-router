@@ -117,6 +117,9 @@ func TestDeploymentSmoke(t *testing.T) {
 		controllerRouted agent.Routed
 		manualRouted     agent.Routed
 		manualAttempt    agent.Attempt
+		// reported holds the provider failures the client reported, so the
+		// accounting can be checked against them.
+		reported []reportedFailure
 	)
 
 	t.Run("the routing request carries metadata only", func(t *testing.T) {
@@ -133,21 +136,28 @@ func TestDeploymentSmoke(t *testing.T) {
 		if len(bodies) == 0 {
 			t.Fatal("the recorder saw no routing request")
 		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(bodies[0], &fields); err != nil {
-			t.Fatalf("decode the routing request: %v", err)
+		// One route, one request: a second request would be a second chance to
+		// carry something the routing contract does not allow.
+		if len(bodies) != 1 {
+			t.Errorf("the controller was asked %d times, want exactly 1", len(bodies))
 		}
 		allowed := map[string]bool{
 			"version": true, "session_id": true, "capabilities": true,
 			"task_class": true, "preference": true, "override": true,
 		}
-		for name := range fields {
-			if !allowed[name] {
-				t.Errorf("the routing request carried %q, which is not part of the routing contract", name)
+		for i, body := range bodies {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(body, &fields); err != nil {
+				t.Fatalf("decode the routing request %d: %v", i, err)
 			}
-		}
-		if strings.Contains(string(bodies[0]), promptMarker) {
-			t.Error("the routing request carried the prompt")
+			for name := range fields {
+				if !allowed[name] {
+					t.Errorf("routing request %d carried %q, which is not part of the routing contract", i, name)
+				}
+			}
+			if strings.Contains(string(body), promptMarker) {
+				t.Errorf("routing request %d carried the prompt", i)
+			}
 		}
 	})
 
@@ -289,12 +299,12 @@ func TestDeploymentSmoke(t *testing.T) {
 	})
 
 	t.Run("a provider failure is bounded and is not retried blindly", func(t *testing.T) {
-		for _, mode := range []string{"auth", "down", "rate", "truncated"} {
-			t.Run(mode, func(t *testing.T) {
-				setMode(t, mode)
+		for _, tc := range providerFailures {
+			t.Run(tc.mode, func(t *testing.T) {
+				setMode(t, tc.mode)
 				before := len(calls(t))
 				c := newClient(false)
-				routed, err := c.Route(ctx, routeRequest("e2e-session-"+mode))
+				routed, err := c.Route(ctx, routeRequest("e2e-session-"+tc.mode))
 				if err != nil {
 					t.Fatalf("route: %v", err)
 				}
@@ -305,11 +315,14 @@ func TestDeploymentSmoke(t *testing.T) {
 				if reply.Status >= 200 && reply.Status < 300 {
 					t.Fatalf("the failed call was answered with %d", reply.Status)
 				}
-				if attempt.Outcome == agent.OutcomeSuccess {
-					t.Errorf("the failed attempt is recorded as %q", attempt.Outcome)
+				// The failure has to be told apart from the other failures: an
+				// authentication refusal, a rate limit and a provider outage
+				// are different events, and an operator aggregates on them.
+				if attempt.ErrorClass != tc.class {
+					t.Errorf("the failure class is %q, want %q", attempt.ErrorClass, tc.class)
 				}
-				if !boundedClass(attempt.ErrorClass) {
-					t.Errorf("the failure class %q is not one of the documented classes", attempt.ErrorClass)
+				if attempt.Outcome != tc.outcome {
+					t.Errorf("the attempt outcome is %q, want %q", attempt.Outcome, tc.outcome)
 				}
 				// Exactly one upstream call: the proxy must not repeat a
 				// request that already reached the provider.
@@ -326,6 +339,7 @@ func TestDeploymentSmoke(t *testing.T) {
 				if err := c.Report(ctx, routed, attempt); err != nil {
 					t.Fatalf("report: %v", err)
 				}
+				reported = append(reported, reportedFailure{requestID: routed.RequestID, class: tc.class, outcome: tc.outcome})
 			})
 		}
 		setMode(t, "ok")
@@ -345,10 +359,7 @@ func TestDeploymentSmoke(t *testing.T) {
 		if err != nil {
 			t.Fatalf("split the controller address %q: %v", controllerAddr, err)
 		}
-		for _, ip := range hostIPv4(t) {
-			if ip.IsLoopback() {
-				continue
-			}
+		for _, ip := range hostAddresses(t) {
 			if reachable(t, net.JoinHostPort(ip.String(), port)) {
 				t.Errorf("the controller API is reachable on %s, it must be loopback only", ip)
 			}
@@ -478,6 +489,25 @@ func TestDeploymentSmoke(t *testing.T) {
 				t.Errorf("the row for %q carries the failure class %q and the outcome %q", r.requestID, r.errorClass.String, r.outcome)
 			}
 		}
+		// Every provider failure is on record with its own class: a failure
+		// that was never stored, or stored as another failure, would leave the
+		// accounting wrong.
+		if len(reported) == 0 {
+			t.Fatal("no provider failure was reported")
+		}
+		for _, f := range reported {
+			rows := byRequest[f.requestID]
+			if len(rows) != 1 {
+				t.Errorf("the failed request %q has %d rows, want exactly 1", f.requestID, len(rows))
+				continue
+			}
+			if !rows[0].errorClass.Valid || rows[0].errorClass.String != f.class {
+				t.Errorf("the row for %q carries the failure class %q, want %q", f.requestID, rows[0].errorClass.String, f.class)
+			}
+			if rows[0].outcome != f.outcome {
+				t.Errorf("the row for %q carries the outcome %q, want %q", f.requestID, rows[0].outcome, f.outcome)
+			}
+		}
 		// No duplicate identity, and no prompt anywhere in the stored rows.
 		var duplicates int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM (
@@ -527,15 +557,35 @@ func chatBody() []byte {
 	return []byte(`{"model":"ignored-by-the-agent","messages":[{"role":"user","content":"` + promptMarker + `"}]}`)
 }
 
-// boundedClass reports whether the failure class is one of the classes the
-// usage contract accepts.
-func boundedClass(class string) bool {
-	switch class {
-	case agent.ErrorTimeout, agent.ErrorRateLimited, agent.ErrorAuth,
-		agent.ErrorInvalidRequest, agent.ErrorProvider, agent.ErrorNetwork, agent.ErrorUnknown:
-		return true
-	}
-	return false
+// providerFailure is one provider failure the deployment has to survive: the
+// mode the double runs in, and the class and outcome the client has to report
+// for it. The classes are what the client derives from the status the proxy
+// answers with, so the expectation names the failure and not just a vocabulary.
+var providerFailures = []providerFailure{
+	// The proxy answers 401 for a refused provider key.
+	{mode: "auth", class: agent.ErrorAuth, outcome: agent.OutcomeFailedBeforeFirstToken},
+	// The proxy answers 503 for a provider that is not there.
+	{mode: "down", class: agent.ErrorProvider, outcome: agent.OutcomeFailedBeforeFirstToken},
+	// The proxy answers 429 for a provider that refuses the rate.
+	{mode: "rate", class: agent.ErrorRateLimited, outcome: agent.OutcomeFailedBeforeFirstToken},
+	// The provider answers 200 and stops short: the proxy cannot complete the
+	// answer and reports the failure of the upstream call.
+	{mode: "truncated", class: agent.ErrorProvider, outcome: agent.OutcomeFailedBeforeFirstToken},
+}
+
+// providerFailure is one entry of providerFailures.
+type providerFailure struct {
+	mode    string
+	class   string
+	outcome string
+}
+
+// reportedFailure is a provider failure the client reported, with the request
+// it belongs to: the accounting has to show the same failure.
+type reportedFailure struct {
+	requestID string
+	class     string
+	outcome   string
 }
 
 // setMode tells the provider double how to behave next.
@@ -750,8 +800,10 @@ func publishedPorts(t *testing.T) []publisher {
 	return all
 }
 
-// hostIPv4 lists the host's IPv4 addresses.
-func hostIPv4(t *testing.T) []net.IP {
+// hostAddresses lists the host's addresses a published port must not answer
+// on: everything but the loopback. The link-local addresses are left out, they
+// need a scope to be dialed and say nothing about the publication.
+func hostAddresses(t *testing.T) []net.IP {
 	t.Helper()
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -759,11 +811,14 @@ func hostIPv4(t *testing.T) []net.IP {
 	}
 	var out []net.IP
 	for _, a := range addrs {
-		if ipnet, ok := a.(*net.IPNet); ok {
-			if ip4 := ipnet.IP.To4(); ip4 != nil {
-				out = append(out, ip4)
-			}
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
 		}
+		if ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		out = append(out, ipnet.IP)
 	}
 	return out
 }

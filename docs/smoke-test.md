@@ -20,16 +20,16 @@ controller image and waiting for LiteLLM to become ready.
 
 | Scenario | What it asserts |
 |---|---|
-| The routing request carries metadata only | The request the controller receives holds nothing but the routing contract: no prompt, no conversation |
+| The routing request carries metadata only | The controller is asked exactly once, and every request it receives holds nothing but the routing contract: no prompt, no conversation |
 | A route, a call and a report | The route names the catalogue alias, the proxy answers with usage, the report is accepted, a repeated report stores one event, and the decision is on record |
 | A controller outage fails closed | With the controller stopped, the route fails with `ErrControllerUnavailable` and the proxy keeps serving: the two containers are independent |
 | An explicit manual route serves the outage | The operator's manual route answers, is marked manual, carries no decision id, and the call succeeds while the controller is down |
 | The controller restarts and keeps its state | Routing works again after the restart, the decision from before the restart is still on record, and the manual attempt is reported once the controller is back |
 | An unusable quota does not route | An exhausted quota, an unknown quota and a stale quota observation each produce a policy answer (`ErrNoRoute`), never a route and never the manual fallback |
-| A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with a documented error class, exactly one upstream call and a stored failure row |
+| A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
 | The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches the API, the Prometheus endpoint and the double are not published, and from inside the compose network the API answers while the metrics endpoint does not |
 | No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs |
-| The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, failed attempts are never stored as successes, and no row carries the prompt |
+| The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
 
 The scenarios run in order, because each one leaves the deployment in the state
 the next one expects. The accounting is checked last, because it reads the
@@ -105,6 +105,22 @@ the routing alias (`fast`), while the catalogue names the model id
 proxy serves both names, and the controller's startup check finds the model id
 in `GET /v1/models`.
 
+## The agent topology under test
+
+The supported deployment topology is the **host agent**: the agent runs on the
+host and reaches the deployment through the published loopback ports, which is
+how [docs/agent-integration.md](./agent-integration.md) describes the
+integration. The smoke test drives the whole agent lifecycle - route, call,
+report - from the host against the published `127.0.0.1:18080` and
+`127.0.0.1:14000` ports, so that is the path the run proves.
+
+The compose-network path is covered as a reachability check: from inside the
+compose network the controller's API answers on its internal service address and
+its Prometheus endpoint does not. The full agent lifecycle is not repeated from
+inside the network, because the deployment publishes the API for the host agent
+and a container client would use the same service names the deployment already
+uses internally.
+
 ## Running it
 
 ```sh
@@ -112,7 +128,14 @@ deploy/e2e/run-e2e.sh          # build, run, tear down
 deploy/e2e/run-e2e.sh --keep   # leave the deployment running for inspection
 ```
 
-The run needs Docker, Compose and Go. It writes the container logs to
+The run needs Go, Docker Engine **28.0.0 or newer** (the same requirement as the
+deployment itself, [docs/deployment.md](./deployment.md)) and a Docker Compose
+plugin that understands the `!override` and `!reset` tags of
+`deploy/e2e/compose.e2e.yaml`. The run is verified with Compose **v5.6.0**;
+`!reset` alone needs v2.24.0 or newer. An older plugin fails to parse the
+override file, and the script says so before it starts anything.
+
+The run writes the container logs to
 `build/diagnostics/e2e-smoke-<timestamp>.log` and prints the path.
 
 The scenarios live in `deploy/e2e/e2e_test.go` behind the `e2e` build tag, so
