@@ -16,13 +16,13 @@ func TestEventRetentionLeavesProviderObservationsAlone(t *testing.T) {
 
 	old := time.Now().UTC().Add(-48 * time.Hour)
 	limit, used := 100.0, 20.0
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported,
 		ObservedAt: old,
 		Windows:    []QuotaWindow{{Window: "5h", Limit: &limit, Used: &used}},
 	}, HealthRecord{
 		Provider: "minimax", State: Healthy, ObservedAt: old,
-	}, old, old); err != nil {
+	}, old, old)); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 	if err := s.SaveUsageRecord(ctx, UsageRecord{

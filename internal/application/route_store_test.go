@@ -33,11 +33,13 @@ func TestRouteOnRealStoreIgnoresProvidersWithoutACommittedCycle(t *testing.T) {
 	st := openStore(t)
 
 	now := time.Now().UTC()
-	require.NoError(t, st.SavePollResult(ctx, "commandcode",
-		quotaSnap("commandcode", store.QuotaAvailable, 80),
-		healthRec("commandcode", store.Healthy),
-		now, now,
-	))
+	require.NoError(t, st.SavePollResult(ctx, store.PollResult{
+		Provider:    "commandcode",
+		Snapshot:    quotaSnap("commandcode", store.QuotaAvailable, 80),
+		Health:      healthRec("commandcode", store.Healthy),
+		AttemptedAt: now,
+		SuccessAt:   &now,
+	}))
 
 	cfg := testConfig()
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
@@ -61,11 +63,13 @@ func TestRouteOnRealStoreTreatsFutureCycleAsStale(t *testing.T) {
 	st := openStore(t)
 
 	future := time.Now().UTC().Add(time.Hour)
-	require.NoError(t, st.SavePollResult(ctx, "commandcode",
-		quotaSnap("commandcode", store.QuotaAvailable, 80),
-		healthRec("commandcode", store.Healthy),
-		future, future,
-	))
+	require.NoError(t, st.SavePollResult(ctx, store.PollResult{
+		Provider:    "commandcode",
+		Snapshot:    quotaSnap("commandcode", store.QuotaAvailable, 80),
+		Health:      healthRec("commandcode", store.Healthy),
+		AttemptedAt: future,
+		SuccessAt:   &future,
+	}))
 
 	cfg := testConfig()
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
@@ -76,4 +80,38 @@ func TestRouteOnRealStoreTreatsFutureCycleAsStale(t *testing.T) {
 	q, ok := state.Quota["commandcode"]
 	require.True(t, ok, "committed cycle is not visible to routing")
 	assert.True(t, q.Stale, "future cycle is actionable quota: %+v", q)
+}
+
+// A cycle whose provider dated its observation in the future is stored, but the
+// quota it carries is not usable: an observation dated ahead of us cannot be
+// believed, however fresh the attempt that fetched it.
+func TestRouteOnRealStoreTreatsFutureObservationAsStale(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+
+	now := time.Now().UTC()
+	snap := quotaSnap("commandcode", store.QuotaAvailable, 80)
+	snap.ObservedAt = now.Add(time.Hour)
+	require.NoError(t, st.SavePollResult(ctx, store.PollResult{
+		Provider:    "commandcode",
+		Snapshot:    snap,
+		Health:      healthRec("commandcode", store.Healthy),
+		AttemptedAt: now,
+		SuccessAt:   &now,
+	}))
+
+	// The cycle is committed: a provider's clock skew does not reject the write.
+	cycles, err := st.PollCycles(ctx)
+	require.NoError(t, err, "PollCycles")
+	require.Contains(t, cycles, "commandcode", "the cycle was not committed")
+
+	cfg := testConfig()
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
+		&fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
+
+	state, err := svc.loadSelectState(ctx, "s1")
+	require.NoError(t, err)
+	q, ok := state.Quota["commandcode"]
+	require.True(t, ok, "committed cycle is not visible to routing")
+	assert.True(t, q.Stale, "future observation is actionable quota: %+v", q)
 }

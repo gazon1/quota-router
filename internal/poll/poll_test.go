@@ -48,15 +48,15 @@ func newRecorder() *recorder {
 
 // SavePollResult persists one cycle atomically in the fake: any rejected write
 // rolls the cycle back, so nothing is recorded and the poll state is untouched.
-func (r *recorder) SavePollResult(_ context.Context, provider string, snap store.QuotaSnapshot, h store.HealthRecord, attemptAt, successAt time.Time) error {
+func (r *recorder) SavePollResult(_ context.Context, result store.PollResult) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.fail {
-		r.snaps = append(r.snaps, snap)
-		r.health = append(r.health, h)
-		r.attempts[provider] = attemptAt
-		if !successAt.IsZero() {
-			r.success[provider] = successAt
+		r.snaps = append(r.snaps, result.Snapshot)
+		r.health = append(r.health, result.Health)
+		r.attempts[result.Provider] = result.AttemptedAt
+		if result.SuccessAt != nil {
+			r.success[result.Provider] = *result.SuccessAt
 		}
 		return nil
 	}
@@ -318,13 +318,15 @@ func TestPermanentFailureIsNotRetried(t *testing.T) {
 	}
 }
 
-// A later success records its own timestamp, and a later failure keeps it.
+// A later success records its own local timestamp, and a later failure keeps it.
 func TestAttemptAndSuccessTimestampsAreIndependent(t *testing.T) {
 	rec := newRecorder()
 	src := &scripted{}
-	succeededAt := time.Now().UTC()
+	// The provider's clock runs a minute behind ours: the observation it
+	// reports is not the moment this system received it.
+	observedAt := time.Now().UTC().Add(-time.Minute)
 	src.answers = []answer{
-		{snap: quota.Observed("minimax", "test", succeededAt, windows(80), 0.1), state: healthy()},
+		{snap: quota.Observed("minimax", "test", observedAt, windows(80), 0.1), state: healthy()},
 		transient(),
 	}
 	p := newTestPoller(rec, Target{Name: "minimax", Source: src})
@@ -335,10 +337,13 @@ func TestAttemptAndSuccessTimestampsAreIndependent(t *testing.T) {
 	src.mu.Unlock()
 
 	p.poll(context.Background(), p.Targets[0], &loopState{})
-	assert.WithinDuration(t, succeededAt, rec.successAt("minimax"), 0, "last success is the observation time")
+	succeededAt := rec.successAt("minimax")
+	assert.WithinDuration(t, time.Now().UTC(), succeededAt, 5*time.Second,
+		"last success is the local time of the attempt, not the provider's observation time")
+	assert.True(t, succeededAt.After(observedAt), "the provider's clock does not set the local success time")
 
 	p.poll(context.Background(), p.Targets[0], &loopState{}) // fails
-	assert.WithinDuration(t, succeededAt, rec.successAt("minimax"), 0, "a failure overwrote last success")
+	assert.Equal(t, succeededAt, rec.successAt("minimax"), "a failure overwrote last success")
 	assert.True(t, rec.attempts["minimax"].After(succeededAt), "last attempt is the failure's own later time")
 }
 
@@ -691,7 +696,15 @@ func TestOutcomesSurviveStoreValidation(t *testing.T) {
 			require.NoError(t, snapshot.Validate(), "quota snapshot does not validate")
 			require.NoError(t, health("minimax", a.state).Validate(), "health record does not validate")
 			// And the store accepts it, constraints included.
-			require.NoError(t, st.SavePollResult(context.Background(), "minimax", snapshot, health("minimax", a.state), time.Now().UTC(), snapshot.ObservedAt), "SavePollResult")
+			attemptedAt := time.Now().UTC()
+			successAt := attemptedAt
+			require.NoError(t, st.SavePollResult(context.Background(), store.PollResult{
+				Provider:    "minimax",
+				Snapshot:    snapshot,
+				Health:      health("minimax", a.state),
+				AttemptedAt: attemptedAt,
+				SuccessAt:   &successAt,
+			}), "SavePollResult")
 		})
 	}
 }

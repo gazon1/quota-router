@@ -32,8 +32,19 @@ func openMigrated(t *testing.T) (*Store, string) {
 }
 
 func floatPtr(v float64) *float64 { return &v }
-func intPtr(v int) *int           { return &v }
-func int64Ptr(v int64) *int64     { return &v }
+
+// pollResult is the cycle value the store takes: the attempt, and the success
+// time when the attempt established quota.
+func pollResult(provider string, snap QuotaSnapshot, health HealthRecord, attemptedAt, successAt time.Time) PollResult {
+	r := PollResult{Provider: provider, Snapshot: snap, Health: health, AttemptedAt: attemptedAt}
+	if !successAt.IsZero() {
+		r.SuccessAt = &successAt
+	}
+	return r
+}
+
+func intPtr(v int) *int       { return &v }
+func int64Ptr(v int64) *int64 { return &v }
 
 func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 	s, path := openMigrated(t)
@@ -96,7 +107,7 @@ func TestQuotaSnapshotRoundTripAcrossRestart(t *testing.T) {
 			ResetAt: &reset,
 		}},
 	}
-	require.NoError(t, s.SavePollResult(ctx, snap.Provider, snap, HealthRecord{Provider: snap.Provider, State: Healthy, ObservedAt: snap.ObservedAt}, snap.ObservedAt, snap.ObservedAt), "SavePollResult")
+	require.NoError(t, s.SavePollResult(ctx, pollResult(snap.Provider, snap, HealthRecord{Provider: snap.Provider, State: Healthy, ObservedAt: snap.ObservedAt}, snap.ObservedAt, snap.ObservedAt)), "SavePollResult")
 	s.Close()
 
 	// Restart: the state must survive with its provenance and window values.
@@ -139,7 +150,7 @@ func TestLatestQuotaSnapshotPerProvider(t *testing.T) {
 		{Provider: "minimax", State: QuotaAvailable, Source: "a", Confidence: Reported, ObservedAt: time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)},
 		{Provider: "command-code", State: QuotaExhausted, Source: "b", Confidence: Reported, ObservedAt: time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)},
 	} {
-		require.NoError(t, s.SavePollResult(ctx, snap.Provider, snap, HealthRecord{Provider: snap.Provider, State: Healthy, ObservedAt: snap.ObservedAt}, snap.ObservedAt, snap.ObservedAt), "SavePollResult #%d", i)
+		require.NoError(t, s.SavePollResult(ctx, pollResult(snap.Provider, snap, HealthRecord{Provider: snap.Provider, State: Healthy, ObservedAt: snap.ObservedAt}, snap.ObservedAt, snap.ObservedAt)), "SavePollResult #%d", i)
 	}
 
 	got, err := s.LatestQuotaSnapshot(ctx)
@@ -160,11 +171,11 @@ func TestQuotaWindowValuesStayUnreportedWhenAbsent(t *testing.T) {
 	// A provider that reports only "remaining" must not have used/limit invented
 	// as zero: unreported is distinct from 0.
 	now := time.Now().UTC()
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "q", Confidence: Reported,
 		ObservedAt: now,
 		Windows:    []QuotaWindow{{Window: "5h", Remaining: floatPtr(0)}},
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now), "SavePollResult")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now)), "SavePollResult")
 
 	got, err := s.LatestQuotaSnapshot(ctx)
 	require.NoError(t, err, "LatestQuotaSnapshot")
@@ -220,9 +231,9 @@ func TestHealthIsSeparateFromQuota(t *testing.T) {
 	// so a cycle that carried no usable quota keeps the quota row UNKNOWN.
 	reason := ReasonFetchFailed
 	now := time.Now().UTC()
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaUnknown, UnknownReason: &reason, Source: "s", Confidence: Reported, ObservedAt: now,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, time.Time{}), "SavePollResult")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, time.Time{})), "SavePollResult")
 	health, err := s.LatestProviderHealth(ctx)
 	require.NoError(t, err, "LatestProviderHealth")
 	require.Len(t, health, 1)
@@ -259,21 +270,16 @@ func TestSaveRejectsInvalidEnums(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"unknown state", s.SavePollResult(ctx, "p", QuotaSnapshot{
-			Provider: "p", State: "BOGUS", Source: "s", Confidence: Reported, ObservedAt: at},
-			HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at)},
-		{"unknown without reason", s.SavePollResult(ctx, "p", QuotaSnapshot{
-			Provider: "p", State: QuotaUnknown, Source: "s", Confidence: Reported, ObservedAt: at},
-			HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at)},
-		{"reason on a known state", s.SavePollResult(ctx, "p", QuotaSnapshot{
-			Provider: "p", State: QuotaAvailable, UnknownReason: &reason, Source: "s", Confidence: Reported, ObservedAt: at},
-			HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at)},
-		{"bad confidence", s.SavePollResult(ctx, "p", QuotaSnapshot{
-			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: "guess", ObservedAt: at},
-			HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at)},
-		{"bad health", s.SavePollResult(ctx, "p", QuotaSnapshot{
-			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: at},
-			HealthRecord{Provider: "p", State: "SICK", ObservedAt: at}, at, at)},
+		{"unknown state", s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
+			Provider: "p", State: "BOGUS", Source: "s", Confidence: Reported, ObservedAt: at}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at))},
+		{"unknown without reason", s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
+			Provider: "p", State: QuotaUnknown, Source: "s", Confidence: Reported, ObservedAt: at}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at))},
+		{"reason on a known state", s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
+			Provider: "p", State: QuotaAvailable, UnknownReason: &reason, Source: "s", Confidence: Reported, ObservedAt: at}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at))},
+		{"bad confidence", s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
+			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: "guess", ObservedAt: at}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: at}, at, at))},
+		{"bad health", s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
+			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: at}, HealthRecord{Provider: "p", State: "SICK", ObservedAt: at}, at, at))},
 	} {
 		assert.Error(t, c.err, "%s: saved, want an error", c.name)
 	}
@@ -311,10 +317,10 @@ func TestConcurrentWritesAndReads(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 25; i++ {
 				now := time.Now().UTC()
-				if err := s.SavePollResult(ctx, "provider-"+string(rune('a'+p)), QuotaSnapshot{
+				if err := s.SavePollResult(ctx, pollResult("provider-"+string(rune('a'+p)), QuotaSnapshot{
 					Provider: "provider-" + string(rune('a'+p)), State: QuotaAvailable, Source: "s",
 					Confidence: Reported, ObservedAt: now,
-				}, HealthRecord{Provider: "provider-" + string(rune('a'+p)), State: Healthy, ObservedAt: now}, now, now); err != nil {
+				}, HealthRecord{Provider: "provider-" + string(rune('a'+p)), State: Healthy, ObservedAt: now}, now, now)); err != nil {
 					errs <- err
 					return
 				}
@@ -356,10 +362,10 @@ func TestPruneKeepsTheLatestStateItMustNotRemove(t *testing.T) {
 		if i == 2 {
 			provider = "command-code"
 		}
-		require.NoError(t, s.SavePollResult(ctx, provider, QuotaSnapshot{
+		require.NoError(t, s.SavePollResult(ctx, pollResult(provider, QuotaSnapshot{
 			Provider: provider, State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: obs,
 			Windows: []QuotaWindow{{Window: "5h"}},
-		}, HealthRecord{Provider: provider, State: Healthy, ObservedAt: obs}, obs, obs), "SavePollResult")
+		}, HealthRecord{Provider: provider, State: Healthy, ObservedAt: obs}, obs, obs)), "SavePollResult")
 	}
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "minimax", ObservedAt: old}),
 		"SaveUsageRecord")
@@ -558,14 +564,14 @@ func TestReadersAndRetentionAgreeOnTimestampTies(t *testing.T) {
 
 	// Two snapshots and two health rows for one provider at the same instant.
 	for _, state := range []QuotaState{QuotaAvailable, QuotaExhausted} {
-		require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 			Provider: "minimax", State: state, Source: "s", Confidence: Reported, ObservedAt: at,
-		}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: at}, at, at), "SavePollResult")
+		}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: at}, at, at)), "SavePollResult")
 	}
 	for _, state := range []HealthState{Healthy, Unavailable} {
-		require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 			Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: at,
-		}, HealthRecord{Provider: "minimax", State: state, ObservedAt: at}, at, at), "SavePollResult")
+		}, HealthRecord{Provider: "minimax", State: state, ObservedAt: at}, at, at)), "SavePollResult")
 	}
 
 	for i := 0; i < 5; i++ { // the tie must resolve the same way every time
@@ -664,12 +670,12 @@ func TestSubMillisecondObservationsDoNotTie(t *testing.T) {
 	newer := base.Add(900 * time.Microsecond)
 
 	// The newer observation is written first, so the older one gets the higher id.
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: newer,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: newer}, newer, newer), "newer")
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: newer}, newer, newer)), "newer")
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaExhausted, Source: "s", Confidence: Reported, ObservedAt: base,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base}, base, base), "older")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base}, base, base)), "older")
 
 	got, err := s.LatestQuotaSnapshot(ctx)
 	require.NoError(t, err, "LatestQuotaSnapshot")
@@ -772,23 +778,23 @@ func TestStoredErrorsMustBeSafeDescriptions(t *testing.T) {
 			Provider: "p", State: QuotaUnknown, UnknownReason: ptr(ReasonFetchFailed),
 			Source: "s", Confidence: Reported, ObservedAt: time.Now(), Error: e,
 		}
-		assert.Error(t, s.SavePollResult(ctx, "p", snap, HealthRecord{
+		assert.Error(t, s.SavePollResult(ctx, pollResult("p", snap, HealthRecord{
 			Provider: "p", State: Unavailable, ObservedAt: time.Now(), Error: e,
-		}, time.Now().UTC(), time.Time{}), "quota snapshot stored error %q", e)
-		assert.Error(t, s.SavePollResult(ctx, "p", QuotaSnapshot{
+		}, time.Now().UTC(), time.Time{})), "quota snapshot stored error %q", e)
+		assert.Error(t, s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
 			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: time.Now(),
 		}, HealthRecord{
 			Provider: "p", State: Unavailable, ObservedAt: time.Now(), Error: e,
-		}, time.Now().UTC(), time.Time{}), "health stored error %q", e)
+		}, time.Now().UTC(), time.Time{})), "health stored error %q", e)
 	}
 
 	// A short reason that names no credential is still accepted.
 	now := time.Now().UTC()
-	require.NoError(t, s.SavePollResult(ctx, "p", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
 		Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: now,
 	}, HealthRecord{
 		Provider: "p", State: Degraded, ObservedAt: now, Error: "http 503 from quota endpoint",
-	}, now, now), "safe description rejected")
+	}, now, now)), "safe description rejected")
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -828,10 +834,10 @@ func TestDiskFullIsReportedAndLeavesNoRows(t *testing.T) {
 	var sawFull bool
 	for i := 0; i < 100 && !sawFull; i++ {
 		now := time.Now().UTC()
-		err := s.SavePollResult(ctx, "p", QuotaSnapshot{
+		err := s.SavePollResult(ctx, pollResult("p", QuotaSnapshot{
 			Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: now,
 			Windows: []QuotaWindow{{Window: "5h", Limit: floatPtr(1), Used: floatPtr(0)}},
-		}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: now}, now, now)
+		}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: now}, now, now))
 		if err == nil {
 			continue
 		}
@@ -922,6 +928,43 @@ func TestMigrationLockIsExclusiveAcrossHandles(t *testing.T) {
 	assert.Equal(t, 1, applied)
 }
 
+// A provider that answers with a cached observation gets a later cycle whose
+// observation is dated earlier than the previous cycle's. The current cycle is
+// the one routing reads, so retention must keep it: pruning by observation
+// alone would delete its snapshot, and the provider would drop out of routing.
+func TestPruneKeepsTheLatestCommittedCycle(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// The first cycle carries the newest observation.
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: base.Add(time.Hour),
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base.Add(time.Hour)},
+		base.Add(time.Hour), base.Add(time.Hour))), "first cycle")
+	// The second cycle is later but carries a cached, older observation.
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
+		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: base,
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base},
+		base.Add(2*time.Hour), base.Add(2*time.Hour))), "second cycle")
+
+	cycles, err := s.PollCycles(ctx)
+	require.NoError(t, err, "PollCycles")
+	require.Contains(t, cycles, "minimax", "the committed cycle is not readable")
+	assert.Equal(t, base, cycles["minimax"].Snapshot.ObservedAt.UTC(), "the current cycle is the second one")
+
+	deleted, err := s.Prune(ctx, Retention{QuotaSnapshots: time.Hour, ProviderHealth: time.Hour}, base.Add(90*24*time.Hour))
+	require.NoError(t, err, "Prune")
+	assert.Equal(t, int64(0), deleted["quota_snapshots"], "the current cycle's snapshot was pruned")
+	assert.Equal(t, int64(0), deleted["provider_health"], "the current cycle's health was pruned")
+
+	after, err := s.PollCycles(ctx)
+	require.NoError(t, err, "PollCycles after prune")
+	require.Contains(t, after, "minimax", "the current cycle was pruned away: the provider drops out of routing")
+	assert.Equal(t, base, after["minimax"].Snapshot.ObservedAt.UTC(), "the current cycle changed")
+	assert.Equal(t, base, after["minimax"].Health.ObservedAt.UTC(), "the current cycle's health changed")
+}
+
 func TestPruneSparesTheSameRowTheReadersReturn(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openMigrated(t)
@@ -929,15 +972,15 @@ func TestPruneSparesTheSameRowTheReadersReturn(t *testing.T) {
 
 	// A late write with an older observed_at: the row with the highest id is not
 	// the newest observation, so pruning by id would delete what routing reads.
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: base,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base}, base, base), "stale write")
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base}, base, base)), "stale write")
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: base.Add(time.Hour),
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base.Add(time.Hour)}, base.Add(time.Hour), base.Add(time.Hour)), "newest")
-	require.NoError(t, s.SavePollResult(ctx, "command-code", QuotaSnapshot{
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: base.Add(time.Hour)}, base.Add(time.Hour), base.Add(time.Hour))), "newest")
+	require.NoError(t, s.SavePollResult(ctx, pollResult("command-code", QuotaSnapshot{
 		Provider: "command-code", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: base.Add(2 * time.Hour),
-	}, HealthRecord{Provider: "command-code", State: Healthy, ObservedAt: base.Add(2 * time.Hour)}, base.Add(2*time.Hour), base.Add(2*time.Hour)), "other provider")
+	}, HealthRecord{Provider: "command-code", State: Healthy, ObservedAt: base.Add(2 * time.Hour)}, base.Add(2*time.Hour), base.Add(2*time.Hour))), "other provider")
 
 	before, err := s.LatestQuotaSnapshot(ctx)
 	require.NoError(t, err, "LatestQuotaSnapshot")
@@ -969,7 +1012,7 @@ func TestFailedWriteLeavesThePreviousStateReadable(t *testing.T) {
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported,
 		ObservedAt: time.Now(), Windows: []QuotaWindow{{Window: "5h", Remaining: floatPtr(50)}},
 	}
-	require.NoError(t, s.SavePollResult(ctx, "minimax", good, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: good.ObservedAt}, good.ObservedAt, good.ObservedAt), "SavePollResult")
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", good, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: good.ObservedAt}, good.ObservedAt, good.ObservedAt)), "SavePollResult")
 
 	// Fail the next write at the database: a broken foreign key target cannot be
 	// reached through the public API, so shrink the page budget and write large
@@ -979,12 +1022,12 @@ func TestFailedWriteLeavesThePreviousStateReadable(t *testing.T) {
 	committed, sawFull := 1, false
 	for i := 0; i < 100 && !sawFull; i++ {
 		now := time.Now().UTC()
-		err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+		err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 			Provider: "minimax", State: QuotaExhausted, Source: "s", Confidence: Reported,
 			ObservedAt: time.Now().Add(time.Duration(i+1) * time.Second),
 			Error:      strings.Repeat("x", maxError-1), // a full, accepted description
 			Windows:    []QuotaWindow{{Window: "5h", Remaining: floatPtr(0)}},
-		}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: time.Now()}, now, now)
+		}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: time.Now()}, now, now))
 		if err == nil {
 			committed++
 			continue
@@ -1053,13 +1096,13 @@ func TestPollStateTracksAttemptAndSuccessSeparately(t *testing.T) {
 	assert.True(t, success.IsZero(), "the last success is zero before any poll")
 
 	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: first,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first), "SavePollResult")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first)), "SavePollResult")
 	later := first.Add(time.Minute)
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: later,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: later}, later, time.Time{}), "SavePollResult after a failure")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: later}, later, time.Time{})), "SavePollResult after a failure")
 
 	attempt, success, err = s.PollState(ctx, "minimax")
 	require.NoError(t, err, "PollState")
@@ -1067,9 +1110,9 @@ func TestPollStateTracksAttemptAndSuccessSeparately(t *testing.T) {
 	assert.WithinDuration(t, first, success, 0, "a failure must not erase the earlier success")
 
 	// Providers do not share a row.
-	if err := s.SavePollResult(ctx, "other", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("other", QuotaSnapshot{
 		Provider: "other", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: later,
-	}, HealthRecord{Provider: "other", State: Healthy, ObservedAt: later}, later, time.Time{}); err != nil {
+	}, HealthRecord{Provider: "other", State: Healthy, ObservedAt: later}, later, time.Time{})); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 	if a, succ, err := s.PollState(ctx, "other"); err != nil || !a.Equal(later) || !succ.IsZero() {
@@ -1079,14 +1122,14 @@ func TestPollStateTracksAttemptAndSuccessSeparately(t *testing.T) {
 		t.Fatalf("minimax attempt = %s, want it untouched by another provider", a)
 	}
 
-	if err := s.SavePollResult(ctx, "", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("", QuotaSnapshot{
 		Provider: "p", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: later,
-	}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: later}, later, later); err == nil {
+	}, HealthRecord{Provider: "p", State: Healthy, ObservedAt: later}, later, later)); err == nil {
 		t.Fatal("SavePollResult accepted an empty provider")
 	}
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: later,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: later}, time.Time{}, later); err == nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: later}, time.Time{}, later)); err == nil {
 		t.Fatal("SavePollResult accepted a zero attempt time")
 	}
 }
@@ -1106,14 +1149,14 @@ func TestPollStatesReturnsAnchorsPerProvider(t *testing.T) {
 	}
 
 	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: first,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first)); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
-	if err := s.SavePollResult(ctx, "other", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("other", QuotaSnapshot{
 		Provider: "other", State: QuotaAvailable, Source: "s", Confidence: Reported, ObservedAt: first.Add(time.Minute),
-	}, HealthRecord{Provider: "other", State: Healthy, ObservedAt: first.Add(time.Minute)}, first.Add(time.Minute), time.Time{}); err != nil {
+	}, HealthRecord{Provider: "other", State: Healthy, ObservedAt: first.Add(time.Minute)}, first.Add(time.Minute), time.Time{})); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 
@@ -1162,7 +1205,7 @@ func TestSavePollResultIsAtomic(t *testing.T) {
 	}
 	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}
 
-	if err := s.SavePollResult(ctx, "minimax", snap, health, first, first); err != nil {
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, first, first)); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
@@ -1179,7 +1222,7 @@ func TestSavePollResultIsAtomic(t *testing.T) {
 	// the snapshot, windows and health were staged, and nothing changes.
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.SavePollResult(cctx, "minimax", snap, health, first.Add(time.Minute), time.Time{}); err == nil {
+	if err := s.SavePollResult(cctx, pollResult("minimax", snap, health, first.Add(time.Minute), time.Time{})); err == nil {
 		t.Fatal("SavePollResult with a cancelled context: want failure")
 	}
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
@@ -1192,10 +1235,10 @@ func TestSavePollResultIsAtomic(t *testing.T) {
 	// Validation failures reject before any write, so no partial state lands.
 	badsnap := snap
 	badsnap.Provider = ""
-	if err := s.SavePollResult(ctx, "minimax", badsnap, health, first.Add(time.Minute), time.Time{}); err == nil {
+	if err := s.SavePollResult(ctx, pollResult("minimax", badsnap, health, first.Add(time.Minute), time.Time{})); err == nil {
 		t.Fatal("SavePollResult accepted a snapshot without a provider")
 	}
-	if err := s.SavePollResult(ctx, "minimax", snap, HealthRecord{Provider: "other", State: Healthy, ObservedAt: first}, first.Add(time.Minute), time.Time{}); err == nil {
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, HealthRecord{Provider: "other", State: Healthy, ObservedAt: first}, first.Add(time.Minute), time.Time{})); err == nil {
 		t.Fatal("SavePollResult accepted mismatched providers")
 	}
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
@@ -1234,7 +1277,7 @@ func TestPollCyclesReturnsSnapshotHealthAndAnchorTogether(t *testing.T) {
 		}},
 	}
 	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}
-	if err := s.SavePollResult(ctx, "minimax", snap, health, first, first); err != nil {
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, first, first)); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 
@@ -1278,16 +1321,16 @@ func TestPollCyclesKeepsSnapshotHealthAndAnchorInOneCycle(t *testing.T) {
 	used := 20.0
 	remaining := 80.0
 	reset := first.Add(time.Hour)
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: first,
 		Windows: []QuotaWindow{{Window: "5h", Unit: "tokens", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first)); err != nil {
 		t.Fatalf("SavePollResult cycle A: %v", err)
 	}
 	staleReason := ReasonStale
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaUnknown, UnknownReason: &staleReason, Source: "test", Confidence: Reported, ObservedAt: first.Add(-2 * time.Hour),
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: second}, second, time.Time{}); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: second}, second, time.Time{})); err != nil {
 		t.Fatalf("SavePollResult cycle B: %v", err)
 	}
 
@@ -1328,9 +1371,9 @@ func TestSavePollResultClampsASuccessAheadOfTheAttempt(t *testing.T) {
 	at := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	ahead := at.Add(30 * time.Second)
 
-	require.NoError(t, s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	require.NoError(t, s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: ahead,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: ahead}, at, ahead), "SavePollResult")
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: ahead}, at, ahead)), "SavePollResult")
 
 	attempt, success, err := s.PollState(ctx, "minimax")
 	require.NoError(t, err, "PollState")
@@ -1348,9 +1391,9 @@ func TestPollCyclesFailsClosedOnMismatchedCycleIDs(t *testing.T) {
 	at := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	// A committed cycle the reader may use.
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: at,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: at}, at, at); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: at}, at, at)); err != nil {
 		t.Fatalf("SavePollResult: %v", err)
 	}
 
@@ -1416,18 +1459,18 @@ func TestSavePollResultKeepsLastSuccessFromMovingBackwards(t *testing.T) {
 	used := 20.0
 	remaining := 80.0
 	reset := first.Add(time.Hour)
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: first,
 		Windows: []QuotaWindow{{Window: "5h", Unit: "tokens", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}, first, first)); err != nil {
 		t.Fatalf("SavePollResult cycle A: %v", err)
 	}
 	// Cycle B attempts later but observes an older timestamp (a cached copy) and
 	// reports that older success: the stored last success must not regress.
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: first.Add(-time.Hour),
 		Windows: []QuotaWindow{{Window: "5h", Unit: "tokens", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: second}, second, first.Add(-time.Hour)); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: second}, second, first.Add(-time.Hour))); err != nil {
 		t.Fatalf("SavePollResult cycle B: %v", err)
 	}
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(second) || !success.Equal(first) {

@@ -33,7 +33,7 @@ type Sink interface {
 	// poll-state anchor — as a single transaction, so a cycle is never observed
 	// half-written and a failed cycle cannot leave a newer snapshot behind an
 	// anchor that was not advanced.
-	SavePollResult(ctx context.Context, provider string, snap store.QuotaSnapshot, health store.HealthRecord, attemptAt, successAt time.Time) error
+	SavePollResult(ctx context.Context, result store.PollResult) error
 }
 
 // Target is one configured provider and the adapter that polls it. The name is
@@ -179,12 +179,22 @@ func (p *Poller) record(ctx context.Context, provider string, st *loopState, sna
 	// not a success, and its state is the one derived from the windows.
 	persisted := observation(provider, snap, p.StaleAfter, at)
 	success := persisted.State != store.QuotaUnknown
-	var successAt time.Time
+	result := store.PollResult{
+		Provider:    provider,
+		Snapshot:    persisted,
+		Health:      health(provider, state),
+		AttemptedAt: at,
+	}
 	if success {
-		successAt = persisted.ObservedAt
+		// The success time is local: it says when this system received a
+		// usable result. The provider's own timestamp stays on the snapshot,
+		// so a provider clock running ahead of ours cannot move the local
+		// success history into the future.
+		successAt := at
+		result.SuccessAt = &successAt
 	}
 	var cycleErr error
-	if err := p.Sink.SavePollResult(ctx, provider, persisted, health(provider, state), at, successAt); err != nil {
+	if err := p.Sink.SavePollResult(ctx, result); err != nil {
 		cycleErr = err
 		p.Log.Error("persist poll result", "provider", provider, "error", cycleErr)
 	}
@@ -195,7 +205,7 @@ func (p *Poller) record(ctx context.Context, provider string, st *loopState, sna
 	if cycleErr == nil {
 		if success {
 			st.consecutiveFailures = 0
-			st.processLastSuccessAt = successAt
+			st.processLastSuccessAt = at
 		} else {
 			st.consecutiveFailures++
 		}

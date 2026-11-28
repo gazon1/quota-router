@@ -689,6 +689,31 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 	return cycles, nil
 }
 
+// PollResult is one polling cycle as it is persisted: the snapshot, the health
+// observation and the local timestamps of the same attempt. They are one value
+// because they are one cycle — a reader has to be able to tell which attempt
+// every row of it came from.
+//
+// The two timestamps are local, and they say different things:
+//
+//   - AttemptedAt is when this system finished the attempt and recorded it.
+//     It anchors the freshness of the cycle: how long ago the provider was
+//     actually asked.
+//   - SuccessAt is when this system received a usable result. It is nil when
+//     the attempt established no quota, which is what keeps the provider's
+//     last successful poll out of the failure history.
+//
+// The provider's own timestamp stays on the snapshot, where it belongs: it says
+// when the provider claims it observed the quota, and it is checked for
+// plausibility on read.
+type PollResult struct {
+	Provider    string
+	Snapshot    QuotaSnapshot
+	Health      HealthRecord
+	AttemptedAt time.Time
+	SuccessAt   *time.Time
+}
+
 // SavePollResult persists one poll cycle — the snapshot, the health observation
 // and the poll-state anchor — inside a single transaction, so a cycle is never
 // observable half-written: either all three land, or none do and the cycle fails
@@ -698,12 +723,20 @@ func (s *Store) PollCycles(ctx context.Context) (map[string]PollCycle, error) {
 // kind belongs to instead of re-deriving recency per table. last_success_at never
 // moves backwards: a cycle that does not establish quota keeps the success time of
 // the cycle before it.
-func (s *Store) SavePollResult(ctx context.Context, provider string, snap QuotaSnapshot, health HealthRecord, attemptAt, successAt time.Time) error {
+func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
+	provider := result.Provider
+	snap := result.Snapshot
+	health := result.Health
+	attemptAt := result.AttemptedAt
 	if provider == "" {
 		return errors.New("poll result: provider must not be empty")
 	}
 	if attemptAt.IsZero() {
 		return errors.New("poll result: attempt time must be set")
+	}
+	var successAt time.Time
+	if result.SuccessAt != nil {
+		successAt = *result.SuccessAt
 	}
 	// A success time after the attempt time cannot be a local success: it is a
 	// provider clock running ahead of ours. Clamping it to the attempt time
@@ -831,8 +864,9 @@ func (s *Store) ControllerState(ctx context.Context, key string) (value string, 
 }
 
 // LatestQuotaSnapshot returns the newest snapshot per provider with its windows.
-// It is routing state, not history: retention keeps these rows. The row is
-// chosen by newestPerProvider, the same predicate retention spares.
+// It is a diagnostic about observations, not the routing state: the row is
+// chosen by newestPerProvider, the newest observation per provider. Retention
+// spares these rows too, but the state routing uses is the committed cycle.
 func (s *Store) LatestQuotaSnapshot(ctx context.Context) ([]QuotaSnapshot, error) {
 	// One read transaction: a prune running between the snapshot query and the
 	// window queries would otherwise delete the selected rows (and cascade their
@@ -845,7 +879,7 @@ func (s *Store) LatestQuotaSnapshot(ctx context.Context) ([]QuotaSnapshot, error
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, provider, state, unknown_reason, source, confidence, observed_at, error
-		 FROM quota_snapshots WHERE `+newestPerProvider("quota_snapshots", true))
+		 FROM quota_snapshots WHERE `+newestPerProvider("quota_snapshots"))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -925,7 +959,7 @@ func windows(ctx context.Context, tx *sql.Tx, snapshotID int64) ([]QuotaWindow, 
 func (s *Store) LatestProviderHealth(ctx context.Context) ([]HealthRecord, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT provider, state, observed_at, error, cooldown_until
-		 FROM provider_health WHERE `+newestPerProvider("provider_health", true))
+		 FROM provider_health WHERE `+newestPerProvider("provider_health"))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -988,12 +1022,13 @@ var (
 	maxPruneBatches = 100
 )
 
-// Prune deletes rows older than the retention bounds, keeping the newest row per
-// provider even when it is older than the bound. It returns the deleted counts.
+// Prune deletes rows older than the retention bounds, keeping the rows that
+// matter even when they are older than the bound. It returns the deleted counts.
 //
-// "Newest" means the same row LatestQuotaSnapshot reads — max observed_at per
-// provider, not max id — so an out-of-order write cannot make cleanup delete the
-// state routing depends on.
+// The spared rows are the ones sparedPerProvider names: the newest observation
+// per provider and the rows of the provider's highest committed cycle. An
+// out-of-order write, or a provider that answers with a cached observation,
+// cannot make cleanup delete the state routing depends on.
 //
 // The small tables are pruned in one transaction, because the rows that are
 // spared and the rows that go are decided together. The high-volume tables are
@@ -1030,10 +1065,10 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 			// function would otherwise be re-evaluated as rows disappear, and
 			// a later row would take the top rank and be spared too.
 			{"quota_snapshots", r.QuotaSnapshots,
-				"WITH spared AS MATERIALIZED (" + newestPerProvider("quota_snapshots", false) + ") " +
+				"WITH spared AS MATERIALIZED (" + sparedPerProvider("quota_snapshots") + ") " +
 					"DELETE FROM quota_snapshots WHERE observed_at < ? AND id NOT IN (SELECT id FROM spared)"},
 			{"provider_health", r.ProviderHealth,
-				"WITH spared AS MATERIALIZED (" + newestPerProvider("provider_health", false) + ") " +
+				"WITH spared AS MATERIALIZED (" + sparedPerProvider("provider_health") + ") " +
 					"DELETE FROM provider_health WHERE observed_at < ? AND id NOT IN (SELECT id FROM spared)"},
 		} {
 			if p.age <= 0 {
@@ -1142,17 +1177,36 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return nil
 }
 
-// newestPerProvider is the one row per provider that the latest readers return:
-// the newest observed_at, ties broken by the highest id. Retention spares
-// exactly that row and the readers select it, so cleanup can never delete what
-// routing depends on. usedAsPredicate reads the row condition the readers put
-// after WHERE; the bare form selects the ids for retention's NOT IN.
-func newestPerProvider(table string, usedAsPredicate bool) string {
+// newestPerProvider is the one row per provider that the latest readers
+// return: the newest observation, ties broken by the highest id. These readers
+// are diagnostics about observations, so they order by observed_at even when a
+// later cycle carries an earlier observation.
+func newestPerProvider(table string) string {
 	ranked := "(SELECT id, ROW_NUMBER() OVER (PARTITION BY provider ORDER BY observed_at DESC, id DESC) rn FROM " + table + ")"
-	if usedAsPredicate {
-		return "id IN (SELECT id FROM " + ranked + " WHERE rn = 1)"
-	}
-	return "SELECT id FROM " + ranked + " WHERE rn = 1"
+	return "id IN (SELECT id FROM " + ranked + " WHERE rn = 1)"
+}
+
+// sparedPerProvider is the set of rows retention keeps whatever their age.
+//
+// Two of them can be the row that matters:
+//
+//   - the newest observation per provider, the row the latest readers return;
+//   - the rows of the provider's highest committed cycle, because that cycle is
+//     the one routing reads.
+//
+// The cycle is the unit of consistency: a provider that answers with a cached
+// observation gets a later cycle whose observation is dated earlier, and a
+// retention that spared only the newest observation would delete the snapshot
+// of the cycle that is actually current. poll_state still points at that
+// cycle, so PollCycles would find no snapshot for it and drop the provider
+// from routing for no reason. Both rows are spared, so pruning can never
+// delete what routing depends on.
+func sparedPerProvider(table string) string {
+	ranked := "(SELECT id, ROW_NUMBER() OVER (PARTITION BY provider ORDER BY observed_at DESC, id DESC) rn FROM " + table + ")"
+	return "SELECT id FROM " + ranked + " WHERE rn = 1" +
+		" UNION SELECT id FROM " + table +
+		" WHERE poll_cycle_id IS NOT NULL AND poll_cycle_id = (SELECT MAX(c.poll_cycle_id) FROM " + table +
+		" c WHERE c.provider = " + table + ".provider)"
 }
 
 func parseTS(v string) (time.Time, error) {

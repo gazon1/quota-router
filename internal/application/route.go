@@ -158,24 +158,39 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID string) (r
 // now, applying the freshness bound. The bound is anchored to the last poll
 // attempt behind the row, not only to the observation: a row written while quota
 // was fresh reads as stale once that attempt is past the bound, which is what a
-// process crash or a polling stop leaves behind. A row whose poll state is
-// missing is treated exactly like an expired one: no durably anchored attempt
-// backs it, so it stays stale instead of becoming current.
+// process crash or a polling stop leaves behind.
+//
+// The policy is explicit about the four ways a row fails to be actionable:
+//
+//   - No anchor: no cycle ever committed for the row, so nothing durable backs
+//     it. A missing poll state is treated exactly like an expired one.
+//   - An anchor in the future: clock skew or a bad write may push an attempt
+//     into tomorrow, and such an attempt cannot prove freshness.
+//   - An anchor older than the bound: the provider was last asked too long ago.
+//   - An observation dated in the future: the provider's clock is ahead of
+//     ours, so the observation cannot be believed — not even when the attempt
+//     that fetched it is fresh.
 //
 // This is the one freshness policy: routing and the status endpoint both call
 // it, so they cannot disagree about which observation is actionable.
 func QuotaAt(snap store.QuotaSnapshot, anchor time.Time, now time.Time, maxAge time.Duration, lowFraction float64) quota.Snapshot {
 	q := quotaSnapshotFromStore(snap, lowFraction)
-	if anchor.IsZero() {
+	switch {
+	case anchor.IsZero():
 		// No durably anchored attempt backs the row, so no cycle ever committed
 		// for it: it must not be actionable.
 		q.Stale = true
-		return q
-	}
-	// A future anchor cannot prove freshness either — clock skew or a bad write
-	// may push an attempt into tomorrow — so only a past observation inside the
-	// bound is fresh quota.
-	if age := now.Sub(anchor); age < 0 || age > maxAge {
+	case now.Sub(anchor) < 0:
+		// A future anchor cannot prove freshness either — clock skew or a bad
+		// write may push an attempt into tomorrow — so only a past observation
+		// inside the bound is fresh quota.
+		q.Stale = true
+	case now.Sub(anchor) > maxAge:
+		q.Stale = true
+	case quota.FutureObservation(snap.ObservedAt, now):
+		// The provider dated its observation ahead of us. The attempt is
+		// fresh, but the observation it fetched is not believable, so the
+		// row stays stale: the cycle is stored, the quota is not usable.
 		q.Stale = true
 	}
 	return q

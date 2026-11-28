@@ -166,9 +166,9 @@ func TestMigration0009LeavesLegacyPollCyclesUnanchored(t *testing.T) {
 	// The first committed cycle after the upgrade is a real cycle: it is
 	// readable, and it does not collide with the unanchored legacy rows.
 	now := first.Add(2 * time.Hour)
-	if err := s.SavePollResult(ctx, "minimax", QuotaSnapshot{
+	if err := s.SavePollResult(ctx, pollResult("minimax", QuotaSnapshot{
 		Provider: "minimax", State: QuotaAvailable, Source: "test", Confidence: Reported, ObservedAt: now,
-	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now); err != nil {
+	}, HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: now}, now, now)); err != nil {
 		t.Fatalf("SavePollResult after the upgrade: %v", err)
 	}
 	cycles, err = s.PollCycles(ctx)

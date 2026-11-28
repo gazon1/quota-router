@@ -490,13 +490,19 @@ func (h *harness) seed(t *testing.T, provider string, state store.QuotaState, re
 	used := limit - remaining
 	reset := time.Now().Add(time.Hour).UTC()
 	now := time.Now().UTC()
-	require.NoError(t, h.store.SavePollResult(context.Background(), provider, store.QuotaSnapshot{
-		Provider: provider, State: state, Source: "test", Confidence: store.Reported,
-		ObservedAt: now,
-		Windows:    []store.QuotaWindow{{Window: "5h", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-	}, store.HealthRecord{
-		Provider: provider, State: store.Healthy, ObservedAt: now,
-	}, now, now), "SavePollResult")
+	require.NoError(t, h.store.SavePollResult(context.Background(), store.PollResult{
+		Provider: provider,
+		Snapshot: store.QuotaSnapshot{
+			Provider: provider, State: state, Source: "test", Confidence: store.Reported,
+			ObservedAt: now,
+			Windows:    []store.QuotaWindow{{Window: "5h", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
+		},
+		Health: store.HealthRecord{
+			Provider: provider, State: store.Healthy, ObservedAt: now,
+		},
+		AttemptedAt: now,
+		SuccessAt:   &now,
+	}), "SavePollResult")
 }
 
 func (h *harness) decisionID(t *testing.T) string {
