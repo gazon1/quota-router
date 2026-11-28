@@ -155,7 +155,9 @@ grouped only by the route that was actually used, quota/health freshness and
 unknown coverage at decision time, what the shadow writer wrote, failed or
 dropped, and
 a readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with the exact
-gates behind it. A suggestion is counterfactual metadata: the suggested route
+gates behind it. A window whose evidence has a hole — a dropped or failed write,
+a truncated read, an evaluation left unread, or a period that predates the
+writer — is never `PASS`. A suggestion is counterfactual metadata: the suggested route
 was never called, so no outcome is ever attributed to it. See
 [docs/shadow-routing.md](./docs/shadow-routing.md).
 

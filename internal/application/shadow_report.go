@@ -155,6 +155,10 @@ type ShadowReportWindow struct {
 	// EvaluationsRead is how many it actually read. A number below the limit
 	// means the window held fewer evaluations than the limit allows.
 	EvaluationsRead int `json:"evaluations_read"`
+	// EvaluationsTruncated says the window holds more evaluations than the
+	// report read: it read the newest ones and left the rest unexamined.
+	// The evidence is then a sample of the window, not the window.
+	EvaluationsTruncated bool `json:"evaluations_truncated"`
 	// UsageEventsRead is how many request/outcome events the report read.
 	UsageEventsRead int `json:"usage_events_read"`
 	// UsageTruncated says the events read may be incomplete: a query hit its
@@ -388,8 +392,8 @@ func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageR
 }
 
 // WithWriterStats attaches the shadow writer whose state the report shows. The
-// writer is optional: a report without it says nothing about dropped
-// evaluations.
+// writer is optional: a report without it says nothing about dropped or failed
+// evaluations, and cannot certify that the evidence of its window is complete.
 func (s *ShadowReportService) WithWriterStats(w ShadowWriterStatsProvider) *ShadowReportService {
 	s.writer = w
 	return s
@@ -435,9 +439,16 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 		report.Readiness = insufficient("shadow evaluation is not available in this deployment")
 		return report, nil
 	}
-	records, err := s.shadow.ShadowDecisions(ctx, since, until, limit)
+	// The report reads one evaluation more than it analyses: a window that
+	// holds more evaluations than the limit is then visible instead of being
+	// silently cut down to the newest ones.
+	records, err := s.shadow.ShadowDecisions(ctx, since, until, limit+1)
 	if err != nil {
 		return report, err
+	}
+	if len(records) > limit {
+		report.Window.EvaluationsTruncated = true
+		records = records[:limit]
 	}
 	report.Window.EvaluationsRead = len(records)
 
@@ -848,6 +859,7 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 // INSUFFICIENT_DATA; a policy that does not reproduce its own live decisions
 // fails.
 func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
+	covered, coverage := writerCoverage(report)
 	gates := []ShadowGate{
 		{
 			Name:     "observation_duration",
@@ -872,10 +884,12 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped or failed and no observed event was truncated",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s",
-				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions, writerScopeNote(report.Writer)),
-			Met:    report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.Window.UsageTruncated,
+			Required: "no evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s%s",
+				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions,
+				evaluationTruncationNote(report.Window), coverage),
+			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 &&
+				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
 			Detail: "a hole in the evidence is a hole in the conclusion",
 		},
 		{
@@ -914,14 +928,36 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 	return ShadowReadiness{Status: status, Summary: summary, Gates: gates, Reasons: reasons}
 }
 
-// writerScopeNote says how far the writer counters reach. They are
-// process-local, so they never prove that a window that predates the running
-// process was complete.
-func writerScopeNote(writer ShadowWriterState) string {
-	if writer.Scope == "" {
+// evaluationTruncationNote says that the window holds evaluations the report
+// did not read.
+func evaluationTruncationNote(window ShadowReportWindow) string {
+	if !window.EvaluationsTruncated {
 		return ""
 	}
-	return fmt.Sprintf(" (the writer counters cover the running process only, since %s)", writer.StartedAt.Format(time.RFC3339))
+	return fmt.Sprintf(", the window holds more evaluations than the %d the report read", window.EvaluationLimit)
+}
+
+// writerCoverage says whether the writer observed the whole requested window,
+// and why not when it did not.
+//
+// The writer counters are process-local: they cover the evaluations this
+// process wrote and nothing before it. A window that opens before the writer
+// started holds evaluations this process never saw, and their counters cannot
+// speak about them — so the evidence of such a window is not certified
+// complete.
+func writerCoverage(report *ShadowReport) (bool, string) {
+	writer := report.Writer
+	switch {
+	case writer.Scope == "":
+		return false, ", no writer information: the report cannot tell whether the evaluations were stored completely"
+	case writer.StartedAt.IsZero():
+		return false, ", the writer does not say when it started, so it cannot be said to have covered the window"
+	case report.Window.Since.Before(writer.StartedAt):
+		gap := writer.StartedAt.Sub(report.Window.Since).Truncate(time.Second)
+		return false, fmt.Sprintf(", the window opened %s before the writer started: the counters cannot speak about those evaluations", gap)
+	default:
+		return true, fmt.Sprintf(", the writer covered the window (its counters run since %s)", writer.StartedAt.Format(time.RFC3339))
+	}
 }
 
 // insufficient is the readiness of a report that has no evidence at all.

@@ -462,7 +462,10 @@ func TestShadowReportReadinessPassesWithSufficientEvidence(t *testing.T) {
 			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
 		},
 	}
-	svc := NewShadowReportService(shadowConfig(), fake, fake)
+	// The writer has been running since before the window opened, so its
+	// counters cover the whole window.
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: first.Add(-2 * time.Hour)})
 
 	report, err := svc.Report(context.Background(), ShadowReportRequest{
 		Since: first.Add(-time.Hour),
@@ -652,10 +655,19 @@ func TestShadowReportShowsMixedFingerprints(t *testing.T) {
 type fakeWriterState struct {
 	dropped int64
 	failed  int64
+	// started is when the writer began counting. The zero time means the
+	// writer covered everything: it never says when it started.
+	started time.Time
 }
 
 func (f fakeWriterState) ShadowWriterState() ShadowWriterState {
-	return ShadowWriterState{QueueCapacity: shadowQueueCapacity, Dropped: f.dropped, Failed: f.failed}
+	return ShadowWriterState{
+		QueueCapacity: shadowQueueCapacity,
+		Dropped:       f.dropped,
+		Failed:        f.failed,
+		Scope:         "process",
+		StartedAt:     f.started,
+	}
 }
 
 // An evaluation the writer could not store is a hole in the evidence: the
@@ -835,6 +847,91 @@ func TestShadowReportExplainsAnEmptyDisabledWindow(t *testing.T) {
 	assert.Equal(t, 0, report.Totals.Evaluations)
 	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status)
 	assert.Contains(t, report.Readiness.Summary, "shadow evaluation is disabled")
+}
+
+// The writer counters are process-local: a window that opens before the
+// writer started holds evaluations this process never saw, and their
+// completeness cannot be established. The report says so instead of passing.
+func TestShadowReportFailsCompletenessWhenTheWindowPredatesTheWriter(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+		},
+	}
+	// The writer started two hours into the window: the first evaluation was
+	// written by an earlier process.
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: first.Add(time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met)
+	assert.Contains(t, completeness.Observed, "before the writer started", "the gate does not explain the missing coverage")
+}
+
+// A window with more evaluations than the report may read is truncated: the
+// report analyses the newest ones and says that the rest were left unread.
+func TestShadowReportMarksTruncatedEvaluations(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	records := make([]store.ShadowDecisionRecord, 0, shadowReportMaxRecords+10)
+	for i := range shadowReportMaxRecords + 10 {
+		records = append(records, shadowFixture(t, fmt.Sprintf("d%d", i), "cc-coding", "cc-coding", at))
+	}
+	fake := &fakeShadowStore{records: records}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: at.Add(-time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.True(t, report.Window.EvaluationsTruncated, "the report did not say that it left evaluations unread")
+	assert.Equal(t, shadowReportMaxRecords, report.Window.EvaluationsRead)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met)
+	assert.Contains(t, completeness.Observed, "more evaluations than", "the gate does not report the unread evaluations")
+}
+
+// The worker must not start while the writer is closing: the wait for it and
+// its start are ordered by the same lock.
+func TestShadowWriterCloseRacesTheFirstEnqueue(t *testing.T) {
+	for range 200 {
+		w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			w.close()
+		}()
+		wg.Wait()
+	}
 }
 
 // The recommendation distribution counts the decisions that found no eligible

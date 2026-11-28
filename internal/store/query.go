@@ -35,6 +35,11 @@ const (
 	// MaxUsageQueryLimit is the hard cap on one query. It is exported so a
 	// consumer that reads in batches knows where the cap of one query is.
 	MaxUsageQueryLimit = 1000
+	// MaxShadowDecisionQueryLimit is the hard cap on one shadow decision
+	// read. It is one above the report's evaluation limit on purpose: a
+	// report that reads one row more than it analyses can tell that the
+	// window holds more evaluations than it read.
+	MaxShadowDecisionQueryLimit = MaxUsageQueryLimit + 1
 )
 
 // QueryUsageRecords returns the matching events, newest observation first.
@@ -238,8 +243,8 @@ func (s *Store) ShadowDecisions(ctx context.Context, since, until time.Time, lim
 	if limit <= 0 {
 		limit = defaultUsageQueryLimit
 	}
-	if limit > MaxUsageQueryLimit {
-		limit = MaxUsageQueryLimit
+	if limit > MaxShadowDecisionQueryLimit {
+		limit = MaxShadowDecisionQueryLimit
 	}
 	var (
 		where []string

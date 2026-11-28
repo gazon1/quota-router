@@ -86,13 +86,15 @@ func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
 // enqueue hands one evaluation to the writer. It never blocks and never waits
 // for the store: a full queue drops the evaluation and counts it.
 func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// The worker starts under the lock that close() takes, so the wait group
+	// is raised before any wait for it can begin.
 	w.start.Do(func() {
 		w.log = log
 		w.wg.Add(1)
 		go w.run()
 	})
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
 		w.dropped.Add(1)
 		return
@@ -126,6 +128,9 @@ func (w *shadowWriter) run() {
 
 // close drains the queue and waits for the worker to stop, so the store is
 // never closed under a write in flight.
+//
+// The queue is closed under the lock that enqueue takes, so a late evaluation
+// can neither be sent to a closed queue nor start a worker after the wait.
 func (w *shadowWriter) close() {
 	w.mu.Lock()
 	if w.closed {
@@ -133,8 +138,8 @@ func (w *shadowWriter) close() {
 		return
 	}
 	w.closed = true
-	w.mu.Unlock()
 	close(w.queue)
+	w.mu.Unlock()
 	w.wg.Wait()
 }
 

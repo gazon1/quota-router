@@ -95,7 +95,7 @@ used, and aggregates them into fixed sections:
 
 | Section | What it says |
 |---|---|
-| `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read |
+| `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read — and whether either read was cut short |
 | `policy` | Whether shadow was enabled, and the policy versions and configuration fingerprints the evidence belongs to |
 | `thresholds` | The configured minimum duration and minimum correlated observations |
 | `totals` | Evaluations, completed, unavailable (failures), correlated, uncorrelated, ambiguous |
@@ -117,11 +117,22 @@ never presented as a complete one. The decisions the report never reached are
 ambiguous as well: it did not establish that their requests were uncorrelated,
 it stopped reading them.
 
+The evaluations are read with a bound too: the report reads one evaluation
+more than it analyses, so a window that holds more evaluations than the limit
+is visible instead of being silently cut down to the newest ones. When that
+happens the `window` section says so (`evaluations_truncated`) and the
+`evidence_completeness` gate fails: the report analysed a sample of the
+window, not the window.
+
 The `writer` counters are **process-local**: they cover the writes of the
 running process and reset on a restart, so they say nothing about a window
 that predates it. The section names its scope (`scope`) and when the writer
 started (`started_at`) for that reason. A reset counter is never read as
-proof that an earlier window was complete.
+proof that an earlier window was complete — and the completeness gate holds
+the report to it: a window that opens before the writer started cannot be
+certified complete, and the gate says how much of the window the writer never
+saw. A deployment with no writer at all — shadow switched off — has no writer
+information and cannot certify completeness either.
 
 ### Readiness gates
 
@@ -130,7 +141,7 @@ proof that an earlier window was complete.
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
-| `evidence_completeness` | No evaluation was dropped or failed and no observed event was truncated | `INSUFFICIENT_DATA` |
+| `evidence_completeness` | No evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every completed evaluation suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
 The duration gate is measured on the **evaluations**, not on the requested
@@ -189,13 +200,15 @@ answer for a thin window; it is not a failure of the policy.
   usage report arrives late, is duplicated or names no decision stays
   uncorrelated.
 - The evidence can have holes. An evaluation the writer could not store — a
-  full queue, or a write the store refused — and an observed event the report
-  could not read are holes in the window. Both are counted, both are shown, and
-  the `evidence_completeness` gate fails while they are there.
+  full queue, or a write the store refused — an observed event the report
+  could not read and an evaluation the report never read are holes in the
+  window. All are counted, all are shown, and the `evidence_completeness`
+  gate fails while they are there.
 - The writer counters are process-local. They cover the writes of the running
   process and reset on a restart, so they cannot show that a window that
   predates the process was complete. The report names their scope instead of
-  pretending they cover the window.
+  pretending they cover the window, and the completeness gate holds a window
+  that the writer did not cover to `INSUFFICIENT_DATA`.
 - The shadow policy is the deployed policy. The report re-evaluates the same
   selector on the same snapshot, so `policy_reproduction` is a self-consistency
   check: it proves the shadow branch still behaves like the live path. It does
