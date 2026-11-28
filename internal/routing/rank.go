@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectState) ([]candidate, bool, bool, []string) {
+func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectState) ([]candidate, bool, bool, []string, string) {
 	if len(cs) == 0 {
-		return nil, false, false, nil
+		return nil, false, false, nil, ""
 	}
 	type ranked struct {
 		c               candidate
@@ -96,13 +96,48 @@ func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectS
 	} else {
 		reasons = append(reasons, "selected by deterministic stable ordering")
 	}
+	// The selection reason explains why the winner won. It is built here,
+	// where the ranking knows it, and stays independent of the decision's
+	// general reason list: that list may start with a rejected request that
+	// says nothing about the route that won instead.
+	selection := fmt.Sprintf("selected %q", rankedList[0].c.Alias)
+	switch {
+	case prefInfluenced && rankedList[0].hasModelPref:
+		selection += fmt.Sprintf(" by configured priority: provider %q (priority %d), model priority %d", rankedList[0].c.Provider, rankedList[0].providerRank, rankedList[0].modelRank)
+	case prefInfluenced:
+		selection += fmt.Sprintf(" by configured provider priority %q (%d)", rankedList[0].c.Provider, rankedList[0].providerRank)
+	default:
+		selection += " by deterministic stable ordering"
+	}
 	if perfInfluenced {
 		reasons = append(reasons, fmt.Sprintf("performance broke tie among equal-priority candidates for %q", rankedList[0].c.Alias))
+		selection += "; performance broke the tie among equal-priority candidates"
 	}
 	if req.Preference != nil {
-		reasons = append(reasons, preferenceReason(req.Preference, rankedList[0].c))
+		prefReason := preferenceReason(req.Preference, rankedList[0].c)
+		reasons = append(reasons, prefReason)
+		// A satisfied request preference is part of why this route won; an
+		// unsatisfied one explains what the request asked for, not the win.
+		if preferenceSatisfied(req.Preference, rankedList[0].c) {
+			selection += "; " + prefReason
+		}
 	}
-	return out, prefInfluenced, perfInfluenced, reasons
+	return out, prefInfluenced, perfInfluenced, reasons, selection
+}
+
+// preferenceSatisfied reports whether the request preference picked the
+// selected candidate: the named model, or a model of the named provider.
+func preferenceSatisfied(pref *RoutePreference, selected candidate) bool {
+	if pref == nil {
+		return false
+	}
+	if p := strings.TrimSpace(pref.ModelAlias); p != "" {
+		return p == selected.Alias
+	}
+	if p := strings.TrimSpace(pref.Provider); p != "" {
+		return p == selected.Provider
+	}
+	return false
 }
 
 func usablePerformance(state SelectState, alias string) (PerformanceRecord, bool) {

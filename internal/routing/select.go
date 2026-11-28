@@ -25,6 +25,15 @@ type Decision struct {
 	// SelectedProvider is the provider of the selected alias. Empty when no
 	// candidate is eligible.
 	SelectedProvider string `json:"selected_provider,omitempty"`
+	// SelectedReasonCode is the stable code of the policy result that chose
+	// the selected route. Empty when no candidate was eligible.
+	SelectedReasonCode ReasonCode `json:"selected_reason_code,omitempty"`
+	// SelectedReason explains why the selected route was chosen. It is set
+	// where the selector chooses the route, so it always describes the route
+	// that won — a rejected request leaves its own reason behind, but that
+	// reason says nothing about the route that was picked instead. Empty when
+	// no candidate was eligible.
+	SelectedReason string `json:"selected_reason,omitempty"`
 	// DecisionID is a stable identifier derived from the decision inputs and
 	// outcome. Identical inputs, state, and policy version produce the same ID.
 	DecisionID string `json:"decision_id"`
@@ -37,6 +46,11 @@ type Decision struct {
 	Rejected []RejectedCandidate `json:"rejected,omitempty"`
 	// Stages records per-stage outcomes for explanation.
 	Stages []StageOutcome `json:"stages,omitempty"`
+	// Candidates is the evaluated candidate set in evaluation order: every
+	// candidate the selector looked at, with the stable reason code that
+	// decided its fate and the observations the hard checks read. It is empty
+	// when the request was rejected before any candidate was evaluated.
+	Candidates []CandidateEvaluation `json:"candidates,omitempty"`
 	// AffinityInfluenced reports whether session affinity kept the selected
 	// candidate.
 	AffinityInfluenced bool `json:"affinity_influenced"`
@@ -66,11 +80,14 @@ type Decision struct {
 // about the route — holding a session on it would send the conversation's
 // requests into the very rate limiting the cooldown exists to avoid.
 type RejectedCandidate struct {
-	Alias     string `json:"alias"`
-	Provider  string `json:"provider"`
-	Stage     string `json:"stage"`
-	Reason    string `json:"reason"`
-	Transient bool   `json:"transient,omitempty"`
+	Alias    string `json:"alias"`
+	Provider string `json:"provider"`
+	Stage    string `json:"stage"`
+	// Code is the stable reason code of the elimination. The prose below is
+	// for a human and may be reworded; the code is what a consumer branches on.
+	Code      ReasonCode `json:"code"`
+	Reason    string     `json:"reason"`
+	Transient bool       `json:"transient,omitempty"`
 }
 
 // StageOutcome summarizes one decision stage.
@@ -144,15 +161,31 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 	if state.HealthMaxAge <= 0 {
 		state.HealthMaxAge = state.QuotaMaxAge
 	}
+	if err := req.Validate(); err != nil {
+		// An invalid request is refused before any candidate is looked at, so
+		// the decision carries no candidate set: nothing was considered.
+		d := Decision{
+			Request:           req,
+			PolicyVersion:     PolicyVersion,
+			OverrideRequested: req.Override != nil,
+			Reasons:           []string{fmt.Sprintf("request invalid: %v", err)},
+		}
+		d.DecisionID = decisionID(req, state, d, s.Catalogue)
+		return d
+	}
+	d := s.selectRoute(req, state)
+	d.Candidates = s.evaluateCandidates(d, state)
+	return d
+}
+
+// selectRoute runs the decision stages. Select wraps it, because the evaluated
+// candidate set is assembled from what the stages decided and from the state
+// they read.
+func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	d := Decision{
 		Request:           req,
 		PolicyVersion:     PolicyVersion,
 		OverrideRequested: req.Override != nil,
-	}
-	if err := req.Validate(); err != nil {
-		d.Reasons = []string{fmt.Sprintf("request invalid: %v", err)}
-		d.DecisionID = decisionID(req, state, d, s.Catalogue)
-		return d
 	}
 
 	candidates, configElim := s.initialCandidates()
@@ -198,7 +231,9 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 			d.SelectedAlias = selected.Alias
 			d.SelectedProvider = selected.Provider
 			d.OverrideApplied = true
-			d.Reasons = append(d.Reasons, fmt.Sprintf("manual override selected %q", target))
+			d.SelectedReasonCode = ReasonSelectedByOverride
+			d.SelectedReason = fmt.Sprintf("manual override selected %q", target)
+			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(selected.Alias); ok {
 				d.ConfiguredPriority = &cp
 			}
@@ -233,10 +268,12 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 				// expiry bounds how long that patience lasts; a durable exclusion
 				// ends it immediately.
 				note = "affinity held through transient exclusions"
-				d.Reasons = append(d.Reasons, fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why))
+				d.SelectedReason = fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why)
 			} else {
-				d.Reasons = append(d.Reasons, fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias))
+				d.SelectedReason = fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias)
 			}
+			d.SelectedReasonCode = ReasonSelectedByAffinity
+			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(affinityCandidate.Alias); ok {
 				d.ConfiguredPriority = &cp
 			}
@@ -249,7 +286,7 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 	}
 	d.recordStage("session_affinity", candidates, nil, affinityStageNote(req, state, affinityApplies, d.Rejected))
 
-	ranked, prefInfluenced, perfInfluenced, rankReasons := s.rankCandidates(candidates, req, state)
+	ranked, prefInfluenced, perfInfluenced, rankReasons, selectionReason := s.rankCandidates(candidates, req, state)
 	if len(ranked) == 0 {
 		d.Reasons = append(d.Reasons, "no eligible candidate after all decision stages")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
@@ -259,6 +296,8 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 	selected := ranked[0]
 	d.SelectedAlias = selected.Alias
 	d.SelectedProvider = selected.Provider
+	d.SelectedReasonCode = ReasonSelectedByPreference
+	d.SelectedReason = selectionReason
 	d.ConfiguredPreferenceInfluenced = prefInfluenced
 	d.PerformanceInfluenced = perfInfluenced
 	d.Reasons = append(d.Reasons, rankReasons...)
@@ -322,7 +361,7 @@ func (s Selector) initialCandidates() ([]candidate, []RejectedCandidate) {
 	for _, alias := range aliases {
 		m := s.Catalogue.ModelAliases[alias]
 		if !m.IsEnabled() {
-			elim = append(elim, RejectedCandidate{Alias: alias, Provider: m.Provider(), Stage: "configuration", Reason: "model disabled"})
+			elim = append(elim, RejectedCandidate{Alias: alias, Provider: m.Provider(), Stage: "configuration", Code: ReasonModelDisabled, Reason: "model disabled"})
 			continue
 		}
 		out = append(out, candidate{Alias: alias, Provider: m.Provider(), Model: m})

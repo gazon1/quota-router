@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -484,4 +485,175 @@ func TestRouteDependencyFailuresReturnErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, "routing decision audit persistence failed", err.Error())
 	})
+}
+
+// The persisted decision carries the evaluated candidate set and the stable
+// reason code of the route that was chosen, so the history can explain a
+// decision without the selector being run again.
+func TestRoutePersistsCandidatesAndReasonCode(t *testing.T) {
+	svc, _, _, dec := newTestService()
+	got, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "selected_by_preference", rec.SelectedReasonCode)
+	assert.Equal(t, got.SelectedAlias, rec.SelectedAlias)
+	require.Len(t, rec.Candidates, 2, "every evaluated candidate must be persisted")
+	assert.Equal(t, "cc-coding", rec.Candidates[0].Alias)
+	assert.True(t, rec.Candidates[0].Selected)
+	assert.Equal(t, "selected_by_preference", rec.Candidates[0].ReasonCode)
+	assert.Equal(t, "mm-fast", rec.Candidates[1].Alias)
+	assert.False(t, rec.Candidates[1].Selected)
+	assert.Equal(t, "eligible_not_selected", rec.Candidates[1].ReasonCode)
+}
+
+// The decision records what the request asked for: the alias the override
+// named and the provider the preference named. An operator reading the history
+// sees the request, not only the outcome of it.
+func TestRouteRecordsRequestedMetadata(t *testing.T) {
+	svc, _, _, dec := newTestService()
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{ModelAlias: "cc-coding"}
+	// The preference names a provider only: it does not contradict the
+	// override, and it is the only place a provider was asked for.
+	req.Preference = &routing.RoutePreference{Provider: "commandcode"}
+	_, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "cc-coding", rec.RequestedAlias, "the requested alias is not recorded")
+	assert.Equal(t, "commandcode", rec.RequestedProvider, "the requested provider is not recorded")
+	assert.True(t, rec.Explicit, "the override is not recorded as explicit")
+
+	// A request that names nothing records nothing: an absent request is not
+	// an empty preference.
+	_, err = svc.Route(context.Background(), routeReq("s2"))
+	require.NoError(t, err)
+	require.Len(t, dec.records, 2)
+	assert.Empty(t, dec.records[1].RequestedAlias)
+	assert.Empty(t, dec.records[1].RequestedProvider)
+}
+
+// A decision that selected nothing records nothing about a selection: the
+// history must not claim a route that was never chosen.
+func TestRouteWithoutEligibleCandidateRecordsNoSelection(t *testing.T) {
+	cfg := testConfig()
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaExhausted, 0), quotaSnap("minimax", store.QuotaExhausted, 0)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+	}
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeDecisions{}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+
+	got, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Empty(t, got.SelectedAlias, "a route was selected although nothing was eligible")
+
+	require.Len(t, dec.records, 1)
+	rec := dec.records[0]
+	assert.Empty(t, rec.SelectedAlias, "the decision record names a route that was not chosen")
+	assert.Empty(t, rec.SelectedProvider)
+	assert.Empty(t, rec.SelectedReasonCode, "the decision record explains a selection that did not happen")
+	assert.Len(t, rec.Candidates, 2, "the candidates that were evaluated are still recorded")
+	for _, c := range rec.Candidates {
+		assert.False(t, c.Selected)
+	}
+}
+
+// The decision payload carries the candidate set too, so a reader of the
+// immutable snapshot sees the same set as the candidate rows.
+func TestRoutePersistsCandidateSetInPayload(t *testing.T) {
+	svc, _, _, dec := newTestService()
+	_, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	require.Len(t, dec.records, 1)
+
+	var payload struct {
+		Candidates []struct {
+			Alias      string `json:"alias"`
+			ReasonCode string `json:"reason_code"`
+		} `json:"candidates"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(dec.records[0].Payload), &payload), "payload")
+	require.Len(t, payload.Candidates, 2)
+	assert.Equal(t, "cc-coding", payload.Candidates[0].Alias)
+	assert.Equal(t, "selected_by_preference", payload.Candidates[0].ReasonCode)
+}
+
+// A rejected manual override leaves its own reason in the decision, but the
+// stored selected_reason must describe the route that actually won. Otherwise
+// the history explains the request that failed instead of the route in use.
+func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
+	cfg := testConfig()
+	on := true
+	cfg.LiteLLM.ModelAliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Enabled: &on}
+	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
+
+	// The override target is out of quota, so the override cannot be applied
+	// and the normal selection decides.
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+	}
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeDecisions{}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}
+	got, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "cc-coding", got.SelectedAlias)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "selected_by_preference", rec.SelectedReasonCode)
+	assert.Contains(t, rec.SelectedReason, "cc-coding", "the stored reason does not name the chosen route")
+	assert.NotContains(t, rec.SelectedReason, "mm-general", "the stored reason describes the rejected override")
+	assert.NotContains(t, rec.SelectedReason, "override", "the stored reason describes the rejected override")
+
+	// The general reason list is still the full explanation of the decision,
+	// including why the override was rejected.
+	var payload struct {
+		Reasons []string `json:"reasons"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &payload), "payload")
+	assert.Contains(t, payload.Reasons[0], "manual override \"mm-general\" rejected", "the decision lost the reason of the rejected request")
+}
+
+// The same rule holds when the route is chosen by affinity: the stored reason
+// explains the pin that won, not the override that was rejected.
+func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
+	cfg := testConfig()
+	on := true
+	cfg.LiteLLM.ModelAliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Enabled: &on}
+	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
+
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+	}
+	now := time.Now().UTC()
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{
+		"s1": {SessionID: "s1", Alias: "cc-coding", CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Hour)},
+	}}
+	dec := &fakeDecisions{}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}
+	got, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "cc-coding", got.SelectedAlias)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "selected_by_affinity", rec.SelectedReasonCode)
+	assert.Contains(t, rec.SelectedReason, "cc-coding", "the stored reason does not name the chosen route")
+	assert.Contains(t, rec.SelectedReason, "affinity")
+	assert.NotContains(t, rec.SelectedReason, "mm-general", "the stored reason describes the rejected override")
 }

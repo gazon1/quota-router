@@ -94,8 +94,11 @@ func TestLegacyRowsGetStableEventIDs(t *testing.T) {
 	}
 
 	// Rolling back and migrating again must not change the identities.
-	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("Down: %v", err)
+	// Down to the shape before the event contract: both the candidate history
+	// and the event table go away, and what is left is the single-provenance
+	// shape the old build could hold.
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("Up again: %v", err)
@@ -145,9 +148,10 @@ func TestUpgradeDowngradeUpgradeKeepsLegacyRows(t *testing.T) {
 	}
 
 	// The old shape holds one provenance for both counts, so the estimate stays
-	// an estimate on the way down.
-	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("Down: %v", err)
+	// an estimate on the way down. Down to the shape before the event contract:
+	// the candidate history and the event table go away together.
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
 	}
 	var provenance string
 	if err := s.db.QueryRowContext(ctx,
@@ -205,8 +209,11 @@ func TestDownMigrationKeepsTheWeakerProvenance(t *testing.T) {
 			}
 		})
 	}
-	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("Down: %v", err)
+	// Down to the shape before the event contract: the candidate history and
+	// the event table go away, and what is left is the single-provenance shape
+	// the old build could hold.
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT request_id, provenance FROM usage_records ORDER BY id`)
 	if err != nil {

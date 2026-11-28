@@ -187,13 +187,45 @@ func (s *Store) QueryUsageConflicts(ctx context.Context, q UsageConflictQuery) (
 	return out, nil
 }
 
-// LatestRoutingDecisions returns the newest routing decisions, newest first.
+// LatestRoutingDecisions returns the newest routing decisions, newest first,
+// each with the candidate set that was evaluated for it.
 func (s *Store) LatestRoutingDecisions(ctx context.Context, limit int) ([]RoutingDecisionRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit, payload, created_at
+	// One read transaction: a decision and its candidate set are one historical
+	// record. A prune running between the two reads would delete the decision
+	// and cascade its candidates, and the caller would get a decision with an
+	// incomplete candidate set — a record that never existed.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer tx.Rollback()
+
+	out, err := latestRoutingDecisions(ctx, tx, limit)
+	if err != nil {
+		return nil, err
+	}
+	// The candidates are read for the decisions this call returned, in one
+	// query: a candidate row belongs to the decision it was evaluated for, and
+	// a decision without its candidates is not valid history.
+	candidates, err := decisionCandidates(ctx, tx, out)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Candidates = candidates[out[i].DecisionID]
+	}
+	return out, nil
+}
+
+// latestRoutingDecisions reads the newest decisions, newest first.
+func latestRoutingDecisions(ctx context.Context, tx *sql.Tx, limit int) ([]RoutingDecisionRecord, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
+		        requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
+		        payload, created_at
 		 FROM routing_decisions ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, classify(err)
@@ -205,21 +237,112 @@ func (s *Store) LatestRoutingDecisions(ctx context.Context, limit int) ([]Routin
 		var (
 			rec                        RoutingDecisionRecord
 			alias, provider, taskClass sql.NullString
+			requestedAlias             sql.NullString
+			requestedProvider          sql.NullString
+			selectedCode               sql.NullString
+			selectedReason             sql.NullString
+			affinityExpiresAt          sql.NullString
 			explicit                   int
 			createdAt                  string
 		)
 		if err := rows.Scan(&rec.DecisionID, &rec.PolicyVersion, &rec.SessionID, &alias, &provider,
-			&taskClass, &explicit, &rec.Payload, &createdAt); err != nil {
+			&taskClass, &explicit, &requestedAlias, &requestedProvider, &selectedCode, &selectedReason,
+			&affinityExpiresAt, &rec.Payload, &createdAt); err != nil {
 			return nil, classify(err)
 		}
 		rec.SelectedAlias = alias.String
 		rec.SelectedProvider = provider.String
 		rec.TaskClass = taskClass.String
 		rec.Explicit = explicit == 1
+		rec.RequestedAlias = requestedAlias.String
+		rec.RequestedProvider = requestedProvider.String
+		rec.SelectedReasonCode = selectedCode.String
+		rec.SelectedReason = selectedReason.String
+		if affinityExpiresAt.Valid {
+			t, err := parseTS(affinityExpiresAt.String)
+			if err != nil {
+				return nil, fmt.Errorf("routing decision: %w", err)
+			}
+			rec.AffinityExpiresAt = &t
+		}
 		if rec.CreatedAt, err = parseTS(createdAt); err != nil {
 			return nil, fmt.Errorf("routing decision: %w", err)
 		}
 		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classify(err)
+	}
+	rows.Close()
+	return out, nil
+}
+
+// decisionCandidates reads the candidate rows of the given decisions, grouped
+// by the decision id they belong to.
+func decisionCandidates(ctx context.Context, tx *sql.Tx, recs []RoutingDecisionRecord) (map[string][]RoutingDecisionCandidate, error) {
+	out := map[string][]RoutingDecisionCandidate{}
+	if len(recs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(recs)), ",")
+	args := make([]any, 0, len(recs))
+	for _, rec := range recs {
+		args = append(args, rec.DecisionID)
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage, reason_code,
+		        reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
+		        health_state, health_reason, health_observed_at, cooldown_until
+		 FROM routing_decision_candidates WHERE decision_id IN (`+placeholders+`) ORDER BY decision_id, ordinal`, args...)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			decisionID                      string
+			c                               RoutingDecisionCandidate
+			selected, eligible, transient   int
+			eliminatedStage                 sql.NullString
+			reason                          sql.NullString
+			quotaState, quotaReason         sql.NullString
+			healthState, healthReason       sql.NullString
+			quotaObservedAt, quotaResetAt   sql.NullString
+			healthObservedAt, cooldownUntil sql.NullString
+		)
+		if err := rows.Scan(&decisionID, &c.Ordinal, &c.Alias, &c.Provider, &selected, &eligible, &eliminatedStage,
+			&c.ReasonCode, &reason, &transient, &quotaState, &quotaReason, &quotaObservedAt, &quotaResetAt,
+			&healthState, &healthReason, &healthObservedAt, &cooldownUntil); err != nil {
+			return nil, classify(err)
+		}
+		c.Selected = selected == 1
+		c.Eligible = eligible == 1
+		c.Transient = transient == 1
+		c.EliminatedStage = eliminatedStage.String
+		c.Reason = reason.String
+		c.QuotaState = quotaState.String
+		c.QuotaUnknownReason = quotaReason.String
+		c.HealthState = healthState.String
+		c.HealthReason = healthReason.String
+		for _, f := range []struct {
+			dst **time.Time
+			src sql.NullString
+		}{
+			{&c.QuotaObservedAt, quotaObservedAt},
+			{&c.QuotaResetAt, quotaResetAt},
+			{&c.HealthObservedAt, healthObservedAt},
+			{&c.CooldownUntil, cooldownUntil},
+		} {
+			if !f.src.Valid {
+				continue
+			}
+			t, err := parseTS(f.src.String)
+			if err != nil {
+				return nil, fmt.Errorf("routing decision candidate: %w", err)
+			}
+			*f.dst = &t
+		}
+		out[decisionID] = append(out[decisionID], c)
 	}
 	return out, classify(rows.Err())
 }

@@ -110,6 +110,24 @@ different content, `413` for a body over 64 KiB, `503` when the database is busy
   rejected, so a report carrying messages or a conversation fails rather than
   having that content dropped silently. Nothing in the body is logged or echoed.
 
+## Outcome correlation with routing decisions
+
+`decision_id` correlates an attempt with the routing decision that routed it.
+The decision record and its evaluated candidate set live in the routing history
+([docs/routing-decision-history.md](./routing-decision-history.md)); this table
+only references that id.
+
+The correlation is deliberately one-directional and soft:
+
+- A decision may have **no outcome yet** — the attempt is still running, or
+  nobody reported it. Nothing is inferred from the absence.
+- The `decision_id` reference has **no foreign key**. A usage row may outlive the
+  decision it references, because the two tables have separate retention bounds
+  (90 days for usage, 30 days for decisions).
+- The outcome is **observational**. Nothing in the usage table is read by the
+  selector: routing reads quota, health and the session pin, never a previous
+  outcome.
+
 ## Wiring a reporter
 
 **The reporter is not part of this route.** Issue #14 owns the ingestion side —
