@@ -24,22 +24,26 @@ import (
 // arbitrary variable is ever read as a path; the file must exist and be
 // readable, and its path is never used as the value itself. A plain variable
 // that is already set wins, so an unusable file never fails a configured value.
-func loadSecretFiles(k *koanf.Koanf) error {
+//
+// The name of a _FILE variable is normalized like any other environment name:
+// the case is folded and a hyphen in one segment is written as _H_, so
+// QUOTA_ROUTER_PROVIDERS__MY_H_PROVIDER__API_KEY_FILE sets
+// providers.my-provider.api_key.
+func loadSecretFiles(k *koanf.Koanf, src []string) error {
 	allowed := secretPaths()
-	for _, kv := range os.Environ() {
+	for _, kv := range src {
 		name, path, ok := strings.Cut(kv, "=")
 		if !ok || path == "" || name == ConfigFileEnv || !strings.HasPrefix(name, EnvPrefix) || !strings.HasSuffix(name, "_FILE") {
 			continue
 		}
-		key := strings.TrimSuffix(strings.TrimPrefix(name, EnvPrefix), "_FILE")
-		key = strings.ReplaceAll(strings.ToLower(key), EnvDelim, ".")
+		key := secretKey(name)
 		// The allowlist is checked first: a _FILE naming a non-secret setting is
 		// a configuration mistake and stays an error even when its plain
 		// counterpart is set, so it never goes silent.
 		if !matches(allowed, key) {
 			return fmt.Errorf("%s: not a secret setting; only %s can be set from a file", name, strings.Join(setKeys(allowed), ", "))
 		}
-		if os.Getenv(strings.TrimSuffix(name, "_FILE")) != "" {
+		if envKeySet(src, key) {
 			continue // the plain variable overrides this file
 		}
 		b, err := os.ReadFile(path)
@@ -51,6 +55,33 @@ func loadSecretFiles(k *koanf.Koanf) error {
 		}
 	}
 	return nil
+}
+
+// secretKey returns the configuration key a _FILE variable addresses. It is
+// the plain counterpart of the variable name, normalized the way the ordinary
+// loader normalizes an environment name: the case is folded and the _H_
+// escape is decoded per segment.
+func secretKey(name string) string {
+	raw := strings.TrimSuffix(strings.TrimPrefix(name, EnvPrefix), "_FILE")
+	return strings.Join(decodeEnvHyphens(strings.ToLower(raw)), ".")
+}
+
+// envKeySet reports whether a plain environment variable sets the given
+// configuration key. The comparison uses the same normalization as the
+// ordinary loader, so a mixed-case spelling of the plain variable still
+// overrides its _FILE counterpart.
+func envKeySet(src []string, key string) bool {
+	for _, kv := range src {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || value == "" || !strings.HasPrefix(name, EnvPrefix) || name == ConfigFileEnv || strings.HasSuffix(name, "_FILE") {
+			continue
+		}
+		raw := strings.ToLower(strings.TrimPrefix(name, EnvPrefix))
+		if strings.Join(decodeEnvHyphens(raw), ".") == key {
+			return true
+		}
+	}
+	return false
 }
 
 // secretPaths lists every Secret field path, e.g. auth.token. Map values such as
