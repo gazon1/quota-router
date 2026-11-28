@@ -1218,8 +1218,8 @@ func TestSavePollResultIsAtomic(t *testing.T) {
 		t.Fatalf("after a good cycle: snaps = %+v (err %v)", snaps, err)
 	}
 
-	// A failed cycle rolls back: a cancelled context fails the transaction after
-	// the snapshot, windows and health were staged, and nothing changes.
+	// A cancelled context fails the transaction before it begins, so no
+	// statement runs at all and nothing changes.
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	if err := s.SavePollResult(cctx, pollResult("minimax", snap, health, first.Add(time.Minute), time.Time{})); err == nil {
@@ -1243,6 +1243,56 @@ func TestSavePollResultIsAtomic(t *testing.T) {
 	}
 	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
 		t.Fatalf("after rejected cycles: PollState = %s/%s (err %v), want the previous %s/%s", attempt, success, err, first, first)
+	}
+}
+
+// A cycle that fails after some of its statements have already run leaves
+// nothing behind: the transaction owns the rollback, so the snapshot, the
+// window, the health observation and the poll-state anchor of the failed cycle
+// disappear together and the previously committed cycle stays readable.
+func TestSavePollResultRollsBackTheCycleWhenAStatementFails(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	limit := 100.0
+	snap := QuotaSnapshot{
+		Provider:   "minimax",
+		State:      QuotaAvailable,
+		Source:     "test",
+		Confidence: Reported,
+		ObservedAt: first,
+		Windows:    []QuotaWindow{{Window: "5h", Limit: &limit}},
+	}
+	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}
+
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, first, first)); err != nil {
+		t.Fatalf("SavePollResult: %v", err)
+	}
+
+	// Two windows with the same name break the primary key of quota_windows,
+	// so the cycle fails after the snapshot and the first window were already
+	// written inside the transaction.
+	broken := snap
+	broken.ObservedAt = first.Add(time.Minute)
+	broken.Windows = []QuotaWindow{
+		{Window: "5h", Limit: &limit},
+		{Window: "5h", Limit: &limit},
+	}
+	if err := s.SavePollResult(ctx, pollResult("minimax", broken, health, first.Add(time.Minute), first.Add(time.Minute))); err == nil {
+		t.Fatal("SavePollResult with a duplicated quota window: want failure")
+	}
+
+	// The failed cycle leaves no trace: only the committed cycle is left.
+	var snapshots, windows, healths int
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_snapshots").Scan(&snapshots), "count snapshots")
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_windows").Scan(&windows), "count windows")
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM provider_health").Scan(&healths), "count health")
+	if snapshots != 1 || windows != 1 || healths != 1 {
+		t.Fatalf("after a failed cycle: snapshots %d windows %d health %d, want 1 each", snapshots, windows, healths)
+	}
+	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
+		t.Fatalf("after a failed cycle: PollState = %s/%s (err %v), want the previous %s/%s", attempt, success, err, first, first)
 	}
 }
 
