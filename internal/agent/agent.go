@@ -475,8 +475,9 @@ func failedAttempt(dispatched bool, elapsed time.Duration, err error) Attempt {
 //   - the caller cancelled the call: the caller stopped it, so the attempt is
 //     CANCELLED and no failure class applies;
 //   - the caller's deadline expired: the answer was cut short by the deadline;
-//   - the response was too big to keep: this client stopped reading, so the
-//     attempt produced no output and the provider's response was not cut;
+//   - the response exceeded the local body limit: this client stopped
+//     reading, so the attempt produced no output; whether the upstream
+//     response ended is unknown;
 //   - the connection broke: the provider's answer was cut short.
 func incompleteAttempt(ctx context.Context, elapsed time.Duration, err error) Attempt {
 	a := Attempt{Outcome: OutcomePartialStream, StreamState: StreamInterrupted}
@@ -499,9 +500,9 @@ func incompleteAttempt(ctx context.Context, elapsed time.Duration, err error) At
 		return a
 	}
 	if errors.Is(err, errBodyTooLarge) {
-		// The response arrived whole and was too big to keep. This client
-		// stopped reading, so the attempt produced no output and the
-		// provider's response was not interrupted.
+		// The response exceeded the local body limit and this client stopped
+		// reading, so the attempt produced no output. Whether the upstream
+		// response ended is unknown: the body was never read to its end.
 		// shortcut: the class is unknown, because the bounded vocabulary has
 		// no class for a refusal of our own and adding one is a wire change
 		// this client cannot make on its own.

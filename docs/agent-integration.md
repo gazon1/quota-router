@@ -307,6 +307,8 @@ A cancelled call is not an interrupted response: the caller stopped it, so no
 failure class applies. A response this client refuses to read is not an
 interrupted upstream response either — the provider answered, the attempt
 produced no output, and the refusal is ours, so it carries no class of its own.
+The client stopped reading at its own limit, so whether the upstream response
+ended is unknown.
 
 ## Testing your integration
 
