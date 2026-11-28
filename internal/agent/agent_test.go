@@ -422,21 +422,12 @@ type proxyStub struct {
 
 	mu    sync.Mutex
 	calls []proxyCall
-	// status is the status the stub answers with; 0 means 200.
-	status int
 }
 
 type proxyCall struct {
 	model     string
 	requestID string
 	prompt    string
-}
-
-// setStatus makes the stub answer with a status other than 200.
-func (p *proxyStub) setStatus(status int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.status = status
 }
 
 func (p *proxyStub) last() proxyCall {
@@ -533,13 +524,6 @@ func (p *proxyStub) handle(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.calls = append(p.calls, proxyCall{model: req.Model, requestID: r.Header.Get("X-Request-Id"), prompt: prompt})
 	p.mu.Unlock()
-
-	p.mu.Lock()
-	status := p.status
-	p.mu.Unlock()
-	if status != 0 {
-		w.WriteHeader(status)
-	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1200,"completion_tokens":34}}`)
