@@ -35,6 +35,16 @@ type DecisionWriter interface {
 	SaveRoutingDecision(ctx context.Context, r store.RoutingDecisionRecord) error
 }
 
+// Observer receives one routing decision. It is optional: a nil Observer
+// records nothing, and the routing path does not depend on it.
+type Observer interface {
+	// RouteDecision reports one decision. outcome is "selected", "no_route"
+	// or "error"; provider and alias are empty when no route was selected.
+	RouteDecision(outcome, provider, alias, taskClass string, duration time.Duration)
+	// RouteSwitch reports that a session moved from one provider to another.
+	RouteSwitch(fromProvider, toProvider string)
+}
+
 // RouteService owns the route use case: loading state, selecting a route,
 // auditing the decision, and pinning session affinity. It is constructible with
 // interfaces so tests can exercise it without HTTP or SQLite.
@@ -45,6 +55,8 @@ type RouteService struct {
 	affinity  AffinityStore
 	decisions DecisionWriter
 	sessions  sessionLocks
+	// observer receives one report per decision. Nil records nothing.
+	observer Observer
 }
 
 // NewRouteService creates a route use-case service.
@@ -64,19 +76,28 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 // configurable yet: nothing has measured a better value.
 const sessionAffinityTTL = 24 * time.Hour
 
+// SetObserver attaches an observer to the service. It is optional: without
+// one the routing path behaves exactly the same and records nothing.
+func (s *RouteService) SetObserver(o Observer) {
+	s.observer = o
+}
+
 // Route performs the whole session-routing operation under the session's lock:
 // read state, decide, audit the decision, pin the route. It returns the
 // decision and a user-safe error message on failure.
 func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (routing.Decision, error) {
+	started := time.Now()
 	unlock := s.sessions.lock(req.SessionID)
 	defer unlock()
 
 	state, err := s.loadSelectState(ctx, req.SessionID)
 	if err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, errors.New("routing state unavailable")
 	}
 	decision := s.selector.Select(req, state)
 	if err := s.persistDecision(ctx, decision, state); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, errors.New("routing decision audit persistence failed")
 	}
 	// The pin is written after the decision is audited: a decision that cannot be
@@ -88,9 +109,41 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 	// kept it, so the TTL is measured from the last use and an active session does
 	// not lose its route while it is still being used.
 	if err := s.pinAffinity(ctx, req.SessionID, decision, state.Now); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, errors.New("session affinity could not be stored")
 	}
+	outcome := "no_route"
+	if decision.SelectedAlias != "" {
+		outcome = "selected"
+	}
+	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
+	s.observeSwitch(state, decision)
 	return decision, nil
+}
+
+// observeDecision reports one decision to the observer, if there is one.
+func (s *RouteService) observeDecision(req routing.RouteRequest, outcome, provider, alias string, d time.Duration) {
+	if s.observer == nil {
+		return
+	}
+	s.observer.RouteDecision(outcome, provider, alias, string(req.TaskClass), d)
+}
+
+// observeSwitch reports a provider switch: the session was pinned to one
+// route and this decision selected another. Keeping the same route is not a
+// switch, and a session that was not pinned yet is not one either.
+func (s *RouteService) observeSwitch(state routing.SelectState, d routing.Decision) {
+	if s.observer == nil || state.Affinity == nil || d.SelectedAlias == "" {
+		return
+	}
+	if state.Affinity.Alias == d.SelectedAlias {
+		return
+	}
+	from := ""
+	if m, ok := s.cfg.Catalogue().Model(state.Affinity.Alias); ok {
+		from = m.Provider()
+	}
+	s.observer.RouteSwitch(from, d.SelectedProvider)
 }
 
 // Release ends one session's route use: the pin is deleted, so the next decision

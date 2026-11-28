@@ -52,6 +52,16 @@ const (
 	defaultMaxDelay  = 5 * time.Second
 )
 
+// Observer receives one poll attempt. It is optional: a nil Observer records
+// nothing, and the poll loop does not depend on it.
+type Observer interface {
+	// PollAttempt reports one attempt. success is true when the attempt
+	// established quota inside the freshness bound. quotaReason and
+	// healthReason are the closed reason codes of an attempt that did not,
+	// and empty otherwise.
+	PollAttempt(provider string, attempt int, success bool, quotaReason, healthReason string, duration time.Duration)
+}
+
 // Poller polls every target until its context is cancelled.
 type Poller struct {
 	// Interval is the normal cadence between polls of one provider.
@@ -69,6 +79,8 @@ type Poller struct {
 	Sink    Sink
 	Log     *slog.Logger
 	Targets []Target
+	// Observer receives one report per attempt. Nil records nothing.
+	Observer Observer
 
 	// wait and jitter are the clock and the randomness, replaceable in tests so
 	// scheduling is deterministic instead of sleep-driven.
@@ -199,6 +211,10 @@ func (p *Poller) record(ctx context.Context, provider string, st *loopState, sna
 		p.Log.Error("persist poll result", "provider", provider, "error", cycleErr)
 	}
 
+	if p.Observer != nil {
+		p.Observer.PollAttempt(provider, attempt, success, quotaReason(persisted), string(state.Reason()), time.Since(started))
+	}
+
 	// A success only counts once the cycle committed: the observation has to be
 	// durably anchored before it becomes the provider's last success, so a failed
 	// persistence leaves the failure history of the last committed cycle alone.
@@ -219,6 +235,15 @@ func (p *Poller) record(ctx context.Context, provider string, st *loopState, sna
 		"attempt", attempt, "retries", attempt-1, "attempt_duration_ms", time.Since(started).Milliseconds(),
 		"consecutive_failures", st.consecutiveFailures, "process_last_success_at", st.processLastSuccessAt.UTC().Format(time.RFC3339Nano),
 		"last_attempt_at", at.UTC().Format(time.RFC3339Nano), "persist_ok", cycleErr == nil)
+}
+
+// quotaReason is the persisted reason of an attempt that established no
+// usable quota, and empty when it established one.
+func quotaReason(s store.QuotaSnapshot) string {
+	if s.UnknownReason == nil {
+		return ""
+	}
+	return string(*s.UnknownReason)
 }
 
 // attempts is the retry bound in the form the loop needs: at least one attempt.

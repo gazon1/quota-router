@@ -52,22 +52,33 @@ type Server struct {
 	decisions DecisionStore
 	usage     UsageSink
 	routes    *application.RouteService
+	// metrics receives the operational events. Nil records nothing.
+	metrics MetricsObserver
 	// token is the bearer token the API routes require. Empty disables them:
 	// the health route stays open, every other route refuses.
 	token string
+}
+
+// MetricsObserver receives the operational events the server records. It is
+// optional: a nil observer records nothing, and no request path depends on it.
+type MetricsObserver interface {
+	application.Observer
+	// UsageReport receives one stored usage report.
+	UsageReport(rec store.UsageRecord)
 }
 
 // Options carries what the routes read. A nil Usage or an empty Token leaves
 // the usage route registered but refusing every report. Nil Store/Decisions
 // leave the routing, status and session release routes registered but
 // returning 503: affinity is routing state, so the store that holds it also
-// ends route use.
+// ends route use. A nil Metrics leaves the observer unset.
 type Options struct {
 	Usage     UsageSink
 	AuthToken string
 	Config    config.Config
 	Store     StateStore
 	Decisions DecisionStore
+	Metrics   MetricsObserver
 }
 
 // New creates a server with registered routes.
@@ -103,6 +114,10 @@ func New(log *slog.Logger, opts Options) *Server {
 		affinity = s.store
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions)
+	if opts.Metrics != nil {
+		s.metrics = opts.Metrics
+		s.routes.SetObserver(s.metrics)
+	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)

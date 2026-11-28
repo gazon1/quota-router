@@ -207,6 +207,30 @@ A configured provider this build has no adapter for, or one with no `api_key`,
 is a startup error rather than a silently unmonitored provider. Polling is
 unrelated to local usage accounting, which is event or report driven.
 
+## Metrics
+
+[internal/metrics](./internal/metrics) exposes the controller's operational
+state as Prometheus metrics on its own listener, separate from the API the
+proxy talks to: `GET /metrics` on `observability.metrics_addr`, which is
+`127.0.0.1:9100` by default and empty when the endpoint is disabled. The
+listener binds the loopback interface by default and carries no bearer token,
+so it must not be published as it is.
+
+The metric names keep the three signals apart, as the domain model does:
+subscription quota (`quota_router_provider_quota_*`), provider health
+(`quota_router_provider_health_*`) and local usage
+(`quota_router_local_usage_*`). A locally counted token is never presented as
+provider subscription quota.
+
+An unusable observation reads as `state="UNKNOWN"` and publishes no quota
+number at all, so an unknown quota cannot be mistaken for a provider that is
+out of quota: that one reads as `state="EXHAUSTED"` with a remaining of zero.
+Every label comes from a closed vocabulary — provider, configured alias, task
+class, outcome, error class, state, reason — and a value outside it is reduced
+to `other`, so a session id, a request id or an API key never reaches the
+exposition. See [docs/metrics.md](./docs/metrics.md) for the metric list, the
+label vocabulary and example queries.
+
 ## Configuration
 
 Configuration is loaded by [koanf v2](https://github.com/knadh/koanf) into typed
@@ -315,6 +339,7 @@ environment is a startup error too.
 | `QUOTA_ROUTER_SQLITE__RETENTION__ROUTING_DECISIONS` | `720h` | Keep routing decisions and their candidates this long (`0` keeps all) |
 | `QUOTA_ROUTER_AUTH__TOKEN` | unset | Bearer token for the controller API (secret) |
 | `QUOTA_ROUTER_OBSERVABILITY__LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR` | `127.0.0.1:9100` | Address of the Prometheus endpoint (`GET /metrics`); empty disables it. Loopback only by default — see [metrics.md](./docs/metrics.md) |
 
 Durations use Go syntax (`5s`, `1m30s`). An empty variable counts as unset, so
 it falls through to the file and then the default. The matching YAML structure

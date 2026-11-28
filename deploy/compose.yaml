@@ -33,6 +33,10 @@ services:
       - controller-db:/var/lib/quota-router
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # The Prometheus endpoint binds the container's loopback by default. Uncomment
+      # to let a scraper on the internal network reach it; keep the port off the
+      # host (docs/metrics.md).
+      # QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR: 0.0.0.0:9100
     networks: [internal]
 
   litellm:

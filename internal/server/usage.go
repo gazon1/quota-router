@@ -116,6 +116,9 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	// 202, not 201: a repeated report for an already-stored attempt writes
 	// nothing and is still a success, so the caller need not tell them apart.
+	if s.metrics != nil {
+		s.metrics.UsageReport(rec)
+	}
 	s.writeJSON(w, http.StatusAccepted, map[string]string{"status": "recorded"})
 }
 

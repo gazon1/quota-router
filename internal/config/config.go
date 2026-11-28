@@ -107,9 +107,14 @@ type Auth struct {
 	Token Secret `koanf:"token"`
 }
 
-// Observability configures logging.
+// Observability configures logging and the Prometheus endpoint.
 type Observability struct {
 	Level string `koanf:"level" validate:"required,oneof=debug info warn error"`
+	// MetricsAddr is the address the Prometheus endpoint listens on. The
+	// default binds the loopback interface only, so the endpoint is
+	// reachable from the machine and not from the network. An empty address
+	// disables the endpoint.
+	MetricsAddr string `koanf:"metrics_addr"`
 }
 
 // SlogLevel returns the configured level. Validate rejects other values, so the
@@ -159,7 +164,7 @@ func Default() Config {
 				RoutingDecisions: 30 * 24 * time.Hour,
 			},
 		},
-		Observability: Observability{Level: "info"},
+		Observability: Observability{Level: "info", MetricsAddr: "127.0.0.1:9100"},
 	}
 }
 

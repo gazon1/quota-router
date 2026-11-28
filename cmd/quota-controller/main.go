@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gazon1/quota-router/internal/config"
+	"github.com/gazon1/quota-router/internal/metrics"
 	"github.com/gazon1/quota-router/internal/poll"
 	"github.com/gazon1/quota-router/internal/provider/minimax"
 	"github.com/gazon1/quota-router/internal/server"
@@ -102,27 +103,39 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		log.Error("polling configuration error", "error", err)
 		return 1
 	}
+	// The metrics read the same persisted state the selector reads, so the
+	// endpoint and the routing decisions cannot disagree about a provider.
+	obs := metrics.New(cfg, st)
 	// The poller is stopped before the store closes: Run waits for the polls in
 	// flight, so no write lands on a closed database.
-	stopPolling := startPoller(ctx, cfg, log, st, targets)
+	stopPolling := startPoller(ctx, cfg, log, st, targets, obs)
 	defer stopPolling()
+
+	// The metrics endpoint is a separate listener on a loopback address: it
+	// needs no bearer token, so it must not be reachable from the network the
+	// controller API is on.
+	if cfg.Observability.MetricsAddr != "" {
+		go serveMetrics(ctx, log, cfg.Observability.MetricsAddr, obs.Handler())
+	}
 
 	return serve(ctx, log, cfg, server.New(log, server.Options{
 		Usage:     st,
 		AuthToken: string(cfg.Auth.Token),
 		Config:    cfg,
 		Store:     st,
+		Metrics:   obs,
 	}).Handler())
 }
 
 // startPoller runs one independently supervised loop per configured provider
 // until ctx is cancelled, and returns a function that waits for it to stop.
-func startPoller(ctx context.Context, cfg config.Config, log *slog.Logger, st *store.Store, targets []poll.Target) func() {
+func startPoller(ctx context.Context, cfg config.Config, log *slog.Logger, st *store.Store, targets []poll.Target, obs poll.Observer) func() {
 	if len(targets) == 0 {
 		log.Info("no quota providers configured, polling is idle")
 		return func() {}
 	}
 	p := poll.New(cfg.Polling.Interval, staleAfter(cfg.Polling.Interval), log, st, targets...)
+	p.Observer = obs
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -221,6 +234,31 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 		}
 	}
 	return nil
+}
+
+// serveMetrics runs the Prometheus endpoint until ctx is cancelled. The
+// endpoint is observability, not the service: a listener that cannot bind is
+// logged and leaves the controller serving, because a busy metrics port must
+// not take the router down.
+func serveMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) {
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+	log.Info("metrics endpoint starting", "addr", addr)
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Error("metrics endpoint failed", "error", err)
+	}
 }
 
 // serve runs the HTTP server until ctx is cancelled or the listener fails. The

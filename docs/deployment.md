@@ -112,6 +112,13 @@ Publish the controller's port when a real API consumer needs it, and bind it to
 LiteLLM's admin UI lives on the same port under `/ui`. It is not a separate
 port, so the `127.0.0.1` binding covers it too.
 
+The Prometheus endpoint is a second listener, on `observability.metrics_addr`
+(`127.0.0.1:9100` by default). It serves only `GET /metrics`, needs no bearer
+token and is not published. A scraper inside the container reaches it through
+`0.0.0.0:9100` with
+`QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100`; keep that port on the
+internal network. See [docs/metrics.md](./metrics.md).
+
 ## Health checks
 
 | Service | Probe | Start period |
