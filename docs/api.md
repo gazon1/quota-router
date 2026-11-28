@@ -129,10 +129,12 @@ window (`?since=<RFC3339>&until=<RFC3339>`, both optional and both UTC) and the
 span the evaluations in it actually cover, the policy version and configuration
 fingerprint the evidence belongs to, the configured thresholds, the evaluation
 totals, the recommendation distribution including the no-route bucket,
-match/mismatch against the route actually used, outcome summaries grouped only
+match/mismatch against the route actually used (an alias and the provider behind
+it), outcome summaries grouped only
 by the route that was actually used, the quota/health freshness and unknown
-coverage at decision time, the mismatches, what the shadow writer wrote or
-dropped, and a readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with
+coverage at decision time, the mismatches, what the shadow writer wrote, failed
+or dropped (process-local counters that reset on a restart), and a readiness
+status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with
 the exact gates behind it.
 
 `400 invalid_request` for an unreadable window bound, `503 unavailable` when

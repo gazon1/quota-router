@@ -152,7 +152,8 @@ version and configuration fingerprint the evidence belongs to, the configured
 thresholds, the totals, the recommendation distribution including the no-route
 bucket, match/mismatch against the route actually used, outcome summaries
 grouped only by the route that was actually used, quota/health freshness and
-unknown coverage at decision time, what the shadow writer wrote or dropped, and
+unknown coverage at decision time, what the shadow writer wrote, failed or
+dropped, and
 a readiness status of `PASS`, `INSUFFICIENT_DATA` or `FAIL` with the exact
 gates behind it. A suggestion is counterfactual metadata: the suggested route
 was never called, so no outcome is ever attributed to it. See

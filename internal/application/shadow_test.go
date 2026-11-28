@@ -182,6 +182,9 @@ func TestShadowWriterDropsWhenTheQueueIsFull(t *testing.T) {
 	state := w.state()
 	assert.Greater(t, state.Dropped, int64(0), "a full queue did not drop the evaluation")
 	assert.Equal(t, 1, state.QueueCapacity)
+	// The counters are process-local: the report must be able to say so.
+	assert.Equal(t, "process", state.Scope)
+	assert.False(t, state.StartedAt.IsZero(), "the writer does not say when its counters start")
 
 	close(release)
 	w.close()
@@ -648,10 +651,11 @@ func TestShadowReportShowsMixedFingerprints(t *testing.T) {
 // fakeWriterState reports what a shadow writer did.
 type fakeWriterState struct {
 	dropped int64
+	failed  int64
 }
 
 func (f fakeWriterState) ShadowWriterState() ShadowWriterState {
-	return ShadowWriterState{QueueCapacity: shadowQueueCapacity, Dropped: f.dropped}
+	return ShadowWriterState{QueueCapacity: shadowQueueCapacity, Dropped: f.dropped, Failed: f.failed}
 }
 
 // An evaluation the writer could not store is a hole in the evidence: the
@@ -664,6 +668,126 @@ func TestShadowReportShowsDroppedEvaluations(t *testing.T) {
 	report, err := svc.Report(context.Background(), ShadowReportRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), report.Writer.Dropped)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status)
+}
+
+// A write the store refused is a hole in the evidence, just like a dropped
+// one: the report says how many there are and refuses to call the evidence
+// sufficient.
+func TestShadowReportFailsCompletenessOnFailedWrites(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).WithWriterStats(fakeWriterState{failed: 1})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), report.Writer.Failed)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met)
+	assert.Contains(t, completeness.Observed, "1 evaluations failed", "the gate does not report the failed writes")
+}
+
+// The same alias served by another provider is another route: the suggestion
+// and the route that was used are not the same, so the evaluation is a
+// mismatch and not a match.
+func TestShadowReportDoesNotMatchTheSameAliasOnAnotherProvider(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "minimax", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, report.Comparison.Matched, "a different provider behind the same alias was counted as a match")
+	assert.Equal(t, 1, report.Comparison.Mismatched)
+	assert.Equal(t, 1, report.Totals.Correlated)
+	require.Len(t, report.Mismatches, 1)
+	assert.Equal(t, "minimax", report.Mismatches[0].ActualProvider)
+}
+
+// Two providers serving the same alias are two routes: the report keeps their
+// attempts apart instead of merging them into one summary.
+func TestShadowReportKeepsProvidersOfOneAliasApart(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", at),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", at),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r2", Attempt: 1, Provider: "minimax", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	require.Len(t, report.ActualRoutes, 2, "the attempts of two providers were merged into one route")
+	attempts := map[string]int{}
+	for _, route := range report.ActualRoutes {
+		assert.Equal(t, "cc-coding", route.Alias)
+		attempts[route.Provider] = route.Attempts
+	}
+	assert.Equal(t, map[string]int{"commandcode": 1, "minimax": 1}, attempts)
+}
+
+// The report runs out of event budget: the decisions it never queried are
+// ambiguous, not uncorrelated. It did not establish that their requests had
+// no observed attempts; it stopped reading.
+func TestShadowReportMarksUnreadDecisionsAmbiguous(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	decisions := 400
+	records := make([]store.ShadowDecisionRecord, 0, decisions)
+	usage := make([]store.UsageRecord, 0, decisions*19)
+	for i := range decisions {
+		id := fmt.Sprintf("d%d", i)
+		records = append(records, shadowFixture(t, id, "cc-coding", "cc-coding", at))
+		if i >= shadowReportUsageBatchSize*6 {
+			// The decisions the report never reaches: their attempts are
+			// never read.
+			continue
+		}
+		for attempt := range 19 {
+			usage = append(usage, store.UsageRecord{
+				RequestID: fmt.Sprintf("r%d", i), Attempt: attempt + 1, Provider: "commandcode", Model: "cc-coding",
+				Outcome: store.OutcomeSuccess, DecisionID: id, ObservedAt: at,
+			})
+		}
+	}
+	fake := &fakeShadowStore{records: records, usage: usage}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.True(t, report.Window.UsageTruncated, "the report did not say that it ran out of event budget")
+	unread := decisions - shadowReportUsageBatchSize*6
+	assert.Equal(t, unread, report.Totals.Ambiguous, "the decisions that were never read are not ambiguous")
+	assert.Equal(t, 0, report.Totals.Uncorrelated, "the decisions that were never read are reported as uncorrelated")
 	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status)
 }
 

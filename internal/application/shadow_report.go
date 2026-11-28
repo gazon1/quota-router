@@ -124,8 +124,10 @@ type ShadowReport struct {
 	// Mismatches lists the disagreements, bounded.
 	Mismatches []ShadowMismatch `json:"mismatches"`
 	// Writer says what the shadow writer did with the evaluations: how many
-	// it wrote, how many failed and how many it dropped. A dropped
-	// evaluation is a hole in the evidence.
+	// it wrote, how many failed and how many it dropped. A dropped or failed
+	// evaluation is a hole in the evidence. The counters are process-local:
+	// they reset on a restart and say nothing about a window that predates
+	// the process.
 	Writer ShadowWriterState `json:"writer"`
 	// Readiness is the summary an operator reads first.
 	Readiness ShadowReadiness `json:"readiness"`
@@ -465,8 +467,9 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 // read was cut short.
 type usageRead struct {
 	events []store.UsageRecord
-	// decisions names the decisions whose observed attempts may be missing:
-	// a query hit its row cap, so the route they used cannot be named.
+	// decisions names the decisions whose observed attempts may be missing: a
+	// query hit its row cap, or the report ran out of event budget before it
+	// queried them, so the route they used cannot be named.
 	decisions map[string]bool
 	// cut says the read was cut short and the evidence is incomplete.
 	cut bool
@@ -506,7 +509,14 @@ func (s *ShadowReportService) readUsage(ctx context.Context, records []store.Sha
 		}
 		out.events = append(out.events, batch...)
 		if len(out.events) >= shadowReportMaxUsageEvents {
+			// The read ran out of event budget. The decisions that were
+			// never queried are not known to be uncorrelated: their attempts
+			// were never read, so they are incomplete, and incomplete means
+			// ambiguous.
 			out.cut = true
+			for _, id := range ids[end:] {
+				out.decisions[id] = true
+			}
 			break
 		}
 	}
@@ -527,6 +537,14 @@ func decisionIDs(records []store.ShadowDecisionRecord) []string {
 	return out
 }
 
+// shadowRoute is the identity of a route: an alias and the provider behind
+// it. The same alias served by two providers is two routes, and the report
+// never merges them.
+type shadowRoute struct {
+	Alias    string
+	Provider string
+}
+
 // shadowAggregation accumulates the evidence of one report.
 type shadowAggregation struct {
 	thresholds ShadowReportThresholds
@@ -535,7 +553,7 @@ type shadowAggregation struct {
 	recommend map[string]*ShadowRecommendation
 	compare   ShadowComparison
 	obs       ShadowObservations
-	routes    map[string]*ShadowActualRoute
+	routes    map[shadowRoute]*ShadowActualRoute
 	mismatch  []ShadowMismatch
 
 	policyVersions []string
@@ -558,14 +576,14 @@ func newShadowAggregation(thresholds ShadowReportThresholds) *shadowAggregation 
 		recommend:  map[string]*ShadowRecommendation{},
 		compare: ShadowComparison{
 			ReasonCounts: map[string]int{},
-			Basis: "the policy's suggestion against the alias the request actually used; " +
+			Basis: "the policy's suggestion against the alias and provider the request actually used; " +
 				"the suggested route was never called, so no outcome is attributed to it",
 		},
 		obs: ShadowObservations{
 			QuotaUnknownReasons:  map[string]int{},
 			HealthUnknownReasons: map[string]int{},
 		},
-		routes: map[string]*ShadowActualRoute{},
+		routes: map[shadowRoute]*ShadowActualRoute{},
 	}
 }
 
@@ -599,22 +617,26 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		a.totals.Completed++
 		a.addRecommendation(rec)
 		a.addObservations(rec)
-		if rec.SuggestedAlias != rec.LiveAlias {
+		suggested := shadowRoute{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
+		live := shadowRoute{Alias: rec.LiveAlias, Provider: rec.LiveProvider}
+		if suggested != live {
 			a.policyViolations++
 		}
 
 		usage := eventsByDecision[rec.DecisionID]
+		if incomplete[rec.DecisionID] {
+			// The observed attempts of this decision may be missing, so the
+			// route actually used cannot be named. The report did not
+			// establish that the request was uncorrelated: it stopped reading,
+			// so the decision is ambiguous, not uncorrelated.
+			a.totals.Ambiguous++
+			continue
+		}
 		if len(usage) == 0 {
 			// No observed request could be tied to this evaluation: it is
 			// excluded from the matched comparison rather than counted as a
 			// match.
 			a.totals.Uncorrelated++
-			continue
-		}
-		if incomplete[rec.DecisionID] {
-			// The observed attempts of this decision may be missing, so the
-			// route actually used cannot be named.
-			a.totals.Ambiguous++
 			continue
 		}
 		actual, ok := actualRoute(usage)
@@ -630,11 +652,11 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		// to the outcome summaries: the outcomes belong to the route that
 		// was actually used, and that route is named here.
 		correlatedDecisions[rec.DecisionID] = true
-		if actual.Alias == rec.SuggestedAlias {
+		if actual.Alias == suggested.Alias && actual.Provider == suggested.Provider {
 			a.compare.Matched++
 		} else {
 			a.compare.Mismatched++
-			a.compare.ReasonCounts[mismatchCategory(rec, actual.Alias)]++
+			a.compare.ReasonCounts[mismatchCategory(rec, actual)]++
 			if len(a.mismatch) < shadowReportMaxMismatches {
 				a.mismatch = append(a.mismatch, shadowMismatch(rec, actual))
 			}
@@ -726,14 +748,17 @@ func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord) {
 
 // addEvent folds one observed attempt into the summary of its route.
 func (a *shadowAggregation) addEvent(ev store.UsageRecord) {
-	route, ok := a.routes[ev.Model]
+	// The route is an alias and the provider behind it: two providers serving
+	// the same alias are two routes and are never merged.
+	key := shadowRoute{Alias: ev.Model, Provider: ev.Provider}
+	route, ok := a.routes[key]
 	if !ok {
 		route = &ShadowActualRoute{
 			Alias:    ev.Model,
 			Provider: ev.Provider,
 			Outcomes: map[string]int{},
 		}
-		a.routes[ev.Model] = route
+		a.routes[key] = route
 	}
 	route.Attempts++
 	route.Outcomes[string(ev.Outcome)]++
@@ -809,7 +834,10 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 		if routes[i].Attempts != routes[j].Attempts {
 			return routes[i].Attempts > routes[j].Attempts
 		}
-		return routes[i].Alias < routes[j].Alias
+		if routes[i].Alias != routes[j].Alias {
+			return routes[i].Alias < routes[j].Alias
+		}
+		return routes[i].Provider < routes[j].Provider
 	})
 	report.ActualRoutes = routes
 
@@ -844,17 +872,18 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped and no observed event was truncated",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d observed event reads truncated", report.Writer.Dropped, report.Window.UsageTruncatedDecisions),
-			Met:      report.Writer.Dropped == 0 && !report.Window.UsageTruncated,
-			Detail:   "a hole in the evidence is a hole in the conclusion",
+			Required: "no evaluation was dropped or failed and no observed event was truncated",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s",
+				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions, writerScopeNote(report.Writer)),
+			Met:    report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.Window.UsageTruncated,
+			Detail: "a hole in the evidence is a hole in the conclusion",
 		},
 		{
 			Name:     "policy_reproduction",
-			Required: "every completed evaluation suggests the route its live decision returned",
+			Required: "every completed evaluation suggests the same route (alias and provider) its live decision returned",
 			Observed: fmt.Sprintf("%d deviations", a.policyViolations),
 			Met:      a.policyViolations == 0,
-			Detail:   "the shadow branch must reproduce the live decision, or it is not the same policy",
+			Detail:   "the shadow branch re-evaluates the same policy, so this gate is a self-consistency check: the branch must reproduce the live decision",
 		},
 	}
 	var reasons []string
@@ -883,6 +912,16 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		summary = "the evidence is too thin to act on: one or more gates are not met"
 	}
 	return ShadowReadiness{Status: status, Summary: summary, Gates: gates, Reasons: reasons}
+}
+
+// writerScopeNote says how far the writer counters reach. They are
+// process-local, so they never prove that a window that predates the running
+// process was complete.
+func writerScopeNote(writer ShadowWriterState) string {
+	if writer.Scope == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (the writer counters cover the running process only, since %s)", writer.StartedAt.Format(time.RFC3339))
 }
 
 // insufficient is the readiness of a report that has no evidence at all.
@@ -926,8 +965,10 @@ func actualRoute(usage []store.UsageRecord) (ShadowActualRoute, bool) {
 	return out, true
 }
 
-// mismatchCategory names the kind of disagreement.
-func mismatchCategory(rec store.ShadowDecisionRecord, actualAlias string) string {
+// mismatchCategory names the kind of disagreement. A route is an alias and the
+// provider behind it, so a candidate the policy eliminated counts as the route
+// that was used only when both name the same provider.
+func mismatchCategory(rec store.ShadowDecisionRecord, actual ShadowActualRoute) string {
 	if rec.SuggestedAlias == "" {
 		return MismatchNoCandidate
 	}
@@ -936,7 +977,7 @@ func mismatchCategory(rec store.ShadowDecisionRecord, actualAlias string) string
 		return MismatchOtherCandidate
 	}
 	for _, rej := range decision.Rejected {
-		if rej.Alias == actualAlias {
+		if rej.Alias == actual.Alias && rej.Provider == actual.Provider {
 			return MismatchRouteRejected
 		}
 	}
@@ -954,7 +995,7 @@ func shadowMismatch(rec store.ShadowDecisionRecord, actual ShadowActualRoute) Sh
 		ActualAlias:       actual.Alias,
 		ActualProvider:    actual.Provider,
 		ReasonCode:        rec.ReasonCode,
-		Category:          mismatchCategory(rec, actual.Alias),
+		Category:          mismatchCategory(rec, actual),
 	}
 	switch m.Category {
 	case MismatchNoCandidate:
@@ -962,9 +1003,18 @@ func shadowMismatch(rec store.ShadowDecisionRecord, actual ShadowActualRoute) Sh
 	case MismatchRouteRejected:
 		m.Detail = "the route actually used was eliminated by the policy"
 	default:
-		m.Detail = fmt.Sprintf("the policy selected %s instead of the route actually used", rec.SuggestedAlias)
+		m.Detail = fmt.Sprintf("the policy selected %s instead of the route actually used", routeName(rec.SuggestedAlias, rec.SuggestedProvider))
 	}
 	return m
+}
+
+// routeName names a route the way the report names it: the alias, with the
+// provider behind it when there is one.
+func routeName(alias, provider string) string {
+	if provider == "" {
+		return alias
+	}
+	return alias + " (" + provider + ")"
 }
 
 // shadowPayload reads the persisted evaluation. A payload that cannot be read

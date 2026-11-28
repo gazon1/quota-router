@@ -38,11 +38,19 @@ type ShadowWriterState struct {
 	QueueCapacity int `json:"queue_capacity"`
 	// Stored is how many evaluations were written.
 	Stored int64 `json:"stored"`
-	// Failed is how many evaluations the store refused.
+	// Failed is how many evaluations the store refused. A failed write is a
+	// hole in the evidence, just like a dropped one.
 	Failed int64 `json:"failed"`
 	// Dropped is how many evaluations were dropped because the queue was
 	// full. A dropped evaluation is a hole in the evidence.
 	Dropped int64 `json:"dropped"`
+	// Scope says what the counters cover: they are process-local, so a
+	// restart resets them. They say nothing about a window that predates
+	// this process.
+	Scope string `json:"scope"`
+	// StartedAt is when this writer started. The counters cover the writes
+	// since then and nothing before it.
+	StartedAt time.Time `json:"started_at,omitempty"`
 }
 
 // shadowWriter persists shadow evaluations off the live response path.
@@ -64,6 +72,7 @@ type shadowWriter struct {
 	wg     sync.WaitGroup
 
 	log     *slog.Logger
+	started time.Time
 	stored  atomic.Int64
 	failed  atomic.Int64
 	dropped atomic.Int64
@@ -71,7 +80,7 @@ type shadowWriter struct {
 
 // newShadowWriter creates a writer with a bounded queue.
 func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
-	return &shadowWriter{rec: rec, queue: make(chan store.ShadowDecisionRecord, capacity)}
+	return &shadowWriter{rec: rec, queue: make(chan store.ShadowDecisionRecord, capacity), started: time.Now().UTC()}
 }
 
 // enqueue hands one evaluation to the writer. It never blocks and never waits
@@ -129,7 +138,8 @@ func (w *shadowWriter) close() {
 	w.wg.Wait()
 }
 
-// state reports what the writer has done.
+// state reports what the writer has done. The counters are process-local: they
+// cover the writes of this process and say nothing about an earlier one.
 func (w *shadowWriter) state() ShadowWriterState {
 	if w == nil {
 		return ShadowWriterState{}
@@ -139,6 +149,8 @@ func (w *shadowWriter) state() ShadowWriterState {
 		Stored:        w.stored.Load(),
 		Failed:        w.failed.Load(),
 		Dropped:       w.dropped.Load(),
+		Scope:         "process",
+		StartedAt:     w.started,
 	}
 }
 

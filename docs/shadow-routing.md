@@ -104,7 +104,7 @@ used, and aggregates them into fixed sections:
 | `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
 | `observations` | Quota and health coverage at decision time, with the unknown reasons and the observation timestamps |
 | `mismatches` | The disagreements themselves, bounded to 50 entries, with a machine-readable category |
-| `writer` | What the shadow writer did: how many evaluations it wrote, how many failed, how many it dropped |
+| `writer` | What the shadow writer did: how many evaluations it wrote, how many failed, how many it dropped — and the scope of those counters |
 | `readiness` | `PASS`, `INSUFFICIENT_DATA` or `FAIL`, with the exact gates and what was observed |
 
 The observed events are read **by decision id**, in bounded batches: an
@@ -113,7 +113,15 @@ about. When a read runs into the store's row cap or the report's event
 budget, the `window` section says so (`usage_truncated`), the affected
 decisions are counted as ambiguous rather than compared with a partial
 evidence, and the `evidence_completeness` gate fails. An incomplete read is
-never presented as a complete one.
+never presented as a complete one. The decisions the report never reached are
+ambiguous as well: it did not establish that their requests were uncorrelated,
+it stopped reading them.
+
+The `writer` counters are **process-local**: they cover the writes of the
+running process and reset on a restart, so they say nothing about a window
+that predates it. The section names its scope (`scope`) and when the writer
+started (`started_at`) for that reason. A reset counter is never read as
+proof that an earlier window was complete.
 
 ### Readiness gates
 
@@ -122,8 +130,8 @@ never presented as a complete one.
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
-| `evidence_completeness` | No evaluation was dropped and no observed event was truncated | `INSUFFICIENT_DATA` |
-| `policy_reproduction` | Every completed evaluation suggests the route its live decision returned | `FAIL` |
+| `evidence_completeness` | No evaluation was dropped or failed and no observed event was truncated | `INSUFFICIENT_DATA` |
+| `policy_reproduction` | Every completed evaluation suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
 The duration gate is measured on the **evaluations**, not on the requested
 window: a day-long window that holds ten minutes of evaluations is ten
@@ -148,13 +156,17 @@ called. The report therefore never attributes the actual request's latency,
 tokens or success to a suggested provider when it differs from the route that
 was used, and it never computes a winner from the suggestion distribution.
 
-**The outcomes belong to the route that was actually used.** `actual_routes` is
-grouped by the alias the request really used. A request that cannot be tied to
-an evaluation is `uncorrelated` and is excluded from the matched comparison; a
-request whose attempts used more than one route is `ambiguous` and is excluded
-too, because the route actually used cannot be named — and its observed
-attempts are excluded from the outcome summaries as well, because an attempt
-whose route cannot be named belongs to no route.
+**The outcomes belong to the route that was actually used.** A route is an
+alias *and* the provider behind it: the same alias served by two providers is
+two routes, and the report never merges them. `actual_routes` is grouped by
+that pair. A request that cannot be tied to an evaluation is `uncorrelated` and
+is excluded from the matched comparison; a request whose attempts used more
+than one route is `ambiguous` and is excluded too, because the route actually
+used cannot be named — and its observed attempts are excluded from the outcome
+summaries as well, because an attempt whose route cannot be named belongs to no
+route. The suggestion is compared against the route that was used the same
+way: the same alias behind another provider is a different route and a
+mismatch, not a match.
 
 **Unknown is unknown.** A missing, stale, unsupported or ambiguous observation
 is counted as unknown, with its reason. It is never turned into a zero, a
@@ -177,9 +189,18 @@ answer for a thin window; it is not a failure of the policy.
   usage report arrives late, is duplicated or names no decision stays
   uncorrelated.
 - The evidence can have holes. An evaluation the writer could not store — a
-  full queue — and an observed event the report could not read are holes in
-  the window. Both are counted, both are shown, and the
-  `evidence_completeness` gate fails while they are there.
+  full queue, or a write the store refused — and an observed event the report
+  could not read are holes in the window. Both are counted, both are shown, and
+  the `evidence_completeness` gate fails while they are there.
+- The writer counters are process-local. They cover the writes of the running
+  process and reset on a restart, so they cannot show that a window that
+  predates the process was complete. The report names their scope instead of
+  pretending they cover the window.
+- The shadow policy is the deployed policy. The report re-evaluates the same
+  selector on the same snapshot, so `policy_reproduction` is a self-consistency
+  check: it proves the shadow branch still behaves like the live path. It does
+  not measure how an alternative routing policy would behave — that needs an
+  independently configured shadow policy, which issue #29 owns.
 - The evidence is per configuration. The report names the policy version and
   the configuration fingerprint the evaluations were made under, so a window
   that mixes configurations is visible rather than blended.
