@@ -941,19 +941,88 @@ func nullString(v string) *string {
 	return &v
 }
 
-// SaveRoutingDecision appends a routing decision audit record.
+// SaveRoutingDecision appends a routing decision audit record together with the
+// candidates the selector evaluated.
+//
+// Both are written in one transaction: a decision whose candidates are missing
+// is not valid history, and a candidate row without its decision is an orphan.
+// A failure anywhere in the write leaves the database exactly as it was.
 func (s *Store) SaveRoutingDecision(ctx context.Context, r RoutingDecisionRecord) error {
 	if err := r.Validate(); err != nil {
 		return fmt.Errorf("routing decision: %w", err)
 	}
+	var affinityExpiresAt *string
+	if r.AffinityExpiresAt != nil && !r.AffinityExpiresAt.IsZero() {
+		v := ts(*r.AffinityExpiresAt)
+		affinityExpiresAt = &v
+	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_decisions (decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit, payload, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO routing_decisions
+			   (decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
+			    requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
+			    payload, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.DecisionID, r.PolicyVersion, r.SessionID, nullString(r.SelectedAlias), nullString(r.SelectedProvider),
-			nullString(r.TaskClass), r.Explicit, r.Payload, ts(r.CreatedAt))
-		return classify(err)
+			nullString(r.TaskClass), r.Explicit,
+			nullString(r.RequestedAlias), nullString(r.RequestedProvider),
+			nullString(r.SelectedReasonCode), nullString(r.SelectedReason), affinityExpiresAt,
+			r.Payload, ts(r.CreatedAt))
+		if err != nil {
+			return classify(err)
+		}
+		rowID, err := res.LastInsertId()
+		if err != nil {
+			return classify(err)
+		}
+		for _, c := range r.Candidates {
+			if err := insertDecisionCandidate(ctx, tx, rowID, r.DecisionID, r.CreatedAt, c); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
+}
+
+// insertDecisionCandidate writes one evaluated candidate of a decision. The
+// values that were not observed are written as NULL, never as a zero or a
+// healthy-looking default.
+func insertDecisionCandidate(ctx context.Context, tx *sql.Tx, rowID int64, decisionID string, createdAt time.Time, c RoutingDecisionCandidate) error {
+	var quotaObservedAt, quotaResetAt, healthObservedAt, cooldownUntil *string
+	for _, f := range []struct {
+		dst **string
+		src *time.Time
+	}{
+		{&quotaObservedAt, c.QuotaObservedAt},
+		{&quotaResetAt, c.QuotaResetAt},
+		{&healthObservedAt, c.HealthObservedAt},
+		{&cooldownUntil, c.CooldownUntil},
+	} {
+		if f.src == nil || f.src.IsZero() {
+			continue
+		}
+		v := ts(*f.src)
+		*f.dst = &v
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO routing_decision_candidates
+		   (decision_row_id, decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage,
+		    reason_code, reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
+		    health_state, health_reason, health_observed_at, cooldown_until, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rowID, decisionID, c.Ordinal, c.Alias, c.Provider, boolInt(c.Selected), boolInt(c.Eligible),
+		nullString(c.EliminatedStage), c.ReasonCode, nullString(c.Reason), boolInt(c.Transient),
+		nullString(c.QuotaState), nullString(c.QuotaUnknownReason), quotaObservedAt, quotaResetAt,
+		nullString(c.HealthState), nullString(c.HealthReason), healthObservedAt, cooldownUntil, ts(createdAt))
+	return classify(err)
+}
+
+// boolInt maps a flag to the integer SQLite stores in a CHECK-bounded column.
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // SaveSessionAffinity pins a session to a route. The latest write wins, except

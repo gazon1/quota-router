@@ -271,6 +271,7 @@ func TestUsageMigrationDownKeepsFirstAttempts(t *testing.T) {
 		"0005_provider_cooldown.sql",
 		"0006_session_affinity.sql",
 		"0007_request_events.sql",
+		"0008_routing_decision_candidates.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}

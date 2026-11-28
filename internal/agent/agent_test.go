@@ -206,6 +206,30 @@ func TestAgentControllerDownFailsClosedAndManual(t *testing.T) {
 	assert.Nil(t, row.OutputTokens, "cancelled attempt stored token counts")
 }
 
+// A gateway timeout is a timeout whatever its body says: the agent names it
+// with the closed error class, never with the provider's message, so the usage
+// history learns why the attempt failed without carrying the response.
+func TestAgentNamesAGatewayTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.proxy.setStatus(http.StatusGatewayTimeout)
+
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
+	reply, attempt, err := h.client.ChatAttempt(context.Background(), routed,
+		[]byte(`{"model":"commandcode/glyph:free","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("ChatAttempt: %v", err)
+	}
+	if reply.Status != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", reply.Status)
+	}
+	if attempt.ErrorClass != agent.ErrorTimeout {
+		t.Fatalf("error class = %q, want %q", attempt.ErrorClass, agent.ErrorTimeout)
+	}
+	if attempt.Outcome == agent.OutcomeSuccess {
+		t.Fatalf("outcome = %q, want a failed attempt", attempt.Outcome)
+	}
+}
+
 // TestAgentRejectsInvalidRequest keeps validation at the contract boundary, so a
 // malformed request never reaches the controller.
 func TestAgentRejectsInvalidRequest(t *testing.T) {
@@ -334,12 +358,21 @@ type proxyStub struct {
 
 	mu    sync.Mutex
 	calls []proxyCall
+	// status is the status the stub answers with; 0 means 200.
+	status int
 }
 
 type proxyCall struct {
 	model     string
 	requestID string
 	prompt    string
+}
+
+// setStatus makes the stub answer with a status other than 200.
+func (p *proxyStub) setStatus(status int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status = status
 }
 
 func (p *proxyStub) last() proxyCall {
@@ -436,6 +469,13 @@ func (p *proxyStub) handle(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.calls = append(p.calls, proxyCall{model: req.Model, requestID: r.Header.Get("X-Request-Id"), prompt: prompt})
 	p.mu.Unlock()
+
+	p.mu.Lock()
+	status := p.status
+	p.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1200,"completion_tokens":34}}`)
