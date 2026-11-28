@@ -686,6 +686,117 @@ func (c RoutingDecisionCandidate) Validate() error {
 	return errors.Join(errs...)
 }
 
+// ShadowDecisionRecord is one persisted shadow evaluation (issue #28): what the
+// routing policy would have selected for a request, kept apart from the live
+// decision that was actually returned.
+//
+// The record is counterfactual metadata. The suggested route was never called,
+// so nothing here says how it would have performed: the observed outcomes that
+// belong to the live route are read from the request/outcome events, never from
+// this row.
+type ShadowDecisionRecord struct {
+	// ShadowID identifies the evaluation. It is distinct from the decision it
+	// correlates with, so a shadow record is never mistaken for a live one.
+	ShadowID string
+	// DecisionID is the live decision this evaluation belongs to. Empty when
+	// the evaluation could not be tied to one.
+	DecisionID string
+	// SessionID is the session the request belonged to.
+	SessionID string
+	// PolicyVersion identifies the selection policy that produced the suggestion.
+	PolicyVersion string
+	// ConfigFingerprint identifies the catalogue and policy configuration the
+	// suggestion was made with, so a report can tell which configuration the
+	// evidence belongs to.
+	ConfigFingerprint string
+	// TaskClass is the class of work the request named, when it named one.
+	TaskClass string
+	// RequestedAlias and RequestedProvider are what the request asked for.
+	RequestedAlias    string
+	RequestedProvider string
+	// SuggestedAlias and SuggestedProvider are what the policy would have
+	// selected. Both are empty when no candidate was eligible.
+	SuggestedAlias    string
+	SuggestedProvider string
+	// LiveAlias and LiveProvider are the route the live decision returned to the
+	// agent. They are the actual outcome of the request, not a hypothesis.
+	LiveAlias    string
+	LiveProvider string
+	// ReasonCode is the stable code of the policy result behind the suggestion.
+	// Empty when the evaluation produced no suggestion.
+	ReasonCode string
+	// Reason is the prose beside the code.
+	Reason string
+	// Status is "ok" when the evaluation ran against a consistent snapshot and
+	// "unavailable" when it could not. An unavailable evaluation carries no
+	// suggestion.
+	Status string
+	// StatusReason says why the evaluation was unavailable.
+	StatusReason string
+	// SnapshotAt is the instant of the state snapshot the evaluation used. It is
+	// the same instant the live decision was made from, so the two can be
+	// compared.
+	SnapshotAt *time.Time
+	// Payload is the machine-readable evaluation: the decision the policy
+	// produced, with the candidate set and the observations the checks read.
+	// It carries routing metadata only — never a prompt, a response or a secret.
+	Payload string
+	// CreatedAt is when the evaluation was recorded, in UTC.
+	CreatedAt time.Time
+}
+
+// Shadow evaluation statuses.
+const (
+	// ShadowStatusOK is an evaluation that ran against a consistent snapshot.
+	ShadowStatusOK = "ok"
+	// ShadowStatusUnavailable is an evaluation that could not run: no
+	// consistent snapshot was available, so nothing was suggested.
+	ShadowStatusUnavailable = "unavailable"
+)
+
+// Validate checks the shadow decision record fields.
+func (r ShadowDecisionRecord) Validate() error {
+	var errs []error
+	if r.ShadowID == "" {
+		errs = append(errs, errors.New("shadow_id must not be empty"))
+	}
+	if r.SessionID == "" {
+		errs = append(errs, errors.New("session_id must not be empty"))
+	}
+	if r.PolicyVersion == "" {
+		errs = append(errs, errors.New("policy_version must not be empty"))
+	}
+	if r.ConfigFingerprint == "" {
+		errs = append(errs, errors.New("config_fingerprint must not be empty"))
+	}
+	if r.Payload == "" {
+		errs = append(errs, errors.New("payload must not be empty"))
+	}
+	if r.CreatedAt.IsZero() {
+		errs = append(errs, errors.New("created_at must be set"))
+	}
+	switch r.Status {
+	case ShadowStatusOK, ShadowStatusUnavailable:
+	default:
+		errs = append(errs, fmt.Errorf("status %q must be %q or %q", r.Status, ShadowStatusOK, ShadowStatusUnavailable))
+	}
+	// An unavailable evaluation suggests nothing: a suggestion without a
+	// consistent snapshot would be a guess dressed as a decision.
+	if r.Status == ShadowStatusUnavailable && r.SuggestedAlias != "" {
+		errs = append(errs, errors.New("an unavailable evaluation must not carry a suggestion"))
+	}
+	if r.TaskClass != "" && !routing.TaskClass(r.TaskClass).Known() {
+		errs = append(errs, fmt.Errorf("task_class %q is not a known task class", r.TaskClass))
+	}
+	if r.ReasonCode != "" && !routing.ReasonCode(r.ReasonCode).Known() {
+		errs = append(errs, fmt.Errorf("reason_code %q is not one of the documented reason codes", r.ReasonCode))
+	}
+	if len(r.ShadowID) > maxKey || len(r.DecisionID) > maxKey || len(r.SessionID) > maxKey {
+		errs = append(errs, fmt.Errorf("shadow_id, decision_id and session_id must be at most %d bytes", maxKey))
+	}
+	return errors.Join(errs...)
+}
+
 // SessionAffinity is the route one agent session is currently pinned to. It is
 // routing state, not history: the row stops being affinity at ExpiresAt, and a
 // reader must not pin a session past it on its own authority.

@@ -21,6 +21,9 @@ type UsageQuery struct {
 	// Provider, Model and TaskClass narrow the events further. Empty matches
 	// any value.
 	Provider, Model, TaskClass string
+	// DecisionIDs narrows the events to the attempts that were routed by one of
+	// these decisions. Empty matches any decision.
+	DecisionIDs []string
 	// Limit bounds how many events are returned. Zero uses the default, and
 	// the default is capped: a query never reads the whole table.
 	Limit int
@@ -69,6 +72,12 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 	if q.TaskClass != "" {
 		where = append(where, "task_class = ?")
 		args = append(args, q.TaskClass)
+	}
+	if len(q.DecisionIDs) > 0 {
+		where = append(where, "decision_id IN ("+placeholders(len(q.DecisionIDs))+")")
+		for _, id := range q.DecisionIDs {
+			args = append(args, id)
+		}
 	}
 	query := `SELECT ` + usageColumns + ` FROM usage_records`
 	if len(where) > 0 {
@@ -220,6 +229,109 @@ func (s *Store) LatestRoutingDecisions(ctx context.Context, limit int) ([]Routin
 	return out, nil
 }
 
+// ShadowDecisions returns the shadow evaluations in the window, newest first.
+//
+// The window bounds are inclusive and a zero bound is open. The limit is
+// capped: a report reads a bounded window, never the whole table.
+func (s *Store) ShadowDecisions(ctx context.Context, since, until time.Time, limit int) ([]ShadowDecisionRecord, error) {
+	if limit <= 0 {
+		limit = defaultUsageQueryLimit
+	}
+	if limit > maxUsageQueryLimit {
+		limit = maxUsageQueryLimit
+	}
+	var (
+		where []string
+		args  []any
+	)
+	if !since.IsZero() {
+		where = append(where, "created_at >= ?")
+		args = append(args, ts(since))
+	}
+	if !until.IsZero() {
+		where = append(where, "created_at <= ?")
+		args = append(args, ts(until))
+	}
+	query := `SELECT shadow_id, decision_id, session_id, policy_version, config_fingerprint, task_class,
+	                 requested_alias, requested_provider, suggested_alias, suggested_provider,
+	                 live_alias, live_provider, reason_code, reason, status, status_reason,
+	                 snapshot_at, payload, created_at
+	          FROM shadow_decisions`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer rows.Close()
+
+	var out []ShadowDecisionRecord
+	for rows.Next() {
+		rec, err := scanShadowDecision(rows)
+		if err != nil {
+			return nil, classify(err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classify(err)
+	}
+	return out, nil
+}
+
+// scanShadowDecision reads one shadow evaluation. A nullable column stays
+// absent: it is never turned into a zero or an empty string.
+func scanShadowDecision(row interface{ Scan(...any) error }) (ShadowDecisionRecord, error) {
+	var (
+		rec                               ShadowDecisionRecord
+		decisionID, taskClass             sql.NullString
+		requestedAlias, requestedProvider sql.NullString
+		suggestedAlias, suggestedProvider sql.NullString
+		liveAlias, liveProvider           sql.NullString
+		reasonCode, reason, statusReason  sql.NullString
+		snapshotAt, createdAt             string
+	)
+	if err := row.Scan(&rec.ShadowID, &decisionID, &rec.SessionID, &rec.PolicyVersion, &rec.ConfigFingerprint,
+		&taskClass, &requestedAlias, &requestedProvider, &suggestedAlias, &suggestedProvider,
+		&liveAlias, &liveProvider, &reasonCode, &reason, &rec.Status, &statusReason,
+		&snapshotAt, &rec.Payload, &createdAt); err != nil {
+		return ShadowDecisionRecord{}, err
+	}
+	rec.DecisionID = decisionID.String
+	rec.TaskClass = taskClass.String
+	rec.RequestedAlias = requestedAlias.String
+	rec.RequestedProvider = requestedProvider.String
+	rec.SuggestedAlias = suggestedAlias.String
+	rec.SuggestedProvider = suggestedProvider.String
+	rec.LiveAlias = liveAlias.String
+	rec.LiveProvider = liveProvider.String
+	rec.ReasonCode = reasonCode.String
+	rec.Reason = reason.String
+	rec.StatusReason = statusReason.String
+	if snapshotAt != "" {
+		t, err := parseTS(snapshotAt)
+		if err != nil {
+			return ShadowDecisionRecord{}, err
+		}
+		rec.SnapshotAt = &t
+	}
+	t, err := parseTS(createdAt)
+	if err != nil {
+		return ShadowDecisionRecord{}, err
+	}
+	rec.CreatedAt = t
+	return rec, nil
+}
+
+// placeholders builds the "?,?,?" list of a SQL IN clause.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
 // latestRoutingDecisions reads the newest decisions, newest first.
 func latestRoutingDecisions(ctx context.Context, tx *sql.Tx, limit int) ([]RoutingDecisionRecord, error) {
 	rows, err := tx.QueryContext(ctx,
@@ -284,7 +396,7 @@ func decisionCandidates(ctx context.Context, tx *sql.Tx, recs []RoutingDecisionR
 	if len(recs) == 0 {
 		return out, nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(recs)), ",")
+	placeholders := placeholders(len(recs))
 	args := make([]any, 0, len(recs))
 	for _, rec := range recs {
 		args = append(args, rec.DecisionID)

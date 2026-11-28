@@ -121,6 +121,16 @@ routing:
       models:
         fast: 1
 
+shadow:
+  # Shadow routing evaluates the routing policy on a read-only branch and
+  # persists the hypothetical result beside the live decision (#28). It never
+  # changes the alias the agent receives. Off until an operator asks for it.
+  enabled: false
+  # Evidence thresholds. The report is INSUFFICIENT_DATA until both are met;
+  # both must be greater than zero.
+  min_observation_duration: 24h
+  min_correlated_observations: 100
+
 sqlite:
   path: quota-router.db
   # How long to wait for another writer before reporting a busy database.

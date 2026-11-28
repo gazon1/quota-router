@@ -1,0 +1,166 @@
+# Shadow routing
+
+Shadow routing evaluates the deterministic routing policy on production
+traffic, keeps the hypothetical result beside the live decision, and reports
+how the two line up. It is the evidence gate for the active-mode decision
+(issue #29): a report that says `PASS` is evidence for an operator review, not
+an authorization, and nothing here switches the controller into active mode.
+
+Shadow mode is **off by default**. A deployment that never mentions it behaves
+exactly as it did before.
+
+## Enabling it
+
+```yaml
+shadow:
+  enabled: true
+  min_observation_duration: 24h
+  min_correlated_observations: 100
+```
+
+The same settings from the environment:
+
+```bash
+QUOTA_ROUTER_SHADOW__ENABLED=true
+QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION=24h
+QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS=100
+```
+
+Both thresholds are validated at startup: a duration of zero or less, or a
+sample count of zero or less, is a startup error. The defaults are
+conservative on purpose — a day of traffic and a hundred correlated
+observations are evidence a reviewer can read, not a number tuned to make a
+report pass. Operators may set them explicitly; the report always shows the
+values it applied.
+
+## What it does, and what it does not
+
+Shadow evaluation runs inside the route use case, after the live decision has
+been audited and the session pin written. It re-evaluates the *same* selector
+with the *same* request and the *same* state snapshot the live decision was
+made from. There is no second selection implementation: the shadow branch
+calls `routing.Selector.Select` again, and the selector is a pure function of
+(request, state).
+
+Because the branch is read-only with respect to live routing:
+
+- the alias returned to the agent is exactly the alias the live path returned;
+- no second LiteLLM or provider request is made, no health probe is run, no
+  quota is polled and no callback reaches the agent;
+- no affinity pin, lease, cooldown, health state, quota state or configured
+  priority is written or renewed;
+- a shadow write that fails is logged and dropped: it cannot fail, delay
+  materially or change the live route;
+- no prompt, conversation history, model response, tool argument or secret is
+  persisted — only the routing metadata the request contract already carries.
+
+Shadow evaluations are stored in their own table, `shadow_decisions`, apart
+from the live `routing_decisions` and from the affinity tables. They age out
+with the routing decisions (`sqlite.retention.routing_decisions`).
+
+Each row carries the shadow decision id, the correlated live decision id, the
+session, the timestamp, the policy version and configuration fingerprint, the
+requested task class and capabilities, the suggested provider/model/alias (or
+none, when the policy found no eligible candidate), the machine-readable reason
+code beside its prose, the rejected candidates with their reasons, and the
+state snapshot the evaluation was made from.
+
+When no consistent snapshot can be obtained — the same failure that makes the
+live route answer `503` — the evaluation is recorded as `unavailable` with its
+reason and **without** a suggestion. A guess without a snapshot would be a
+decision dressed as a hypothesis, and it would be compared against decisions
+made from unrelated state.
+
+## The report
+
+```
+GET /v1/routing/shadow/report
+```
+
+The endpoint requires the same bearer token as the other API routes. The
+window is bounded by the caller: `?since=<RFC3339>&until=<RFC3339>`. An unset
+`since` means one default window (24h) before `until`, an unset `until` means
+now. Both bounds are UTC.
+
+The report is read-only and bounded. It reads a window of persisted
+evaluations and the request/outcome events of the routes that were actually
+used, and aggregates them into fixed sections:
+
+| Section | What it says |
+|---|---|
+| `window` | The observation window, its length, and how many evaluations and events were read |
+| `policy` | Whether shadow was enabled, and the policy versions and configuration fingerprints the evidence belongs to |
+| `thresholds` | The configured minimum duration and minimum correlated observations |
+| `totals` | Evaluations, completed, unavailable (failures), correlated, uncorrelated, ambiguous |
+| `recommendations` | The distribution of the suggestions by alias and provider, including the no-route bucket |
+| `comparison` | Matched and mismatched counts against the route actually used, with the reason counts |
+| `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
+| `observations` | Quota and health coverage at decision time, with the unknown reasons and the observation timestamps |
+| `mismatches` | The disagreements themselves, bounded to 50 entries, with a machine-readable category |
+| `readiness` | `PASS`, `INSUFFICIENT_DATA` or `FAIL`, with the exact gates and what was observed |
+
+### Readiness gates
+
+| Gate | Demand | Not met |
+|---|---|---|
+| `observation_duration` | The window covers at least the configured minimum duration | `INSUFFICIENT_DATA` |
+| `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
+| `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
+| `policy_reproduction` | Every completed evaluation suggests the route its live decision returned | `FAIL` |
+
+A threshold is never treated as satisfied by records that are missing,
+uncorrelated, stale or failed: only evaluations that completed and correlated
+count towards the correlated-sample gate.
+
+Switching shadow off stops the collection, not the reading. The report always
+works, and a window whose evidence was collected while shadow was on still shows
+that evidence; the `policy` section says whether shadow is on now. A window with
+no evaluations at all says so.
+
+## How to read it
+
+The report compares two different things and keeps them apart.
+
+**The suggestion is counterfactual metadata.** The suggested route was never
+called. The report therefore never attributes the actual request's latency,
+tokens or success to a suggested provider when it differs from the route that
+was used, and it never computes a winner from the suggestion distribution.
+
+**The outcomes belong to the route that was actually used.** `actual_routes` is
+grouped by the alias the request really used. A request that cannot be tied to
+an evaluation is `uncorrelated` and is excluded from the matched comparison; a
+request whose attempts used more than one route is `ambiguous` and is excluded
+too, because the route actually used cannot be named.
+
+**Unknown is unknown.** A missing, stale, unsupported or ambiguous observation
+is counted as unknown, with its reason. It is never turned into a zero, a
+success or a healthy provider. The `observations` section labels the timing
+difference between the decision-time snapshot and the report, so a snapshot
+taken before the request is never read as a post-request one.
+
+**Sparse data says so.** Every aggregate carries its sample count, and the
+`confidence` field of a route is `insufficient_data` until it has as many
+attempts as the configured sample threshold. `INSUFFICIENT_DATA` is the honest
+answer for a thin window; it is not a failure of the policy.
+
+## Limitations
+
+- Shadow mode measures the *policy*, not the providers. It says what the policy
+  would have selected and whether the traffic that ran matches it. It says
+  nothing about how a suggested provider would have performed — the system did
+  not call it.
+- The comparison is only as good as the correlation. A request whose usage
+  report arrives late, is duplicated or names no decision stays uncorrelated.
+- The evidence is per configuration. The report names the policy version and
+  the configuration fingerprint the evaluations were made under, so a window
+  that mixes configurations is visible rather than blended.
+- A `PASS` report is evidence for an operator review. Enabling active routing,
+  overriding a route manually and rolling back are owned by issue #29.
+
+## See also
+
+- [routing-decision-history.md](./routing-decision-history.md) — the live
+  decision history the shadow evaluations are compared against
+- [request-usage.md](./request-usage.md) — the request/outcome events that
+  carry the observed outcomes
+- [api.md](./api.md) — the HTTP surface

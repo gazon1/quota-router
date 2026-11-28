@@ -81,6 +81,13 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
+// ConfigFingerprint identifies the routing configuration a decision was made
+// under. The shadow branch stores it next to an evaluation so a report can tell
+// evaluations made under different configurations apart.
+func ConfigFingerprint(cfg settings.Catalogue) string {
+	return configFingerprint(cfg)
+}
+
 func configFingerprint(cfg settings.Catalogue) string {
 	h := sha256.New()
 	write := func(parts ...string) {

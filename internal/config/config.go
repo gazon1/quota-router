@@ -45,6 +45,7 @@ type Config struct {
 	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required,endkeys,required"`
 	Polling       Polling             `koanf:"polling"`
 	Routing       Routing             `koanf:"routing"`
+	Shadow        Shadow              `koanf:"shadow"`
 	SQLite        SQLite              `koanf:"sqlite"`
 	Auth          Auth                `koanf:"auth"`
 	Observability Observability       `koanf:"observability"`
@@ -146,6 +147,15 @@ func Default() Config {
 			LowQuotaThreshold: 0.1,
 			ReserveFraction:   0,
 			Providers:         map[string]ProviderRouting{},
+		},
+		// Shadow stays off until an operator asks for it. The thresholds are
+		// conservative on purpose: a day of traffic and a hundred correlated
+		// observations are evidence a reviewer can read, not a number tuned to
+		// make a report pass.
+		Shadow: Shadow{
+			Enabled:                   false,
+			MinObservationDuration:    24 * time.Hour,
+			MinCorrelatedObservations: 100,
 		},
 		SQLite: SQLite{
 			Path:        "quota-router.db",
