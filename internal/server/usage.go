@@ -24,8 +24,12 @@ import (
 )
 
 // UsageSink persists one attempt. store.Store implements it.
+//
+// The sink says whether the report became a new stored observation: a
+// redelivery of an already stored attempt is a success that wrote nothing, so
+// the caller must not count it twice.
 type UsageSink interface {
-	SaveUsageRecord(ctx context.Context, u store.UsageRecord) error
+	SaveUsageRecordInserted(ctx context.Context, u store.UsageRecord) (bool, error)
 }
 
 // maxUsageBody bounds one report. A usage record is a few hundred bytes; the
@@ -98,7 +102,8 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "usage ingestion is not configured", false)
 		return
 	}
-	if err := s.usage.SaveUsageRecord(r.Context(), rec); err != nil {
+	inserted, err := s.usage.SaveUsageRecordInserted(r.Context(), rec)
+	if err != nil {
 		// A busy database is the caller's to retry, and the identity makes that
 		// safe: the second report stores nothing. A reused event id for different
 		// content is a conflict, not a retry of the same event.
@@ -116,6 +121,13 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	// 202, not 201: a repeated report for an already-stored attempt writes
 	// nothing and is still a success, so the caller need not tell them apart.
+	//
+	// Only a report that actually became a stored observation is counted: the
+	// metrics must agree with what the database holds, so a redelivery cannot
+	// inflate the token totals, the request count or the latency histogram.
+	if inserted && s.metrics != nil {
+		s.metrics.UsageReport(rec)
+	}
 	s.writeJSON(w, http.StatusAccepted, map[string]string{"status": "recorded"})
 }
 

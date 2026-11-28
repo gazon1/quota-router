@@ -149,3 +149,10 @@ auth:
 
 observability:
   level: info
+  # Address of the Prometheus endpoint (GET /metrics). It binds the loopback
+  # interface by default, so it is reachable from this machine and not from the
+  # network the API is on; it carries no bearer token, so publishing it as it
+  # is would publish operational state. Empty disables the endpoint.
+  # In a container, set 0.0.0.0:9100 and publish the port to the internal
+  # network only. See docs/metrics.md.
+  metrics_addr: "127.0.0.1:9100"

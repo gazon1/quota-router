@@ -43,7 +43,21 @@ func ts(t time.Time) string { return t.UTC().Format(tsLayout) }
 // an event identity for different content is ErrUsageConflict, not an
 // overwrite: the stored observation stays as it is, and the disagreement is
 // kept as a conflict record so both sides remain visible.
+//
+// A caller that counts what it stored asks SaveUsageRecordInserted, which
+// says whether a row was actually written.
 func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
+	_, err := s.SaveUsageRecordInserted(ctx, u)
+	return err
+}
+
+// SaveUsageRecordInserted appends one request/outcome event and reports
+// whether a row was written.
+//
+// The report is false for a redelivery of an already stored attempt: nothing
+// was written, so nothing may be counted again. It is false with an error
+// when the write failed or the identity carries conflicting content.
+func (s *Store) SaveUsageRecordInserted(ctx context.Context, u UsageRecord) (bool, error) {
 	if u.Attempt == 0 {
 		u.Attempt = 1
 	}
@@ -66,7 +80,7 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 	// two different events.
 	u.EventID = eventID(u.RequestID, u.Attempt)
 	if err := u.Validate(); err != nil {
-		return fmt.Errorf("usage record: %w", err)
+		return false, fmt.Errorf("usage record: %w", err)
 	}
 	// The conflict is written in the same transaction as the failed insert, so
 	// the caller is told about the conflict only after the record of it is
@@ -74,6 +88,7 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 	// helper rolls back on an error, and a rolled-back conflict would be no
 	// conflict at all.
 	var conflict error
+	inserted := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`INSERT INTO usage_records
@@ -97,6 +112,7 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 			return classify(err)
 		}
 		if rows > 0 {
+			inserted = true
 			return nil
 		}
 		// The attempt identity was taken by an earlier report. The same
@@ -127,9 +143,9 @@ func (s *Store) SaveUsageRecord(ctx context.Context, u UsageRecord) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return conflict
+	return inserted, conflict
 }
 
 // EventSchemaVersion versions the canonical request/outcome event contract. A

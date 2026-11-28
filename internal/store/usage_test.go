@@ -44,6 +44,32 @@ func TestUsageRetriesAreSeparateAttempts(t *testing.T) {
 	assert.Equal(t, 1, failed, "want the one retry that never produced output")
 }
 
+// The store says whether a report became a new stored observation: a caller
+// that counts what it stored must not count a redelivery twice.
+func TestUsageSaysWhetherARowWasWritten(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	u := UsageRecord{RequestID: "req-1", Attempt: 1, Provider: "minimax", Source: "agent",
+		Outcome: OutcomeSuccess, ObservedAt: time.Now()}
+	inserted, err := s.SaveUsageRecordInserted(ctx, u)
+	require.NoError(t, err, "the first report")
+	assert.True(t, inserted, "the first report stored a row")
+
+	inserted, err = s.SaveUsageRecordInserted(ctx, u)
+	require.NoError(t, err, "the repeated report is a success, not an error")
+	assert.False(t, inserted, "the repeated report stored nothing")
+
+	// The same identity with different content is a conflict, and it stores
+	// no new observation either.
+	conflict := u
+	conflict.InputTokens = intPtr(5)
+	conflict.InputProvenance = TokenProviderReported
+	inserted, err = s.SaveUsageRecordInserted(ctx, conflict)
+	require.ErrorIs(t, err, ErrUsageConflict, "the conflicting reuse")
+	assert.False(t, inserted, "a conflicting reuse stored nothing")
+}
+
 // Missing token counts stay NULL: a report that supplies nothing must not read
 // as zero tokens later.
 func TestUsageMissingTokensStayNull(t *testing.T) {

@@ -36,6 +36,16 @@ type DecisionWriter interface {
 	SaveRoutingDecision(ctx context.Context, r store.RoutingDecisionRecord) error
 }
 
+// Observer receives one routing decision. It is optional: a nil Observer
+// records nothing, and the routing path does not depend on it.
+type Observer interface {
+	// RouteDecision reports one decision. outcome is "selected", "no_route"
+	// or "error"; provider and alias are empty when no route was selected.
+	RouteDecision(outcome, provider, alias, taskClass string, duration time.Duration)
+	// RouteSwitch reports that a session moved from one provider to another.
+	RouteSwitch(fromProvider, toProvider string)
+}
+
 // RouteService owns the route use case: loading state, selecting a route,
 // auditing the decision, and pinning session affinity. It is constructible with
 // interfaces so tests can exercise it without HTTP or SQLite.
@@ -47,7 +57,9 @@ type RouteService struct {
 	decisions DecisionWriter
 	shadow    *shadowWriter
 	sessions  sessionLocks
-	log       *slog.Logger
+	// observer receives one report per decision. Nil records nothing.
+	observer Observer
+	log      *slog.Logger
 }
 
 // NewRouteService creates a route use-case service.
@@ -85,6 +97,12 @@ func (s *RouteService) WithLogger(log *slog.Logger) *RouteService {
 // configurable yet: nothing has measured a better value.
 const sessionAffinityTTL = 24 * time.Hour
 
+// SetObserver attaches an observer to the service. It is optional: without
+// one the routing path behaves exactly the same and records nothing.
+func (s *RouteService) SetObserver(o Observer) {
+	s.observer = o
+}
+
 // errRoutingStateUnavailable is returned when the state snapshot a decision
 // needs could not be obtained. It is a sentinel so the shadow branch can
 // record an unavailable evaluation without inspecting error text.
@@ -118,12 +136,15 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 // audit the decision, pin the route. It is the part of the route use case that
 // affects live state; everything the shadow branch does happens outside it.
 func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (routing.Decision, routing.SelectState, error) {
+	started := time.Now()
 	state, err := s.loadSelectState(ctx, req.SessionID)
 	if err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
 	if err := s.persistDecision(ctx, decision, state); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errors.New("routing decision audit persistence failed")
 	}
 	// The pin is written after the decision is audited: a decision that cannot be
@@ -135,9 +156,64 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	// kept it, so the TTL is measured from the last use and an active session does
 	// not lose its route while it is still being used.
 	if err := s.pinAffinity(ctx, req.SessionID, decision, state.Now); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errors.New("session affinity could not be stored")
 	}
+	outcome := "no_route"
+	if decision.SelectedAlias != "" {
+		outcome = "selected"
+	}
+	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
+	s.observeSwitch(state, decision)
 	return decision, state, nil
+}
+
+// observeDecision reports one decision to the observer, if there is one.
+func (s *RouteService) observeDecision(req routing.RouteRequest, outcome, provider, alias string, d time.Duration) {
+	if s.observer == nil {
+		return
+	}
+	s.observer.RouteDecision(outcome, provider, alias, string(req.TaskClass), d)
+}
+
+// observeSwitch reports a provider switch: the session was pinned to one
+// provider and this decision selected another.
+//
+// The switch is a provider switch, so the providers are compared and not the
+// aliases: two aliases of one provider are not a failover, and counting them
+// as one would make a failover dashboard lie about a failover. Keeping the
+// same provider is not a switch, and a session that was not pinned yet is not
+// one either.
+//
+// A pin whose alias is no longer in the catalogue names no provider, so there
+// is no source to report and no switch to count: an unknown source is not
+// counted as one.
+func (s *RouteService) observeSwitch(state routing.SelectState, d routing.Decision) {
+	if s.observer == nil || state.Affinity == nil || d.SelectedAlias == "" {
+		return
+	}
+	if state.Affinity.Alias == d.SelectedAlias {
+		return
+	}
+	from, ok := s.aliasProvider(state.Affinity.Alias)
+	if !ok || from == "" || d.SelectedProvider == "" {
+		return
+	}
+	if from == d.SelectedProvider {
+		return
+	}
+	s.observer.RouteSwitch(from, d.SelectedProvider)
+}
+
+// aliasProvider is the provider a catalogue alias belongs to. An alias that is
+// not in the catalogue has no provider, and a switch cannot be counted
+// without one.
+func (s *RouteService) aliasProvider(alias string) (string, bool) {
+	m, ok := s.cfg.Catalogue().Model(alias)
+	if !ok {
+		return "", false
+	}
+	return m.Provider(), true
 }
 
 // Release ends one session's route use: the pin is deleted, so the next decision

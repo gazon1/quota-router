@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
 	"sort"
@@ -150,6 +151,8 @@ func formatValidationError(fe validator.FieldError) error {
 	case "poll_timeout_lte_interval":
 		// param carries interval, value is timeout
 		return fmt.Errorf("polling.request_timeout (%v) must not exceed polling.interval (%s), or polls overlap", fe.Value(), fe.Param())
+	case "metrics_addr":
+		return fmt.Errorf("%s must be a host:port address, got %q", path, fe.Value())
 	case "reserve_gte_low_quota":
 		return fmt.Errorf("routing.reserve_fraction (%v) must be 0 or >= routing.low_quota_threshold (%s)", fe.Value(), fe.Param())
 	default:
@@ -191,6 +194,11 @@ func validateConfigStruct(sl validator.StructLevel) {
 	}
 	if c.Routing.ReserveFraction > 0 && c.Routing.LowQuotaThreshold > 0 && c.Routing.ReserveFraction < c.Routing.LowQuotaThreshold {
 		sl.ReportError(c.Routing.ReserveFraction, "reserve_fraction", "reserve_fraction", "reserve_gte_low_quota", fmt.Sprint(c.Routing.LowQuotaThreshold))
+	}
+	if c.Observability.MetricsAddr != "" {
+		if _, _, err := net.SplitHostPort(c.Observability.MetricsAddr); err != nil {
+			sl.ReportError(c.Observability.MetricsAddr, "observability.metrics_addr", "metrics_addr", "metrics_addr", "")
+		}
 	}
 }
 

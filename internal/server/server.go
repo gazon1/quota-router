@@ -59,6 +59,8 @@ type Server struct {
 	decisions DecisionStore
 	usage     UsageSink
 	routes    *application.RouteService
+	// metrics receives the operational events. Nil records nothing.
+	metrics MetricsObserver
 	// shadowReport builds the bounded shadow comparison report. It is nil when
 	// the store cannot read the shadow evaluations.
 	shadowReport *application.ShadowReportService
@@ -67,17 +69,26 @@ type Server struct {
 	token string
 }
 
+// MetricsObserver receives the operational events the server records. It is
+// optional: a nil observer records nothing, and no request path depends on it.
+type MetricsObserver interface {
+	application.Observer
+	// UsageReport receives one stored usage report.
+	UsageReport(rec store.UsageRecord)
+}
+
 // Options carries what the routes read. A nil Usage or an empty Token leaves
 // the usage route registered but refusing every report. Nil Store/Decisions
 // leave the routing, status and session release routes registered but
 // returning 503: affinity is routing state, so the store that holds it also
-// ends route use.
+// ends route use. A nil Metrics leaves the observer unset.
 type Options struct {
 	Usage     UsageSink
 	AuthToken string
 	Config    config.Config
 	Store     StateStore
 	Decisions DecisionStore
+	Metrics   MetricsObserver
 }
 
 // New creates a server with registered routes.
@@ -113,6 +124,10 @@ func New(log *slog.Logger, opts Options) *Server {
 		affinity = s.store
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
+	if opts.Metrics != nil {
+		s.metrics = opts.Metrics
+		s.routes.SetObserver(s.metrics)
+	}
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}

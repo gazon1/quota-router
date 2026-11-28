@@ -37,6 +37,9 @@ type Store struct {
 	db   *sql.DB
 	path string
 	log  *slog.Logger
+	// migrationsApplied counts the migrations this process applied at
+	// startup. It is a startup fact, published for operators to see.
+	migrationsApplied int
 }
 
 // Config carries the SQLite settings this package needs.
@@ -183,7 +186,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 	for _, r := range results {
 		s.log.Info("migration applied", "version", r.Source.Version, "file", filepath.Base(r.Source.Path))
 	}
+	s.migrationsApplied = len(results)
 	return nil
+}
+
+// MigrationsApplied reports how many migrations this process applied at
+// startup. Zero means the database was already current.
+func (s *Store) MigrationsApplied() int {
+	return s.migrationsApplied
 }
 
 // dbPerm is owner-only. The database holds provider observations and controller

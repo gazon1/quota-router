@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gazon1/quota-router/internal/config"
+	"github.com/gazon1/quota-router/internal/metrics"
 	"github.com/gazon1/quota-router/internal/poll"
 	"github.com/gazon1/quota-router/internal/provider/minimax"
 	"github.com/gazon1/quota-router/internal/server"
@@ -102,10 +104,31 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		log.Error("polling configuration error", "error", err)
 		return 1
 	}
+	// The metrics read the same persisted state the selector reads, so the
+	// endpoint and the routing decisions cannot disagree about a provider.
+	obs := metrics.New(cfg, st)
 	// The poller is stopped before the store closes: Run waits for the polls in
 	// flight, so no write lands on a closed database.
-	stopPolling := startPoller(ctx, cfg, log, st, targets)
+	stopPolling := startPoller(ctx, cfg, log, st, targets, obs)
 	defer stopPolling()
+
+	// The metrics endpoint is a separate listener on a loopback address: it
+	// needs no bearer token, so it must not be reachable from the network the
+	// controller API is on.
+	if cfg.Observability.MetricsAddr != "" {
+		if !loopbackOnly(cfg.Observability.MetricsAddr) {
+			// The endpoint serves without a token, so an operator who publishes
+			// it must know that it is open to whoever can reach the address.
+			log.Warn("metrics endpoint is not bound to loopback; it serves without authentication",
+				"addr", cfg.Observability.MetricsAddr)
+		}
+		stopMetrics := startMetrics(ctx, log, cfg.Observability.MetricsAddr, obs.Handler())
+		// The metrics listener is stopped before the store closes: a scrape
+		// reads the persisted poll state, and it must not read it from a
+		// closed database. The stop waits for the scrapes in flight, so the
+		// store stays open until they are done.
+		defer stopMetrics()
+	}
 
 	// The server is closed before the store: the shadow writer it owns drains
 	// its queued evaluations while the database is still open.
@@ -114,6 +137,7 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		AuthToken: string(cfg.Auth.Token),
 		Config:    cfg,
 		Store:     st,
+		Metrics:   obs,
 	})
 	defer srv.Close()
 
@@ -122,12 +146,13 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 
 // startPoller runs one independently supervised loop per configured provider
 // until ctx is cancelled, and returns a function that waits for it to stop.
-func startPoller(ctx context.Context, cfg config.Config, log *slog.Logger, st *store.Store, targets []poll.Target) func() {
+func startPoller(ctx context.Context, cfg config.Config, log *slog.Logger, st *store.Store, targets []poll.Target, obs poll.Observer) func() {
 	if len(targets) == 0 {
 		log.Info("no quota providers configured, polling is idle")
 		return func() {}
 	}
 	p := poll.New(cfg.Polling.Interval, staleAfter(cfg.Polling.Interval), log, st, targets...)
+	p.Observer = obs
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -226,6 +251,166 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 		}
 	}
 	return nil
+}
+
+// The timings of the Prometheus endpoint. The header timeout is what a scrape
+// has to send its request in, and the shutdown budget is what the endpoint may
+// take to stop. The first has to stay below the second, or a connection that
+// never sends a request makes the shutdown run out of time.
+const (
+	metricsReadHeaderTimeout = 2 * time.Second
+	metricsShutdownTimeout   = 5 * time.Second
+)
+
+// requestTracker counts the requests that are in flight on the metrics
+// endpoint.
+//
+// A scrape reads the persisted poll state, so the store must not be closed
+// while one is running. The tracker also knows when the endpoint stops taking
+// work: a handler that starts after that point is not served at all. Without
+// that, a scrape could begin between the check for a running handler and the
+// close of the store, and the store would close under it after all.
+type requestTracker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	running int
+	closed  bool
+}
+
+func newRequestTracker() *requestTracker {
+	t := &requestTracker{}
+	t.cond = sync.NewCond(&t.mu)
+	return t
+}
+
+// enter registers a request that is about to run. It reports false when the
+// endpoint is already closing, and the request must then not run at all.
+func (t *requestTracker) enter() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.running++
+	return true
+}
+
+// leave deregisters a finished request.
+func (t *requestTracker) leave() {
+	t.mu.Lock()
+	t.running--
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// close stops the tracker from taking new requests.
+func (t *requestTracker) close() {
+	t.mu.Lock()
+	t.closed = true
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// wait blocks until every registered request has finished.
+func (t *requestTracker) wait() {
+	t.mu.Lock()
+	for t.running > 0 {
+		t.cond.Wait()
+	}
+	t.mu.Unlock()
+}
+
+// wrap counts the requests that run through the handler.
+func (t *requestTracker) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !t.enter() {
+			// The endpoint is closing and the connection is already gone:
+			// there is nothing to serve, and nothing may read the store.
+			return
+		}
+		defer t.leave()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// startMetrics runs the Prometheus endpoint until the returned function is
+// called.
+//
+// The endpoint is observability, not the service: a listener that cannot bind
+// is logged and leaves the controller serving, because a busy metrics port
+// must not take the router down.
+//
+// The returned function stops the listener and waits for it, and for the
+// scrapes that are in flight, so the store is never closed under a scrape that
+// is still reading from it.
+func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) func() {
+	tracker := newRequestTracker()
+	httpServer := &http.Server{
+		Addr:    addr,
+		Handler: tracker.wrap(handler),
+		// A scrape sends its request as soon as it connects, so the header
+		// timeout only has to cover a slow client. It also has to stay below
+		// the shutdown budget: a client that connects and never sends a
+		// request holds the graceful shutdown until its header timeout
+		// expires, and a shutdown that waits for the whole budget is a
+		// shutdown that fails.
+		ReadHeaderTimeout: metricsReadHeaderTimeout,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	metricsCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-metricsCtx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
+		defer shutdownCancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			// The graceful shutdown ran out of time, so a scrape may still be
+			// running and the endpoint cannot claim that it is finished. The
+			// connection is closed to tear the scrape down — that cancels the
+			// request context, so a scrape that waits on the store returns —
+			// and the stop below waits for the handler to be done.
+			log.Error("metrics endpoint shutdown failed", "error", err)
+			if cerr := httpServer.Close(); cerr != nil {
+				log.Error("metrics endpoint close failed", "error", cerr)
+			}
+		}
+		// From here on no scrape can start, so the wait below cannot be
+		// overtaken by a scrape that begins afterwards.
+		tracker.close()
+	}()
+	go func() {
+		defer wg.Done()
+		log.Info("metrics endpoint starting", "addr", addr)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics endpoint failed", "error", err)
+		}
+	}()
+	return func() {
+		cancel()
+		wg.Wait()
+		// The caller closes the store right after this function returns, so a
+		// scrape that is still running has to finish first.
+		tracker.wait()
+	}
+}
+
+// loopbackOnly reports whether an address binds the loopback interface only.
+// The metrics endpoint serves without a token, so an address that reaches
+// further than the machine itself is worth a warning.
+func loopbackOnly(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // serve runs the HTTP server until ctx is cancelled or the listener fails. The

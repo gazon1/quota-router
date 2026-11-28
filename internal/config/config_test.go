@@ -50,6 +50,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, want.SQLite, cfg.SQLite)
 	assert.Equal(t, want.LiteLLM.BaseURL, cfg.LiteLLM.BaseURL)
 	assert.Equal(t, "info", cfg.Observability.Level)
+	assert.Equal(t, "127.0.0.1:9100", cfg.Observability.MetricsAddr)
 }
 
 func TestLoadWorksWithoutConfigFile(t *testing.T) {
@@ -212,6 +213,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"sqlite uri path", setEnv("QUOTA_ROUTER_SQLITE__PATH", "file:/var/lib/qr.db"), "sqlite.path must be a file path, not a SQLite URI"},
 		{"sqlite uri path uppercase", setEnv("QUOTA_ROUTER_SQLITE__PATH", "FILE:/var/lib/qr.db"), "sqlite.path must be a file path, not a SQLite URI"},
 		{"unknown log level", setEnv("QUOTA_ROUTER_OBSERVABILITY__LEVEL", "verbose"), "observability.level"},
+		{"metrics address without a port", setEnv("QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR", "127.0.0.1"), "observability.metrics_addr must be a host:port address"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
