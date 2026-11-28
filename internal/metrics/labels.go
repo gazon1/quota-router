@@ -22,12 +22,28 @@ const (
 	maxLabelLength = 64
 )
 
+// vocab is the bounded label vocabulary of one controller: the names the
+// configuration knows. Both the event counters and the state gauges label
+// with it, so a provider is spelled the same way everywhere.
+type vocab struct {
+	providers map[string]bool
+	aliases   map[string]bool
+}
+
+// newVocab is the vocabulary of one configuration.
+func newVocab(cfg config.Config) vocab {
+	return vocab{
+		providers: configuredProviders(cfg),
+		aliases:   configuredAliases(cfg),
+	}
+}
+
 // providerLabel is the provider of a metric. Only a configured provider name
 // is published: anything else — a typo, a caller-supplied name, a credential
 // — becomes "other".
-func (m *Metrics) providerLabel(provider string) string {
+func (v vocab) providerLabel(provider string) string {
 	provider = strings.TrimSpace(provider)
-	if m.providers[provider] {
+	if v.providers[provider] {
 		return provider
 	}
 	if provider == "" {
@@ -38,9 +54,9 @@ func (m *Metrics) providerLabel(provider string) string {
 
 // aliasLabel is the configured model alias of a metric. An alias nobody
 // configured becomes "other".
-func (m *Metrics) aliasLabel(alias string) string {
+func (v vocab) aliasLabel(alias string) string {
 	alias = strings.TrimSpace(alias)
-	if m.aliases[alias] {
+	if v.aliases[alias] {
 		return alias
 	}
 	if alias == "" {
@@ -52,13 +68,13 @@ func (m *Metrics) aliasLabel(alias string) string {
 // sourceLabel is the documented quota source of a provider. It comes from the
 // adapter, not from a request, but it is still bounded: a value that is not a
 // short token becomes "other".
-func (m *Metrics) sourceLabel(source string) string {
+func sourceLabel(source string) string {
 	return tokenLabel(source)
 }
 
 // windowLabel is the name of a provider quota window. Same rule as the
 // source: a short token or nothing.
-func (m *Metrics) windowLabel(window string) string {
+func windowLabel(window string) string {
 	return tokenLabel(window)
 }
 
@@ -84,7 +100,7 @@ func tokenLabel(value string) string {
 
 // taskClassLabel is the task class of a routing request. The vocabulary is
 // closed: three classes, an absent class, and everything else.
-func (m *Metrics) taskClassLabel(taskClass string) string {
+func taskClassLabel(taskClass string) string {
 	switch taskClass {
 	case "":
 		return noneLabel
@@ -95,7 +111,7 @@ func (m *Metrics) taskClassLabel(taskClass string) string {
 }
 
 // outcomeLabel is the outcome of a routing decision or of a usage report.
-func (m *Metrics) outcomeLabel(outcome string) string {
+func outcomeLabel(outcome string) string {
 	switch outcome {
 	case "":
 		return noneLabel
@@ -113,7 +129,7 @@ func (m *Metrics) outcomeLabel(outcome string) string {
 }
 
 // errorClassLabel is the closed set of error classes a report may carry.
-func (m *Metrics) errorClassLabel(class string) string {
+func errorClassLabel(class string) string {
 	switch class {
 	case "":
 		return noneLabel
@@ -130,7 +146,7 @@ func (m *Metrics) errorClassLabel(class string) string {
 }
 
 // quotaStateLabel is the derived subscription quota state.
-func (m *Metrics) quotaStateLabel(state quota.QuotaState) string {
+func quotaStateLabel(state quota.QuotaState) string {
 	switch state {
 	case quota.Available, quota.LowQuota, quota.Exhausted, quota.QuotaUnknown:
 		return string(state)
@@ -139,7 +155,7 @@ func (m *Metrics) quotaStateLabel(state quota.QuotaState) string {
 }
 
 // quotaReasonLabel is why a quota is UNKNOWN.
-func (m *Metrics) quotaReasonLabel(reason quota.UnknownReason) string {
+func quotaReasonLabel(reason quota.UnknownReason) string {
 	switch reason {
 	case quota.UnsupportedNoQuotaAPI:
 		return "unsupported"
@@ -158,7 +174,7 @@ func (m *Metrics) quotaReasonLabel(reason quota.UnknownReason) string {
 }
 
 // healthStateLabel is the provider health state.
-func (m *Metrics) healthStateLabel(state quota.Health) string {
+func healthStateLabel(state quota.Health) string {
 	switch state {
 	case quota.Healthy, quota.Degraded, quota.Unavailable, quota.HealthUnknown:
 		return string(state)
@@ -167,7 +183,7 @@ func (m *Metrics) healthStateLabel(state quota.Health) string {
 }
 
 // healthReasonLabel is why a provider's health is what it is.
-func (m *Metrics) healthReasonLabel(reason quota.HealthReason) string {
+func healthReasonLabel(reason quota.HealthReason) string {
 	switch reason {
 	case quota.ReasonAuthFailed:
 		return "auth"
@@ -218,7 +234,14 @@ func configuredAliases(cfg config.Config) map[string]bool {
 
 // pollErrorClass is the class of a failed poll attempt. Both reasons the poll
 // carries are closed vocabularies, so the class is one of a fixed set.
-func (m *Metrics) pollErrorClass(quotaReason, healthReason string) string {
+//
+// The polling vocabulary is its own: a failed poll says why the quota could
+// not be established (unsupported, fetch_failed, stale, malformed,
+// not_observed) and, when the health probe is what failed, why the provider
+// did not answer. Collapsing both into one shared vocabulary would throw
+// away the diagnostic difference between "this provider has no quota API" and
+// "this provider timed out".
+func pollErrorClass(quotaReason, healthReason string) string {
 	switch healthReason {
 	case string(quota.ReasonAuthFailed):
 		return "auth"

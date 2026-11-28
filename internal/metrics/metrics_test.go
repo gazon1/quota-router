@@ -2,8 +2,10 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +24,27 @@ type fakeState struct {
 
 func (f fakeState) PollCycles(context.Context) (map[string]store.PollCycle, error) {
 	return f.cycles, f.err
+}
+
+// flakyState is a state reader whose answer can change, so a test can watch
+// what a failed collection does to the published state.
+type flakyState struct {
+	mu     sync.Mutex
+	cycles map[string]store.PollCycle
+	err    error
+}
+
+func (f *flakyState) PollCycles(context.Context) (map[string]store.PollCycle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cycles, f.err
+}
+
+// fail makes every later read fail, the way a locked database does.
+func (f *flakyState) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
 }
 
 func testConfig() config.Config {
@@ -96,6 +119,7 @@ func TestExpositionPublishesRegisteredMetrics(t *testing.T) {
 		"quota_router_route_decisions_total",
 		"quota_router_route_switches_total",
 		"quota_router_local_usage_reports_total",
+		"quota_router_db_migrations_applied_at_startup",
 	} {
 		assert.Contains(t, body, name)
 	}
@@ -166,4 +190,51 @@ func TestClosedVocabularies(t *testing.T) {
 	assert.Contains(t, body, `task_class="other"`)
 	assert.Contains(t, body, `outcome="other"`)
 	assert.Contains(t, body, `error_class="other"`)
+}
+
+// A scrape reads one consistent state. Prometheus may scrape concurrently, so
+// two scrapes must not interleave one refresh with the other's read of the
+// gauges: every scrape sees the exhausted provider and the unknown one.
+func TestConcurrentScrapesSeeOneConsistentState(t *testing.T) {
+	now := time.Now().UTC()
+	m := New(testConfig(), fakeState{cycles: map[string]store.PollCycle{
+		"minimax":     exhaustedCycle(now),
+		"commandcode": unknownCycle(now),
+	}})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				rec := httptest.NewRecorder()
+				m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				body := rec.Body.String()
+				assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="EXHAUSTED"} 1`)
+				assert.Contains(t, body, `quota_router_provider_quota_state{provider="commandcode",source="commandcode_subscription",state="UNKNOWN"} 1`)
+				assert.Contains(t, body, `quota_router_provider_quota_remaining{provider="minimax",window="5h"} 0`)
+				assert.NotContains(t, body, `quota_router_provider_quota_remaining{provider="commandcode"`)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// A failed read must not look like "no provider was ever observed": the last
+// published state stays, and the failure is counted.
+func TestFailedStateCollectionKeepsTheLastObservation(t *testing.T) {
+	now := time.Now().UTC()
+	state := &flakyState{cycles: map[string]store.PollCycle{"minimax": exhaustedCycle(now)}}
+	m := New(testConfig(), state)
+
+	body := scrape(t, m)
+	require.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="EXHAUSTED"} 1`)
+
+	state.fail(errors.New("database is locked"))
+	body = scrape(t, m)
+
+	assert.Contains(t, body, `quota_router_provider_quota_state{provider="minimax",source="minimax_subscription",state="EXHAUSTED"} 1`,
+		"the failed collection dropped the last observation")
+	assert.Contains(t, body, "quota_router_state_collection_errors_total 1")
 }

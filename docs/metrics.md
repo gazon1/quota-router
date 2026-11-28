@@ -14,7 +14,9 @@ that runs the controller and not from the network the API is on. It carries no
 bearer token, because the routes it serves need none — which is exactly why it
 must not be published. In a container, where `127.0.0.1` is the container's own
 loopback, set `QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100` and
-publish the port to the internal network only.
+publish the port to the internal network only. The controller logs a warning
+when the configured address is not loopback, because the endpoint carries no
+authentication of its own.
 
 Nothing on this endpoint is a credential, a session id, a request id, a prompt
 or a provider payload. The values are states, counts and durations.
@@ -59,12 +61,20 @@ freshness bound the selector and `GET /v1/status` apply (three polling
 intervals, anchored to the last poll attempt). A snapshot that is stale, dated
 in the future or never observed reads as `UNKNOWN`, never as current quota.
 
+If the persisted state cannot be read, the endpoint keeps the state it
+published last and counts the failure in
+`quota_router_state_collection_errors_total`: a temporary database error must
+not look like "no provider was ever observed". The retained state is still the
+last state that was read, so its freshness has to be read from
+`quota_router_provider_quota_snapshot_age_seconds` — a rising failure counter
+is the signal that those ages no longer move.
+
 ## Polling, routing and local usage
 
 | metric | labels | meaning |
 |---|---|---|
 | `quota_router_poll_attempts_total` | `provider` | poll attempts, retries included |
-| `quota_router_poll_errors_total` | `provider`, `error_class` | attempts that established no usable quota |
+| `quota_router_poll_errors_total` | `provider`, `error_class` | attempts that established no usable quota; the error class is the polling vocabulary below |
 | `quota_router_poll_duration_seconds` | `provider` | duration of one attempt, including the persistence of its result |
 | `quota_router_route_decisions_total` | `provider`, `alias`, `task_class`, `outcome` | routing decisions; `outcome` is `selected`, `no_route` or `error` |
 | `quota_router_route_switches_total` | `from_provider`, `to_provider` | sessions that moved from one provider to another |
@@ -72,11 +82,40 @@ in the future or never observed reads as `UNKNOWN`, never as current quota.
 | `quota_router_local_usage_reports_total` | `provider`, `task_class`, `outcome`, `error_class` | locally observed usage reports |
 | `quota_router_local_usage_tokens_total` | `provider`, `kind` | locally observed tokens, `input` or `output` |
 | `quota_router_local_usage_latency_seconds` | `provider` | reported request latency |
-| `quota_router_db_migrations_applied` | — | database migrations this process applied at startup |
+| `quota_router_db_migrations_applied_at_startup` | — | migrations this process applied at startup; `0` when the schema was already current |
+
+### Poll error classes
+
+`quota_router_poll_errors_total` has its own error vocabulary, because a poll
+that established no quota says something different from a failed request:
+
+| error class | meaning |
+|---|---|
+| `unsupported` | the provider has no quota API |
+| `fetch_failed` | the quota could not be fetched |
+| `stale` | the last observation is older than the freshness bound |
+| `malformed` | the provider answered something unusable |
+| `not_observed` | the provider was never observed |
+| `auth` | the provider refused the credentials |
+| `timeout` | the health probe timed out |
+| `rate_limited` | the provider rate-limited the poll |
+| `provider_error` | the provider answered with an error |
+| `network` | the provider could not be reached |
+| `not_probed` | the health of the provider was not probed |
+| `other` | anything else |
+
+The `error_class` of `quota_router_local_usage_reports_total` keeps the shared
+usage vocabulary (`timeout`, `rate_limited`, `auth`, `invalid_request`,
+`provider_error`, `network`, `unknown`, `none`, `other`): a report describes a
+request, a poll error describes an observation.
 
 A provider switch is a session that was pinned to one route and was routed
 elsewhere; a session that kept its route is not one, and a session that was
 not pinned yet is not one either.
+
+The local usage counters count what the database holds: a repeated report of an
+attempt that is already stored is accepted, but it wrote nothing, so it is not
+counted twice.
 
 The counters reset when the process restarts, as Prometheus counters do. The
 gauge family is rebuilt from the persisted poll state on every scrape, so it
@@ -93,7 +132,7 @@ the configuration and not by the traffic:
 | `alias` | a configured catalogue alias; anything else is `other` |
 | `task_class` | `routine`, `coding`, `reasoning`, `none`, `other` |
 | `outcome` | `selected`, `no_route`, `error`, the documented usage outcomes, `none`, `other` |
-| `error_class` | `timeout`, `rate_limited`, `auth`, `invalid_request`, `provider_error`, `network`, `unknown`, `none`, `other` |
+| `error_class` | on a usage report: `timeout`, `rate_limited`, `auth`, `invalid_request`, `provider_error`, `network`, `unknown`, `none`, `other`; on a poll error: the polling vocabulary above |
 | `state` | the quota states or the health states |
 | `reason` | the closed reason codes listed above |
 | `source`, `window` | a short provider-defined token; anything longer or stranger is `other` |
@@ -102,6 +141,10 @@ A value outside a vocabulary is reduced to `other` instead of becoming a label:
 a session id, a request id, an API key or an error message never reaches the
 exposition. `none` means the value was not reported, `other` means it was
 reported but is not part of the vocabulary.
+
+The series count is bounded by the configuration — the configured providers and
+their quota windows — and not by the traffic: no label carries anything that
+grows with the number of requests.
 
 ## Queries
 

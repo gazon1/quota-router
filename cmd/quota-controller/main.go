@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -115,7 +116,17 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	// needs no bearer token, so it must not be reachable from the network the
 	// controller API is on.
 	if cfg.Observability.MetricsAddr != "" {
-		go serveMetrics(ctx, log, cfg.Observability.MetricsAddr, obs.Handler())
+		if !loopbackOnly(cfg.Observability.MetricsAddr) {
+			// The endpoint serves without a token, so an operator who publishes
+			// it must know that it is open to whoever can reach the address.
+			log.Warn("metrics endpoint is not bound to loopback; it serves without authentication",
+				"addr", cfg.Observability.MetricsAddr)
+		}
+		stopMetrics := startMetrics(ctx, log, cfg.Observability.MetricsAddr, obs.Handler())
+		// The metrics listener is stopped before the store closes: a scrape
+		// reads the persisted poll state, and it must not read it from a
+		// closed database.
+		defer stopMetrics()
 	}
 
 	return serve(ctx, log, cfg, server.New(log, server.Options{
@@ -236,11 +247,16 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 	return nil
 }
 
-// serveMetrics runs the Prometheus endpoint until ctx is cancelled. The
-// endpoint is observability, not the service: a listener that cannot bind is
-// logged and leaves the controller serving, because a busy metrics port must
-// not take the router down.
-func serveMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) {
+// startMetrics runs the Prometheus endpoint until the returned function is
+// called.
+//
+// The endpoint is observability, not the service: a listener that cannot bind
+// is logged and leaves the controller serving, because a busy metrics port
+// must not take the router down.
+//
+// The returned function stops the listener and waits for it, so a scrape in
+// flight is finished before the caller closes the store underneath it.
+func startMetrics(ctx context.Context, log *slog.Logger, addr string, handler http.Handler) func() {
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -249,16 +265,44 @@ func serveMetrics(ctx context.Context, log *slog.Logger, addr string, handler ht
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	metricsCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+		defer wg.Done()
+		<-metricsCtx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			log.Error("metrics endpoint shutdown failed", "error", err)
+		}
 	}()
-	log.Info("metrics endpoint starting", "addr", addr)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Error("metrics endpoint failed", "error", err)
+	go func() {
+		defer wg.Done()
+		log.Info("metrics endpoint starting", "addr", addr)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics endpoint failed", "error", err)
+		}
+	}()
+	return func() {
+		cancel()
+		wg.Wait()
 	}
+}
+
+// loopbackOnly reports whether an address binds the loopback interface only.
+// The metrics endpoint serves without a token, so an address that reaches
+// further than the machine itself is worth a warning.
+func loopbackOnly(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // serve runs the HTTP server until ctx is cancelled or the listener fails. The

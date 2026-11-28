@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,14 +31,16 @@ type memSink struct {
 	err     error
 }
 
-func (m *memSink) SaveUsageRecord(_ context.Context, u store.UsageRecord) error {
+// SaveUsageRecordInserted stores every report as a new observation: this sink
+// has no identity of its own, so it cannot deduplicate the way the store does.
+func (m *memSink) SaveUsageRecordInserted(_ context.Context, u store.UsageRecord) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.err != nil {
-		return m.err
+		return false, m.err
 	}
 	m.records = append(m.records, u)
-	return nil
+	return true, nil
 }
 
 func post(t *testing.T, srv *Server, token, body string) *httptest.ResponseRecorder {
@@ -301,4 +304,49 @@ func TestUsageConflictIsReportedAndKept(t *testing.T) {
 	if len(events) != 1 || events[0].InputTokens == nil || *events[0].InputTokens != 10 {
 		t.Fatalf("events = %+v, want the first observation kept", events)
 	}
+}
+
+// countingObserver counts the usage reports the handler hands to the metrics.
+type countingObserver struct {
+	mu      sync.Mutex
+	reports []store.UsageRecord
+}
+
+func (c *countingObserver) RouteDecision(string, string, string, string, time.Duration) {}
+func (c *countingObserver) RouteSwitch(string, string)                                  {}
+
+func (c *countingObserver) UsageReport(rec store.UsageRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reports = append(c.reports, rec)
+}
+
+func (c *countingObserver) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.reports)
+}
+
+// A repeated report is accepted, but it stored nothing, so it must not be
+// counted: the metrics have to agree with what the database holds.
+func TestDuplicateUsageReportIsCountedOnce(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(store.Config{Path: filepath.Join(t.TempDir(), "test.db")},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err, "store.Open")
+	defer st.Close()
+	require.NoError(t, st.Migrate(ctx), "Migrate")
+
+	obs := &countingObserver{}
+	srv := New(nil, Options{Usage: st, AuthToken: testToken, Metrics: obs})
+
+	report := `{"request_id":"req-1","provider":"minimax","source":"agent","outcome":"SUCCESS",` +
+		`"input_tokens":10,"input_provenance":"proxy_reported"}`
+	w := post(t, srv, testToken, report)
+	require.Equal(t, http.StatusAccepted, w.Code, "body: %s", w.Body)
+
+	w = post(t, srv, testToken, report)
+	require.Equal(t, http.StatusAccepted, w.Code, "a repeated report is still a success: %s", w.Body)
+
+	assert.Equal(t, 1, obs.count(), "the repeated report was counted twice")
 }
