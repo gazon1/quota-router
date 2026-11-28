@@ -148,9 +148,10 @@ func TestUpgradeDowngradeUpgradeKeepsLegacyRows(t *testing.T) {
 	}
 
 	// The old shape holds one provenance for both counts, so the estimate stays
-	// an estimate on the way down.
-	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("Down: %v", err)
+	// an estimate on the way down. Down to the shape before the event contract:
+	// the candidate history and the event table go away together.
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		t.Fatalf("DownTo 6: %v", err)
 	}
 	var provenance string
 	if err := s.db.QueryRowContext(ctx,

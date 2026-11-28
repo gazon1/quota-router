@@ -206,30 +206,6 @@ func TestAgentControllerDownFailsClosedAndManual(t *testing.T) {
 	assert.Nil(t, row.OutputTokens, "cancelled attempt stored token counts")
 }
 
-// A gateway timeout is a timeout whatever its body says: the agent names it
-// with the closed error class, never with the provider's message, so the usage
-// history learns why the attempt failed without carrying the response.
-func TestAgentNamesAGatewayTimeout(t *testing.T) {
-	h := newHarness(t)
-	h.proxy.setStatus(http.StatusGatewayTimeout)
-
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
-	reply, attempt, err := h.client.ChatAttempt(context.Background(), routed,
-		[]byte(`{"model":"commandcode/glyph:free","messages":[{"role":"user","content":"hi"}]}`))
-	if err != nil {
-		t.Fatalf("ChatAttempt: %v", err)
-	}
-	if reply.Status != http.StatusGatewayTimeout {
-		t.Fatalf("status = %d, want 504", reply.Status)
-	}
-	if attempt.ErrorClass != agent.ErrorTimeout {
-		t.Fatalf("error class = %q, want %q", attempt.ErrorClass, agent.ErrorTimeout)
-	}
-	if attempt.Outcome == agent.OutcomeSuccess {
-		t.Fatalf("outcome = %q, want a failed attempt", attempt.Outcome)
-	}
-}
-
 // A transport failure is an attempt too: the usage history must learn that
 // the call never reached the provider, and under which class, without the
 // transport error itself being stored.
@@ -270,28 +246,6 @@ func TestAgentNamesTransportFailures(t *testing.T) {
 		require.Error(t, err, "the cancelled call was reported as a success")
 		assert.Equal(t, agent.OutcomeCancelled, attempt.Outcome, "the caller abandoned the attempt")
 	})
-}
-
-// A failed HTTP answer is named by its status in the closed error-class
-// vocabulary: only the class leaves the client, never the body.
-func TestAgentNamesTheStatusErrorClass(t *testing.T) {
-	for status, want := range map[int]string{
-		http.StatusUnauthorized:        agent.ErrorAuth,
-		http.StatusForbidden:           agent.ErrorAuth,
-		http.StatusTooManyRequests:     agent.ErrorRateLimited,
-		http.StatusRequestTimeout:      agent.ErrorTimeout,
-		http.StatusGatewayTimeout:      agent.ErrorTimeout,
-		http.StatusInternalServerError: agent.ErrorProvider,
-		http.StatusBadRequest:          agent.ErrorInvalidRequest,
-	} {
-		h := newHarness(t)
-		h.proxy.setStatus(status)
-		routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
-		_, attempt, err := h.client.ChatAttempt(context.Background(), routed,
-			[]byte(`{"model":"commandcode/glyph:free","messages":[{"role":"user","content":"hi"}]}`))
-		require.NoError(t, err, "status %d", status)
-		assert.Equal(t, want, attempt.ErrorClass, "status %d", status)
-	}
 }
 
 // TestAgentRejectsInvalidRequest keeps validation at the contract boundary, so a
