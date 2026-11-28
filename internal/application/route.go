@@ -57,6 +57,10 @@ type RouteService struct {
 	decisions DecisionWriter
 	shadow    *shadowWriter
 	sessions  sessionLocks
+	// performance reads the performance evidence and the per-session
+	// hysteresis state. It is optional: without it the performance preference
+	// has no evidence and the configured order decides.
+	performance PerformanceStore
 	// observer receives one report per decision. Nil records nothing.
 	observer Observer
 	log      *slog.Logger
@@ -89,6 +93,23 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 func (s *RouteService) WithLogger(log *slog.Logger) *RouteService {
 	s.log = log
 	return s
+}
+
+// WithPerformance attaches the store the performance preference reads its
+// evidence and its hysteresis state from. It is optional: without it the
+// preference has no evidence, and the configured order decides.
+func (s *RouteService) WithPerformance(store PerformanceStore) *RouteService {
+	s.performance = store
+	return s
+}
+
+// warn reports a non-fatal problem. Without a logger there is nowhere to
+// report it, and the operation it belongs to continues either way.
+func (s *RouteService) warn(msg string, err error) {
+	if s.log == nil {
+		return
+	}
+	s.log.Warn(msg, "error", err)
 }
 
 // sessionAffinityTTL is how long a pin outlives its last use. Long enough that a
@@ -137,7 +158,7 @@ func (s *RouteService) Route(ctx context.Context, req routing.RouteRequest) (rou
 // affects live state; everything the shadow branch does happens outside it.
 func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (routing.Decision, routing.SelectState, error) {
 	started := time.Now()
-	state, err := s.loadSelectState(ctx, req.SessionID)
+	state, err := s.loadSelectState(ctx, req.SessionID, string(req.TaskClass))
 	if err != nil {
 		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
@@ -159,6 +180,9 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errors.New("session affinity could not be stored")
 	}
+	// The performance hysteresis is written last: it describes the route the
+	// session is on, so it must not be stored for a decision that failed.
+	s.savePerformanceState(ctx, req.SessionID, decision)
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
 		outcome = "selected"
@@ -237,13 +261,15 @@ func (s *RouteService) Release(ctx context.Context, sessionID string) (store.Ses
 
 // loadSelectState reads what selection needs for one session: the latest poll
 // cycle per provider — snapshot, health and freshness anchor — plus that
-// session's route pin, if it has a live one. An expired pin is ignored here as
+// session's route pin, if it has a live one, plus the performance evidence and
+// the performance hysteresis state. An expired pin is ignored here as
 // well as in the selector, so the decision explanation and the stored state
 // agree on what the session is pinned to. Expired rows are left for TTL/storage
-// cleanup rather than deleted on the read path. Performance tie-breaks are
-// implemented in the selector but no observation store feeds them yet; they stay
-// unused rather than being loaded from nothing.
-func (s *RouteService) loadSelectState(ctx context.Context, sessionID string) (routing.SelectState, error) {
+// cleanup rather than deleted on the read path.
+//
+// The performance part is optional: without a store, or with the preference
+// switched off, the selector gets no evidence and the configured order decides.
+func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass string) (routing.SelectState, error) {
 	now := time.Now().UTC()
 	freshness := staleAfter(s.cfg.Polling.Interval)
 	state := routing.SelectState{
@@ -274,6 +300,7 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID string) (r
 	if ok && pin.ExpiresAt.After(now) {
 		state.Affinity = &routing.Affinity{SessionID: pin.SessionID, Alias: pin.Alias, ExpiresAt: pin.ExpiresAt}
 	}
+	state.Performance, state.PerformanceHysteresis = s.loadPerformance(ctx, sessionID, taskClass, now)
 	return state, nil
 }
 

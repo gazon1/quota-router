@@ -124,6 +124,9 @@ func New(log *slog.Logger, opts Options) *Server {
 		affinity = s.store
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
+	if ps, ok := opts.Store.(application.PerformanceStore); ok {
+		s.routes.WithPerformance(ps)
+	}
 	if opts.Metrics != nil {
 		s.metrics = opts.Metrics
 		s.routes.SetObserver(s.metrics)

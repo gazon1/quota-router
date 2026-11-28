@@ -22,6 +22,8 @@ import (
 	env "github.com/knadh/koanf/providers/env/v2"
 	"github.com/knadh/koanf/providers/file"
 	"github.com/knadh/koanf/v2"
+
+	"github.com/gazon1/quota-router/internal/performance"
 )
 
 // EnvPrefix prefixes every environment variable the loader reads. EnvDelim
@@ -45,6 +47,7 @@ type Config struct {
 	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required,endkeys,required"`
 	Polling       Polling             `koanf:"polling"`
 	Routing       Routing             `koanf:"routing"`
+	Performance   Performance         `koanf:"performance"`
 	Shadow        Shadow              `koanf:"shadow"`
 	SQLite        SQLite              `koanf:"sqlite"`
 	Auth          Auth                `koanf:"auth"`
@@ -152,6 +155,21 @@ func Default() Config {
 			LowQuotaThreshold: 0.1,
 			ReserveFraction:   0,
 			Providers:         map[string]ProviderRouting{},
+		},
+		// Performance stays off until an operator asks for it. The thresholds
+		// are conservative on purpose: a day of observations, twenty samples
+		// and a real improvement are evidence, not a number tuned to make the
+		// router move on every request.
+		Performance: Performance{
+			Enabled:             false,
+			Metric:              string(performance.MetricTotalLatency),
+			Window:              24 * time.Hour,
+			MinSamples:          20,
+			MaxAge:              2 * time.Hour,
+			MinImprovementMS:    50,
+			MinImprovementRatio: 0.1,
+			SustainedWindow:     15 * time.Minute,
+			Cooldown:            30 * time.Minute,
 		},
 		// Shadow stays off until an operator asks for it. The thresholds are
 		// conservative on purpose: a day of traffic and a hundred correlated

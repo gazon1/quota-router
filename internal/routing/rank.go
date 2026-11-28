@@ -6,24 +6,56 @@ import (
 	"strings"
 )
 
-func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectState) ([]candidate, bool, bool, []string, string) {
+// ranking is the outcome of ranking the candidates: the order the selector
+// offers them in, what influenced the order, and the state the performance
+// preference leaves behind.
+type ranking struct {
+	// ordered is the candidate set in evaluation order.
+	ordered []candidate
+	// prefInfluenced reports that the configured preference decided the
+	// winner.
+	prefInfluenced bool
+	// perfInfluenced reports that the performance preference decided the
+	// winner.
+	perfInfluenced bool
+	// reasons explains the ranking.
+	reasons []string
+	// selection is the reason the winner won.
+	selection string
+	// performance explains what the performance preference did.
+	performance *PerformanceExplanation
+	// hysteresis is the performance state the decision leaves behind.
+	hysteresis PerformanceHysteresis
+}
+
+// rankedCandidate is a candidate with the configured preference facts the
+// ordering is built from.
+type rankedCandidate struct {
+	c               candidate
+	providerRank    int
+	modelRank       int
+	hasProviderPref bool
+	hasModelPref    bool
+	prefRank        int
+}
+
+// rankCandidates orders the eligible candidates.
+//
+// The ranking has two phases. The first is the configured order: provider
+// priority, then model priority within the provider, then the request
+// preference. The second is the performance preference, and it may only break a
+// tie the configured order left open.
+//
+// The two phases never mix: the configured order decides which candidates are
+// even comparable, and performance decides only among the ones it may.
+func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectState) ranking {
 	if len(cs) == 0 {
-		return nil, false, false, nil, ""
+		return ranking{}
 	}
-	type ranked struct {
-		c               candidate
-		providerRank    int
-		modelRank       int
-		hasProviderPref bool
-		hasModelPref    bool
-		prefRank        int
-		perfScore       float64
-		hasPerf         bool
-	}
-	rankedList := make([]ranked, 0, len(cs))
+	rankedList := make([]rankedCandidate, 0, len(cs))
 	hasConfiguredPref := len(s.Catalogue.Routing.Providers) > 0
 	for _, c := range cs {
-		r := ranked{c: c, providerRank: int(^uint(0) >> 1), modelRank: int(^uint(0) >> 1)}
+		r := rankedCandidate{c: c, providerRank: int(^uint(0) >> 1), modelRank: int(^uint(0) >> 1)}
 		if rp, ok := s.Catalogue.Routing.Providers[c.Provider]; ok {
 			r.providerRank = rp.Priority
 			r.hasProviderPref = true
@@ -32,66 +64,86 @@ func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectS
 				r.hasModelPref = true
 			}
 		}
-		if rec, ok := usablePerformance(state, c.Alias); ok {
-			r.perfScore = rec.Score
-			r.hasPerf = true
-		}
 		r.prefRank = preferenceRank(req.Preference, c)
 		rankedList = append(rankedList, r)
 	}
 
+	// The configured order. Provider priorities tie: ties are broken by
+	// provider name deterministically, then model priority applies only within
+	// the same provider. Model priorities are scoped to a provider and must
+	// not be compared across providers (#53). The request preference is a soft
+	// signal: it cannot override configured priority and is evaluated only
+	// among equal-priority candidates.
 	sort.SliceStable(rankedList, func(i, j int) bool {
 		a, b := rankedList[i], rankedList[j]
 		if a.providerRank != b.providerRank {
 			return a.providerRank < b.providerRank
 		}
-		// Provider priorities tie: break ties by provider name deterministically,
-		// then apply model priority only within the same provider. Model priorities
-		// are scoped to a provider and must not be compared across providers (#53).
 		if a.c.Provider != b.c.Provider {
 			return a.c.Provider < b.c.Provider
 		}
 		if a.modelRank != b.modelRank {
 			return a.modelRank < b.modelRank
 		}
-		// Request preference is a soft signal: it cannot override configured
-		// priority and is evaluated only among equal-priority candidates.
 		if a.prefRank != b.prefRank {
 			return a.prefRank < b.prefRank
-		}
-		// Performance is only a tie-break among candidates with equal configured
-		// priority (same provider, same model priority scope) and equal request
-		// preference rank.
-		if a.hasPerf != b.hasPerf {
-			return a.hasPerf
-		}
-		if a.hasPerf && b.hasPerf && a.perfScore != b.perfScore {
-			return a.perfScore < b.perfScore
 		}
 		return a.c.Alias < b.c.Alias
 	})
 
-	out := make([]candidate, 0, len(rankedList))
-	for _, r := range rankedList {
-		out = append(out, r.c)
+	winner := rankedList[0]
+	equivalents := equivalentCandidates(rankedList, winner)
+
+	out := ranking{}
+	perf := s.evaluatePerformance(cs, req, state, winner.c, equivalents)
+	out.performance = perf.explanation
+	out.hysteresis = perf.hysteresis
+	if perf.explanation != nil {
+		// The explanation carries the state the decision leaves behind, so the
+		// caller can persist it without knowing how the preference works.
+		h := perf.hysteresis
+		perf.explanation.Hysteresis = &h
 	}
 
-	prefInfluenced := hasConfiguredPref && (rankedList[0].hasProviderPref || rankedList[0].hasModelPref)
-	perfInfluenced := false
-	if len(rankedList) > 1 {
-		a, b := rankedList[0], rankedList[1]
-		sameConfiguredScope := a.providerRank == b.providerRank && a.c.Provider == b.c.Provider && a.modelRank == b.modelRank
-		if sameConfiguredScope && a.prefRank == b.prefRank && a.hasPerf && (!b.hasPerf || a.perfScore < b.perfScore) {
-			perfInfluenced = true
+	ordered := make([]candidate, 0, len(rankedList))
+	for _, r := range rankedList {
+		ordered = append(ordered, r.c)
+	}
+	if perf.selected != "" {
+		// The performance preference owns the route it prefers: it becomes
+		// the first candidate, whether it just won the comparison or already
+		// held the route.
+		for i, c := range ordered {
+			if c.Alias == perf.selected {
+				ordered = append([]candidate{c}, append(ordered[:i:i], ordered[i+1:]...)...)
+				break
+			}
 		}
 	}
+	out.ordered = ordered
 
+	selected := ordered[0]
+	selectedRank := rankedList[0]
+	if perf.selected != "" {
+		for _, r := range rankedList {
+			if r.c.Alias == perf.selected {
+				selectedRank = r
+				break
+			}
+		}
+	}
+	// The preference had a say in the decision when it switched the route or
+	// when the route it prefers is not the one the configured order picks on
+	// its own.
+	out.perfInfluenced = perf.influenced || (perf.selected != "" && perf.selected != winner.c.Alias)
+
+	out.prefInfluenced = hasConfiguredPref && (selectedRank.hasProviderPref || selectedRank.hasModelPref)
 	reasons := make([]string, 0, 3)
-	if prefInfluenced {
-		if rankedList[0].hasModelPref {
-			reasons = append(reasons, fmt.Sprintf("configured priority selected provider %q (priority %d) model %q (priority %d)", rankedList[0].c.Provider, rankedList[0].providerRank, rankedList[0].c.Alias, rankedList[0].modelRank))
+	if out.prefInfluenced {
+		if selectedRank.hasModelPref {
+			reasons = append(reasons, fmt.Sprintf("configured priority selected provider %q (priority %d) model %q (priority %d)", selectedRank.c.Provider, selectedRank.providerRank, selectedRank.c.Alias, selectedRank.modelRank))
 		} else {
-			reasons = append(reasons, fmt.Sprintf("configured priority selected provider %q (priority %d)", rankedList[0].c.Provider, rankedList[0].providerRank))
+			reasons = append(reasons, fmt.Sprintf("configured priority selected provider %q (priority %d)", selectedRank.c.Provider, selectedRank.providerRank))
 		}
 	} else {
 		reasons = append(reasons, "selected by deterministic stable ordering")
@@ -100,29 +152,53 @@ func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectS
 	// where the ranking knows it, and stays independent of the decision's
 	// general reason list: that list may start with a rejected request that
 	// says nothing about the route that won instead.
-	selection := fmt.Sprintf("selected %q", rankedList[0].c.Alias)
+	selection := fmt.Sprintf("selected %q", selected.Alias)
 	switch {
-	case prefInfluenced && rankedList[0].hasModelPref:
-		selection += fmt.Sprintf(" by configured priority: provider %q (priority %d), model priority %d", rankedList[0].c.Provider, rankedList[0].providerRank, rankedList[0].modelRank)
-	case prefInfluenced:
-		selection += fmt.Sprintf(" by configured provider priority %q (%d)", rankedList[0].c.Provider, rankedList[0].providerRank)
+	case out.prefInfluenced && selectedRank.hasModelPref:
+		selection += fmt.Sprintf(" by configured priority: provider %q (priority %d), model priority %d", selectedRank.c.Provider, selectedRank.providerRank, selectedRank.modelRank)
+	case out.prefInfluenced:
+		selection += fmt.Sprintf(" by configured provider priority %q (%d)", selectedRank.c.Provider, selectedRank.providerRank)
 	default:
 		selection += " by deterministic stable ordering"
 	}
-	if perfInfluenced {
-		reasons = append(reasons, fmt.Sprintf("performance broke tie among equal-priority candidates for %q", rankedList[0].c.Alias))
+	if out.perfInfluenced {
+		reasons = append(reasons, fmt.Sprintf("performance broke tie among equal-priority candidates for %q", selected.Alias))
 		selection += "; performance broke the tie among equal-priority candidates"
+	} else if perf.explanation != nil && perf.explanation.Blocked != "" {
+		reasons = append(reasons, fmt.Sprintf("performance did not change the route: %s", perf.explanation.Reason))
 	}
 	if req.Preference != nil {
-		prefReason := preferenceReason(req.Preference, rankedList[0].c)
+		prefReason := preferenceReason(req.Preference, selected)
 		reasons = append(reasons, prefReason)
 		// A satisfied request preference is part of why this route won; an
 		// unsatisfied one explains what the request asked for, not the win.
-		if preferenceSatisfied(req.Preference, rankedList[0].c) {
+		if preferenceSatisfied(req.Preference, selected) {
 			selection += "; " + prefReason
 		}
 	}
-	return out, prefInfluenced, perfInfluenced, reasons, selection
+	out.reasons = reasons
+	out.selection = selection
+	return out
+}
+
+// equivalentCandidates are the candidates the configured order does not
+// distinguish from the winner: the same provider priority, the same request
+// preference rank, and either a different provider or the same model priority.
+//
+// A candidate the configured order already ranks above or below the winner is
+// not part of it: performance never reorders what the operator ordered.
+func equivalentCandidates(rankedList []rankedCandidate, winner rankedCandidate) []candidate {
+	out := make([]candidate, 0, len(rankedList))
+	for _, r := range rankedList {
+		if r.providerRank != winner.providerRank || r.prefRank != winner.prefRank {
+			continue
+		}
+		if r.c.Provider == winner.c.Provider && r.modelRank != winner.modelRank {
+			continue
+		}
+		out = append(out, r.c)
+	}
+	return out
 }
 
 // preferenceSatisfied reports whether the request preference picked the
@@ -138,24 +214,6 @@ func preferenceSatisfied(pref *RoutePreference, selected candidate) bool {
 		return p == selected.Provider
 	}
 	return false
-}
-
-func usablePerformance(state SelectState, alias string) (PerformanceRecord, bool) {
-	if state.MaxPerformanceAge <= 0 {
-		return PerformanceRecord{}, false
-	}
-	rec, ok := state.Performance[alias]
-	if !ok || !rec.Fresh || !rec.Sufficient {
-		return PerformanceRecord{}, false
-	}
-	if rec.ObservedAt.IsZero() {
-		return PerformanceRecord{}, false
-	}
-	age := state.Now.Sub(rec.ObservedAt.UTC())
-	if age < 0 || age > state.MaxPerformanceAge {
-		return PerformanceRecord{}, false
-	}
-	return rec, true
 }
 
 func preferenceReason(pref *RoutePreference, selected candidate) string {
@@ -209,9 +267,12 @@ func (s Selector) configuredPriority(alias string) (ConfiguredPriority, bool) {
 	return cp, true
 }
 
-func performanceStageNote(influenced bool) string {
-	if influenced {
-		return "fresh sufficient performance used as equal-priority tie-break"
+func performanceStageNote(expl *PerformanceExplanation) string {
+	if expl == nil {
+		return "performance preference is off"
 	}
-	return "performance did not override configured preference; stale/sparse data ignored"
+	if expl.Influenced {
+		return "performance broke the tie among equally preferred candidates"
+	}
+	return "performance did not override the configured preference: " + expl.Reason
 }

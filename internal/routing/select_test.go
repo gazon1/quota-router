@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/performance"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/stretchr/testify/assert"
@@ -12,6 +13,38 @@ import (
 )
 
 var selNow = time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+// perfWindow is the observation window the performance tests compare over.
+const perfWindow = time.Hour
+
+// perfPolicy is the performance policy the performance tests use: one metric,
+// one window, a sample count the test records reach, and an absolute
+// threshold a clear difference passes.
+func perfPolicy() settings.Performance {
+	return settings.Performance{
+		Enabled:          true,
+		Metric:           performance.MetricTotalLatency,
+		Window:           perfWindow,
+		MinSamples:       10,
+		MaxAge:           time.Hour,
+		MinImprovementMS: 10,
+	}
+}
+
+// perfRecord is one usable performance record for the alias.
+func perfRecord(alias string, score float64) PerformanceRecord {
+	return PerformanceRecord{
+		Alias:      alias,
+		Score:      score,
+		Fresh:      true,
+		Sufficient: true,
+		ObservedAt: selNow,
+		Metric:     performance.MetricTotalLatency,
+		Samples:    10,
+		Span:       perfWindow,
+		Window:     perfWindow,
+	}
+}
 
 func defaultCatalogue() settings.Catalogue {
 	return settings.Catalogue{
@@ -309,7 +342,7 @@ func TestSelectAffinityOnlyAmongViable(t *testing.T) {
 
 func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -321,10 +354,9 @@ func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 
 	// Performance cannot override configured provider priority
 	state.Performance = map[string]PerformanceRecord{
-		"mm-general": {Alias: "mm-general", Score: 1, Fresh: true, Sufficient: true, ObservedAt: selNow},
-		"cc-coding":  {Alias: "cc-coding", Score: 1000, Fresh: true, Sufficient: true, ObservedAt: selNow},
+		PerformanceKey("mm-general", ""): perfRecord("mm-general", 1),
+		PerformanceKey("cc-coding", ""):  perfRecord("cc-coding", 1000),
 	}
-	state.MaxPerformanceAge = time.Hour
 	d = sel.Select(baseRequest(), state)
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "performance overrode configured priority")
 	assert.False(t, d.PerformanceInfluenced, "performance should not influence across configured priority boundary")
@@ -332,29 +364,47 @@ func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 	// Performance can break ties among equal-priority candidates.
 	cfg2 := testConfig()
 	cfg2.Routing.Providers["commandcode"] = settings.ProviderRouting{Priority: 1, Models: map[string]int{"cc-coding": 1, "cc-fast": 1}}
-	sel2 := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}
+	sel2 := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing, Performance: perfPolicy()}}
 	state.Performance = map[string]PerformanceRecord{
-		"cc-coding": {Alias: "cc-coding", Score: 100, Fresh: true, Sufficient: true, ObservedAt: selNow},
-		"cc-fast":   {Alias: "cc-fast", Score: 10, Fresh: true, Sufficient: true, ObservedAt: selNow},
+		PerformanceKey("cc-coding", ""): perfRecord("cc-coding", 100),
+		PerformanceKey("cc-fast", ""):   perfRecord("cc-fast", 10),
 	}
 	d = sel2.Select(baseRequest(), state)
 	assert.Equal(t, "cc-fast", d.SelectedAlias, "want cc-fast by performance tie-break")
 	assert.True(t, d.PerformanceInfluenced, "expected performance influence")
+	require.NotNil(t, d.Performance)
+	assert.True(t, d.Performance.Considered)
+	assert.Equal(t, "cc-fast", d.Performance.Candidate.Alias)
+	assert.Equal(t, "cc-coding", d.Performance.Base.Alias)
+	assert.InDelta(t, 90, *d.Performance.ImprovementMS, 0.001)
 
 	// Stale performance ignored
-	state.Performance["cc-fast"] = PerformanceRecord{Alias: "cc-fast", Score: 10, Fresh: true, Sufficient: true, ObservedAt: selNow.Add(-2 * time.Hour)}
+	stale := perfRecord("cc-fast", 10)
+	stale.ObservedAt = selNow.Add(-2 * time.Hour)
+	state.Performance[PerformanceKey("cc-fast", "")] = stale
 	d = sel2.Select(baseRequest(), state)
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "stale performance influenced selection")
 
 	// Future-dated performance ignored
-	state.Performance["cc-fast"] = PerformanceRecord{Alias: "cc-fast", Score: 10, Fresh: true, Sufficient: true, ObservedAt: selNow.Add(2 * time.Minute)}
+	future := perfRecord("cc-fast", 10)
+	future.ObservedAt = selNow.Add(2 * time.Minute)
+	state.Performance[PerformanceKey("cc-fast", "")] = future
 	d = sel2.Select(baseRequest(), state)
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "future performance influenced selection")
 
 	// Sparse performance ignored
-	state.Performance["cc-fast"] = PerformanceRecord{Alias: "cc-fast", Score: 10, Fresh: true, Sufficient: false, ObservedAt: selNow}
+	sparse := perfRecord("cc-fast", 10)
+	sparse.Sufficient = false
+	state.Performance[PerformanceKey("cc-fast", "")] = sparse
 	d = sel2.Select(baseRequest(), state)
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "sparse performance influenced selection")
+
+	// A different metric is never compared with another metric.
+	other := perfRecord("cc-fast", 10)
+	other.Metric = performance.MetricTTFT
+	state.Performance[PerformanceKey("cc-fast", "")] = other
+	d = sel2.Select(baseRequest(), state)
+	assert.Equal(t, "cc-coding", d.SelectedAlias, "a different metric influenced selection")
 }
 
 func TestSelectManualOverride(t *testing.T) {
@@ -543,18 +593,17 @@ func TestSelectPerformanceNotInfluencedWhenPreferenceDecides(t *testing.T) {
 		"b": {Model: "p1/m2", Enabled: boolPtr(true)},
 	}
 	cfg.Routing.Providers = map[string]settings.ProviderRouting{"p1": {Priority: 1, Models: map[string]int{"a": 1, "b": 1}}}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
 	req := baseRequest()
 	req.Preference = &RoutePreference{ModelAlias: "a"}
 	state := SelectState{
-		Now:               selNow,
-		Quota:             availableQuota(selNow, "p1"),
-		Health:            healthyProviders(selNow, "p1"),
-		QuotaMaxAge:       time.Hour,
-		MaxPerformanceAge: time.Hour,
+		Now:         selNow,
+		Quota:       availableQuota(selNow, "p1"),
+		Health:      healthyProviders(selNow, "p1"),
+		QuotaMaxAge: time.Hour,
 		Performance: map[string]PerformanceRecord{
-			"a": {Alias: "a", Score: 100, Fresh: true, Sufficient: true, ObservedAt: selNow},
-			"b": {Alias: "b", Score: 1, Fresh: true, Sufficient: true, ObservedAt: selNow},
+			PerformanceKey("a", ""): perfRecord("a", 100),
+			PerformanceKey("b", ""): perfRecord("b", 1),
 		},
 	}
 	d := sel.Select(req, state)
@@ -764,7 +813,7 @@ func TestSelectTableDrivenStages(t *testing.T) {
 	{
 		c := testConfig()
 		c.Routing.Providers["commandcode"] = settings.ProviderRouting{Priority: 1, Models: map[string]int{"cc-coding": 1, "cc-fast": 1}}
-		d := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour, MaxPerformanceAge: time.Hour, Performance: map[string]PerformanceRecord{"cc-fast": {Alias: "cc-fast", Score: 1, Fresh: true, Sufficient: true, ObservedAt: selNow}, "cc-coding": {Alias: "cc-coding", Score: 10, Fresh: true, Sufficient: true, ObservedAt: selNow}}})
+		d := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing, Performance: perfPolicy()}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour, Performance: map[string]PerformanceRecord{PerformanceKey("cc-fast", ""): perfRecord("cc-fast", 10), PerformanceKey("cc-coding", ""): perfRecord("cc-coding", 100)}})
 		assert.True(t, d.PerformanceInfluenced, "perf tie break: %+v", d)
 		assert.Equal(t, "cc-fast", d.SelectedAlias)
 	}

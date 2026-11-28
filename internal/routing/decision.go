@@ -45,7 +45,10 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 	write("now", state.Now.UTC().Format(time.RFC3339Nano))
 	write("quota_max_age", state.QuotaMaxAge.String())
 	write("health_max_age", state.HealthMaxAge.String())
-	write("max_perf_age", state.MaxPerformanceAge.String())
+	write("perf_policy", string(cfg.Performance.Metric), cfg.Performance.Window.String(),
+		fmt.Sprintf("%d", cfg.Performance.MinSamples), cfg.Performance.MaxAge.String(),
+		fmt.Sprintf("%.6f", cfg.Performance.MinImprovementMS), fmt.Sprintf("%.6f", cfg.Performance.MinImprovementRatio),
+		cfg.Performance.SustainedWindow.String(), cfg.Performance.Cooldown.String())
 	quotaKeys := make([]string, 0, len(state.Quota))
 	for k := range state.Quota {
 		quotaKeys = append(quotaKeys, k)
@@ -72,8 +75,12 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 	sort.Strings(perfKeys)
 	for _, k := range perfKeys {
 		p := state.Performance[k]
-		write("perf", k, fmt.Sprintf("%t", p.Fresh), fmt.Sprintf("%t", p.Sufficient), fmt.Sprintf("%.6f", p.Score), p.ObservedAt.UTC().Format(time.RFC3339Nano))
+		write("perf", k, fmt.Sprintf("%t", p.Fresh), fmt.Sprintf("%t", p.Sufficient), fmt.Sprintf("%.6f", p.Score), p.ObservedAt.UTC().Format(time.RFC3339Nano),
+			string(p.Metric), p.TaskClass, fmt.Sprintf("%d", p.Samples), p.Span.String(), p.Window.String())
 	}
+	write("perf_hysteresis", state.PerformanceHysteresis.Route,
+		optionalTime(state.PerformanceHysteresis.SwitchedAt),
+		optionalTime(state.PerformanceHysteresis.CooldownUntil))
 	write("selected", d.SelectedAlias, d.SelectedProvider)
 	for _, r := range d.Rejected {
 		write("rej", r.Alias, r.Provider, r.Stage, r.Reason)
@@ -88,6 +95,14 @@ func ConfigFingerprint(cfg settings.Catalogue) string {
 	return configFingerprint(cfg)
 }
 
+// optionalTime formats an optional timestamp for the decision hash.
+func optionalTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
 func configFingerprint(cfg settings.Catalogue) string {
 	h := sha256.New()
 	write := func(parts ...string) {
@@ -98,6 +113,15 @@ func configFingerprint(cfg settings.Catalogue) string {
 	}
 	write("routing.low_quota_threshold", fmt.Sprintf("%.17g", cfg.Routing.LowQuotaThreshold))
 	write("routing.reserve_fraction", fmt.Sprintf("%.17g", cfg.Routing.ReserveFraction))
+	write("performance.enabled", fmt.Sprintf("%t", cfg.Performance.Enabled))
+	write("performance.metric", string(cfg.Performance.Metric))
+	write("performance.window", cfg.Performance.Window.String())
+	write("performance.min_samples", fmt.Sprintf("%d", cfg.Performance.MinSamples))
+	write("performance.max_age", cfg.Performance.MaxAge.String())
+	write("performance.min_improvement_ms", fmt.Sprintf("%.17g", cfg.Performance.MinImprovementMS))
+	write("performance.min_improvement_ratio", fmt.Sprintf("%.17g", cfg.Performance.MinImprovementRatio))
+	write("performance.sustained_window", cfg.Performance.SustainedWindow.String())
+	write("performance.cooldown", cfg.Performance.Cooldown.String())
 
 	aliasKeys := make([]string, 0, len(cfg.ModelAliases))
 	for k := range cfg.ModelAliases {
