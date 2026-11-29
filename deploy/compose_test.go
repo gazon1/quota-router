@@ -115,6 +115,22 @@ func TestBackupScriptsUseTheVerifiedProcedure(t *testing.T) {
 		"backup.sh must take the snapshot with the controller's backup command, not a plain copy")
 	assert.NotContains(t, stripComments(body), "cp quota-router.db",
 		"backup.sh must not copy the live database file")
+	assert.Contains(t, body, "refusing to overwrite",
+		"backup.sh must not replace an existing backup")
+}
+
+// The restore must not write over the live database before the copy is known
+// to be good: a half-written database is worse than a refused restore.
+func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
+	raw, err := os.ReadFile("restore.sh")
+	require.NoError(t, err, "read restore.sh")
+	body := stripComments(string(raw))
+	assert.Contains(t, body, "verify-backup",
+		"restore.sh must verify the staged copy")
+	assert.NotContains(t, body, "cp /backup/restore.db /var/lib/quota-router/quota-router.db",
+		"restore.sh must not copy the backup straight over the live database")
+	assert.Contains(t, body, "mv -f",
+		"restore.sh must replace the live database in one atomic move")
 }
 
 // stripComments drops inline comments so a comment that mentions a value cannot

@@ -11,7 +11,9 @@
 # Usage: deploy/backup.sh [destination-directory]
 #
 # The destination defaults to ./backups next to this script. The file is
-# written as the invoking user and is the operator's to keep.
+# written as the invoking user and is the operator's to keep. An existing
+# backup is never overwritten: a recovery point that can be replaced by
+# accident is not a recovery point.
 set -eu
 
 cd "$(dirname "$0")"
@@ -30,11 +32,29 @@ if ! docker compose ps --status running --services 2>/dev/null | grep -qx quota-
 	exit 1
 fi
 
+# A backup is a recovery point: it is never replaced. The name carries the
+# second, so two runs in the same second would collide; the destination is
+# therefore published with a hard link, which fails if the name is taken. The
+# check before the snapshot keeps the collision from costing a snapshot.
+if [ -e "$dest/$name" ]; then
+	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+	exit 1
+fi
+
 # 1. The snapshot, inside the volume, while the controller keeps serving.
 docker compose exec -T quota-controller quota-controller backup "$container_path"
 
-# 2. The copy on the host.
-docker compose cp "quota-controller:$container_path" "$dest/$name"
+# 2. The copy on the host, published without overwriting: the copy lands on a
+#    temporary name and is linked to the final one, so the final name appears
+#    only complete.
+part="$dest/.$name.part"
+docker compose cp "quota-controller:$container_path" "$part"
+if ! ln "$part" "$dest/$name" 2>/dev/null; then
+	rm -f "$part"
+	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+	exit 1
+fi
+rm -f "$part"
 
 # 3. The snapshot leaves the volume: the volume holds the live database only.
 docker compose exec -T quota-controller rm -f "$container_path"

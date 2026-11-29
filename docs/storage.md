@@ -334,7 +334,10 @@ sh ./backup.sh                        # snapshot into ./backups, then verified
 (`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
 volume and verifies the copy. It names the file
 `quota-router-<YYYYMMDD-HHMMSS>.db`, so the file it wrote is the file
-`restore.sh` is given. The same command works outside Compose:
+`restore.sh` is given. An existing backup is never replaced: the copy is
+published with a hard link, which fails when the name is taken, so two runs in
+the same second cannot destroy one another's recovery point. The same command
+works outside Compose:
 
 ```sh
 quota-controller backup --path /var/lib/quota-router/quota-router.db   /backup/quota-router-$(date +%F).db
@@ -359,13 +362,20 @@ failed run removes only its own temporary file.
 Either way the result is a single file. Do **not** back up with a plain `cp`
 while the controller runs: rows still in `-wal` are missed.
 
-Restore. **`deploy/restore.sh` does the whole sequence** — verify, stop, replace,
-remove the stale sidecars, fix the ownership, start:
+Restore. **`deploy/restore.sh` does the whole sequence** — verify, stop, stage,
+verify the staged copy, replace in one atomic move, remove the stale sidecars,
+fix the ownership, start:
 
 ```sh
 cd deploy
 sh ./restore.sh ./backups/quota-router-20261126-143012.db
 ```
+
+The live database is replaced only after the staged copy has been verified
+inside the volume, and the replacement is a rename within the volume, so it is
+atomic: the live database is either the old one or the restored one, never a
+half-written mixture. A copy that fails or does not verify leaves the live
+database untouched, and the controller is started again on it.
 
 The steps it performs are the ones below. **`docker compose cp` writes the file
 owned by root, and the controller runs as uid 65532**, so the ownership fix is
@@ -388,6 +398,11 @@ docker compose run --rm -u 0 --entrypoint chown quota-controller 65532:65532 \
   /var/lib/quota-router/quota-router.db
 docker compose start quota-controller
 ```
+
+Done by hand, keep the property the script keeps: copy to a temporary name in
+the volume, verify that copy, and move it into place in one step. A copy that
+fails half-way over the live database leaves a truncated database that the
+controller will refuse to open.
 
 Outside Compose, the same steps: stop the controller, replace the database
 file, delete `-wal`/`-shm`, make sure the file is writable by the controller's

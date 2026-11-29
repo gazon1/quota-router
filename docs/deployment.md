@@ -449,9 +449,14 @@ sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>.db
 
 `backup.sh` takes the snapshot with `VACUUM INTO` while the controller keeps
 serving, copies it out of the volume and verifies the copy (integrity check and
-schema version). `restore.sh` verifies the file, stops the controller, replaces
-the database in the volume, removes the stale `-wal`/`-shm` sidecars, hands the
-file back to the container user and starts the controller again.
+schema version). It never overwrites an existing backup: the copy is published
+with a hard link, which fails if the name is taken.
+
+`restore.sh` verifies the file, stops the controller, stages the backup inside
+the volume, verifies the staged copy there and only then replaces the database
+with one atomic move. A copy that fails half-way leaves the live database as it
+was. It removes the stale `-wal`/`-shm` sidecars, hands the file back to the
+container user and starts the controller again.
 
 The full procedure, the sidecar rules and the manual equivalents are in
 [storage.md](./storage.md#backup-and-restore).
