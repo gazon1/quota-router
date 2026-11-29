@@ -216,6 +216,10 @@ type ShadowReportTotals struct {
 	// evaluations are kept — they are the audit record of what the caller
 	// asked for — but they are no evidence of the policy's own selection.
 	OverrideBacked int `json:"override_backed"`
+	// Unreadable is the completed evaluations whose payload could not be
+	// decoded. The report cannot say what they observed, so they are no
+	// evidence either, and the report says that they are there.
+	Unreadable int `json:"unreadable"`
 	// PolicyEvidence is the completed evaluations that are evidence of the
 	// policy's own selection: the completed ones that were not override
 	// backed. Every count the readiness is read from — the recommendation
@@ -686,9 +690,16 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			a.totals.OverrideBacked++
 			continue
 		}
+		if !payloadOK {
+			// The evaluation cannot be read: the report does not know what it
+			// observed, so it says nothing about the policy. It is no
+			// evidence, and the report says that it is there.
+			a.totals.Unreadable++
+			continue
+		}
 		a.totals.PolicyEvidence++
 		a.addRecommendation(rec)
-		a.addObservations(rec, decision, payloadOK)
+		a.addObservations(rec, decision)
 		suggested := shadowRoute{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
 		live := shadowRoute{Alias: rec.LiveAlias, Provider: rec.LiveProvider}
 		if suggested != live {
@@ -761,11 +772,23 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 // survives the record: it does not depend on the report being able to see the
 // live request. When the payload cannot be read, the reason code still names
 // an override when the override chose the route.
+//
+// The record's own marker is authoritative: it says that the request carried
+// an override even when the payload is damaged, so a rejected override can
+// never be counted as evidence about the policy.
+//
+// The sources are combined, not ranked: a record that says in any of them that
+// the request named its route is excluded from the evidence. The exclusion is
+// the safe direction — a record that contradicts itself about the override is
+// not evidence either way, and counting it would be the unsafe choice.
 func overrideBacked(rec store.ShadowDecisionRecord, decision routing.Decision, ok bool) bool {
-	if !ok {
-		return rec.ReasonCode == string(routing.ReasonSelectedByOverride)
+	if rec.OverrideRequested {
+		return true
 	}
-	return decision.OverrideRequested || decision.Request.Override != nil
+	if ok && (decision.OverrideRequested || decision.Request.Override != nil) {
+		return true
+	}
+	return rec.ReasonCode == string(routing.ReasonSelectedByOverride)
 }
 
 // addRecommendation counts one suggestion in the distribution.
@@ -784,10 +807,7 @@ func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
 
 // addObservations counts the quota and health observations one evaluation was
 // made from.
-func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord, decision routing.Decision, ok bool) {
-	if !ok {
-		return
-	}
+func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord, decision routing.Decision) {
 	a.obs.Evaluations++
 	for _, c := range decision.Candidates {
 		a.obs.CandidateObservations++
@@ -983,10 +1003,11 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		{
 			Name:     "evidence_completeness",
 			Required: "no evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s%s",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated, %d evaluations could not be read%s%s",
 				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions,
-				evaluationTruncationNote(report.Window), coverage),
+				a.totals.Unreadable, evaluationTruncationNote(report.Window), coverage),
 			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 &&
+				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
 			Detail: "a hole in the evidence is a hole in the conclusion",
 		},

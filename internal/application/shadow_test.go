@@ -396,6 +396,7 @@ func shadowOverrideFixture(t *testing.T, id, alias, provider string, at time.Tim
 		SuggestedProvider: provider,
 		LiveAlias:         alias,
 		LiveProvider:      provider,
+		OverrideRequested: true,
 		ReasonCode:        string(routing.ReasonSelectedByOverride),
 		Status:            store.ShadowStatusOK,
 		SnapshotAt:        &snapshot,
@@ -521,6 +522,75 @@ func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
 	assert.True(t, decision.OverrideRequested, "the evaluation does not say that the request named its route")
 	require.NotNil(t, decision.Request.Override)
 	assert.Equal(t, "mm-fast", decision.Request.Override.ModelAlias)
+	// The record says so beside the payload too, so the classification of the
+	// evaluation survives a payload that cannot be read.
+	assert.True(t, records[0].OverrideRequested, "the record does not carry the override marker")
+}
+
+// A refused override is not evidence either, and the report must believe the
+// record even when the payload cannot be read: a decision whose payload was
+// damaged must never be counted as evidence about the policy.
+func TestShadowReportDoesNotCountAnUnreadableOverrideAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowOverrideFixture(t, "d1", "mm-fast", "minimax", at)
+	// A refused override selects nothing, so its reason code is the refusal.
+	rec.ReasonCode = string(routing.ReasonOverrideAffinityConflict)
+	// The payload is damaged: the record has to carry the marker alone.
+	rec.Payload = `{"decision_id": "d1"`
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{rec},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "minimax", Model: "mm-fast", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"an override-backed evaluation produced a passing report: reasons=%v", report.Readiness.Reasons)
+	assert.Equal(t, 1, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.OverrideBacked, "the record did not classify the evaluation as override backed")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence, "an override-backed evaluation was counted as policy evidence")
+	assert.Equal(t, 0, report.Totals.Correlated, "an override-backed evaluation was counted as a correlated observation")
+	assert.Empty(t, report.Recommendations, "an override-backed evaluation reached the recommendation distribution")
+}
+
+// An evaluation whose payload cannot be read says nothing about the policy:
+// the report cannot know what it observed, so it is no evidence, and the
+// report says that it is there.
+func TestShadowReportDoesNotCountAnUnreadableEvaluationAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	rec.Payload = `{"decision_id": "d1"`
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{rec},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"an unreadable evaluation produced a passing report: reasons=%v", report.Readiness.Reasons)
+	assert.Equal(t, 1, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.Unreadable)
+	assert.Equal(t, 0, report.Totals.PolicyEvidence, "an unreadable evaluation was counted as policy evidence")
+	assert.Equal(t, 0, report.Totals.Correlated, "an unreadable evaluation was counted as a correlated observation")
+	assert.Empty(t, report.Recommendations, "an unreadable evaluation reached the recommendation distribution")
+
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met, "the report does not report the evaluation it could not read")
+	assert.Contains(t, completeness.Observed, "1 evaluations could not be read",
+		"the gate does not report the evaluations it could not read")
 }
 
 // The evidence must describe the configuration that is deployed: a window

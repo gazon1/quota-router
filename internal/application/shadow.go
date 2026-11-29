@@ -232,6 +232,10 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 		TaskClass:         string(req.TaskClass),
 		RequestedAlias:    requestedAlias(req),
 		RequestedProvider: requestedProvider(req),
+		// The record says whether the request named its own route, beside the
+		// payload and not inside it: the classification of the evaluation as
+		// policy evidence must survive a payload that cannot be read.
+		OverrideRequested: req.Override != nil,
 		SuggestedAlias:    suggestion.SelectedAlias,
 		SuggestedProvider: suggestion.SelectedProvider,
 		LiveAlias:         live.SelectedAlias,

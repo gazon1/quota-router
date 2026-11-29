@@ -59,6 +59,25 @@ func TestShadowDecisionIsStoredApartFromLiveDecisions(t *testing.T) {
 	assert.Equal(t, now.UTC().Format(time.RFC3339Nano)[:19], rec.SnapshotAt.Format(time.RFC3339)[:19])
 }
 
+// The record says whether the request named its own route, and the marker is
+// a column of its own: it reads back even when the payload cannot be decoded.
+func TestShadowDecisionKeepsTheOverrideMarker(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	now := time.Now().UTC()
+
+	rec := shadowRecord("dec-1", now)
+	rec.OverrideRequested = true
+	rec.Payload = `{"decision_id": "dec-1"`
+	require.NoError(t, s.SaveShadowDecision(ctx, rec), "SaveShadowDecision")
+
+	records, err := s.ShadowDecisions(ctx, time.Time{}, time.Time{}, 10)
+	require.NoError(t, err, "ShadowDecisions")
+	require.Len(t, records, 1)
+	assert.True(t, records[0].OverrideRequested, "the record lost the marker that the request named its route")
+	assert.Equal(t, `{"decision_id": "dec-1"`, records[0].Payload, "the payload was changed")
+}
+
 // A repeated evaluation of the same decision is ignored rather than counted
 // twice.
 func TestShadowDecisionIsNotStoredTwice(t *testing.T) {

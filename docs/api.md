@@ -206,8 +206,9 @@ read-only: it writes nothing and never computes a winner. A suggestion is
 counterfactual metadata — the suggested route was never called. The `totals`
 section separates the evaluations that are evidence of the policy's own
 selection (`policy_evidence`) from the ones whose request named its route with
-an explicit override (`override_backed`): the latter are kept as audit records
-and excluded from the readiness evidence. See
+an explicit override (`override_backed`) and the ones whose payload could not
+be read (`unreadable`): the latter two are kept as audit records and excluded
+from the readiness evidence. See
 [docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`

@@ -183,7 +183,7 @@ func (s *Store) ShadowDecisions(ctx context.Context, since, until time.Time, lim
 	)
 	where, args = appendTimeBounds(where, args, "created_at", since, until)
 	query := `SELECT shadow_id, decision_id, session_id, policy_version, config_fingerprint, task_class,
-	                 requested_alias, requested_provider, suggested_alias, suggested_provider,
+	                 requested_alias, requested_provider, override_requested, suggested_alias, suggested_provider,
 	                 live_alias, live_provider, reason_code, reason, status, status_reason,
 	                 snapshot_at, payload, created_at
 	          FROM shadow_decisions`
@@ -223,10 +223,12 @@ func scanShadowDecision(row interface{ Scan(...any) error }) (ShadowDecisionReco
 		suggestedAlias, suggestedProvider sql.NullString
 		liveAlias, liveProvider           sql.NullString
 		reasonCode, reason, statusReason  sql.NullString
+		overrideRequested                 int
 		snapshotAt, createdAt             string
 	)
 	if err := row.Scan(&rec.ShadowID, &decisionID, &rec.SessionID, &rec.PolicyVersion, &rec.ConfigFingerprint,
-		&taskClass, &requestedAlias, &requestedProvider, &suggestedAlias, &suggestedProvider,
+		&taskClass, &requestedAlias, &requestedProvider, &overrideRequested,
+		&suggestedAlias, &suggestedProvider,
 		&liveAlias, &liveProvider, &reasonCode, &reason, &rec.Status, &statusReason,
 		&snapshotAt, &rec.Payload, &createdAt); err != nil {
 		return ShadowDecisionRecord{}, err
@@ -235,6 +237,7 @@ func scanShadowDecision(row interface{ Scan(...any) error }) (ShadowDecisionReco
 	rec.TaskClass = taskClass.String
 	rec.RequestedAlias = requestedAlias.String
 	rec.RequestedProvider = requestedProvider.String
+	rec.OverrideRequested = overrideRequested != 0
 	rec.SuggestedAlias = suggestedAlias.String
 	rec.SuggestedProvider = suggestedProvider.String
 	rec.LiveAlias = liveAlias.String

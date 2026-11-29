@@ -440,7 +440,7 @@ Or, without a `sqlite3` CLI:
 
 ```sh
 quota-controller verify-backup /backup/quota-router-2026-11-26.db
-# backup /backup/quota-router-2026-11-26.db: 180224 bytes, schema version 11, integrity ok
+# backup /backup/quota-router-2026-11-26.db: 180224 bytes, schema version 12, integrity ok
 ```
 
 The reported schema version is the highest applied migration. Compare it with

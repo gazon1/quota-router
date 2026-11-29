@@ -114,13 +114,14 @@ func (s *Store) SaveShadowDecision(ctx context.Context, r ShadowDecisionRecord) 
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO shadow_decisions
 			   (shadow_id, decision_id, session_id, policy_version, config_fingerprint, task_class,
-			    requested_alias, requested_provider, suggested_alias, suggested_provider,
+			    requested_alias, requested_provider, override_requested, suggested_alias, suggested_provider,
 			    live_alias, live_provider, reason_code, reason, status, status_reason,
 			    snapshot_at, payload, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (shadow_id) DO NOTHING`,
 			r.ShadowID, nullString(r.DecisionID), r.SessionID, r.PolicyVersion, r.ConfigFingerprint,
 			nullString(r.TaskClass), nullString(r.RequestedAlias), nullString(r.RequestedProvider),
+			r.OverrideRequested,
 			nullString(r.SuggestedAlias), nullString(r.SuggestedProvider),
 			nullString(r.LiveAlias), nullString(r.LiveProvider),
 			nullString(r.ReasonCode), nullString(r.Reason), r.Status, nullString(r.StatusReason),
