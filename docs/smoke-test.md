@@ -37,6 +37,7 @@ still proves nothing about the provider's own quota semantics.
 | An unusable quota does not route | An exhausted quota, an unknown quota and a stale quota observation each produce a policy answer (`ErrNoRoute`), never a route and never the manual fallback; the two unusable observations are told apart by the provider health behind them |
 | A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
 | The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the deployment publishes the two API ports and nothing else - so the Prometheus endpoint and the double stay inside the deployment - and from inside the compose network the API answers while neither the metrics endpoint nor the quota surface of the controller does |
+| The agent works from inside the compose network | An agent that runs in the compose network and reaches the deployment through the internal service addresses takes a route, calls the proxy with the alias the route returned and reports the attempt; the decision it took is on record |
 | No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs or in the double's call log |
 | The call log keeps no untrusted request field | A request whose model field and a request whose path carry the prompt marker are recorded as `unexpected` and `other`, the marker itself never reaches the call log, the path that only ends in the documented path is refused instead of served, and the answer to an unknown path repeats no part of that path back |
 | The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
@@ -182,21 +183,27 @@ in `GET /v1/models`.
 
 ## The agent topology under test
 
-The supported deployment topology is the **host agent**: the agent runs on the
-host and reaches the deployment through the published loopback ports, which is
-how [docs/agent-integration.md](./agent-integration.md) describes the
-integration. The smoke test drives the whole agent lifecycle - route, call,
-report - from the host against the published `127.0.0.1:18080` and
-`127.0.0.1:14000` ports, so that is the path the run proves. Issue #76 asks
-for both paths to be covered or for one of them to be selected and documented:
-the host agent is that selection.
+Issue #76 names two agent topologies, and the run covers both:
 
-The compose-network path is covered as a reachability check: from inside the
-compose network the controller's API answers on its internal service address and
-its Prometheus endpoint does not. The full agent lifecycle is not repeated from
-inside the network, because the deployment publishes the API for the host agent
-and a container client would use the same service names the deployment already
-uses internally.
+- The **host agent**: the agent runs on the host and reaches the deployment
+  through the published loopback ports, which is how
+  [docs/agent-integration.md](./agent-integration.md) describes the integration.
+  The smoke test drives the whole agent lifecycle - route, call, report - from
+  the host against the published `127.0.0.1:18080` and `127.0.0.1:14000` ports.
+- The **agent on the compose network**: the agent runs in the compose network
+  and reaches the deployment through the internal service addresses
+  (`http://quota-controller:8080` and `http://litellm:4000`). A container
+  service name does not resolve on the host, so this path needs a client inside
+  the network: the run starts a one-shot container that carries the same agent
+  client (`deploy/e2e/agentprobe`) and drives the same lifecycle there.
+
+Both paths run the same contract, so both are worth the same assertions: the
+route names the catalogue alias, the proxy answers, the report is accepted and
+the decision is on record.
+
+The compose-network path does not widen the deployment: the agent container
+publishes no port, and the deployment under test still consists of the
+controller, the proxy and the provider double.
 
 ## Running it
 

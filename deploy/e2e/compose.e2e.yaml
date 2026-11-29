@@ -70,6 +70,25 @@ services:
       LITELLM_MASTER_KEY: sk-e2e-master-key
       STUB_PROVIDER_KEY: sk-e2e-stub-key
 
+  # The agent that runs inside the compose network: the second topology of
+  # issue #76. The test starts it once, with the probe binary mounted in, and
+  # it leaves nothing behind. The profile keeps it out of the deployment the
+  # run starts, so the deployment under test stays the production topology.
+  agent:
+    image: alpine:3.22
+    profiles: ["agent"]
+    # The probe is mounted in by the test; the image carries nothing but a
+    # shell to run it with.
+    entrypoint: ["/agent-probe"]
+    user: "65534:65534"
+    read_only: true
+    environment:
+      # The internal service addresses. A service name does not resolve on the
+      # host, so this is the path an agent on the compose network uses.
+      E2E_CONTROLLER_URL: http://quota-controller:8080
+      E2E_PROXY_URL: http://litellm:4000
+    networks: [internal]
+
 volumes:
   # The state of the provider double: its mode file and its call log. The
   # volume belongs to the deployment and is removed with it, so nothing of

@@ -63,9 +63,14 @@ LOCKFILE="${QUOTA_ROUTER_E2E_LOCK:-/tmp/quota-router-e2e.lock}"
 if [ ! -e "$LOCKFILE" ]; then
 	# Created world readable and writable, so a run of another user can open
 	# it. The sticky bit of /tmp keeps it from being removed meanwhile.
-	(umask 000 && : >"$LOCKFILE") || true
+	# noclobber: a path that exists already is never written to, so a symlink
+	# planted at that name cannot make the run truncate a file of its own.
+	(umask 000 && set -C && : >"$LOCKFILE") || true
 fi
-exec 9<"$LOCKFILE"
+if ! exec 9<"$LOCKFILE"; then
+	echo "the smoke runner cannot open the lock file $LOCKFILE" >&2
+	exit 1
+fi
 if ! flock -n 9; then
 	echo "another smoke run is in progress; wait for it to finish" >&2
 	exit 1

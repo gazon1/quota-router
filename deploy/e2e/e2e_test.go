@@ -626,6 +626,43 @@ print("unknown_body", body)`
 		}
 	})
 
+	t.Run("the agent lifecycle works from inside the compose network", func(t *testing.T) {
+		waitQuotaState(t, "AVAILABLE")
+		// The second topology of issue #76: the agent runs in the compose
+		// network and reaches the deployment through the internal service
+		// addresses. A service name does not resolve on the host, so this
+		// client has to live inside the network - and it is the same client
+		// the host scenarios use, so both paths run the same contract.
+		probe := buildAgentProbe(t)
+		out, err := compose(t, "run", "--rm", "--no-deps",
+			"-v", probe+":/agent-probe:ro",
+			"-e", "E2E_TOKEN="+token,
+			"-e", "E2E_PROXY_KEY="+proxyKey,
+			"-e", "E2E_PROMPT="+promptMarker,
+			"agent")
+		if err != nil {
+			t.Fatalf("the agent inside the compose network failed: %v\n%s", err, out)
+		}
+		res := readProbeResult(t, out)
+		if res.Alias != alias {
+			t.Errorf("the route selected %q, want %q", res.Alias, alias)
+		}
+		if res.DecisionID == "" || res.RequestID == "" {
+			t.Errorf("the route carried no ids: %+v", res)
+		}
+		if res.Status != http.StatusOK {
+			t.Errorf("the proxy answered %d", res.Status)
+		}
+		if res.Outcome != agent.OutcomeSuccess {
+			t.Errorf("the attempt says %q, want %q", res.Outcome, agent.OutcomeSuccess)
+		}
+		// The decision the agent inside the network took has to be on record:
+		// the report reached the controller, not only the proxy.
+		if !decisionOnRecord(t, ctx, res.DecisionID) {
+			t.Errorf("the decision %q of the agent inside the network is not on record", res.DecisionID)
+		}
+	})
+
 	t.Run("no prompt and no key in the logs", func(t *testing.T) {
 		out, err := compose(t, "logs", "--no-color")
 		if err != nil {
@@ -770,6 +807,51 @@ print("unknown_body", body)`
 			}
 		}
 	})
+}
+
+// probeResult is what the agent probe reports: the alias the route returned,
+// the ids that correlate the route, the call and the report, and the class of
+// the attempt.
+type probeResult struct {
+	Alias      string `json:"alias"`
+	DecisionID string `json:"decision_id"`
+	RequestID  string `json:"request_id"`
+	Status     int    `json:"status"`
+	Outcome    string `json:"outcome"`
+}
+
+// buildAgentProbe compiles the agent that runs inside the compose network. It
+// is a static binary, so it runs in the image the agent service uses.
+func buildAgentProbe(t *testing.T) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "agent-probe")
+	cmd := exec.Command("go", "build", "-tags", "e2e", "-o", out, "./deploy/e2e/agentprobe")
+	cmd.Dir = filepath.Join(deployDir, "..")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build the agent probe: %v\n%s", err, b)
+	}
+	return out
+}
+
+// readProbeResult reads the probe's own line out of what compose printed: compose
+// writes its own lines around the output of the container.
+func readProbeResult(t *testing.T, out string) probeResult {
+	t.Helper()
+	const marker = "AGENT-PROBE "
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, marker) {
+			continue
+		}
+		var res probeResult
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, marker)), &res); err != nil {
+			t.Fatalf("decode the probe result: %v", err)
+		}
+		return res
+	}
+	t.Fatalf("the probe printed no result:\n%s", out)
+	return probeResult{}
 }
 
 // newClient is the agent's own client, pointed at the deployed endpoints.
