@@ -504,6 +504,49 @@ func TestShadowReportKeepsPolicyEvidenceBesideOverrideBackedEvaluations(t *testi
 	assert.Equal(t, "cc-coding", report.ActualRoutes[0].Alias)
 }
 
+// The classification does not depend on one source alone: a record that says
+// in any of its sources that the request named its route is excluded from the
+// evidence. A record that contradicts itself about the override is not
+// evidence either way, and counting it would be the unsafe choice.
+func TestShadowReportExcludesAnEvaluationThatAnySourceCallsOverrideBacked(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+
+	// The payload names the override, the record's reason code does not.
+	payloadOnly := shadowOverrideFixture(t, "d1", "mm-fast", "minimax", at)
+	payloadOnly.OverrideRequested = false
+	payloadOnly.ReasonCode = string(routing.ReasonSelectedByPreference)
+
+	// The record's reason code names the override, the payload does not.
+	reasonOnly := shadowFixture(t, "d2", "cc-coding", "cc-coding", at)
+	reasonOnly.ReasonCode = string(routing.ReasonSelectedByOverride)
+
+	// The payload cannot be read, and the reason code names the override.
+	unreadable := shadowFixture(t, "d3", "cc-coding", "cc-coding", at)
+	unreadable.ReasonCode = string(routing.ReasonSelectedByOverride)
+	unreadable.Payload = `{"decision_id": "d3"`
+
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{payloadOnly, reasonOnly, unreadable},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "minimax", Model: "mm-fast", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: at},
+			{RequestID: "r3", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d3", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 3, report.Totals.Completed)
+	assert.Equal(t, 3, report.Totals.OverrideBacked,
+		"an evaluation that one of its sources calls override backed was counted as evidence")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence, "an override-backed evaluation was counted as policy evidence")
+	assert.Equal(t, 0, report.Totals.Correlated, "an override-backed evaluation was counted as a correlated observation")
+	assert.Empty(t, report.Recommendations, "an override-backed evaluation reached the recommendation distribution")
+	assert.Equal(t, 0, report.Totals.Unreadable,
+		"the evaluation the reason code names an override was counted as unreadable")
+}
+
 // The evaluation of an overridden request says that the request named its
 // route: the report has to be able to tell it from a policy evaluation.
 func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
