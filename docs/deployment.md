@@ -15,6 +15,8 @@ serving when the Controller is stopped.
 | `compose.yaml` | Compose stack: `litellm`, `quota-controller` |
 | `Dockerfile.controller` | Builds the controller (static Go binary on Alpine, non-root) |
 | `litellm-config.yaml` | LiteLLM model list and master key |
+| `custom_callbacks.py` | LiteLLM callback shim: reports the proxy's attempts to `/v1/usage` (issue #69) |
+| `test_custom_callbacks.py` | Unit tests for the shim (stdlib `unittest`, no dependencies) |
 | `.env.example` | Template for `.env` (secrets; `deploy/.gitignore` excludes it) |
 | `compose_test.go` | Contract test for the acceptance criteria below |
 | `../.dockerignore` | Keeps `.git`, `deploy/.env` and `config.yaml` out of the controller's build context |
@@ -65,6 +67,8 @@ cd deploy
 test -f .env || install -m 600 .env.example .env   # only on first setup
 grep -q '^LITELLM_MASTER_KEY=.\+' .env || \
   sed -i "s/^LITELLM_MASTER_KEY=/LITELLM_MASTER_KEY=$(openssl rand -hex 24)/" .env
+grep -q '^QUOTA_ROUTER_AUTH__TOKEN=.\+' .env || \
+  sed -i "s/^QUOTA_ROUTER_AUTH__TOKEN=/QUOTA_ROUTER_AUTH__TOKEN=$(openssl rand -hex 24)/" .env
 $EDITOR .env                            # set MINIMAX_TOKEN_PLAN_KEY and COMMAND_CODE_API_KEY
 docker compose up -d --build --wait
 ```
@@ -123,6 +127,36 @@ token and is not published. A scraper inside the container reaches it through
 `0.0.0.0:9100` with
 `QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100`; keep that port on the
 internal network. See [docs/metrics.md](./metrics.md).
+
+## The proxy reports its own attempts
+
+The proxy can be a usage reporter itself: `custom_callbacks.py` is mounted into
+it as `/app/custom_callbacks.py` and named by `litellm-config.yaml`
+(`litellm_settings.callbacks: ["custom_callbacks.quota_router_usage"]`), so the
+proxy posts one usage row per attempt to the controller. The contract, the
+outcome mapping and the privacy boundary are in
+[docs/request-usage.md](./request-usage.md#the-proxy-channel-the-litellm-callback-shim).
+
+Two settings make it work, and both are already in `compose.yaml`:
+
+| Setting | Where | Meaning |
+|---|---|---|
+| `QUOTA_ROUTER_AUTH__TOKEN` | both services, from `.env` | The controller's bearer token. The controller refuses a report without it, and the shim sends no report without it. |
+| `QUOTA_ROUTER_USAGE_URL` | the proxy | Where the shim posts. Defaults to `http://quota-controller:8080/v1/usage`, the controller service of this deployment. |
+
+So both services read the same token from the same `.env` — the setup above
+generates it.
+
+The shim is **opt-in per request**: it reports only a request whose `metadata`
+carries a `request_id`. A request without one is served normally and reported
+by nobody — the agent channel and the proxy channel are alternatives for the
+same attempt, never both.
+
+The report leaves the request path (a background task, five second timeout),
+so a controller that is down, slow or busy delays nothing and breaks nothing:
+the proxied request is answered as usual and the failure is logged in the
+proxy. That is the same reason there is no `depends_on` edge between the two
+services.
 
 ## Health checks
 

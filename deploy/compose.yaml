@@ -38,6 +38,10 @@ services:
       - controller-db:/var/lib/quota-router
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # The bearer token of the API, and with it of the usage reports. The
+      # proxy reports its attempts under the same token (issue #69), so both
+      # services read it from the same .env file.
+      QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       # The Prometheus endpoint binds the container's loopback by default. Uncomment
       # to let a scraper on the internal network reach it; keep the port off the
       # host (docs/metrics.md).
@@ -59,6 +63,16 @@ services:
     cpus: 2
     volumes:
       - ./litellm-config.yaml:/app/config.yaml:ro
+      # The usage callback shim (issue #69). The proxy loads it as a custom
+      # callback from the file next to its config, so it is mounted under the
+      # name the config names it by.
+      - ./custom_callbacks.py:/app/custom_callbacks.py:ro
+    environment:
+      # The controller's bearer token, so the shim's reports are accepted.
+      QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      # Where the shim posts its reports. The default is the controller
+      # service of this deployment.
+      QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
     ports:
       # Localhost only by default. Use "4000:4000" to serve the LAN.
       - "127.0.0.1:4000:4000"
