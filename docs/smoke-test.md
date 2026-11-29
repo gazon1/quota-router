@@ -59,6 +59,22 @@ port:
 - the OpenAI-shaped inference endpoint LiteLLM calls
   (`POST /v1/chat/completions`).
 
+It is a [Litestar](https://litestar.dev) application served by uvicorn. Its
+dependencies are declared in `deploy/e2e/pyproject.toml` and locked in
+`deploy/e2e/uv.lock`; the smoke image installs them with uv
+(`uv sync --frozen`), so every run builds the same environment. To run the
+double outside the image:
+
+```sh
+cd deploy/e2e
+uv sync
+uv run stub_provider.py 8081
+```
+
+The routes are matched exactly: a path that merely ends in a documented path is
+a different path, and it is refused with a fixed message that repeats no part
+of the path back.
+
 It runs in two places, and the placement is not a convenience:
 
 - The quota surface runs inside the controller container, on the controller's own
@@ -84,6 +100,12 @@ scenarios:
 | `rate` | 100% remaining | 429 |
 | `truncated` | 100% remaining | a 200 whose body stops short |
 
+The `truncated` mode injects a transport fault on purpose: the answer declares
+a length it does not deliver, so the client sees a response that began and did
+not arrive whole. The server's protocol error for that fault is the scenario,
+not a defect, so the double filters it out of its log; every other error the
+server reports still gets through.
+
 Every upstream request is recorded in `deploy/e2e/.state/calls.jsonl` without
 its body: the record proves how many calls happened and with which model, and
 it never holds a prompt, a key or a conversation. The model and the path of a
@@ -94,7 +116,8 @@ double answers are written down; anything else is recorded as `unexpected` and
 documented path is a different path and is refused rather than served. The
 answers follow the same rule: an unknown path is refused with a fixed message
 that repeats no part of the path back, so the marker cannot travel from the
-request into the client logs.
+request into the client logs. The server's own access log is off for the same
+reason: it writes the request path back, and a path is untrusted input.
 
 The published ports of the compose project are the only authority on what the
 deployment publishes on the host: a fixed port would answer about whatever

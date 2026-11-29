@@ -47,7 +47,7 @@ services:
   # because the quota adapter accepts no other origin.
   provider-double:
     image: quota-controller:e2e
-    command: ["python3 /usr/local/share/quota-router/stub_provider.py 8081"]
+    command: ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081"]
     volumes:
       - ./e2e/.state:/state
     environment:

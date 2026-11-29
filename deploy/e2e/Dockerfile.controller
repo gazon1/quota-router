@@ -22,12 +22,26 @@ FROM quota-controller:e2e-base
 USER root
 # python3 is the double's runtime; the production image has no interpreter.
 RUN apk add --no-cache python3
-COPY deploy/e2e/stub_provider.py /usr/local/share/quota-router/stub_provider.py
+# uv installs the double's dependencies. The version is pinned to the one that
+# wrote deploy/e2e/uv.lock, so the image builds the locked environment and
+# every run of it is the same. The binary is the official one, copied out of
+# its own image.
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /usr/local/bin/
+COPY deploy/e2e/pyproject.toml deploy/e2e/uv.lock /usr/local/share/quota-router/double/
+# The venv lives next to the double, so the runtime does not depend on the
+# system python's packages. The system interpreter is used as the base of the
+# venv: the image does not download a second one.
+RUN cd /usr/local/share/quota-router/double && \
+    uv sync --frozen --no-dev --no-managed-python --python /usr/bin/python3
+COPY deploy/e2e/stub_provider.py /usr/local/share/quota-router/double/stub_provider.py
 ENV PYTHONDONTWRITEBYTECODE=1
+# The venv's interpreter answers to python3 as well, so the double and the
+# scenarios that run python inside the container use the same environment.
+ENV PATH="/usr/local/share/quota-router/double/.venv/bin:$PATH"
 # The runtime user is the production one, so the smoke deployment runs the
 # controller as the same unprivileged user the production image does.
 USER nonroot
 # The double first, the controller second: the controller's first quota polls
 # fail until the double answers, and the deployment recovers on its own.
 ENTRYPOINT ["/bin/sh","-c"]
-CMD ["python3 /usr/local/share/quota-router/stub_provider.py 8081 & exec /usr/local/bin/quota-controller"]
+CMD ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081 & exec /usr/local/bin/quota-controller"]
