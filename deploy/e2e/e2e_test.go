@@ -158,12 +158,42 @@ func TestDeploymentSmoke(t *testing.T) {
 			if strings.Contains(string(body), promptMarker) {
 				t.Errorf("routing request %d carried the prompt", i)
 			}
+			// The whitelist says what may not come; this says what must. A
+			// request without the metadata the acceptance criteria name would
+			// still pass the whitelist, so the fields are checked by value.
+			var sent struct {
+				Version      int             `json:"version"`
+				SessionID    string          `json:"session_id"`
+				TaskClass    string          `json:"task_class"`
+				Capabilities json.RawMessage `json:"capabilities"`
+			}
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Fatalf("decode the routing request %d: %v", i, err)
+			}
+			if sent.Version != routing.RouteRequestVersionV1 {
+				t.Errorf("routing request %d carried version %d, want %d", i, sent.Version, routing.RouteRequestVersionV1)
+			}
+			if sent.SessionID != "e2e-session-metadata" {
+				t.Errorf("routing request %d carried the session %q, want %q", i, sent.SessionID, "e2e-session-metadata")
+			}
+			if sent.TaskClass != string(routing.TaskRoutine) {
+				t.Errorf("routing request %d carried the task class %q, want %q", i, sent.TaskClass, routing.TaskRoutine)
+			}
+			if len(sent.Capabilities) == 0 {
+				t.Errorf("routing request %d carried no capabilities", i)
+			}
 		}
 	})
 
 	t.Run("a route, a call and a report", func(t *testing.T) {
 		waitQuotaState(t, "AVAILABLE")
+		// The agent's traffic to the proxy goes through a recorder, so the
+		// scenario sees the request that leaves the agent. The proxy serves
+		// the model id and the routing alias under different names, and both
+		// answer, so only this observation shows which name was sent.
+		rec := newRecorder(t, proxyURL)
 		c := newClient(false)
+		c.ProxyURL = rec.server.URL
 		routed, err := c.Route(ctx, routeRequest("e2e-session-success"))
 		if err != nil {
 			t.Fatalf("route: %v", err)
@@ -183,6 +213,22 @@ func TestDeploymentSmoke(t *testing.T) {
 		}
 		if reply.Status != http.StatusOK {
 			t.Fatalf("the proxy answered %d", reply.Status)
+		}
+		// The model the agent sent is the alias the route returned, not the
+		// model id behind it: that is the contract the agent relies on.
+		sent := rec.bodies()
+		if len(sent) != 1 {
+			t.Errorf("the proxy saw %d requests, want exactly 1", len(sent))
+		} else {
+			var call struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal(sent[0], &call); err != nil {
+				t.Fatalf("decode the proxy request: %v", err)
+			}
+			if call.Model != routed.Alias {
+				t.Errorf("the agent sent the model %q to the proxy, want the route's alias %q", call.Model, routed.Alias)
+			}
 		}
 		if reply.Outcome != agent.OutcomeSuccess {
 			t.Errorf("the attempt outcome is %q, want %q", reply.Outcome, agent.OutcomeSuccess)
