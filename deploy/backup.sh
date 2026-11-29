@@ -50,9 +50,20 @@ docker compose exec -T quota-controller quota-controller backup "$container_path
 part="$dest/.$name.part"
 docker compose cp "quota-controller:$container_path" "$part"
 if ! ln "$part" "$dest/$name" 2>/dev/null; then
-	rm -f "$part"
-	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
-	exit 1
+	# The hard link is the atomic publication: the name appears only once
+	# the copy is complete. It fails on a filesystem without hard links, so
+	# there the copy is published exclusively instead — the file is created
+	# with noclobber, which refuses to touch an existing name.
+	if [ -e "$dest/$name" ]; then
+		rm -f "$part"
+		echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+		exit 1
+	fi
+	if ! (set -C; cat "$part" >"$dest/$name") 2>/dev/null; then
+		rm -f "$part"
+		echo "backup $dest/$name could not be written; refusing to overwrite it" >&2
+		exit 1
+	fi
 fi
 rm -f "$part"
 
