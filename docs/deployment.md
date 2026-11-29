@@ -97,7 +97,7 @@ host reboot or a Docker daemon restart until you explicitly stop them.
 
 | Service | Published | Notes |
 |---|---|---|
-| `litellm` | `127.0.0.1:4000` | Only local API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
+| `litellm` | `127.0.0.1:4000` | The proxy's inference API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
 | `quota-controller` | `127.0.0.1:8080` | The routing API, for an agent that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
 
 The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
