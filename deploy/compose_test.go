@@ -57,9 +57,20 @@ func TestComposeContract(t *testing.T) {
 	got := publishedPorts(services["litellm"])
 	require.Len(t, got, 1, "compose.yaml: litellm must publish exactly one host port")
 	assert.Equal(t, "127.0.0.1:4000:4000", got[0], "compose.yaml: litellm must publish exactly 127.0.0.1:4000:4000")
-	// The controller must not publish a host port at all.
-	assert.NotContains(t, services["quota-controller"], "ports:",
-		"compose.yaml: quota-controller publishes a host port; it must stay internal")
+	// The controller publishes the routing API for an agent on the host
+	// (issue #76), and only on loopback: the API answers route decisions and
+	// takes usage reports. A published "8080:8080" would expose both to the
+	// network, so the mapping must name the loopback address.
+	got = publishedPorts(services["quota-controller"])
+	require.Len(t, got, 1, "compose.yaml: quota-controller must publish exactly one host port")
+	assert.Equal(t, "127.0.0.1:8080:8080", got[0], "compose.yaml: quota-controller must publish 127.0.0.1:8080:8080")
+	// No service may publish a port on every host interface.
+	for _, name := range []string{"quota-controller", "litellm"} {
+		for _, p := range publishedPorts(services[name]) {
+			assert.Contains(t, p, "127.0.0.1:",
+				"compose.yaml: %s publishes %q on every host interface", name, p)
+		}
+	}
 }
 
 // stripComments drops inline comments so a comment that mentions a value cannot
@@ -183,6 +194,9 @@ func TestLiteLLMConfigContract(t *testing.T) {
 			apiBase: "https://api.minimax.io/v1",
 			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
 		},
+		// The routing alias of that model: the agent calls the proxy with the
+		// alias, so the proxy serves it under that name as well. The alias
+		// entries are added below, derived from the catalogue.
 		"commandcode/recursive/flint-v1.0:free": {
 			model:   "openai/recursive/flint-v1.0:free",
 			apiBase: "https://api.commandcode.ai/provider/v1",
@@ -200,6 +214,21 @@ func TestLiteLLMConfigContract(t *testing.T) {
 			apiBase: "https://api.commandcode.ai/provider",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
 		},
+	}
+	// The routing aliases of the catalogue are entries of their own: the same
+	// upstream model under the name the agent calls with. Their names come
+	// from the catalogue, so the alias list is written down once.
+	for _, alias := range catalogueAliases(t) {
+		if !alias.enabled {
+			continue
+		}
+		base, ok := want[alias.model]
+		if !ok {
+			assert.Fail(t, "unknown catalogue model",
+				"config.example.yaml: alias %q names %q, which this contract does not pin", alias.name, alias.model)
+			continue
+		}
+		want[alias.name] = base
 	}
 	assert.Equal(t, len(want), len(cfg.models), "litellm-config.yaml: models configured")
 	// A duplicate would otherwise pay for a missing model in the count check.
@@ -310,16 +339,22 @@ func TestEnvExampleCoversConfig(t *testing.T) {
 	}
 }
 
-// TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
-// aliases against the LiteLLM configuration": the shipped example catalogue and
-// the proxy config are two files that must name the same models, and nothing else
-// ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
-func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
-	served := map[string]bool{}
-	for _, m := range readLiteLLMConfig(t).models {
-		served[m.name] = true
-	}
+// catalogueAlias is one entry of the shipped catalogue's model_aliases.
+type catalogueAlias struct {
+	// name is the routing alias the controller returns.
+	name string
+	// model is the LiteLLM model id the alias names.
+	model string
+	// enabled reports whether the alias is in routing. A disabled alias is
+	// configured but never selected, so the proxy need not serve it.
+	enabled bool
+}
 
+// catalogueAliases reads the aliases of the shipped example catalogue. The
+// alias list lives in that file and nowhere else, so the tests that need it
+// read it from there instead of writing it down a second time.
+func catalogueAliases(t *testing.T) []catalogueAlias {
+	t.Helper()
 	raw, err := os.ReadFile("../config.example.yaml")
 	require.NoError(t, err, "read ../config.example.yaml")
 	var doc struct {
@@ -331,13 +366,121 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 	}
 	require.NoError(t, yaml.Unmarshal(raw, &doc), "parse ../config.example.yaml")
 	require.NotEmpty(t, doc.LiteLLM.ModelAliases, "config.example.yaml: no model_aliases to check")
-	for alias, entry := range doc.LiteLLM.ModelAliases {
-		model, ok := entry.(string)
-		if !ok {
-			model, _ = entry.(map[string]any)["model"].(string)
+	var out []catalogueAlias
+	for name, entry := range doc.LiteLLM.ModelAliases {
+		alias := catalogueAlias{name: name, enabled: true}
+		if model, ok := entry.(string); ok {
+			alias.model = model
+		} else {
+			full, _ := entry.(map[string]any)
+			alias.model, _ = full["model"].(string)
+			if off, present := full["enabled"].(bool); present {
+				alias.enabled = off
+			}
 		}
-		assert.True(t, served[model],
-			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias, model)
+		out = append(out, alias)
+	}
+	return out
+}
+
+// TestSmokeRunKeepsTheProductionImageTag guards the image tags of the
+// production deployment. The smoke run builds the controller image itself, and
+// writing it under the tag the production deployment uses would change what
+// the next production deployment starts: the running container keeps its
+// image, but the tag behind it would no longer be the one that was deployed.
+func TestSmokeRunKeepsTheProductionImageTag(t *testing.T) {
+	const productionTag = "quota-controller:local"
+
+	raw, err := os.ReadFile("compose.yaml")
+	require.NoError(t, err, "read compose.yaml")
+	assert.Contains(t, string(raw), productionTag,
+		"compose.yaml: the production image tag changed; this test has to follow it")
+
+	for _, file := range []string{"e2e/Dockerfile.controller", "e2e/run-e2e.sh"} {
+		body, err := os.ReadFile(file)
+		require.NoError(t, err, "read %s", file)
+		for _, line := range strings.Split(string(body), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue // a comment may name the tag to explain the difference
+			}
+			if !strings.Contains(trimmed, productionTag) {
+				continue
+			}
+			// Only the lines that build or base an image matter; a file may
+			// mention the tag to say why it does not use it.
+			if file == "e2e/Dockerfile.controller" && !strings.HasPrefix(trimmed, "FROM") {
+				continue
+			}
+			if file == "e2e/run-e2e.sh" && !strings.Contains(trimmed, "docker build") {
+				continue
+			}
+			assert.Fail(t, "the production image tag is used",
+				"%s builds under the production image tag %q; the smoke run must use a tag of its own", file, productionTag)
+		}
+	}
+
+	// The override file names the tag the smoke deployment is built under, and
+	// "compose build" writes it: a tag of the production deployment's there
+	// would put the smoke image behind the production tag.
+	override, err := os.ReadFile("e2e/compose.e2e.yaml")
+	require.NoError(t, err, "read e2e/compose.e2e.yaml")
+	for _, line := range strings.Split(string(override), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue // a comment may name the tag to explain the difference
+		}
+		if !strings.HasPrefix(trimmed, "image:") {
+			continue
+		}
+		tag := strings.TrimSpace(strings.TrimPrefix(trimmed, "image:"))
+		assert.NotEqual(t, productionTag, tag,
+			"e2e/compose.e2e.yaml builds the smoke image under the production image tag %q; the smoke run must use a tag of its own", productionTag)
+	}
+}
+
+// TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
+// aliases against the LiteLLM configuration": the shipped example catalogue and
+// the proxy config are two files that must name the same models, and nothing else
+// ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
+func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
+	served := map[string]liteLLMModel{}
+	for _, m := range readLiteLLMConfig(t).models {
+		served[m.name] = m
+	}
+
+	for _, alias := range catalogueAliases(t) {
+		_, ok := served[alias.model]
+		assert.True(t, ok,
+			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias.name, alias.model)
+		// The agent calls the proxy with the alias the controller returned, and
+		// LiteLLM resolves a request by model_name alone. A proxy that serves
+		// only the model id answers 400 "Invalid model name" to the alias. A
+		// disabled alias is out of routing, so the controller never selects it
+		// and the proxy need not serve it.
+		if !alias.enabled {
+			continue
+		}
+		aliasEntry, ok := served[alias.name]
+		assert.True(t, ok,
+			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias.name)
+		if !ok {
+			continue
+		}
+		// The alias is one model under a second name, so it must name the same
+		// upstream model, base URL and credential as the entry the catalogue
+		// points at. Otherwise the agent would talk to another model than the
+		// catalogue names, at another price and with other capabilities.
+		modelEntry, ok := served[alias.model]
+		if !ok {
+			continue
+		}
+		assert.Equal(t, modelEntry.model, aliasEntry.model,
+			"config.example.yaml: alias %q names a different upstream model than %q", alias.name, alias.model)
+		assert.Equal(t, modelEntry.apiBase, aliasEntry.apiBase,
+			"config.example.yaml: alias %q names a different api_base than %q", alias.name, alias.model)
+		assert.Equal(t, modelEntry.apiKey, aliasEntry.apiKey,
+			"config.example.yaml: alias %q names a different api_key than %q", alias.name, alias.model)
 	}
 }
 

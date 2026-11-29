@@ -3,7 +3,8 @@
 Issue: [gazon1/quota-router#6](https://github.com/gazon1/quota-router/issues/6)
 
 Two containers on one host: the **LiteLLM Proxy** serves model traffic, the **Go
-Quota Controller** is a separate service that will hold quota state. There is no
+Quota Controller** is a separate service that owns the quota state, polls the
+providers and answers the routing decisions. There is no
 `depends_on` edge between them — LiteLLM starts and serves on its own, and keeps
 serving when the Controller is stopped.
 
@@ -49,11 +50,13 @@ without a warning. Compose bind-mounted files inherit host permissions, so
 
 Docker Engine **28.0.0 or newer**. Docker documents that in releases older than
 28.0.0, hosts on the same L2 segment can reach ports published to localhost — so
-the `127.0.0.1:4000:4000` binding in `compose.yaml` is only loopback-only on 28+.
-See [port publishing](https://docs.docker.com/engine/network/port-publishing/)
+the `127.0.0.1:4000:4000` and `127.0.0.1:8080:8080` bindings in `compose.yaml`
+are only loopback-only on 28+. See
+[port publishing](https://docs.docker.com/engine/network/port-publishing/)
 and [moby/moby#45610](https://github.com/moby/moby/issues/45610). On an older
 Engine, do not rely on the binding: keep the host off untrusted networks or add a
-host firewall rule that drops inbound `tcp/4000`.
+host firewall rule that drops inbound `tcp/4000` and `tcp/8080` — the second
+one carries the routing API, so it must not stay open.
 
 ## Setup
 
@@ -94,20 +97,22 @@ host reboot or a Docker daemon restart until you explicitly stop them.
 
 | Service | Published | Notes |
 |---|---|---|
-| `litellm` | `127.0.0.1:4000` | Only local API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
-| `quota-controller` | none | Reachable only as `http://quota-controller:8080` from inside the `internal` network. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
+| `litellm` | `127.0.0.1:4000` | The proxy's inference API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
+| `quota-controller` | `127.0.0.1:8080` | The routing API, for an agent that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
 
 The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
 `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
 `/v1/sessions/{id}/release` all require the bearer token except `/health`.
 
 A usage reporter running on the same compose network posts to
-`http://quota-controller:8080/v1/usage`; nothing outside needs the port. Set
+`http://quota-controller:8080/v1/usage`; that reporter needs no published
+port, the compose service address is enough. Set
 `QUOTA_ROUTER_AUTH__TOKEN` (or its `_FILE` form) before enabling reports:
 with no token the route refuses every report, which is the intended default.
 
-Publish the controller's port when a real API consumer needs it, and bind it to
-`127.0.0.1` as well.
+An agent on the host posts to `http://127.0.0.1:8080` instead. The binding is
+loopback only, so the API stays off the LAN; a consumer that needs it from
+another machine needs a TLS terminator in front of it, exactly like the proxy.
 
 LiteLLM's admin UI lives on the same port under `/ui`. It is not a separate
 port, so the `127.0.0.1` binding covers it too.
@@ -236,12 +241,18 @@ Back up with `VACUUM INTO` — a plain copy of the file misses rows still in
 - The controller API now exists (issue #18 added `/v1/status`, `/v1/route`,
   `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
   `/v1/sessions/{id}/release`); the stack exercises the full local contract.
-  The proxy still routes traffic directly and does not call the controller yet,
-  so wiring LiteLLM to the controller is the remaining operational step.
+  The proxy does not call the controller and is not meant to: a client asks the
+  controller for a route and then calls the proxy itself, so the controller
+  stays outside the streaming path
+  ([docs/agent-integration.md](./agent-integration.md)). What is left for the
+  operator is running such a client and pointing it at the routing API and at
+  the proxy.
 - Four models configured: MiniMax `MiniMax-M2.7` and three Command Code
   models. Two of the Command Code models are free-tier and hit a daily request
   cap, so a `429` from them is the plan signal, not a routing fault. Quota
-  polling and routing (issues #10, #13) are not wired.
+  polling and routing are wired: the controller polls the provider quotas and
+  answers the route requests, and the quota of a provider stays `UNKNOWN`
+  until its adapter can read it.
 - Command Code subscription quota is read from undocumented `/alpha` routes and
   is `UNKNOWN` as a supported contract; see
   [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).

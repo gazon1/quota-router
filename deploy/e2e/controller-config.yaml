@@ -1,0 +1,53 @@
+# Controller configuration for the end-to-end smoke deployment (issue #76).
+#
+# It is the production configuration with one provider: the double that runs
+# inside the controller container instead of a real provider. No credential
+# belongs in this file, so the keys come from the environment.
+
+server:
+  addr: ":8080"
+
+litellm:
+  base_url: http://litellm:4000
+  # The catalogue: a routing alias to the model the proxy serves under that
+  # name. The alias is the short name the agent calls the proxy with, so the
+  # proxy serves it as a model name of its own
+  # (docs/agent-integration.md, config.example.yaml).
+  model_aliases:
+    fast:
+      model: minimax/MiniMax-M2.7
+      # The catalogue claims what was measured. A request for a task class the
+      # entry does not list is eliminated with capability_mismatch, so the
+      # scenario's task class has to be claimed here.
+      tasks: [routine]
+
+providers:
+  minimax:
+    # The provider double runs in the controller's own network namespace, so
+    # the quota source is a loopback address. The quota adapter accepts the
+    # documented quota host or a loopback address and nothing else.
+    base_url: http://127.0.0.1:8081/v1
+
+polling:
+  # Fast enough that a scenario sees a quota change within its deadline. The
+  # request timeout may not exceed the interval, or polls would overlap.
+  interval: 3s
+  request_timeout: 2s
+
+routing:
+  low_quota_threshold: 0.1
+  providers:
+    minimax:
+      priority: 1
+      models:
+        fast: 1
+
+sqlite:
+  path: /var/lib/quota-router/quota-router.db
+
+observability:
+  level: info
+  # The Prometheus endpoint stays on the container's loopback: it carries no
+  # bearer token, so it must not be reachable from the network the API is on
+  # (docs/metrics.md).
+  metrics_addr: "127.0.0.1:9100"

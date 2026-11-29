@@ -7,6 +7,14 @@
 # "<provider>/<model>": LiteLLM resolves /v1/models and requests by that string,
 # so a bare alias such as "minimax-m3.1-flash" is rejected as an unknown model.
 # Both names are still accurate: that was the shipped alias before the fix.
+#
+# The routing aliases of the shipped catalogue are served under their own names
+# as well. The agent calls the proxy with the alias the controller returned
+# (docs/agent-integration.md), and LiteLLM resolves a request by model_name
+# only, so a proxy that serves the model id alone answers 400 "Invalid model
+# name" to the alias. This version has no configurable alias map, so every
+# alias is an entry of its own. An operator whose catalogue names other aliases
+# adds an entry per alias the same way.
 model_list:
   # MiniMax Token Plan. openai/ keeps the OpenAI-compatible request path, and the
   # inference host is api.minimax.io — never the quota host.
@@ -16,6 +24,15 @@ model_list:
       api_base: https://api.minimax.io/v1
       # Token Plan subscription key (sk-cp-...). Not interchangeable with a
       # pay-as-you-go Open Platform key.
+      api_key: os.environ/MINIMAX_TOKEN_PLAN_KEY
+
+  # The routing alias of that model, as the shipped catalogue names it
+  # (cmd/quota-controller/templates/config.example.yaml). The parameters are
+  # the same: one model, two names.
+  - model_name: fast
+    litellm_params:
+      model: openai/MiniMax-M2.7
+      api_base: https://api.minimax.io/v1
       api_key: os.environ/MINIMAX_TOKEN_PLAN_KEY
 
   # Command Code, OpenAI-shaped models: Chat Completions and Responses.
@@ -30,6 +47,13 @@ model_list:
       api_key: os.environ/COMMAND_CODE_API_KEY
 
   - model_name: commandcode/stealth/glyph-cluster:free
+    litellm_params:
+      model: openai/stealth/glyph-cluster:free
+      api_base: https://api.commandcode.ai/provider/v1
+      api_key: os.environ/COMMAND_CODE_API_KEY
+
+  # The routing alias of that model, as the shipped catalogue names it.
+  - model_name: free-coding
     litellm_params:
       model: openai/stealth/glyph-cluster:free
       api_base: https://api.commandcode.ai/provider/v1

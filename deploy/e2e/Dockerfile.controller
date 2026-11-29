@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+# The controller image for the end-to-end smoke deployment (issue #76).
+#
+# It is the production controller image plus one thing: the provider double
+# from deploy/e2e/stub_provider.py. The double has to run in the controller's
+# own network namespace, because the quota adapter accepts the documented quota
+# host or a loopback address and nothing else
+# (internal/provider/minimax). Inside the controller's namespace the double is
+# on 127.0.0.1, which is where the controller polls the quota surface. The
+# inference calls go to the same script in a container of its own, so the proxy
+# keeps serving while the controller is stopped.
+#
+# The controller binary itself is the production one: this image adds the
+# double, not a different controller. The base image must be built first
+# (deploy/e2e/run-e2e.sh does that).
+#
+# The base carries the smoke run's own tag, not the production one: the
+# production deployment uses quota-controller:local, and a smoke run that
+# overwrote that tag would change what the next production deployment starts.
+FROM quota-controller:e2e-base
+
+USER root
+# python3 is the double's runtime; the production image has no interpreter.
+RUN apk add --no-cache python3
+# uv installs the double's dependencies. The version is pinned to the one that
+# wrote deploy/e2e/uv.lock, so the image builds the locked environment and
+# every run of it is the same. The binary is the official one, copied out of
+# its own image.
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /usr/local/bin/
+COPY deploy/e2e/pyproject.toml deploy/e2e/uv.lock /usr/local/share/quota-router/double/
+# The venv lives next to the double, so the runtime does not depend on the
+# system python's packages. The system interpreter is used as the base of the
+# venv: the image does not download a second one.
+RUN cd /usr/local/share/quota-router/double && \
+    uv sync --frozen --no-dev --no-managed-python --python /usr/bin/python3
+COPY deploy/e2e/stub_provider.py /usr/local/share/quota-router/double/stub_provider.py
+# The state of the double - its mode file and its call log - lives in a
+# volume. The directory belongs to the runtime user, so a fresh volume
+# inherits that ownership and the double can write there without a
+# world-writable directory on the host.
+RUN mkdir -p /state && chown nonroot:nonroot /state
+ENV PYTHONDONTWRITEBYTECODE=1
+# The venv's interpreter answers to python3 as well, so the double and the
+# scenarios that run python inside the container use the same environment.
+ENV PATH="/usr/local/share/quota-router/double/.venv/bin:$PATH"
+# The runtime user is the production one, so the smoke deployment runs the
+# controller as the same unprivileged user the production image does.
+USER nonroot
+# The double first, the controller second: the controller's first quota polls
+# fail until the double answers, and the deployment recovers on its own.
+# The double binds the loopback of this container: the quota surface is the
+# controller's own, and the network of the deployment must not reach it.
+ENTRYPOINT ["/bin/sh","-c"]
+CMD ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081 --bind 127.0.0.1 & exec /usr/local/bin/quota-controller"]

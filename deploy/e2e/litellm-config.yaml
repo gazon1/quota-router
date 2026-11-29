@@ -1,0 +1,41 @@
+# LiteLLM configuration for the end-to-end smoke deployment (issue #76).
+#
+# It is the production proxy configuration with one difference: the model
+# points at the provider double instead of a real provider, so the scenario
+# needs no provider key and every answer is deterministic.
+#
+# The proxy serves two names for the same double:
+#
+#   - the model id the controller's catalogue names, so the startup check
+#     against GET /v1/models finds it (internal/config/verify.go);
+#   - the routing alias the agent calls the proxy with: the agent sends the
+#     alias as the model, so a proxy that serves only the model id answers
+#     400 "Invalid model name" (docs/agent-integration.md).
+#
+# LiteLLM resolves requests by model_name only, and this version has no
+# configurable alias map, so both names are entries of their own.
+model_list:
+  - model_name: minimax/MiniMax-M2.7
+    litellm_params:
+      model: openai/MiniMax-M2.7
+      # The double is a container of its own, so the proxy keeps serving while
+      # the controller is stopped.
+      api_base: http://provider-double:8081/v1
+      api_key: os.environ/STUB_PROVIDER_KEY
+
+  - model_name: fast
+    litellm_params:
+      model: openai/MiniMax-M2.7
+      api_base: http://provider-double:8081/v1
+      api_key: os.environ/STUB_PROVIDER_KEY
+
+router_settings:
+  # A provider error otherwise marks the deployment unhealthy and the next
+  # request answers 429, which hides the real cause.
+  disable_cooldowns: true
+  # A retry may follow a tool call that already executed, so the client
+  # decides; the proxy does not silently repeat inference requests.
+  num_retries: 0
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -1,0 +1,96 @@
+# Overrides for the end-to-end deployment smoke test (issue #76).
+#
+# It runs the real deployment - the production controller image and the pinned
+# LiteLLM image - with two changes: a provider double instead of a real
+# provider, and fixed test credentials. The topology is the production one:
+# two containers, no dependency edge between them, the controller API published
+# on the host's loopback only.
+#
+# The project name is separate from the production one, so the smoke test never
+# touches the production deployment's containers, network or volume.
+name: quota-router-e2e
+
+services:
+  quota-controller:
+    build:
+      context: ..
+      dockerfile: deploy/e2e/Dockerfile.controller
+    image: quota-controller:e2e
+    # The smoke deployment publishes on its own loopback ports, so a run never
+    # collides with the production deployment (or anything else) on the host.
+    # The binding is the same one the production file uses: loopback only.
+    ports: !override
+      - "127.0.0.1:${E2E_CONTROLLER_PORT:-18080}:8080"
+    volumes:
+      - ./e2e/controller-config.yaml:/etc/quota-router/config.yaml:ro
+      # The state volume holds the double's mode and its call log. It belongs
+      # to the deployment, not to the host: the test reads and writes it
+      # through the containers, so no shared directory on the host has to be
+      # writable by everybody.
+      - state:/state
+    environment:
+      QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      # Test credentials, not secrets: the double and the proxy both accept
+      # them, and no real key is in play.
+      QUOTA_ROUTER_AUTH__TOKEN: e2e-controller-token
+      QUOTA_ROUTER_LITELLM__API_KEY: sk-e2e-master-key
+      QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: sk-e2e-stub-key
+      STUB_STATE_DIR: /state
+      # The model names the double may record in its call log. A request's
+      # model field is untrusted input, so the double keeps only a name from
+      # this list and records anything else as "unexpected". The proxy sends
+      # the model without its provider prefix.
+      STUB_EXPECTED_MODELS: MiniMax-M2.7
+
+  # The provider double that serves the inference calls. It is a container of
+  # its own, so the proxy keeps serving while the controller is stopped: the
+  # deployment has to survive a controller outage (issue #76). The quota
+  # surface the controller polls stays on the controller's own loopback,
+  # because the quota adapter accepts no other origin.
+  provider-double:
+    image: quota-controller:e2e
+    command: ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081"]
+    volumes:
+      - state:/state
+    environment:
+      STUB_STATE_DIR: /state
+      STUB_EXPECTED_MODELS: MiniMax-M2.7
+    networks: [internal]
+
+  litellm:
+    # The production .env carries real provider keys. The smoke deployment must
+    # not read them, so the inherited env_file is cleared and the test values
+    # below are the only credentials in play.
+    env_file: !reset []
+    ports: !override
+      - "127.0.0.1:${E2E_PROXY_PORT:-14000}:4000"
+    volumes:
+      - ./e2e/litellm-config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: sk-e2e-master-key
+      STUB_PROVIDER_KEY: sk-e2e-stub-key
+
+  # The agent that runs inside the compose network: the second topology of
+  # issue #76. The test starts it once, with the probe binary mounted in, and
+  # it leaves nothing behind. The profile keeps it out of the deployment the
+  # run starts, so the deployment under test stays the production topology.
+  agent:
+    image: alpine:3.22
+    profiles: ["agent"]
+    # The probe is mounted in by the test; the image carries nothing but a
+    # shell to run it with.
+    entrypoint: ["/agent-probe"]
+    user: "65534:65534"
+    read_only: true
+    environment:
+      # The internal service addresses. A service name does not resolve on the
+      # host, so this is the path an agent on the compose network uses.
+      E2E_CONTROLLER_URL: http://quota-controller:8080
+      E2E_PROXY_URL: http://litellm:4000
+    networks: [internal]
+
+volumes:
+  # The state of the provider double: its mode file and its call log. The
+  # volume belongs to the deployment and is removed with it, so nothing of
+  # the run is left on the host.
+  state:

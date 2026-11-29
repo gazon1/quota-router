@@ -1,0 +1,20 @@
+# The Python dependencies of the provider double (deploy/e2e/stub_provider.py).
+#
+# The double is a Litestar application served by uvicorn. The dependencies are
+# locked in uv.lock and installed with uv, so the smoke image builds the same
+# environment every time: `uv sync --frozen`.
+#
+# The project itself is not a package: the double is a script the image runs.
+[project]
+name = "quota-router-e2e-double"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "click>=8.1,<9.0",
+    "litestar>=2.16,<3.0",
+    "loguru>=0.7,<1.0",
+    "uvicorn>=0.34,<1.0",
+]
+
+[tool.uv]
+package = false
