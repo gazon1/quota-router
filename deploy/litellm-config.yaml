@@ -78,5 +78,13 @@ router_settings:
   # LiteLLM does not silently repeat inference requests.
   num_retries: 0
 
+litellm_settings:
+  # The usage callback shim (issue #69). The proxy loads the file next to this
+  # config - custom_callbacks.py, mounted at /app/custom_callbacks.py - and
+  # calls it when an attempt ends, so the attempt reaches the controller's
+  # /v1/usage route. The shim reports only the requests that carry a request
+  # id in their metadata (docs/request-usage.md).
+  callbacks: ["custom_callbacks.quota_router_usage"]
+
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

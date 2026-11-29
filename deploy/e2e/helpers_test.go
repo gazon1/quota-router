@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
@@ -18,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/gazon1/quota-router/internal/agent"
 	"github.com/gazon1/quota-router/internal/routing"
@@ -101,6 +104,35 @@ func findFile(t *testing.T, dir, name string) string {
 		t.Fatalf("no %s below %s", name, dir)
 	}
 	return found
+}
+
+// waitUsageRow waits until the controller holds a usage row for the request.
+//
+// The proxy's callback shim posts its report in the background, so the row
+// appears a moment after the call. The database is copied out of the
+// container, which keeps writing while it runs: a copy that was caught
+// mid-write is not readable, and is simply tried again.
+func (r *smokeRun) waitUsageRow(t *testing.T, requestID string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		dir := t.TempDir()
+		if out, err := r.compose(t, "cp", "quota-controller:"+dbPathInContainer, dir); err != nil {
+			t.Fatalf("copy the database: %v\n%s", err, out)
+		}
+		dbPath := findFile(t, dir, "quota-router.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err == nil {
+			var n int
+			err = db.QueryRow(`SELECT COUNT(*) FROM usage_records WHERE request_id = ?`, requestID).Scan(&n)
+			db.Close()
+			if err == nil && n > 0 {
+				return
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Fatalf("the controller stored no usage row for %q", requestID)
 }
 
 // newClient is the agent's own client, pointed at the deployed endpoints.

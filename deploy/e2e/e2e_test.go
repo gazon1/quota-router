@@ -43,6 +43,17 @@ const (
 	promptMarker = "e2e-secret-prompt-9f3a"
 	// dbPathInContainer is where the controller keeps its database.
 	dbPathInContainer = "/var/lib/quota-router"
+	// callbackRequestID and callbackDecisionID are the identity of the
+	// request the proxy's callback shim reports (issue #69). They are the
+	// shim's own, so the row they produce is a row of its own.
+	callbackRequestID  = "e2e-callback-request"
+	callbackDecisionID = "e2e-callback-decision"
+	// interruptedRequestID and cancelledRequestID are the identities of the
+	// two streaming scenarios: a stream that broke after a chunk and a
+	// caller that walked away in the middle of one. Their rows are rows of
+	// the proxy's callback channel as well.
+	interruptedRequestID = "e2e-interrupted-request"
+	cancelledRequestID   = "e2e-cancelled-request"
 )
 
 // forbiddenSecrets are the strings that must not reach a log, a database or a
@@ -131,6 +142,18 @@ func TestDeploymentSmoke(t *testing.T) {
 
 	t.Run("a route, a call and a report", func(t *testing.T) {
 		scenarioRouteCallReport(t, ctx, run)
+	})
+
+	t.Run("the proxy callback reports the attempt", func(t *testing.T) {
+		scenarioProxyCallbackReport(t, ctx, run)
+	})
+
+	t.Run("an interrupted stream is reported as a partial stream", func(t *testing.T) {
+		scenarioInterruptedStream(t, ctx, run)
+	})
+
+	t.Run("a caller that walks away is reported as a cancellation", func(t *testing.T) {
+		scenarioCancelledStream(t, ctx, run)
 	})
 
 	t.Run("the call log keeps no untrusted request field", func(t *testing.T) {

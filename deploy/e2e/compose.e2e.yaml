@@ -66,9 +66,16 @@ services:
       - "127.0.0.1:${E2E_PROXY_PORT:-14000}:4000"
     volumes:
       - ./e2e/litellm-config.yaml:/app/config.yaml:ro
+      # The usage callback shim (issue #69) needs no mount of its own: the
+      # base compose file mounts it next to the config, and this deployment
+      # inherits that mount.
     environment:
       LITELLM_MASTER_KEY: sk-e2e-master-key
       STUB_PROVIDER_KEY: sk-e2e-stub-key
+      # The controller's token, so the shim's reports are accepted. The
+      # controller of this deployment holds the same token.
+      QUOTA_ROUTER_AUTH__TOKEN: e2e-controller-token
+      QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
 
   # The agent that runs inside the compose network: the second topology of
   # issue #76. The test starts it once, with the probe binary mounted in, and
