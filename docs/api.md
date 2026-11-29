@@ -183,7 +183,9 @@ provider's current status. See
 Auth required. Returns the bounded shadow comparison report: the observation
 window (`?since=<RFC3339>&until=<RFC3339>`, both optional and both UTC) and the
 span the evaluations in it actually cover, the policy version and configuration
-fingerprint the evidence belongs to, the configured thresholds, the evaluation
+fingerprint the evidence belongs to together with the fingerprint of the
+configuration the controller runs now (`current_config_fingerprint`), the
+configured thresholds, the evaluation
 totals, the recommendation distribution including the no-route bucket,
 match/mismatch against the route actually used (an alias and the provider behind
 it), outcome summaries grouped only

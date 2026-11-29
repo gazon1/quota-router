@@ -217,6 +217,10 @@ Only after all of the following hold:
   excluded from the evidence, so a deployment whose traffic is mostly
   overridden cannot reach `PASS` (see
   [shadow-routing.md](./shadow-routing.md));
+- the evidence was collected under the configuration that is running now: the
+  report's `config_consistency` gate has to be met, and after a material
+  configuration change the observation window has to start after the change
+  (see [shadow-routing.md](./shadow-routing.md));
 - the smoke deployment runs the routing path end to end
   ([docs/smoke-test.md](./smoke-test.md), `deploy/e2e/`): that deployment uses
   its own configuration and a provider double, not the operator's, so it proves

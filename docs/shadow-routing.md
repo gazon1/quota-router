@@ -149,14 +149,36 @@ information and cannot certify completeness either.
 | Gate | Demand | Not met |
 |---|---|---|
 | `policy_evidence` | The evidence comes from requests the policy routed on its own | `INSUFFICIENT_DATA` |
+| `config_consistency` | Every evaluation in the window was made under one configuration, and that configuration is the one the controller runs now | `INSUFFICIENT_DATA` |
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
 | `evidence_completeness` | No evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
-### Overridden requests are not evidence
+### The evidence must describe the running configuration
 
+Every evaluation stores the fingerprint of the configuration it was made under,
+and the report names the fingerprint of the configuration the controller runs
+now (`policy.current_config_fingerprint`). The `config_consistency` gate is met
+only when the window holds exactly one configuration fingerprint and it is that
+one.
+
+The reason is that the evidence answers a question about the policy that is
+deployed. A window that mixes configurations blends two policies, and a window
+collected before a material configuration change describes a policy that is no
+longer running — it can look perfect and still say nothing about the policy
+that would take over the traffic.
+
+So after every material configuration change — a model added or removed, a
+provider priority changed, a quota threshold moved, a performance setting
+changed — the observation window has to **start after the change**: the old
+evidence does not carry over. The fingerprint makes this checkable from the
+outside, without reading the logs: compare `policy.config_fingerprints` with
+`policy.current_config_fingerprint`, and read the window bounds against the
+time of the change.
+
+### Overridden requests are not evidence
 A request that names its route with an explicit override answers no policy
 question: the route came from the caller, not from the policy. The shadow
 branch still evaluates such a request — the evaluation must reproduce the live

@@ -185,6 +185,10 @@ type ShadowReportPolicy struct {
 	// ConfigFingerprints are the configuration fingerprints the evaluations
 	// were made under. More than one means the window mixes configurations.
 	ConfigFingerprints []string `json:"config_fingerprints"`
+	// CurrentConfigFingerprint is the fingerprint of the configuration the
+	// controller runs now. The evidence describes the deployed policy only
+	// when it was collected under this configuration.
+	CurrentConfigFingerprint string `json:"current_config_fingerprint"`
 }
 
 // ShadowReportThresholds are the configured evidence thresholds.
@@ -401,12 +405,21 @@ type ShadowReportService struct {
 	shadow ShadowReader
 	usage  UsageReader
 	writer ShadowWriterStatsProvider
+	// currentFingerprint identifies the configuration the controller runs now.
+	// The evidence describes the deployed policy only when it was collected
+	// under this configuration.
+	currentFingerprint string
 }
 
 // NewShadowReportService creates the report service. It reads the persisted
 // evaluations and the observed events; it never writes.
 func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageReader) *ShadowReportService {
-	return &ShadowReportService{cfg: cfg, shadow: shadow, usage: usage}
+	return &ShadowReportService{
+		cfg:                cfg,
+		shadow:             shadow,
+		usage:              usage,
+		currentFingerprint: routing.ConfigFingerprint(cfg.Catalogue()),
+	}
 }
 
 // mode is the effective routing mode of the deployment the report describes.
@@ -491,7 +504,7 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 	report.Window.UsageTruncated = usage.cut
 	report.Window.UsageTruncatedDecisions = len(usage.decisions)
 
-	agg := newShadowAggregation(report.Thresholds)
+	agg := newShadowAggregation(report.Thresholds, s.currentFingerprint)
 	agg.add(records, usage.events, usage.decisions)
 	agg.fill(&report)
 	if s.mode() != settings.RoutingModeShadow && report.Totals.Evaluations == 0 {
@@ -586,6 +599,9 @@ type shadowRoute struct {
 // shadowAggregation accumulates the evidence of one report.
 type shadowAggregation struct {
 	thresholds ShadowReportThresholds
+	// currentFingerprint is the fingerprint of the configuration the
+	// controller runs now.
+	currentFingerprint string
 
 	totals    ShadowReportTotals
 	recommend map[string]*ShadowRecommendation
@@ -608,10 +624,11 @@ type shadowAggregation struct {
 }
 
 // newShadowAggregation starts an empty aggregation.
-func newShadowAggregation(thresholds ShadowReportThresholds) *shadowAggregation {
+func newShadowAggregation(thresholds ShadowReportThresholds, currentFingerprint string) *shadowAggregation {
 	return &shadowAggregation{
-		thresholds: thresholds,
-		recommend:  map[string]*ShadowRecommendation{},
+		thresholds:         thresholds,
+		currentFingerprint: currentFingerprint,
+		recommend:          map[string]*ShadowRecommendation{},
 		compare: ShadowComparison{
 			ReasonCounts: map[string]int{},
 			Basis: "the policy's suggestion against the alias and provider the request actually used; " +
@@ -869,6 +886,7 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 	report.Totals = a.totals
 	report.Policy.PolicyVersions = a.policyVersions
 	report.Policy.ConfigFingerprints = a.fingerprints
+	report.Policy.CurrentConfigFingerprint = a.currentFingerprint
 	report.Window.ObservationStartedAt = a.observationStart
 	report.Window.ObservationEndedAt = a.observationEnd
 	if a.observationStart != nil && a.observationEnd != nil {
@@ -948,6 +966,14 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 			Detail: "the configured minimum number of correlated observations",
 		},
 		{
+			Name:     "config_consistency",
+			Required: "every evaluation in the window was made under one configuration, and that configuration is the one the controller runs now",
+			Observed: fmt.Sprintf("%d configuration fingerprints in the window, the running configuration is %s",
+				len(a.fingerprints), a.currentFingerprint),
+			Met:    a.configConsistent(),
+			Detail: "the evidence must describe the configuration that is deployed: a window that mixes configurations, or one collected under a configuration that has changed since, describes a policy that is no longer the one running",
+		},
+		{
 			Name:     "evaluation_failures",
 			Required: "no evaluation failed for want of a consistent snapshot",
 			Observed: fmt.Sprintf("%d unavailable", a.totals.Unavailable),
@@ -998,6 +1024,22 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		summary = "the evidence is too thin to act on: one or more gates are not met"
 	}
 	return ShadowReadiness{Status: status, Summary: summary, Gates: gates, Reasons: reasons}
+}
+
+// configConsistent says whether the evidence was collected under one
+// configuration, and under the configuration the controller runs now.
+//
+// Evidence collected under a configuration that has changed since describes a
+// policy that is no longer deployed, so it cannot be read as evidence about
+// the policy that runs. A window that mixes configurations cannot be read as
+// evidence about any of them: the comparison would blend two policies.
+//
+// A window that holds no evaluation has nothing to be inconsistent with.
+func (a *shadowAggregation) configConsistent() bool {
+	if len(a.fingerprints) == 0 {
+		return true
+	}
+	return len(a.fingerprints) == 1 && a.fingerprints[0] == a.currentFingerprint
 }
 
 // evaluationTruncationNote says that the window holds evaluations the report

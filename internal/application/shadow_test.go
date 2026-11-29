@@ -344,7 +344,7 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		DecisionID:        id,
 		SessionID:         "s1",
 		PolicyVersion:     routing.PolicyVersion,
-		ConfigFingerprint: "fingerprint",
+		ConfigFingerprint: shadowFingerprint(),
 		SuggestedAlias:    suggested,
 		SuggestedProvider: "commandcode",
 		LiveAlias:         live,
@@ -391,7 +391,7 @@ func shadowOverrideFixture(t *testing.T, id, alias, provider string, at time.Tim
 		DecisionID:        id,
 		SessionID:         "s1",
 		PolicyVersion:     routing.PolicyVersion,
-		ConfigFingerprint: "fingerprint",
+		ConfigFingerprint: shadowFingerprint(),
 		SuggestedAlias:    alias,
 		SuggestedProvider: provider,
 		LiveAlias:         alias,
@@ -402,6 +402,13 @@ func shadowOverrideFixture(t *testing.T, id, alias, provider string, at time.Tim
 		Payload:           string(payload),
 		CreatedAt:         at,
 	}
+}
+
+// shadowFingerprint is the fingerprint of the configuration the report runs
+// with: the evidence of a window has to match the configuration that is
+// deployed.
+func shadowFingerprint() string {
+	return routing.ConfigFingerprint(shadowConfig().Catalogue())
 }
 
 func shadowConfig() config.Config {
@@ -516,7 +523,47 @@ func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
 	assert.Equal(t, "mm-fast", decision.Request.Override.ModelAlias)
 }
 
-// A report over a thin window says so: it does not call the evidence
+// The evidence must describe the configuration that is deployed: a window
+// collected under a configuration that has changed since describes a policy
+// that is no longer running, and it cannot be read as evidence about it.
+func TestShadowReportFailsWhenTheEvidenceIsFromAnotherConfiguration(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	stale := shadowFixture(t, "d1", "cc-coding", "cc-coding", first)
+	stale.ConfigFingerprint = "a-configuration-that-is-no-longer-deployed"
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			stale,
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: first.Add(-2 * time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"evidence from another configuration produced a passing report: reasons=%v", report.Readiness.Reasons)
+	var consistency *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "config_consistency" {
+			consistency = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, consistency, "the report has no configuration consistency gate")
+	assert.False(t, consistency.Met)
+	assert.Equal(t, shadowFingerprint(), report.Policy.CurrentConfigFingerprint,
+		"the report does not name the configuration that is running")
+}
+
+// The report over a thin window says so: it does not call the evidence
 // sufficient.
 func TestShadowReportInsufficientDataForSparseEvidence(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
