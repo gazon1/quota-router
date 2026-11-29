@@ -21,9 +21,12 @@ between scenarios, so a scenario is deterministic and needs no provider key:
 
 Every request is recorded in /state/calls.jsonl without its body: the record
 proves how many upstream calls happened and with which model, and it never
-holds a prompt, a key or a conversation. The model name is untrusted input, so
-it is recorded only when it is one of the names the deployment expects
-(STUB_EXPECTED_MODELS); anything else is recorded as "unexpected".
+holds a prompt, a key or a conversation. The model name and the path are
+untrusted input, so they are recorded only when they are one of the names the
+deployment expects (STUB_EXPECTED_MODELS) and one of the paths the double
+answers; anything else is recorded as a placeholder. The same goes for the
+answers: an unknown path is refused with a fixed message that repeats no part
+of the path back.
 
 Run: python3 stub_provider.py <port>
 """
@@ -120,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             body = {}
         if not self.path.rstrip("/").endswith("/chat/completions"):
-            self._json(404, {"error": {"message": "unknown path " + self.path}})
+            self._json(404, {"error": {"message": "unknown path"}})
             return
         m = mode()
         record(self.path, m, body.get("model", "unknown"), len(raw), body.get("stream"))
@@ -160,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/").endswith("/models"):
             self._json(200, {"data": [{"id": "MiniMax-M2.7", "object": "model"}]})
             return
-        self._json(404, {"error": {"message": "unknown path " + self.path}})
+        self._json(404, {"error": {"message": "unknown path"}})
 
     def _quota(self):
         """The documented quota answer for the current mode.

@@ -38,7 +38,7 @@ still proves nothing about the provider's own quota semantics.
 | A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
 | The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the Prometheus endpoint and the double are not published, and from inside the compose network the API answers while the metrics endpoint does not |
 | No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs or in the double's call log |
-| The call log keeps no untrusted request field | A request whose model field and a request whose path carry the prompt marker are recorded as `unexpected` and `other`, and the marker itself never reaches the call log |
+| The call log keeps no untrusted request field | A request whose model field and a request whose path carry the prompt marker are recorded as `unexpected` and `other`, the marker itself never reaches the call log, and the answer to an unknown path repeats no part of that path back |
 | The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
 
 The scenarios run in order, because each one leaves the deployment in the state
@@ -86,7 +86,9 @@ it never holds a prompt, a key or a conversation. The model and the path of a
 request are untrusted input, so only a model the deployment expects
 (`STUB_EXPECTED_MODELS` in `deploy/e2e/compose.e2e.yaml`) and a path the
 double answers are written down; anything else is recorded as `unexpected` and
-`other`.
+`other`. The answers follow the same rule: an unknown path is refused with a
+fixed message that repeats no part of the path back, so the marker cannot
+travel from the request into the client logs.
 
 An unusable quota and a stale observation both read as `UNKNOWN` in the quota
 state, so the scenarios tell them apart by the provider health behind the

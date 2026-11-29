@@ -299,20 +299,30 @@ func TestDeploymentSmoke(t *testing.T) {
 		// A request may carry anything in its model field and any path at
 		// all, so the double must not write those fields down: only a model
 		// the deployment expects and a path the double answers are kept,
-		// everything else is recorded as a placeholder.
-		script := `import json, urllib.request
+		// everything else is recorded as a placeholder. The answer to an
+		// unknown path must not repeat the path back either, otherwise the
+		// marker travels from the request into the client logs.
+		script := `import json, urllib.error, urllib.request
 def send(path, model):
     req = urllib.request.Request(
         "http://127.0.0.1:8081" + path,
         data=json.dumps({"model": model, "messages": []}).encode(),
         headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req).read()
+    try:
+        urllib.request.urlopen(req).read()
+    except urllib.error.HTTPError as exc:
+        return exc.read().decode()
+    return ""
 send("/v1/chat/completions", "` + promptMarker + `")
-send("/v1/` + promptMarker + `/chat/completions", "` + upstreamModel + `")`
+send("/v1/` + promptMarker + `/chat/completions", "` + upstreamModel + `")
+print(send("/v1/` + promptMarker + `", "` + upstreamModel + `"))`
 		before := len(calls(t))
 		out, err := compose(t, "exec", "-T", "provider-double", "python3", "-c", script)
 		if err != nil {
 			t.Fatalf("send the requests with untrusted fields: %v\n%s", err, out)
+		}
+		if strings.Contains(out, promptMarker) {
+			t.Errorf("the answer to an unknown path carries %q", promptMarker)
 		}
 		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
 		if err != nil {
