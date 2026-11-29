@@ -52,3 +52,26 @@ func nullString(v string) *string {
 	}
 	return &v
 }
+
+// boundedLimit resolves a requested limit: zero means the default, and the
+// result never exceeds the cap. A query never reads the whole table.
+func boundedLimit(limit, defaultLimit, maxLimit int) int {
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	return min(limit, maxLimit)
+}
+
+// appendTimeBounds adds the inclusive window bounds to a WHERE clause. A zero
+// bound is open.
+func appendTimeBounds(where []string, args []any, column string, since, until time.Time) ([]string, []any) {
+	if !since.IsZero() {
+		where = append(where, column+" >= ?")
+		args = append(args, ts(since))
+	}
+	if !until.IsZero() {
+		where = append(where, column+" <= ?")
+		args = append(args, ts(until))
+	}
+	return where, args
+}

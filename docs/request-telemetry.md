@@ -2,7 +2,7 @@
 
 Issue: [gazon1/quota-router#23](https://github.com/gazon1/quota-router/issues/23)
 Code: [internal/store/types.go](../internal/store/types.go),
-[internal/store/query.go](../internal/store/query.go),
+[internal/store/usage_query.go](../internal/store/usage_query.go),
 [internal/server/usage.go](../internal/server/usage.go),
 [internal/agent/agent.go](../internal/agent/agent.go)
 

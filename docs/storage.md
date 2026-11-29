@@ -75,10 +75,12 @@ others: `usage_write.go` (event ingestion, duplicate detection, conflicts),
 `poll_cycle.go` (snapshot, health observation and poll-state anchor of a cycle),
 `state.go` (controller state and latest-state reads), `retention.go` (the
 retention bounds and the batched deletion), `routing_write.go` (decisions,
-candidates, shadow evaluations, session affinity) and `helpers.go` (the shared
-timestamp format, NULL conversion and transaction wrapper). The typed queries
-stay in [internal/store/queries](../internal/store/queries) and their generated
-code in [internal/store/sqlc](../internal/store/sqlc).
+candidates, shadow evaluations, session affinity), `usage_query.go` (the reads
+over the request/outcome events) and `routing_query.go` (the reads over the
+routing history) plus `helpers.go` (the shared timestamp format, NULL
+conversion and transaction wrapper). The typed queries stay in
+[internal/store/queries](../internal/store/queries) and their generated code in
+[internal/store/sqlc](../internal/store/sqlc).
 
 ### Poll cycles are written in one place (issue #94)
 
