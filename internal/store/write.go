@@ -739,15 +739,43 @@ type PollResult struct {
 // invisible to PollCycles: it could neither be read as quota nor advance the
 // freshness anchor.
 func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
+	cycle, err := preparePollCycle(result)
+	if err != nil {
+		return err
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		// The generated queries run inside this transaction, but the
+		// transaction itself stays handwritten: sqlc writes the statements,
+		// this method owns the commit and the rollback.
+		return s.writePollCycle(ctx, s.q.WithTx(tx), cycle)
+	})
+}
+
+// pollCycleWrite holds the values of one polling cycle. The cycle is
+// prepared once and then written as a unit, so the statements of a cycle
+// cannot drift apart from the values they were prepared with.
+type pollCycleWrite struct {
+	provider      string
+	snapshot      QuotaSnapshot
+	unknownReason *string
+	health        HealthRecord
+	cooldownUntil *string
+	success       *string
+	attemptAt     time.Time
+}
+
+// preparePollCycle validates a poll result and turns it into the values the
+// statements of the cycle write.
+func preparePollCycle(result PollResult) (pollCycleWrite, error) {
 	provider := result.Provider
 	snap := result.Snapshot
 	health := result.Health
 	attemptAt := result.AttemptedAt
 	if provider == "" {
-		return errors.New("poll result: provider must not be empty")
+		return pollCycleWrite{}, errors.New("poll result: provider must not be empty")
 	}
 	if attemptAt.IsZero() {
-		return errors.New("poll result: attempt time must be set")
+		return pollCycleWrite{}, errors.New("poll result: attempt time must be set")
 	}
 	var successAt time.Time
 	if result.SuccessAt != nil {
@@ -763,13 +791,13 @@ func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
 		successAt = attemptAt
 	}
 	if err := snap.Validate(); err != nil {
-		return fmt.Errorf("quota snapshot: %w", err)
+		return pollCycleWrite{}, fmt.Errorf("quota snapshot: %w", err)
 	}
 	if err := health.Validate(); err != nil {
-		return fmt.Errorf("provider health: %w", err)
+		return pollCycleWrite{}, fmt.Errorf("provider health: %w", err)
 	}
 	if snap.Provider != provider || health.Provider != provider {
-		return fmt.Errorf("poll result: provider mismatch: snapshot %q health %q cycle %q", snap.Provider, health.Provider, provider)
+		return pollCycleWrite{}, fmt.Errorf("poll result: provider mismatch: snapshot %q health %q cycle %q", snap.Provider, health.Provider, provider)
 	}
 	var reason *string
 	if snap.UnknownReason != nil {
@@ -786,71 +814,79 @@ func (s *Store) SavePollResult(ctx context.Context, result PollResult) error {
 		v := ts(*health.CooldownUntil)
 		cooldownUntil = &v
 	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		// The generated queries run inside this transaction, but the
-		// transaction itself stays handwritten: sqlc writes the statements,
-		// this method owns the commit and the rollback.
-		q := s.q.WithTx(tx)
+	return pollCycleWrite{
+		provider:      provider,
+		snapshot:      snap,
+		unknownReason: reason,
+		health:        health,
+		cooldownUntil: cooldownUntil,
+		success:       success,
+		attemptAt:     attemptAt,
+	}, nil
+}
 
-		// The next cycle id is the highest one any of the provider's three
-		// tables still holds, so a cycle id is never reused while one of its
-		// rows survives: retention may delete a snapshot and keep its health
-		// observation, and a reused id would let the two be paired again.
-		cycleID, err := q.NextPollCycleID(ctx, provider)
-		if err != nil {
-			return classify(err)
+// writePollCycle writes the statements of one polling cycle with the
+// generated queries. The caller owns the transaction: the statements run
+// inside it, and the cycle becomes visible only when the caller commits.
+func (s *Store) writePollCycle(ctx context.Context, q *sqlc.Queries, cycle pollCycleWrite) error {
+	// The next cycle id is the highest one any of the provider's three
+	// tables still holds, so a cycle id is never reused while one of its
+	// rows survives: retention may delete a snapshot and keep its health
+	// observation, and a reused id would let the two be paired again.
+	cycleID, err := q.NextPollCycleID(ctx, cycle.provider)
+	if err != nil {
+		return classify(err)
+	}
+	id, err := q.InsertQuotaSnapshot(ctx, sqlc.InsertQuotaSnapshotParams{
+		Provider:      cycle.snapshot.Provider,
+		PollCycleID:   &cycleID,
+		State:         string(cycle.snapshot.State),
+		UnknownReason: cycle.unknownReason,
+		Source:        cycle.snapshot.Source,
+		Confidence:    string(cycle.snapshot.Confidence),
+		ObservedAt:    ts(cycle.snapshot.ObservedAt),
+		Error:         nullString(cycle.snapshot.Error),
+	})
+	if err != nil {
+		return classify(err)
+	}
+	for _, w := range cycle.snapshot.Windows {
+		var resetAt *string
+		if w.ResetAt != nil {
+			r := ts(*w.ResetAt)
+			resetAt = &r
 		}
-		id, err := q.InsertQuotaSnapshot(ctx, sqlc.InsertQuotaSnapshotParams{
-			Provider:      snap.Provider,
-			PollCycleID:   &cycleID,
-			State:         string(snap.State),
-			UnknownReason: reason,
-			Source:        snap.Source,
-			Confidence:    string(snap.Confidence),
-			ObservedAt:    ts(snap.ObservedAt),
-			Error:         nullString(snap.Error),
-		})
-		if err != nil {
-			return classify(err)
-		}
-		for _, w := range snap.Windows {
-			var resetAt *string
-			if w.ResetAt != nil {
-				r := ts(*w.ResetAt)
-				resetAt = &r
-			}
-			if err := q.InsertQuotaWindow(ctx, sqlc.InsertQuotaWindowParams{
-				SnapshotID:     id,
-				Window:         w.Window,
-				Unit:           nullString(w.Unit),
-				LimitValue:     w.Limit,
-				UsedValue:      w.Used,
-				RemainingValue: w.Remaining,
-				ResetAt:        resetAt,
-			}); err != nil {
-				return classify(err)
-			}
-		}
-		if err := health.Validate(); err != nil {
-			return fmt.Errorf("provider health: %w", err)
-		}
-		if err := q.InsertProviderHealth(ctx, sqlc.InsertProviderHealthParams{
-			Provider:      health.Provider,
-			PollCycleID:   &cycleID,
-			State:         string(health.State),
-			ObservedAt:    ts(health.ObservedAt),
-			Error:         nullString(health.Error),
-			CooldownUntil: cooldownUntil,
+		if err := q.InsertQuotaWindow(ctx, sqlc.InsertQuotaWindowParams{
+			SnapshotID:     id,
+			Window:         w.Window,
+			Unit:           nullString(w.Unit),
+			LimitValue:     w.Limit,
+			UsedValue:      w.Used,
+			RemainingValue: w.Remaining,
+			ResetAt:        resetAt,
 		}); err != nil {
 			return classify(err)
 		}
-		return classify(q.UpsertPollState(ctx, sqlc.UpsertPollStateParams{
-			Provider:      provider,
-			PollCycleID:   &cycleID,
-			LastAttemptAt: ts(attemptAt),
-			LastSuccessAt: success,
-		}))
-	})
+	}
+	if err := cycle.health.Validate(); err != nil {
+		return fmt.Errorf("provider health: %w", err)
+	}
+	if err := q.InsertProviderHealth(ctx, sqlc.InsertProviderHealthParams{
+		Provider:      cycle.health.Provider,
+		PollCycleID:   &cycleID,
+		State:         string(cycle.health.State),
+		ObservedAt:    ts(cycle.health.ObservedAt),
+		Error:         nullString(cycle.health.Error),
+		CooldownUntil: cycle.cooldownUntil,
+	}); err != nil {
+		return classify(err)
+	}
+	return classify(q.UpsertPollState(ctx, sqlc.UpsertPollStateParams{
+		Provider:      cycle.provider,
+		PollCycleID:   &cycleID,
+		LastAttemptAt: ts(cycle.attemptAt),
+		LastSuccessAt: cycle.success,
+	}))
 }
 
 // SaveControllerState stores one controller key. The latest write wins.

@@ -1283,7 +1283,102 @@ func TestSavePollResultRollsBackTheCycleWhenAStatementFails(t *testing.T) {
 		t.Fatal("SavePollResult with a duplicated quota window: want failure")
 	}
 
-	// The failed cycle leaves no trace: only the committed cycle is left.
+	assertOnlyTheCommittedCycleRemains(t, s, ctx, first)
+}
+
+// A cycle that fails on its last statement rolls back everything the cycle
+// wrote before it. The poll-state anchor is the last statement, so when it
+// fails the snapshot, the window and the health observation of the failing
+// cycle are already written — they must not survive the rollback.
+func TestSavePollResultRollsBackTheCycleWhenTheAnchorFails(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	limit := 100.0
+	snap := QuotaSnapshot{
+		Provider:   "minimax",
+		State:      QuotaAvailable,
+		Source:     "test",
+		Confidence: Reported,
+		ObservedAt: first,
+		Windows:    []QuotaWindow{{Window: "5h", Limit: &limit}},
+	}
+	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}
+
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, first, first)); err != nil {
+		t.Fatalf("SavePollResult: %v", err)
+	}
+
+	// The trigger fails the poll-state upsert, the last statement of the
+	// cycle. Everything before it has already been written when it runs.
+	_, err := s.db.Exec(`CREATE TRIGGER poll_state_anchor_fails BEFORE UPDATE ON poll_state
+		BEGIN SELECT RAISE(ABORT, 'controlled failure on the poll-state anchor'); END`)
+	require.NoError(t, err, "create trigger")
+
+	second := snap
+	second.ObservedAt = first.Add(time.Minute)
+	if err := s.SavePollResult(ctx, pollResult("minimax", second, health, first.Add(time.Minute), first.Add(time.Minute))); err == nil {
+		t.Fatal("SavePollResult with a failing poll-state upsert: want failure")
+	}
+
+	// The trigger has done its work; a later cycle must be writable again.
+	_, err = s.db.Exec(`DROP TRIGGER poll_state_anchor_fails`)
+	require.NoError(t, err, "drop trigger")
+
+	assertOnlyTheCommittedCycleRemains(t, s, ctx, first)
+}
+
+// The statements of a cycle are bound to one transaction, so a transaction
+// that fails after all of them ran undoes all of them: the poll-state anchor
+// is written and then rolled back with the rest of the cycle.
+func TestTheCycleStatementsRollBackWhenTheTransactionFailsAfterThem(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	first := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	limit := 100.0
+	snap := QuotaSnapshot{
+		Provider:   "minimax",
+		State:      QuotaAvailable,
+		Source:     "test",
+		Confidence: Reported,
+		ObservedAt: first,
+		Windows:    []QuotaWindow{{Window: "5h", Limit: &limit}},
+	}
+	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: first}
+
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, first, first)); err != nil {
+		t.Fatalf("SavePollResult: %v", err)
+	}
+
+	// The statements SavePollResult writes, bound to the same transaction, with
+	// the failure after the last one. Only the failure point is controlled:
+	// the statements themselves are the ones the cycle writes.
+	second := snap
+	second.ObservedAt = first.Add(time.Minute)
+	cycle, err := preparePollCycle(pollResult("minimax", second, health, first.Add(time.Minute), first.Add(time.Minute)))
+	if err != nil {
+		t.Fatalf("preparePollCycle: %v", err)
+	}
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		if err := s.writePollCycle(ctx, s.q.WithTx(tx), cycle); err != nil {
+			return err
+		}
+		return errors.New("controlled failure after the last statement of the cycle")
+	})
+	if err == nil {
+		t.Fatal("the controlled failure after the last statement: want an error")
+	}
+
+	assertOnlyTheCommittedCycleRemains(t, s, ctx, first)
+}
+
+// assertOnlyTheCommittedCycleRemains checks that a failed cycle left nothing
+// behind and that the previously committed cycle is still readable.
+func assertOnlyTheCommittedCycleRemains(t *testing.T, s *Store, ctx context.Context, committedAt time.Time) {
+	t.Helper()
+
 	var snapshots, windows, healths int
 	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_snapshots").Scan(&snapshots), "count snapshots")
 	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_windows").Scan(&windows), "count windows")
@@ -1291,15 +1386,15 @@ func TestSavePollResultRollsBackTheCycleWhenAStatementFails(t *testing.T) {
 	if snapshots != 1 || windows != 1 || healths != 1 {
 		t.Fatalf("after a failed cycle: snapshots %d windows %d health %d, want 1 each", snapshots, windows, healths)
 	}
-	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(first) || !success.Equal(first) {
-		t.Fatalf("after a failed cycle: PollState = %s/%s (err %v), want the previous %s/%s", attempt, success, err, first, first)
+	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(committedAt) || !success.Equal(committedAt) {
+		t.Fatalf("after a failed cycle: PollState = %s/%s (err %v), want the previous %s/%s", attempt, success, err, committedAt, committedAt)
 	}
 
 	// The committed cycle is still readable as a whole: its snapshot keeps
 	// its window and the three rows still belong to one cycle.
 	snaps, err := s.LatestQuotaSnapshot(ctx)
 	require.NoError(t, err, "LatestQuotaSnapshot")
-	if len(snaps) != 1 || !snaps[0].ObservedAt.Equal(first) || len(snaps[0].Windows) != 1 {
+	if len(snaps) != 1 || !snaps[0].ObservedAt.Equal(committedAt) || len(snaps[0].Windows) != 1 {
 		t.Fatalf("after a failed cycle: snaps = %+v, want the committed snapshot with its window", snaps)
 	}
 	cycles, err := s.PollCycles(ctx)
@@ -1307,8 +1402,28 @@ func TestSavePollResultRollsBackTheCycleWhenAStatementFails(t *testing.T) {
 	if len(cycles) != 1 {
 		t.Fatalf("after a failed cycle: cycles = %v, want the one committed cycle", cycles)
 	}
-	if cycle, ok := cycles["minimax"]; !ok || !cycle.AttemptAt.Equal(first) {
-		t.Fatalf("after a failed cycle: cycle = %+v, want the committed cycle of %s", cycle, first)
+	if cycle, ok := cycles["minimax"]; !ok || !cycle.AttemptAt.Equal(committedAt) {
+		t.Fatalf("after a failed cycle: cycle = %+v, want the committed cycle of %s", cycle, committedAt)
+	}
+
+	// The failed cycle left no open transaction behind, so the next cycle
+	// still commits and becomes the visible one.
+	next := committedAt.Add(time.Minute)
+	limit := 100.0
+	snap := QuotaSnapshot{
+		Provider:   "minimax",
+		State:      QuotaAvailable,
+		Source:     "test",
+		Confidence: Reported,
+		ObservedAt: next,
+		Windows:    []QuotaWindow{{Window: "5h", Limit: &limit}},
+	}
+	health := HealthRecord{Provider: "minimax", State: Healthy, ObservedAt: next}
+	if err := s.SavePollResult(ctx, pollResult("minimax", snap, health, next, next)); err != nil {
+		t.Fatalf("SavePollResult after a failed cycle: %v", err)
+	}
+	if attempt, success, err := s.PollState(ctx, "minimax"); err != nil || !attempt.Equal(next) || !success.Equal(next) {
+		t.Fatalf("after the next cycle: PollState = %s/%s (err %v), want the new cycle %s/%s", attempt, success, err, next, next)
 	}
 }
 
