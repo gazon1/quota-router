@@ -239,12 +239,18 @@ Back up with `VACUUM INTO` — a plain copy of the file misses rows still in
 - The controller API now exists (issue #18 added `/v1/status`, `/v1/route`,
   `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
   `/v1/sessions/{id}/release`); the stack exercises the full local contract.
-  The proxy still routes traffic directly and does not call the controller yet,
-  so wiring LiteLLM to the controller is the remaining operational step.
+  The proxy does not call the controller and is not meant to: a client asks the
+  controller for a route and then calls the proxy itself, so the controller
+  stays outside the streaming path
+  ([docs/agent-integration.md](./agent-integration.md)). What is left for the
+  operator is running such a client and pointing it at the routing API and at
+  the proxy.
 - Four models configured: MiniMax `MiniMax-M2.7` and three Command Code
   models. Two of the Command Code models are free-tier and hit a daily request
   cap, so a `429` from them is the plan signal, not a routing fault. Quota
-  polling and routing (issues #10, #13) are not wired.
+  polling and routing are wired: the controller polls the provider quotas and
+  answers the route requests, and the quota of a provider stays `UNKNOWN`
+  until its adapter can read it.
 - Command Code subscription quota is read from undocumented `/alpha` routes and
   is `UNKNOWN` as a supported contract; see
   [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
