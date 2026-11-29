@@ -800,6 +800,32 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &payload), "payload")
 	assert.Contains(t, payload.Reasons[0], "manual override rejected", "the decision lost the reason of the rejected request")
+
+	// The refusal is machine-readable too: the stable codes name the cause,
+	// so a consumer does not have to read the prose to know why.
+	codes := overrideCodesOf(t, rec.Payload)
+	assert.True(t, codes.OverrideRequested, "the decision lost the fact that an override was requested")
+	assert.False(t, codes.OverrideApplied, "the decision claims the refused override was applied")
+	assert.True(t, codes.OverrideRejected, "the decision did not flag the refused override")
+	assert.Equal(t, string(routing.ReasonQuotaExhausted), codes.OverrideReasonCode, "the refusal names the wrong cause")
+	assert.Equal(t, string(routing.ReasonQuotaExhausted), codes.NoRouteReasonCode, "the no-route code does not match the override refusal")
+}
+
+// overrideCodesOf reads the stable override codes out of a stored decision
+// payload. The refusal has to be readable without parsing the prose.
+type overrideCodes struct {
+	OverrideRequested  bool   `json:"override_requested"`
+	OverrideApplied    bool   `json:"override_applied"`
+	OverrideRejected   bool   `json:"override_rejected"`
+	OverrideReasonCode string `json:"override_reason_code"`
+	NoRouteReasonCode  string `json:"no_route_reason_code"`
+}
+
+func overrideCodesOf(t *testing.T, payload string) overrideCodes {
+	t.Helper()
+	var codes overrideCodes
+	require.NoError(t, json.Unmarshal([]byte(payload), &codes), "payload")
+	return codes
 }
 
 // The same rule holds when the session holds a viable lease: the override is
@@ -810,8 +836,11 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	cfg.LiteLLM.ModelAliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Enabled: &on}
 	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
 
+	// Both routes are viable here, so the refusal cannot be a hard
+	// constraint: it is the lease. The session holds cc-coding and asks for
+	// mm-general.
 	state := &fakeState{
-		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
 		lastAttempt: map[string]time.Time{
 			"commandcode": time.Now().UTC(),
@@ -835,4 +864,13 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	rec := dec.records[0]
 	assert.Empty(t, rec.SelectedAlias, "the record claims a route that was never used")
 	assert.Empty(t, rec.SelectedReasonCode, "the record explains a route that was never used")
+
+	// The refusal is machine-readable too: the stable codes name the cause,
+	// so a consumer does not have to read the prose to know why.
+	codes := overrideCodesOf(t, rec.Payload)
+	assert.True(t, codes.OverrideRequested, "the decision lost the fact that an override was requested")
+	assert.False(t, codes.OverrideApplied, "the decision claims the refused override was applied")
+	assert.True(t, codes.OverrideRejected, "the decision did not flag the refused override")
+	assert.Equal(t, string(routing.ReasonOverrideAffinityConflict), codes.OverrideReasonCode, "the refusal names the wrong cause")
+	assert.Equal(t, string(routing.ReasonOverrideAffinityConflict), codes.NoRouteReasonCode, "the no-route code does not match the override refusal")
 }
