@@ -612,15 +612,17 @@ print("unknown_body", body)`
 				t.Errorf("the container port %s is published on %q, the run checks %q", container, got, want)
 			}
 		}
-		// From the compose network the API answers and the metrics endpoint
-		// does not: the metrics endpoint carries no token, so it stays on the
-		// container's own loopback (docs/metrics.md).
+		// From the compose network the API answers, the metrics endpoint does
+		// not and the provider double inside the controller does not either:
+		// the metrics endpoint carries no token, so it stays on the container's
+		// own loopback (docs/metrics.md), and the quota surface belongs to
+		// the controller's loopback as well.
 		out, err := compose(t, "exec", "-T", "litellm", "python3", "-c", networkProbe)
 		if err != nil {
 			t.Fatalf("the network probe failed: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "200 0") {
-			t.Errorf("the network probe returned %q, want the API reachable and the metrics endpoint not", strings.TrimSpace(out))
+		if !strings.Contains(out, "200 0 0") {
+			t.Errorf("the network probe returned %q, want the API reachable and neither the metrics endpoint nor the provider double", strings.TrimSpace(out))
 		}
 	})
 
@@ -1159,7 +1161,9 @@ func hostAddresses(t *testing.T) []net.IP {
 }
 
 // networkProbe runs inside the proxy container: it reports the status of the
-// controller's API and of its Prometheus endpoint.
+// controller's API, of its Prometheus endpoint and of the provider double that
+// runs inside the controller's own container. The last one must not answer:
+// the quota surface belongs to the controller's loopback, not to the network.
 const networkProbe = `
 import urllib.request, urllib.error
 def code(url):
@@ -1170,7 +1174,7 @@ def code(url):
         return e.code
     except Exception:
         return 0
-print(code("http://quota-controller:8080/health"), code("http://quota-controller:9100/metrics"))
+print(code("http://quota-controller:8080/health"), code("http://quota-controller:9100/metrics"), code("http://quota-controller:8081/health"))
 `
 
 // compose runs a compose command against the smoke deployment.

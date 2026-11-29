@@ -48,5 +48,7 @@ ENV PATH="/usr/local/share/quota-router/double/.venv/bin:$PATH"
 USER nonroot
 # The double first, the controller second: the controller's first quota polls
 # fail until the double answers, and the deployment recovers on its own.
+# The double binds the loopback of this container: the quota surface is the
+# controller's own, and the network of the deployment must not reach it.
 ENTRYPOINT ["/bin/sh","-c"]
-CMD ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081 & exec /usr/local/bin/quota-controller"]
+CMD ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081 --bind 127.0.0.1 & exec /usr/local/bin/quota-controller"]

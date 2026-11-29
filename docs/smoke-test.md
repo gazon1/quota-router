@@ -36,7 +36,7 @@ still proves nothing about the provider's own quota semantics.
 | The controller restarts and keeps its state | Routing works again after the restart, the decision from before the restart is still on record, and the manual attempt is reported once the controller is back |
 | An unusable quota does not route | An exhausted quota, an unknown quota and a stale quota observation each produce a policy answer (`ErrNoRoute`), never a route and never the manual fallback; the two unusable observations are told apart by the provider health behind them |
 | A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
-| The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the deployment publishes the two API ports and nothing else - so the Prometheus endpoint and the double stay inside the deployment - and from inside the compose network the API answers while the metrics endpoint does not |
+| The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the deployment publishes the two API ports and nothing else - so the Prometheus endpoint and the double stay inside the deployment - and from inside the compose network the API answers while neither the metrics endpoint nor the quota surface of the controller does |
 | No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs or in the double's call log |
 | The call log keeps no untrusted request field | A request whose model field and a request whose path carry the prompt marker are recorded as `unexpected` and `other`, the marker itself never reaches the call log, the path that only ends in the documented path is refused instead of served, and the answer to an unknown path repeats no part of that path back |
 | The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
@@ -78,8 +78,9 @@ of the path back.
 It runs in two places, and the placement is not a convenience:
 
 - The quota surface runs inside the controller container, on the controller's own
-  `127.0.0.1`. The quota adapter accepts the documented quota host or a loopback
-  address and nothing else
+  `127.0.0.1`: the double binds the loopback of that container, so the network
+  of the deployment cannot reach it. The quota adapter accepts the documented
+  quota host or a loopback address and nothing else
   ([docs/minimax-quota-adapter.md](./minimax-quota-adapter.md)).
 - The inference surface runs in a container of its own, `provider-double`. The
   proxy has to keep serving while the controller is stopped, so the provider it
@@ -205,7 +206,8 @@ deploy/e2e/run-e2e.sh --keep   # leave the deployment running for inspection
 ```
 
 The run needs Go, Docker Engine **28.0.0 or newer** (the same requirement as the
-deployment itself, [docs/deployment.md](./deployment.md)) and a Docker Compose
+deployment itself, [docs/deployment.md](./deployment.md)), `flock` (the runner
+serializes the runs with it) and a Docker Compose
 plugin that understands the `!override` and `!reset` tags of
 `deploy/e2e/compose.e2e.yaml`. The run is verified with Compose **v5.6.0**;
 `!reset` alone needs v2.24.0 or newer. An older plugin fails to parse the

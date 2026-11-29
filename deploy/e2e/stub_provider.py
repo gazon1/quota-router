@@ -290,15 +290,22 @@ app = Litestar(
 
 @click.command()
 @click.argument("port", type=int, default=8081)
-def main(port: int) -> None:
+@click.option(
+    "--bind",
+    default="0.0.0.0",
+    help="The address the server binds to. The half that serves the quota "
+    "surface binds the loopback of its own container, so the network cannot "
+    "reach it.",
+)
+def main(port: int, bind: str) -> None:
     """Serve the provider double on the given port."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     setup_logging()
-    logger.info("stub provider on :{}", port)
+    logger.info("stub provider on {}:{}", bind, port)
     # The access log is off: it writes the request path back, and the path of a
     # request is untrusted input - a prompt sent as a path segment would end up
     # in the container logs. The call log is the record of what happened.
-    uvicorn.run(app, host="0.0.0.0", port=port, access_log=False, log_config=None)
+    uvicorn.run(app, host=bind, port=port, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":
