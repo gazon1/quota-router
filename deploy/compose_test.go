@@ -121,7 +121,8 @@ func TestBackupScriptsUseTheVerifiedProcedure(t *testing.T) {
 
 // The backup must be published only after it has been verified: a file that
 // failed the check is not a recovery point, and it must not sit under the name
-// an operator would restore from.
+// an operator would restore from. The publication itself must never replace a
+// backup that is already there.
 func TestBackupScriptPublishesOnlyAVerifiedCopy(t *testing.T) {
 	raw, err := os.ReadFile("backup.sh")
 	require.NoError(t, err, "read backup.sh")
@@ -133,10 +134,12 @@ func TestBackupScriptPublishesOnlyAVerifiedCopy(t *testing.T) {
 	require.NotEqual(t, -1, publish, "backup.sh must publish the copy")
 	assert.Less(t, verify, publish,
 		"backup.sh must verify the copy before it publishes it under the backup name")
-	assert.Contains(t, body, `mv "$part" "$dest/$name"`,
-		"backup.sh must rename the verified copy into place when hard links are unavailable")
 	assert.NotContains(t, body, `cat "$part" >"$dest/$name"`,
 		"backup.sh must not write the copy straight to the backup name")
+	assert.NotContains(t, body, `mv "$part" "$dest/$name"`,
+		"backup.sh must not rename the copy into the backup name: a rename replaces an existing backup")
+	assert.NotContains(t, body, `cp "$part" "$dest/$name"`,
+		"backup.sh must not copy the file straight to the backup name")
 	assert.Contains(t, body, "rm -f \"$part\"",
 		"backup.sh must remove a copy that failed the verification")
 	assert.Contains(t, body, "exit 1",
@@ -155,6 +158,8 @@ func TestBackupScriptCleansUpItsTemporaryCopy(t *testing.T) {
 		"backup.sh must remove the temporary copy on every path it leaves by")
 	assert.Contains(t, body, "keep=0",
 		"backup.sh must decide whether the temporary copy is kept")
+	assert.Contains(t, body, "keep=1",
+		"backup.sh must keep a verified copy it could not publish")
 	assert.Contains(t, body, `$$`,
 		"backup.sh must give the temporary copy a name no other run uses")
 }

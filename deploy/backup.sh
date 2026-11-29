@@ -79,16 +79,21 @@ fi
 # 5. The publication, without overwriting. The hard link is the atomic
 #    publication: the name appears only once the copy is complete and
 #    verified, and it fails when the name is taken — a link never replaces an
-#    existing file. On a filesystem without hard links the verified copy is
-#    renamed into place; the rename is atomic within the destination
-#    directory, so the name never appears half-written either.
-if ln "$part" "$dest/$name" 2>/dev/null; then
-	rm -f "$part"
-elif [ -e "$dest/$name" ]; then
-	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+#    existing file. A filesystem without hard links cannot publish that way,
+#    and then nothing is published at all: a rename would replace a recovery
+#    point that appeared in between, which is the one thing a backup must not
+#    do. The verified copy is kept, so the operator can move it into place.
+if ! ln "$part" "$dest/$name" 2>/dev/null; then
+	if [ -e "$dest/$name" ]; then
+		echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+		exit 1
+	fi
+	keep=1
+	echo "backup $dest/$name could not be published: this filesystem does not support" >&2
+	echo "hard links, and a backup is published with one so that it never replaces" >&2
+	echo "another one. The verified copy is kept at $part: move it into place by hand." >&2
 	exit 1
-else
-	mv "$part" "$dest/$name"
 fi
+rm -f "$part"
 
 echo "backup: $dest/$name"

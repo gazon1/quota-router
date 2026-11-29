@@ -347,9 +347,12 @@ volume and verifies the copy. It names the file
 temporary copy is checked, and only a copy that passed the check is given the
 backup's own name — a file that failed the check is removed and never
 published. An existing backup is never replaced: the verified copy is
-published with a hard link, which fails when the name is taken (and a rename
-into place on a filesystem without hard links), so two runs in the same second
-cannot destroy one another's recovery point. The same command
+published with a hard link, which fails when the name is taken, so two runs in
+the same second cannot destroy one another's recovery point. The destination
+filesystem therefore has to support hard links — a local directory does. Where
+it does not, nothing is published and the script says so; the verified copy is
+kept under its temporary name, so the operator can move it into place by hand.
+The same command
 works outside Compose:
 
 ```sh
