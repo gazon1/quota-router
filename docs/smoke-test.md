@@ -20,7 +20,10 @@ for LiteLLM to become ready.
 
 Nothing here verifies a real provider. The provider contract has its own gate
 ([docs/minimax-api-verification.md](./minimax-api-verification.md)); the
-double only proves that the deployed pieces fit together.
+double only proves that the deployed pieces fit together. A deployment you
+configured can be verified with the second mode above
+("Verifying the deployment you configured"), which makes one real call but
+still proves nothing about the provider's own quota semantics.
 
 ## What it runs
 
@@ -173,6 +176,56 @@ The test reads the endpoints and the compose project from the environment
 (`E2E_CONTROLLER_URL`, `E2E_PROXY_URL`, `E2E_TOKEN`, `E2E_PROXY_KEY`,
 `E2E_STATE_DIR`, `E2E_COMPOSE_PROJECT`), which `run-e2e.sh` sets.
 
+## Verifying the deployment you configured
+
+The deterministic run above proves that the deployment fits together. The same
+verification against the deployment you actually configured - your provider,
+your credentials, your catalogue - is a second, separate mode:
+
+```sh
+QUOTA_ROUTER_LIVE_TOKEN=... QUOTA_ROUTER_LIVE_PROXY_KEY=... \
+  deploy/e2e/verify-live.sh
+```
+
+It asks the controller for one route, calls the proxy once with the alias that
+route returned, reports one usage attempt with the decision and request ids,
+and checks that the decision is on record. The controller's status is read and
+printed, so the run also shows what the deployment currently believes about
+each provider.
+
+What it does **not** do is change anything. It starts no container, stops no
+container, rewrites no configuration and restarts nothing. The deployment keeps
+serving exactly as it did; the only additions are one routing decision and one
+usage row, the same rows a working agent produces.
+
+What it does do is spend the provider's quota: the proxy call is a real model
+call. The mode is therefore off by default and only the script turns it on, so
+an ordinary smoke run never reaches a real provider.
+
+| Variable | What it is | Default |
+|---|---|---|
+| `QUOTA_ROUTER_LIVE_TOKEN` | the deployment's controller token (`QUOTA_ROUTER_AUTH__TOKEN`) | required - the controller has no unauthenticated mode |
+| `QUOTA_ROUTER_LIVE_PROXY_KEY` | the proxy's master key | empty, if the proxy has none |
+| `QUOTA_ROUTER_LIVE_URL` | the controller's base URL | `http://127.0.0.1:8080` |
+| `QUOTA_ROUTER_LIVE_PROXY_URL` | the proxy's base URL | `http://127.0.0.1:4000` |
+| `QUOTA_ROUTER_LIVE_TASK_CLASS` | the task class the routing request names | `routine` |
+| `QUOTA_ROUTER_LIVE_PROMPT` | the prompt the model call carries | `ping` |
+
+The defaults are the ports the production compose file publishes
+([docs/deployment.md](./deployment.md)), so on the host deployment the script
+needs nothing but the two credentials.
+
+The run stops at the first step that fails, and the step that failed is named:
+a routing decision that cannot be acquired, an alias the proxy does not serve
+(the proxy resolves by model name, so the alias and the model id have to be the
+same name there), a usage report the controller does not accept, a decision
+that is not on record. Nothing is printed that could carry a credential or a
+prompt.
+
+The scenarios live in `deploy/e2e/live_test.go` behind the same `e2e` build
+tag, so `go test ./...` does not run them and no Docker is needed for the
+ordinary test run.
+
 ## What it does not cover
 
 - It proves nothing about a real provider: the double answers deterministically,
@@ -181,7 +234,13 @@ The test reads the endpoints and the compose project from the environment
   ([docs/minimax-api-verification.md](./minimax-api-verification.md)) and the
   proxy's provider compatibility has
   [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
+  The live mode makes one real call, so it shows that the configured deployment
+  reaches its provider; it does not turn into a provider compatibility test.
 - It does not replace the unit tests: those cover the routing and quota logic
   in isolation, and this run only shows that the deployed pieces fit together.
 - It does not measure performance. The resource limits in
   [docs/deployment.md](./deployment.md) were measured separately.
+- The live mode does not repeat the scenarios: the quota and provider failure
+  states, the controller outage, the restart and the network boundary need a
+  deployment the test may reshape, and the configured deployment is not one.
+  They stay in the deterministic run.

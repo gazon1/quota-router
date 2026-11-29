@@ -475,6 +475,14 @@ controller outage, a manual route, a restart with persisted state, the quota
 and provider failure states, the network boundary) and asserts what happened.
 No provider key is needed. See [docs/smoke-test.md](./docs/smoke-test.md).
 
+A deployment that is already configured can be verified the same way, without
+touching it - one route, one call to the proxy, one usage report:
+
+```sh
+QUOTA_ROUTER_LIVE_TOKEN=... QUOTA_ROUTER_LIVE_PROXY_KEY=... \
+  deploy/e2e/verify-live.sh
+```
+
 ## Development
 
 ```sh
