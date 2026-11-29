@@ -10,6 +10,14 @@ type ControllerState struct {
 	UpdatedAt string
 }
 
+type PerformanceSession struct {
+	SessionID     string
+	Route         string
+	SwitchedAt    *string
+	CooldownUntil *string
+	UpdatedAt     string
+}
+
 type PollState struct {
 	Provider      string
 	LastAttemptAt string

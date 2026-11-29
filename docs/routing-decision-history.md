@@ -3,7 +3,7 @@
 Issue: [gazon1/quota-router#59](https://github.com/gazon1/quota-router/issues/59)
 Code: [internal/routing/reasons.go](../internal/routing/reasons.go),
 [internal/routing/candidates.go](../internal/routing/candidates.go),
-[internal/store/write.go](../internal/store/write.go),
+[internal/store/routing_write.go](../internal/store/routing_write.go),
 [internal/store/migrations/0008_routing_decision_candidates.sql](../internal/store/migrations/0008_routing_decision_candidates.sql)
 
 The controller persists **why** a provider/model was selected and **why** every

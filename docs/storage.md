@@ -67,6 +67,19 @@ dynamic queries stay handwritten.
 exactly when `state = 'UNKNOWN'` and must be one of the documented reasons, so a
 missing or stale observation cannot be stored as `AVAILABLE`.
 
+### Store files by responsibility
+
+The [internal/store](../internal/store) package keeps one file per persistence
+workflow, so a change to one workflow does not have to be read against the
+others: `usage_write.go` (event ingestion, duplicate detection, conflicts),
+`poll_cycle.go` (snapshot, health observation and poll-state anchor of a cycle),
+`state.go` (controller state and latest-state reads), `retention.go` (the
+retention bounds and the batched deletion), `routing_write.go` (decisions,
+candidates, shadow evaluations, session affinity) and `helpers.go` (the shared
+timestamp format, NULL conversion and transaction wrapper). The typed queries
+stay in [internal/store/queries](../internal/store/queries) and their generated
+code in [internal/store/sqlc](../internal/store/sqlc).
+
 ### Poll cycles are written in one place (issue #94)
 
 The three rows of a poll cycle — the quota snapshot, the provider health
