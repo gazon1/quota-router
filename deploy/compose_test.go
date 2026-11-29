@@ -164,6 +164,37 @@ func TestBackupScriptCleansUpItsTemporaryCopy(t *testing.T) {
 		"backup.sh must give the temporary copy a name no other run uses")
 }
 
+// Every path that writes the backup's own name has to come after the
+// verification. The test used to check the order for the first publication
+// only, so a second path could have published a copy that was never
+// verified.
+func TestBackupScriptVerifiesBeforeEveryPublicationPath(t *testing.T) {
+	raw, err := os.ReadFile("backup.sh")
+	require.NoError(t, err, "read backup.sh")
+	body := stripComments(string(raw))
+
+	verify := strings.Index(body, "verify-backup")
+	require.NotEqual(t, -1, verify, "backup.sh must verify the copy")
+
+	publications := []string{
+		`ln "$part" "$dest/$name"`,
+		`mv "$part" "$dest/$name"`,
+		`cp "$part" "$dest/$name"`,
+		`cat "$part" >"$dest/$name"`,
+	}
+	found := 0
+	for _, publication := range publications {
+		at := strings.Index(body, publication)
+		if at < 0 {
+			continue
+		}
+		found++
+		assert.Less(t, verify, at,
+			"backup.sh publishes the copy under the backup name before it verifies it: %s", publication)
+	}
+	require.Greater(t, found, 0, "backup.sh must publish the copy")
+}
+
 // The restore must not write over the live database before the copy is known
 // to be good: a half-written database is worse than a refused restore.
 func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
