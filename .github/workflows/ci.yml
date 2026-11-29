@@ -30,6 +30,12 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: go vet
         run: go vet ./...
+      - name: sqlc generate (pinned v1.31.1)
+        run: go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+        env:
+          GOTOOLCHAIN: go1.27.4
+      - name: sqlc generated code is up to date
+        run: test -z "$(git status --porcelain -- internal/store/sqlc)"
       - name: go test
         run: go test ./... -count=1
       - name: go test -race

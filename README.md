@@ -474,3 +474,22 @@ CGO_ENABLED=0 go build ./...
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these on every push and every pull request and fails when any of them fails; that run is the authoritative check.
+
+### Typed queries (sqlc)
+
+The routine SQL lives in [`internal/store/queries`](./internal/store/queries) and the
+typed Go code it generates is checked in under
+[`internal/store/sqlc`](./internal/store/sqlc). The schema comes from the same
+Goose migration directory goose applies, so there is no second schema to keep in
+sync and Goose stays the only migration runner.
+
+Regenerate after changing a query or a migration:
+
+```sh
+go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+```
+
+The generator version is pinned because the generated code is committed: CI
+regenerates it with the same pinned version and fails when the result differs
+from what is checked in.
+

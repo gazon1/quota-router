@@ -43,7 +43,10 @@ Go does. Nothing here requires `libsqlite3`.
 The schema is versioned SQL migrations under
 [internal/store/migrations](../internal/store/migrations), embedded with
 `go:embed`. There is no second copy and no ORM: every query is explicit SQL in
-[internal/store](../internal/store).
+[internal/store](../internal/store). The routine queries are typed by
+[sqlc](https://sqlc.dev) from the same migration directory, so the schema is
+never written twice; the domain rules, the transaction boundaries and the
+dynamic queries stay handwritten.
 
 | Table | Holds |
 |---|---|

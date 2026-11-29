@@ -8,6 +8,12 @@
 //
 // Migrations: goose (github.com/pressly/goose/v3), SQL files embedded in the
 // binary, applied before the listener starts. No Go migrations and no ORM.
+//
+// Queries: sqlc (github.com/sqlc-dev/sqlc) generates the typed query code in
+// internal/store/sqlc from the query files in internal/store/queries and the
+// same migration directory goose applies. The generated code is checked in and
+// only the routine queries use it; the domain rules, the transaction
+// boundaries and every dynamic query stay handwritten.
 package store
 
 import (
@@ -25,6 +31,8 @@ import (
 	"time"
 
 	"github.com/pressly/goose/v3"
+
+	"github.com/gazon1/quota-router/internal/store/sqlc"
 )
 
 // MaxConns bounds the pool. SQLite allows one writer at a time; the extra
@@ -37,6 +45,10 @@ type Store struct {
 	db   *sql.DB
 	path string
 	log  *slog.Logger
+	// q holds the sqlc-generated queries bound to db. A transaction gets its
+	// own handle bound to the *sql.Tx, so the generated code runs inside the
+	// caller's transaction while the transaction itself stays handwritten.
+	q *sqlc.Queries
 	// migrationsApplied counts the migrations this process applied at
 	// startup. It is a startup fact, published for operators to see.
 	migrationsApplied int
@@ -73,7 +85,7 @@ func Open(cfg Config, log *slog.Logger) (*Store, error) {
 	} else {
 		path = cfg.Path
 	}
-	s := &Store{db: db, path: path, log: log}
+	s := &Store{db: db, path: path, log: log, q: sqlc.New(db)}
 	// sql.Open is lazy: this first ping is what fails on an unreadable, missing
 	// directory or corrupt file, before any request is served.
 	if err := db.Ping(); err != nil {
