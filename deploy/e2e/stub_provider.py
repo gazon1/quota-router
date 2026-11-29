@@ -43,6 +43,11 @@ CALLS_FILE = os.path.join(STATE_DIR, "calls.jsonl")
 # model would end up in the call log.
 EXPECTED_MODELS = [m for m in os.environ.get("STUB_EXPECTED_MODELS", "").split(",") if m]
 
+# The paths the double answers. A request may arrive on any path, and the path
+# is untrusted input as well: a prompt sent as a path segment would end up in
+# the call log unless only the known paths are written down.
+KNOWN_PATHS = ("/v1/chat/completions", "/v1/token_plan/remains", "/v1/models")
+
 PROMPT_TOKENS = 11
 COMPLETION_TOKENS = 7
 
@@ -70,10 +75,26 @@ def safe_model(value):
     return "unexpected"
 
 
+def safe_path(value):
+    """The path to keep: one the double answers, or a placeholder.
+
+    The path of a request is untrusted input. Only a known path is kept, so
+    the call log can never hold a prompt or a credential that was sent in its
+    place.
+    """
+    if isinstance(value, str):
+        path = value.split("?", 1)[0].split("#", 1)[0]
+        if path.endswith("/") and path != "/":
+            path = path.rstrip("/")
+        if path in KNOWN_PATHS:
+            return path
+    return "other"
+
+
 def record(path, m, model, size, stream):
     """Append one call record. No body, no headers: nothing sensitive."""
     line = json.dumps({
-        "path": path,
+        "path": safe_path(path),
         "mode": m,
         "model": safe_model(model),
         "body_bytes": size,

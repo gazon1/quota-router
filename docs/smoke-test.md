@@ -38,7 +38,7 @@ still proves nothing about the provider's own quota semantics.
 | A provider failure is bounded and is not retried blindly | An auth failure, an unavailable provider, a rate limit and a truncated answer each produce a non-success attempt with its own error class, exactly one upstream call and a stored failure row |
 | The network boundary holds | The API and the proxy answer on the host's loopback only, no other host address reaches either of them, the Prometheus endpoint and the double are not published, and from inside the compose network the API answers while the metrics endpoint does not |
 | No prompt and no key in the logs | Neither the prompt marker nor any test credential appears in the container logs or in the double's call log |
-| The call log keeps no untrusted model name | A request whose model field carries the prompt marker is recorded as `unexpected`, and the marker itself never reaches the call log |
+| The call log keeps no untrusted request field | A request whose model field and a request whose path carry the prompt marker are recorded as `unexpected` and `other`, and the marker itself never reaches the call log |
 | The accounting holds | One row per attempt, the successful row carries its decision id and token counts, the manual row is marked manual without a decision, every failed attempt is stored with its own class and a non-success outcome, and no row carries the prompt |
 
 The scenarios run in order, because each one leaves the deployment in the state
@@ -82,10 +82,11 @@ scenarios:
 
 Every upstream request is recorded in `deploy/e2e/.state/calls.jsonl` without
 its body: the record proves how many calls happened and with which model, and
-it never holds a prompt, a key or a conversation. The model of a request is
-untrusted input, so only a name the deployment expects is written down
-(`STUB_EXPECTED_MODELS` in `deploy/e2e/compose.e2e.yaml`); anything else is
-recorded as `unexpected`.
+it never holds a prompt, a key or a conversation. The model and the path of a
+request are untrusted input, so only a model the deployment expects
+(`STUB_EXPECTED_MODELS` in `deploy/e2e/compose.e2e.yaml`) and a path the
+double answers are written down; anything else is recorded as `unexpected` and
+`other`.
 
 An unusable quota and a stale observation both read as `UNKNOWN` in the quota
 state, so the scenarios tell them apart by the provider health behind the
@@ -140,7 +141,9 @@ host and reaches the deployment through the published loopback ports, which is
 how [docs/agent-integration.md](./agent-integration.md) describes the
 integration. The smoke test drives the whole agent lifecycle - route, call,
 report - from the host against the published `127.0.0.1:18080` and
-`127.0.0.1:14000` ports, so that is the path the run proves.
+`127.0.0.1:14000` ports, so that is the path the run proves. Issue #76 asks
+for both paths to be covered or for one of them to be selected and documented:
+the host agent is that selection.
 
 The compose-network path is covered as a reachability check: from inside the
 compose network the controller's API answers on its internal service address and
@@ -207,7 +210,11 @@ each provider.
 What it does **not** do is change anything. It starts no container, stops no
 container, rewrites no configuration and restarts nothing. The deployment keeps
 serving exactly as it did; the only additions are one routing decision and one
-usage row, the same rows a working agent produces.
+usage row, the same rows a working agent produces. The session pin the route
+created is deleted again at the end of the run, so the run leaves no session
+behind either - a session the operator named in
+`QUOTA_ROUTER_LIVE_SESSION` is not released, because its pin is not the run's
+to delete.
 
 What it does do is spend the provider's quota: the proxy call is a real model
 call. The mode is therefore off by default and only the script turns it on, so

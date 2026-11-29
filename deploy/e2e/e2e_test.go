@@ -295,35 +295,50 @@ func TestDeploymentSmoke(t *testing.T) {
 		controllerRouted = routed
 	})
 
-	t.Run("the call log keeps no untrusted model name", func(t *testing.T) {
-		// A request may carry anything in its model field, so the double must
-		// not write that field down: only a name the deployment expects is
-		// kept, everything else is recorded as "unexpected".
+	t.Run("the call log keeps no untrusted request field", func(t *testing.T) {
+		// A request may carry anything in its model field and any path at
+		// all, so the double must not write those fields down: only a model
+		// the deployment expects and a path the double answers are kept,
+		// everything else is recorded as a placeholder.
 		script := `import json, urllib.request
-req = urllib.request.Request(
-    "http://127.0.0.1:8081/v1/chat/completions",
-    data=json.dumps({"model": "` + promptMarker + `", "messages": []}).encode(),
-    headers={"Content-Type": "application/json"})
-urllib.request.urlopen(req).read()`
+def send(path, model):
+    req = urllib.request.Request(
+        "http://127.0.0.1:8081" + path,
+        data=json.dumps({"model": model, "messages": []}).encode(),
+        headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req).read()
+send("/v1/chat/completions", "` + promptMarker + `")
+send("/v1/` + promptMarker + `/chat/completions", "` + upstreamModel + `")`
 		before := len(calls(t))
 		out, err := compose(t, "exec", "-T", "provider-double", "python3", "-c", script)
 		if err != nil {
-			t.Fatalf("send the request with an untrusted model: %v\n%s", err, out)
+			t.Fatalf("send the requests with untrusted fields: %v\n%s", err, out)
 		}
 		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
 		if err != nil {
 			t.Fatalf("read the call log: %v", err)
 		}
 		if strings.Contains(string(data), promptMarker) {
-			t.Errorf("the call log carries the model %q", promptMarker)
+			t.Errorf("the call log carries %q", promptMarker)
 		}
-		// The record has to be there: a log that holds nothing proves
-		// nothing about the field it left out.
+		// The records have to be there: a log that holds nothing proves
+		// nothing about the fields it left out.
 		newCalls := calls(t)[before:]
-		if len(newCalls) != 1 {
-			t.Errorf("the call log holds %d records for the request, want exactly 1", len(newCalls))
-		} else if newCalls[0].Model != "unexpected" {
+		if len(newCalls) != 2 {
+			t.Errorf("the call log holds %d records for the requests, want exactly 2", len(newCalls))
+			return
+		}
+		if newCalls[0].Model != "unexpected" {
 			t.Errorf("the call log records the model %q, want %q", newCalls[0].Model, "unexpected")
+		}
+		if newCalls[0].Path != "/v1/chat/completions" {
+			t.Errorf("the call log records the path %q, want %q", newCalls[0].Path, "/v1/chat/completions")
+		}
+		if newCalls[1].Path != "other" {
+			t.Errorf("the call log records the path %q, want %q", newCalls[1].Path, "other")
+		}
+		if newCalls[1].Model != upstreamModel {
+			t.Errorf("the call log records the model %q, want %q", newCalls[1].Model, upstreamModel)
 		}
 	})
 

@@ -11,7 +11,8 @@
 // reconfigured: the check only reads the status, asks for one route, calls the
 // proxy with the alias that route returned and reports one usage attempt - the
 // same traffic the agent produces in production. The only additions to the
-// deployment's state are one routing decision and one usage row.
+// deployment's state are one routing decision and one usage row; the session
+// pin the route created is deleted again at the end of the run.
 //
 // It is off unless QUOTA_ROUTER_LIVE=1: the ordinary smoke run must never
 // reach a real provider.
@@ -22,6 +23,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"testing"
@@ -41,6 +43,10 @@ type liveConfig struct {
 	taskClass     string
 	session       string
 	prompt        string
+	// ownSession tells that this run made the session id up. Only such a
+	// session is released again at the end: a session the operator named may
+	// be a session of their own, and its pin is not ours to delete.
+	ownSession bool
 }
 
 // liveConfigFromEnv reads the deployment's endpoints and credentials. The
@@ -64,6 +70,7 @@ func liveConfigFromEnv(t *testing.T) liveConfig {
 		// A session id that is unique per run, so a decision from an earlier
 		// run is never mistaken for this one's.
 		cfg.session = "live-smoke-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		cfg.ownSession = true
 	}
 	if !routing.TaskClass(cfg.taskClass).Known() {
 		t.Fatalf("QUOTA_ROUTER_LIVE_TASK_CLASS %q is not a known task class", cfg.taskClass)
@@ -207,6 +214,49 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		}
 		t.Errorf("the decision %s is not among the last %d decisions", routed.DecisionID, len(out.Decisions))
 	})
+
+	t.Run("the temporary session is released", func(t *testing.T) {
+		if !cfg.ownSession {
+			t.Skip("the session is the operator's own; its pin is not this run's to delete")
+		}
+		// The route pinned this session to the provider it picked. The
+		// deployment is left as it was found, so the pin is deleted again:
+		// the next decision for this session starts from the normal
+		// candidate set.
+		url := cfg.controllerURL + "/v1/sessions/" + pathEscape(cfg.session) + "/release"
+		req, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatalf("build the release request: %v", err)
+		}
+		if cfg.token != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("release the session: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read the release answer: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("the release answered %d", resp.StatusCode)
+		}
+		var out struct {
+			Status string `json:"status"`
+		}
+		decode(t, body, &out)
+		if out.Status != "released" {
+			t.Errorf("the release answered %q, want %q", out.Status, "released")
+		}
+	})
+}
+
+// pathEscape escapes a path segment. The session id is the only part of the
+// release path that is not a fixed one.
+func pathEscape(segment string) string {
+	return url.PathEscape(segment)
 }
 
 // aliasHint explains what a rejected alias means. LiteLLM resolves a request
