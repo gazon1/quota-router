@@ -307,27 +307,55 @@ func TestDeploymentSmoke(t *testing.T) {
 		// A request may carry anything in its model field and any path at
 		// all, so the double must not write those fields down: only a model
 		// the deployment expects and a path the double answers are kept,
-		// everything else is recorded as a placeholder. The answer to an
-		// unknown path must not repeat the path back either, otherwise the
-		// marker travels from the request into the client logs.
+		// everything else is recorded as a placeholder. The paths are matched
+		// exactly, so a path that merely ends in a documented path is a
+		// different path and is refused; the answer to it must not repeat
+		// the path back either, otherwise the marker travels from the
+		// request into the client logs.
 		script := `import json, urllib.error, urllib.request
-def send(path, model):
+BASE = "http://127.0.0.1:8081"
+def post(path, model):
     req = urllib.request.Request(
-        "http://127.0.0.1:8081" + path,
+        BASE + path,
         data=json.dumps({"model": model, "messages": []}).encode(),
         headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req).read()
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, resp.read().decode()
     except urllib.error.HTTPError as exc:
-        return exc.read().decode()
-    return ""
-send("/v1/chat/completions", "` + promptMarker + `")
-send("/v1/` + promptMarker + `/chat/completions", "` + upstreamModel + `")
-print(send("/v1/` + promptMarker + `", "` + upstreamModel + `"))`
+        return exc.code, exc.read().decode()
+def get(path):
+    try:
+        with urllib.request.urlopen(BASE + path) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode()
+for name, path, model in (
+        ("chat", "/v1/chat/completions", "` + promptMarker + `"),
+        ("lookalike", "/v1/` + promptMarker + `/chat/completions", "` + upstreamModel + `")):
+    code, body = post(path, model)
+    print(name, code)
+    print(name + "_body", body)
+code, body = get("/v1/` + promptMarker + `")
+print("unknown", code)
+print("unknown_body", body)`
 		before := len(calls(t))
 		out, err := compose(t, "exec", "-T", "provider-double", "python3", "-c", script)
 		if err != nil {
 			t.Fatalf("send the requests with untrusted fields: %v\n%s", err, out)
+		}
+		// The documented path is served.
+		if !strings.Contains(out, "chat 200") {
+			t.Errorf("the documented path was not served: %q", strings.TrimSpace(out))
+		}
+		// A path that only ends in the documented path is a different path:
+		// the double must refuse it instead of answering it.
+		if !strings.Contains(out, "lookalike 404") {
+			t.Errorf("the double served a path that only ends in the documented path: %q", strings.TrimSpace(out))
+		}
+		// An unknown path is refused as well.
+		if !strings.Contains(out, "unknown 404") {
+			t.Errorf("the double served an unknown path: %q", strings.TrimSpace(out))
 		}
 		if strings.Contains(out, promptMarker) {
 			t.Errorf("the answer to an unknown path carries %q", promptMarker)
@@ -553,13 +581,12 @@ print(send("/v1/` + promptMarker + `", "` + upstreamModel + `"))`
 				t.Errorf("the proxy is reachable on %s, it must be loopback only", ip)
 			}
 		}
-		// The Prometheus endpoint is not published at all.
-		if reachable(t, "127.0.0.1:9100") {
-			t.Error("the Prometheus endpoint is published on the host")
-		}
 		// The deployment publishes the two API ports and nothing else: the
 		// Prometheus endpoint and the provider double stay inside the
-		// deployment.
+		// deployment. The published ports of the project are the only
+		// authority on that: a fixed port on the host would be reached by
+		// whatever else runs there, so the check would answer about the
+		// machine and not about the deployment.
 		for _, p := range publishedPorts(t) {
 			if !strings.HasPrefix(p.host, "127.0.0.1:") {
 				t.Errorf("the deployment publishes %q, it must be bound to the loopback", p.host)

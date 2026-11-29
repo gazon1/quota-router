@@ -19,14 +19,18 @@ between scenarios, so a scenario is deterministic and needs no provider key:
   rate       inference answers 429
   truncated  inference answers 200 with a body that stops short
 
-Every request is recorded in /state/calls.jsonl without its body: the record
-proves how many upstream calls happened and with which model, and it never
-holds a prompt, a key or a conversation. The model name and the path are
-untrusted input, so they are recorded only when they are one of the names the
-deployment expects (STUB_EXPECTED_MODELS) and one of the paths the double
-answers; anything else is recorded as a placeholder. The same goes for the
-answers: an unknown path is refused with a fixed message that repeats no part
-of the path back.
+Every inference request is recorded in /state/calls.jsonl without its body:
+the record proves how many upstream calls happened and with which model, and it
+never holds a prompt, a key or a conversation. The model name is untrusted
+input, so it is recorded only when it is one of the names the deployment
+expects (STUB_EXPECTED_MODELS); anything else is recorded as a placeholder.
+The path is untrusted input as well: the double answers the documented paths
+only, and it matches them exactly, so a path that merely ends in a documented
+path is a different path and is refused. A request on any other path is
+refused with a fixed message that repeats no part of the path back. The path
+that is written down is either the path the double matched - a constant of
+this script - or a placeholder, so a prompt sent as a path segment can neither
+be served nor reach the log.
 
 Run: python3 stub_provider.py <port>
 """
@@ -46,10 +50,20 @@ CALLS_FILE = os.path.join(STATE_DIR, "calls.jsonl")
 # model would end up in the call log.
 EXPECTED_MODELS = [m for m in os.environ.get("STUB_EXPECTED_MODELS", "").split(",") if m]
 
+# The path the inference requests arrive on. It is matched exactly: a path
+# that merely ends in it is a different path and is refused.
+CHAT_PATH = "/v1/chat/completions"
+
+# The path the quota poll arrives on.
+QUOTA_PATH = "/v1/token_plan/remains"
+
+# The path the model list arrives on.
+MODELS_PATH = "/v1/models"
+
 # The paths the double answers. A request may arrive on any path, and the path
 # is untrusted input as well: a prompt sent as a path segment would end up in
 # the call log unless only the known paths are written down.
-KNOWN_PATHS = ("/v1/chat/completions", "/v1/token_plan/remains", "/v1/models")
+KNOWN_PATHS = (CHAT_PATH, QUOTA_PATH, MODELS_PATH)
 
 PROMPT_TOKENS = 11
 COMPLETION_TOKENS = 7
@@ -85,13 +99,25 @@ def safe_path(value):
     the call log can never hold a prompt or a credential that was sent in its
     place.
     """
-    if isinstance(value, str):
-        path = value.split("?", 1)[0].split("#", 1)[0]
-        if path.endswith("/") and path != "/":
-            path = path.rstrip("/")
-        if path in KNOWN_PATHS:
-            return path
+    path = request_path(value)
+    if path in KNOWN_PATHS:
+        return path
     return "other"
+
+
+def request_path(value):
+    """The path of a request, without the query and without a trailing slash.
+
+    The path is untrusted input, so it is normalized before it is compared
+    with the paths the double answers. A path that only ends in a documented
+    path is a different path and is refused.
+    """
+    if not isinstance(value, str):
+        return ""
+    path = value.split("?", 1)[0].split("#", 1)[0]
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return path
 
 
 def record(path, m, model, size, stream):
@@ -122,11 +148,17 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except json.JSONDecodeError:
             body = {}
-        if not self.path.rstrip("/").endswith("/chat/completions"):
+        m = mode()
+        # The request is recorded before it is answered, refused ones included:
+        # the record proves what reached the double. The path and the model are
+        # untrusted input, so they are sanitized before they are written down.
+        record(self.path, m, body.get("model", "unknown"), len(raw), body.get("stream"))
+        # The path is matched exactly: a path that only ends in the inference
+        # path is a different path, and it is refused like any other unknown
+        # path.
+        if request_path(self.path) != CHAT_PATH:
             self._json(404, {"error": {"message": "unknown path"}})
             return
-        m = mode()
-        record(self.path, m, body.get("model", "unknown"), len(raw), body.get("stream"))
         if m == "auth":
             self._json(401, {"error": {"message": "invalid provider key"}})
             return
@@ -157,10 +189,13 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def do_GET(self):
-        if self.path.rstrip("/").endswith("/token_plan/remains"):
+        # The paths are matched exactly, like the inference path: a path that
+        # merely ends in a documented path is a different path.
+        path = request_path(self.path)
+        if path == QUOTA_PATH:
             self._quota()
             return
-        if self.path.rstrip("/").endswith("/models"):
+        if path == MODELS_PATH:
             self._json(200, {"data": [{"id": "MiniMax-M2.7", "object": "model"}]})
             return
         self._json(404, {"error": {"message": "unknown path"}})
