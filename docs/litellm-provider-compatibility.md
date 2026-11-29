@@ -131,6 +131,18 @@ model it names. An operator whose catalogue names other aliases adds an entry
 per alias the same way, and the live verification
 (`deploy/e2e/verify-live.sh`) says so when a request comes back with 400.
 
+Measured on the pinned image with the fixed config and placeholder keys:
+
+```
+GET  /v1/models                      -> commandcode/..., fast, free-coding, minimax/MiniMax-M2.7
+POST /v1/chat/completions {"model":"fast"}
+                                     -> 401 AuthenticationError, model group 'fast' failed
+```
+
+A 401 from the provider is the alias resolving to its model group and the
+request leaving the proxy; 400 "Invalid model name" is what an unresolved
+alias answers, and it is gone.
+
 ## MiniMax Token Plan
 
 Credential: the operator's Token Plan subscription key (`sk-cp-…`). The pay-as-you-go Open Platform key was **not** used and must not be substituted: they
