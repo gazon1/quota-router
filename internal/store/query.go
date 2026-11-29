@@ -42,6 +42,75 @@ const (
 	MaxShadowDecisionQueryLimit = MaxUsageQueryLimit + 1
 )
 
+// usageColumns is the column list of one stored event, in the order
+// scanUsageRecord reads it.
+const usageColumns = `request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
+	input_tokens, input_provenance, output_tokens, output_provenance, source, outcome, error_class,
+	stream_state, ttft_ms, latency_ms, decision_id, observed_at, observed_at_reported, received_at`
+
+// scanUsageRecord reads one event row. A nullable column stays absent: it is
+// never turned into a zero or an empty string.
+func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
+	var (
+		u                                                    UsageRecord
+		requestID, eventID                                   sql.NullString
+		model, taskClass, routeSource, inputProv, outputProv sql.NullString
+		errorClass, streamState                              sql.NullString
+		input, output                                        sql.NullInt64
+		ttft, latency                                        sql.NullInt64
+		decisionID                                           sql.NullString
+		observedAt, receivedAt                               string
+		observedAtReported                                   int
+	)
+	err := row.Scan(&requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
+		&taskClass, &routeSource, &input, &inputProv, &output, &outputProv, &u.Source, &u.Outcome,
+		&errorClass, &streamState, &ttft, &latency, &decisionID, &observedAt, &observedAtReported, &receivedAt)
+	if err != nil {
+		return UsageRecord{}, err
+	}
+	// The request id and the event id are nullable: a source may report an
+	// attempt without one. They stay empty, and an empty request id means the
+	// attempt cannot be grouped with its siblings.
+	u.RequestID = requestID.String
+	u.EventID = eventID.String
+	u.Model = model.String
+	u.TaskClass = taskClass.String
+	u.RouteSource = RouteSource(routeSource.String)
+	u.InputTokens = intFromNull(&input)
+	u.OutputTokens = intFromNull(&output)
+	u.InputProvenance = TokenProvenance(inputProv.String)
+	u.OutputProvenance = TokenProvenance(outputProv.String)
+	u.ErrorClass = ErrorClass(errorClass.String)
+	u.StreamState = StreamState(streamState.String)
+	u.TTFTMS = int64FromNull(&ttft)
+	u.LatencyMS = int64FromNull(&latency)
+	u.DecisionID = decisionID.String
+	u.ObservedAtReported = observedAtReported == 1
+	if u.ObservedAt, err = parseTS(observedAt); err != nil {
+		return UsageRecord{}, err
+	}
+	if u.ReceivedAt, err = parseTS(receivedAt); err != nil {
+		return UsageRecord{}, err
+	}
+	return u, nil
+}
+
+func intFromNull(v *sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	n := int(v.Int64)
+	return &n
+}
+
+func int64FromNull(v *sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
+}
+
 // QueryUsageRecords returns the matching events, newest observation first.
 //
 // The order is by observation time and not by insertion: a report that arrived

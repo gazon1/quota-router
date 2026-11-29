@@ -3,7 +3,8 @@
 Issue: [gazon1/quota-router#14](https://github.com/gazon1/quota-router/issues/14),
 extended by [gazon1/quota-router#23](https://github.com/gazon1/quota-router/issues/23)
 Code: [internal/server/usage.go](../internal/server/usage.go),
-[internal/store/types.go](../internal/store/types.go)
+[internal/store/types.go](../internal/store/types.go),
+[internal/store/usage_write.go](../internal/store/usage_write.go)
 
 The controller records what it was told about requests it routed: one row per
 **attempt**, with token counts only when a reporter supplied them, and an outcome
