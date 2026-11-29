@@ -311,8 +311,13 @@ func load(src []string, path string) (Config, error) {
 	// silently reinterpreted: two switches for one behaviour is exactly what the
 	// mode replaced, and an upgraded deployment must not keep a switch nobody
 	// reads any more.
+	//
+	// The instruction names all three modes, because the old switch had two
+	// states and the mode has three: a deployment that ran with the shadow
+	// evaluation on becomes "shadow", one that ran without it becomes "active",
+	// and "manual" is the new safe default that makes no automatic selection.
 	if k.Exists("shadow.enabled") {
-		return Config{}, errors.New(`configuration: shadow.enabled was replaced by routing.mode; set routing.mode to "shadow" to keep the shadow evaluation, or to "manual" to turn it off`)
+		return Config{}, errors.New(`configuration: shadow.enabled was replaced by routing.mode; set routing.mode to "shadow" to keep the shadow evaluation, to "active" to keep the policy route without the evaluation, or to "manual" to make no automatic selection`)
 	}
 
 	// Decoding into the defaults keeps every value the file and environment do

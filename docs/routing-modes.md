@@ -54,8 +54,14 @@ not choose:
 
 ```
 configuration: shadow.enabled was replaced by routing.mode; set routing.mode to
-"shadow" to keep the shadow evaluation, or to "manual" to turn it off
+"shadow" to keep the shadow evaluation, to "active" to keep the policy route
+without the evaluation, or to "manual" to make no automatic selection
 ```
+
+The old switch had two states and the mode has three, so the message names all
+three: a deployment that ran with the shadow evaluation on becomes `shadow`, one
+that ran without it becomes `active`, and `manual` is the new safe default that
+makes no automatic selection.
 
 The Compose deployment names the mode in `deploy/compose.yaml`
 (`QUOTA_ROUTER_ROUTING__MODE`), so the mode of a deployment is visible in the
