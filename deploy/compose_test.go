@@ -338,9 +338,9 @@ func TestEnvExampleCoversConfig(t *testing.T) {
 // the proxy config are two files that must name the same models, and nothing else
 // ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
 func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
-	served := map[string]bool{}
+	served := map[string]liteLLMModel{}
 	for _, m := range readLiteLLMConfig(t).models {
-		served[m.name] = true
+		served[m.name] = m
 	}
 
 	raw, err := os.ReadFile("../config.example.yaml")
@@ -364,7 +364,8 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 				enabled = off
 			}
 		}
-		assert.True(t, served[model],
+		_, ok = served[model]
+		assert.True(t, ok,
 			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias, model)
 		// The agent calls the proxy with the alias the controller returned, and
 		// LiteLLM resolves a request by model_name alone. A proxy that serves
@@ -374,8 +375,26 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 		if !enabled {
 			continue
 		}
-		assert.True(t, served[alias],
+		aliasEntry, ok := served[alias]
+		assert.True(t, ok,
 			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias)
+		if !ok {
+			continue
+		}
+		// The alias is one model under a second name, so it must name the same
+		// upstream model, base URL and credential as the entry the catalogue
+		// points at. Otherwise the agent would talk to another model than the
+		// catalogue names, at another price and with other capabilities.
+		modelEntry, ok := served[model]
+		if !ok {
+			continue
+		}
+		assert.Equal(t, modelEntry.model, aliasEntry.model,
+			"config.example.yaml: alias %q names a different upstream model than %q", alias, model)
+		assert.Equal(t, modelEntry.apiBase, aliasEntry.apiBase,
+			"config.example.yaml: alias %q names a different api_base than %q", alias, model)
+		assert.Equal(t, modelEntry.apiKey, aliasEntry.apiKey,
+			"config.example.yaml: alias %q names a different api_key than %q", alias, model)
 	}
 }
 
