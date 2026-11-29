@@ -197,7 +197,9 @@ evidence that is spread over the sustained window; a switch starts a cooldown.
 The routing path reads the evidence with the store's largest read (`100000`
 events): a read that hit that bound describes the newest events of the window
 rather than the window, so it is not compared at all and the session keeps the
-route it holds. The decision carries the whole comparison — the two summaries,
+route it holds. The analysis bounds how many groups it holds as well (`200`),
+and a group set that hit that bound is not the window either, so it is not
+compared either. The decision carries the whole comparison — the two summaries,
 the difference, the thresholds, the reason and the rule that blocked a switch.
 Turning the setting off restores the previous behaviour completely. See
 [docs/performance-analysis.md](./docs/performance-analysis.md).
@@ -212,7 +214,9 @@ explicit "no traffic" decision, not missing information, so a new request respec
 it. Expiry moves it too, and so does an explicit act:
 `POST /v1/sessions/{id}/release` or a manual override in the request. Releasing a
 session drops its performance hysteresis with it, so a reused session id starts
-without an inherited routing preference. See
+without an inherited routing preference; a release that cannot delete that state
+fails instead of claiming success, and both deletes are idempotent, so the
+retry is safe. See
 [docs/session-affinity.md](./docs/session-affinity.md).
 
 ## Turn boundaries

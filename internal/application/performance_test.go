@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -118,7 +119,8 @@ func performanceEvents(now time.Time) []store.UsageRecord {
 func TestPerformanceRecordsAreBuiltFromTheEvents(t *testing.T) {
 	cfg := performanceConfig()
 	now := time.Now().UTC()
-	records := performanceRecords(performanceEvents(now), cfg.Catalogue(), cfg.Catalogue().Performance, now)
+	records, groupsTruncated := performanceRecords(performanceEvents(now), cfg.Catalogue(), cfg.Catalogue().Performance, now)
+	assert.False(t, groupsTruncated, "a complete analysis was reported as truncated")
 
 	coding, ok := records[routing.PerformanceKey("cc-coding", "")]
 	require.True(t, ok, "no record for the coding candidate")
@@ -136,7 +138,7 @@ func TestPerformanceRecordsAreBuiltFromTheEvents(t *testing.T) {
 	// missing record as UNKNOWN, and a made-up score would be wrong.
 	strict := cfg
 	strict.Performance.MinSamples = 2
-	records = performanceRecords([]store.UsageRecord{{
+	records, _ = performanceRecords([]store.UsageRecord{{
 		Source: "test", Provider: "commandcode", Model: "commandcode/glyph:free",
 		Outcome: store.OutcomeSuccess, LatencyMS: int64Ptr(10), ObservedAt: now,
 	}}, strict.Catalogue(), strict.Catalogue().Performance, now)
@@ -278,6 +280,50 @@ func TestReleaseDropsThePerformanceHysteresis(t *testing.T) {
 	require.NotNil(t, d.Performance)
 	require.NotNil(t, d.Performance.Hysteresis)
 	assert.Empty(t, d.Performance.Hysteresis.Route, "the new session inherited the released session's hysteresis")
+}
+
+// TestPerformanceGroupLimitIsNoEvidence proves that an analysis that dropped
+// groups is not complete evidence: an alias whose group was cut off is
+// indistinguishable from an alias without data, so the routing path refuses to
+// compare anything.
+func TestPerformanceGroupLimitIsNoEvidence(t *testing.T) {
+	cfg := performanceConfig()
+	svc, _, _, _ := newTestServiceWith(cfg)
+	now := time.Now().UTC()
+	var recs []store.UsageRecord
+	for i := 0; i < performance.DefaultMaxGroups+1; i++ {
+		latency := int64(10)
+		recs = append(recs, store.UsageRecord{
+			Source: "test", Provider: "commandcode", Model: fmt.Sprintf("commandcode/m%04d:free", i),
+			RequestID: fmt.Sprintf("r%04d", i), Attempt: 1,
+			Outcome: store.OutcomeSuccess, LatencyMS: &latency, ObservedAt: now,
+		})
+	}
+	svc.WithPerformance(&fakePerformance{recs: recs})
+
+	evidence := svc.loadPerformance(context.Background(), "s1", "coding", now)
+	assert.True(t, evidence.Truncated, "an analysis that dropped groups was reported as complete evidence")
+	assert.Empty(t, evidence.Records, "a partial analysis produced comparable records")
+}
+
+// TestReleaseFailsWhenThePerformanceStateStays proves that a release which
+// cannot delete the performance state is not reported as a successful release:
+// the stale hysteresis is still there, so the session was not released.
+func TestReleaseFailsWhenThePerformanceStateStays(t *testing.T) {
+	cfg := performanceConfig()
+	svc, _, _, _ := newTestServiceWith(cfg)
+	perf := &fakePerformance{
+		recs:      performanceEvents(time.Now().UTC()),
+		state:     store.PerformanceSessionState{SessionID: "s1", Route: "cc-fast"},
+		hasState:  true,
+		deleteErr: errors.New("database is gone"),
+	}
+	svc.WithPerformance(perf)
+
+	_, _, err := svc.Release(context.Background(), "s1")
+	require.Error(t, err, "a release that left the performance state behind was reported as released")
+	assert.Contains(t, err.Error(), "performance session state", "the error does not say what failed")
+	assert.True(t, perf.hasState, "the stale hysteresis was removed anyway")
 }
 
 // newTestServiceWith is newTestService for a given configuration.

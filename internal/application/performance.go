@@ -13,6 +13,7 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,8 +41,9 @@ type performanceEvidence struct {
 	// prefers, when it last switched and until when the cooldown blocks
 	// another switch.
 	Hysteresis routing.PerformanceHysteresis
-	// Truncated reports that the read hit its limit, so the evidence describes
-	// the newest events of the window and not the window itself.
+	// Truncated reports that the evidence is not complete: the read hit its
+	// limit, or the analysis dropped groups. It describes the newest events
+	// of the window or a part of it, not the window itself.
 	Truncated bool
 }
 
@@ -53,9 +55,11 @@ type performanceEvidence struct {
 // that never enabled performance.
 //
 // A read that hits its limit is not evidence about the configured window: it
-// describes the newest events of it. Such a read is reported as truncated and
-// may not be compared, so the decision keeps the route it has and waits for a
-// complete read.
+// describes the newest events of it. The same holds for an analysis that
+// dropped groups: it describes a part of the window, and an alias whose group
+// was cut off is indistinguishable from an alias without data. Both are
+// reported as truncated and may not be compared, so the decision keeps the
+// route it has and waits for a complete read.
 func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass string, now time.Time) performanceEvidence {
 	policy := s.cfg.Catalogue().Performance
 	if !policy.Enabled || s.performance == nil {
@@ -80,7 +84,16 @@ func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass
 		evidence.Truncated = true
 		s.warnf("performance evidence read was truncated", "limit", limit, "window", policy.Window)
 	} else {
-		evidence.Records = performanceRecords(records, s.cfg.Catalogue(), policy, now)
+		recs, groupsTruncated := performanceRecords(records, s.cfg.Catalogue(), policy, now)
+		if groupsTruncated {
+			// The analysis dropped groups, so the evidence set is not the
+			// window: an alias whose group was cut off has no record, and the
+			// selector could not tell that apart from an alias without data.
+			evidence.Truncated = true
+			s.warnf("performance analysis dropped groups", "limit", performance.DefaultMaxGroups, "window", policy.Window)
+		} else {
+			evidence.Records = recs
+		}
 	}
 
 	state, ok, err := s.performance.PerformanceSession(ctx, sessionID)
@@ -128,15 +141,17 @@ func (s *RouteService) savePerformanceState(ctx context.Context, sessionID strin
 // route and no cooldown behind, so a session id that is used again inside the
 // retention period starts without an inherited routing preference.
 //
-// The delete is best effort, like the save: the preference is soft, so a
-// failed cleanup must not fail the release. It is said out loud instead.
-func (s *RouteService) releasePerformanceState(ctx context.Context, sessionID string) {
+// The delete is part of the release: a release that left the row behind has
+// not released the session, and the API must not report it as released. Both
+// deletes are idempotent, so a retried release is safe.
+func (s *RouteService) releasePerformanceState(ctx context.Context, sessionID string) error {
 	if s.performance == nil {
-		return
+		return nil
 	}
 	if err := s.performance.DeletePerformanceSession(ctx, sessionID); err != nil {
-		s.warn("delete performance session state", err)
+		return fmt.Errorf("delete performance session state: %w", err)
 	}
+	return nil
 }
 
 // performanceRecords turns the canonical events into the records the selector
@@ -147,9 +162,14 @@ func (s *RouteService) releasePerformanceState(ctx context.Context, sessionID st
 // few samples, or with an observation older than the freshness bound, has no
 // record at all — the selector treats a missing record as UNKNOWN, and a
 // record with a made-up score would not be UNKNOWN, it would be wrong.
-func performanceRecords(recs []store.UsageRecord, catalogue settings.Catalogue, policy settings.Performance, now time.Time) map[string]routing.PerformanceRecord {
+//
+// The second return value reports that the analysis dropped groups: the
+// evidence set is then incomplete, and an alias whose group was cut off is
+// indistinguishable from an alias without data. The caller must not read that
+// as a complete window.
+func performanceRecords(recs []store.UsageRecord, catalogue settings.Catalogue, policy settings.Performance, now time.Time) (map[string]routing.PerformanceRecord, bool) {
 	if len(recs) == 0 {
-		return nil
+		return nil, false
 	}
 	report := performance.Analyze(PerformanceObservations(recs, catalogue), performance.Options{
 		Now:        now,
@@ -157,6 +177,9 @@ func performanceRecords(recs []store.UsageRecord, catalogue settings.Catalogue, 
 		MinSamples: policy.MinSamples,
 		MaxAge:     policy.MaxAge,
 	})
+	if report.GroupsTruncated {
+		return nil, true
+	}
 	out := make(map[string]routing.PerformanceRecord, len(report.Groups))
 	for _, g := range report.Groups {
 		value, samples := g.MetricValue(policy.Metric)
@@ -177,7 +200,7 @@ func performanceRecords(recs []store.UsageRecord, catalogue settings.Catalogue, 
 			Window:     policy.Window,
 		}
 	}
-	return out
+	return out, false
 }
 
 // PerformanceObservations maps the stored events onto the analysis input.

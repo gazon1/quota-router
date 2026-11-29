@@ -359,11 +359,10 @@ type SelectState struct {
 	// cooldown after the last switch. It is the zero value when the session
 	// has no performance state.
 	PerformanceHysteresis PerformanceHysteresis
-	// PerformanceTruncated reports that the performance evidence was read
-	// from a truncated query, so it describes the newest events of the window
-	// and not the window itself. Such evidence may not be compared: the
-	// preference keeps the route the session has and waits for a complete
-	// read.
+	// PerformanceTruncated reports that the performance evidence is not the
+	// whole window: the read hit its limit, or the analysis dropped groups.
+	// Such evidence may not be compared: the preference keeps the route the
+	// session has and waits for a complete read.
 	PerformanceTruncated bool
 	// QuotaMaxAge bounds how old a quota snapshot may be to be acted on. Zero
 	// fails closed: quota.StateAt treats non-positive max age as unknown. The

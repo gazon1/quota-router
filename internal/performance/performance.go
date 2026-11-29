@@ -191,16 +191,14 @@ type Options struct {
 	// MaxGroups bounds how many groups the report holds. Zero uses the
 	// default.
 	MaxGroups int
-	// MaxBuckets bounds how many trend buckets one group holds. Zero uses the
-	// default.
+	// MaxBuckets bounds how many trend buckets one group holds. Zero keeps
+	// every bucket of the group.
 	MaxBuckets int
 }
 
 const (
-	// defaultMaxGroups bounds the report size.
-	defaultMaxGroups = 200
-	// defaultMaxBuckets bounds one group's trend.
-	defaultMaxBuckets = 200
+	// DefaultMaxGroups bounds the report size.
+	DefaultMaxGroups = 200
 )
 
 // Summary is the aggregated result of one group of observations.
@@ -305,6 +303,11 @@ type Report struct {
 	// Truncated reports that the read hit its limit, so the report describes
 	// the newest events of the window rather than all of them.
 	Truncated bool
+	// GroupsTruncated reports that the group limit cut groups off, so the
+	// report holds the first groups of the window and not all of them. The
+	// groups that sort after the limit are missing from the report, and a
+	// report that hid that would read like a complete one.
+	GroupsTruncated bool
 }
 
 // Analyze aggregates the observations into a report.
@@ -323,11 +326,7 @@ func Analyze(observations []Observation, opts Options) Report {
 	}
 	maxGroups := opts.MaxGroups
 	if maxGroups <= 0 {
-		maxGroups = defaultMaxGroups
-	}
-	maxBuckets := opts.MaxBuckets
-	if maxBuckets <= 0 {
-		maxBuckets = defaultMaxBuckets
+		maxGroups = DefaultMaxGroups
 	}
 
 	report := Report{
@@ -381,6 +380,10 @@ func Analyze(observations []Observation, opts Options) Report {
 	sort.Strings(keys)
 	if len(keys) > maxGroups {
 		keys = keys[:maxGroups]
+		// The groups that sort after the limit are not in the report, and a
+		// consumer that cannot tell that apart from "no data" would read a
+		// partial window as the whole one.
+		report.GroupsTruncated = true
 	}
 
 	for _, key := range keys {

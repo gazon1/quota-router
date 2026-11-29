@@ -137,6 +137,13 @@ is:
   is not reported as having influenced the decision. A biased subset never
   qualifies as evidence about the configured window.
 
+The analysis also bounds how many groups it holds (`200`). An analysis that hit
+that bound dropped the groups that sort after it, so an alias whose group was
+cut off is indistinguishable from an alias without data — the evidence set is
+not the window either. The routing path treats it like a truncated read and
+compares nothing; the report says `groups: truncated at 200` instead of
+hiding the missing groups.
+
 An exact tie keeps the configured order. A switch starts the **cooldown**:
 for `cooldown` afterwards the session may not switch because of performance
 again.
@@ -150,7 +157,10 @@ because of it.
 
 The state belongs to the session: releasing a session deletes its row together
 with its route pin, so a session id that is used again inside the retention
-period starts without an inherited preferred route or cooldown.
+period starts without an inherited preferred route or cooldown. A release that
+cannot delete that state is not a release: the API reports the failure instead
+of claiming success, and the retried release is safe because both deletes are
+idempotent.
 
 ### The decision explanation
 
@@ -229,6 +239,10 @@ The environment overrides the file:
   from a read that hit it. A read that returned exactly the bound counts as
   truncated: the store cannot say whether more events were left out, and
   evidence that may be incomplete is not compared.
+- The group set is bounded: at most `200` groups per analysis. A report that
+  hit the bound says `groups: truncated at 200` and is missing the groups that
+  sort after the limit; the routing path refuses to compare such an analysis
+  too, because a cut-off group is indistinguishable from an alias without data.
 - The evidence is one installation's traffic. A low-traffic alias stays
   UNKNOWN rather than being compared on two samples.
 - Latency and TTFT are different measurements of different things and are

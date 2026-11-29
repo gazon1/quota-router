@@ -206,6 +206,11 @@ func renderPerformanceReport(w io.Writer, report performance.Report, catalogue s
 	} else {
 		fmt.Fprintln(w, "  truncated:      no")
 	}
+	if report.GroupsTruncated {
+		fmt.Fprintf(w, "  groups:         truncated at %d (the groups that sort after the limit are not in the report)\n", performance.DefaultMaxGroups)
+	} else {
+		fmt.Fprintln(w, "  groups:         complete")
+	}
 	fmt.Fprintln(w, "  rules:")
 	fmt.Fprintf(w, "    percentile:   %s\n", report.Rules.Percentile)
 	fmt.Fprintf(w, "    outlier:      %s\n", report.Rules.Outlier)

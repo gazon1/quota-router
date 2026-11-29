@@ -105,7 +105,10 @@ Two explicit acts move a session:
   drops the session's performance hysteresis — the preferred route and the cooldown
   the performance preference stored — so a session id that is used again inside
   the retention period does not inherit a routing preference from the released
-  session ([performance analysis](./performance-analysis.md)).
+  session ([performance analysis](./performance-analysis.md)). A release that cannot
+  delete that state is reported as a failure (`503`, retryable) instead of a
+  success, because the session was not fully released; both deletes are
+  idempotent, so the retry is safe.
 - `override.model_alias` in the request. The override is explicit and auditable,
   and it re-pins: the pin is written from the decision, so it replaces the route
   it was pinned to instead of being refused by it.

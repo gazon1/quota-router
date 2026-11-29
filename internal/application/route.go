@@ -256,7 +256,9 @@ func (s *RouteService) aliasProvider(alias string) (string, bool) {
 // The performance hysteresis of the session goes with it: a released session
 // leaves no preferred route and no cooldown behind, so a session id that is
 // used again inside the retention period starts without an inherited routing
-// preference.
+// preference. A release that cannot delete that state is not a release, and it
+// says so instead of reporting success. Both deletes are idempotent, so a
+// retried release is safe.
 func (s *RouteService) Release(ctx context.Context, sessionID string) (store.SessionAffinity, bool, error) {
 	if s.affinity == nil {
 		return store.SessionAffinity{}, false, errors.New("session affinity store unavailable")
@@ -271,7 +273,9 @@ func (s *RouteService) Release(ctx context.Context, sessionID string) (store.Ses
 	if err := s.affinity.DeleteSessionAffinity(ctx, sessionID); err != nil {
 		return store.SessionAffinity{}, false, err
 	}
-	s.releasePerformanceState(ctx, sessionID)
+	if err := s.releasePerformanceState(ctx, sessionID); err != nil {
+		return store.SessionAffinity{}, false, err
+	}
 	return pin, ok, nil
 }
 

@@ -156,12 +156,11 @@ func (s Selector) evaluatePerformance(cs []candidate, req RouteRequest, state Se
 		base = winner.Alias
 	}
 	if state.PerformanceTruncated {
-		// The evidence was read from a truncated query, so it describes the
-		// newest events of the window and not the window itself. It may not be
-		// compared: the session keeps the route it holds and the preference
-		// waits for a complete read.
+		// The evidence is not the whole window: the read hit its limit, or the
+		// analysis dropped groups. It may not be compared: the session keeps
+		// the route it holds and the preference waits for a complete read.
 		expl.Blocked = "truncated"
-		expl.Reason = "the performance evidence read was truncated, so it does not cover the observation window"
+		expl.Reason = "the performance evidence is truncated, so it does not cover the observation window"
 		out.selected = base
 		out.hysteresis = hyst
 		return out

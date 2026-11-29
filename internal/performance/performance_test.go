@@ -1,6 +1,7 @@
 package performance
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -304,4 +305,31 @@ func TestGroupStateNeedsEveryStatisticToBeMissing(t *testing.T) {
 	assert.Nil(t, g.LatencyP50)
 	assert.Nil(t, g.ErrorRate)
 	assert.Contains(t, g.Reason, "no statistic reached")
+}
+
+// TestGroupLimitIsReported proves that the group limit is not silent: a report
+// that cut groups off says so, and the groups that sort after the limit are
+// missing from it. A report that hid that would read like a complete one.
+func TestGroupLimitIsReported(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	var o []Observation
+	for i := 0; i < DefaultMaxGroups+1; i++ {
+		o = append(o, obs(Observation{
+			Provider: "p", Model: fmt.Sprintf("m%04d", i), RequestID: fmt.Sprintf("r%04d", i), Attempt: 1,
+			Outcome: OutcomeCompleted, LatencyMS: ms(10), ObservedAt: now,
+		}))
+	}
+	report := Analyze(o, Options{Now: now, MinSamples: 1})
+	assert.True(t, report.GroupsTruncated, "the group limit was hit without saying so")
+	assert.Len(t, report.Groups, DefaultMaxGroups, "the report holds more groups than the limit allows")
+
+	// The last model sorts after the cutoff and is not in the report.
+	for _, g := range report.Groups {
+		assert.NotEqual(t, fmt.Sprintf("m%04d", DefaultMaxGroups), g.Model, "a group behind the cutoff is in the report")
+	}
+
+	// A report that fits keeps every group and says nothing about a limit.
+	report = Analyze(o[:10], Options{Now: now, MinSamples: 1})
+	assert.False(t, report.GroupsTruncated, "a report that fits was reported as truncated")
+	assert.Len(t, report.Groups, 10)
 }

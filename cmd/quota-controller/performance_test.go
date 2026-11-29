@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gazon1/quota-router/internal/performance"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -54,6 +56,7 @@ func TestPerformanceReportRendersDeterministically(t *testing.T) {
 	assert.Contains(t, text, "latency: p50=110ms p95=120ms")
 	assert.Contains(t, text, "errors:  rate=0.000 numerator=0 denominator=3")
 	assert.Contains(t, text, "truncated:      no")
+	assert.Contains(t, text, "groups:         complete")
 
 	var out2 bytes.Buffer
 	require.Equal(t, 0, performanceReport([]string{"--db", path, "--window", "24h", "--min-samples", "3", "--max-age", "2h"}, &out2, &errOut, now))
@@ -138,6 +141,27 @@ func TestPerformanceReportRejectsBadParameters(t *testing.T) {
 			assert.Contains(t, errOut.String(), tt.want)
 		})
 	}
+}
+
+// A report that hit the group limit says so: a report that hid the missing
+// groups would read like a complete one.
+func TestPerformanceReportSaysTheGroupsAreTruncated(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	report := performance.Report{
+		GeneratedAt:     now,
+		WindowStart:     now.Add(-time.Hour),
+		WindowEnd:       now,
+		Rules:           performance.DefaultRules,
+		GroupsTruncated: true,
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, renderPerformanceReport(&out, report, settings.Catalogue{}, time.UTC, performanceFlags{
+		window:     time.Hour,
+		minSamples: 3,
+		maxAge:     2 * time.Hour,
+	}))
+	assert.Contains(t, out.String(), "groups:         truncated at 200")
 }
 
 // The report names the rules it applied: a number without its rule cannot be
