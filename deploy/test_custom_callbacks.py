@@ -1,0 +1,667 @@
+"""Tests for the LiteLLM callback shim (issue #69).
+
+The shim runs inside the proxy image, so the tests stub the one import it
+needs from LiteLLM and load the file by path. The payloads are the ones the
+pinned image (``ghcr.io/berriai/litellm:v1.110.0``) really produced, measured
+against it: the field names are the ones of LiteLLM's
+``StandardLoggingPayload``, not the ones the current documentation names.
+
+Run: python3 -m unittest discover -s deploy
+"""
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+import types
+import unittest
+import urllib.error
+
+
+def _stub_litellm():
+    """The one import the shim needs from LiteLLM.
+
+    The proxy image carries the real one; the tests carry a stand-in, because
+    the shim's own mapping is what they check.
+    """
+    if "litellm.integrations.custom_logger" in sys.modules:
+        return
+
+    class CustomLogger:
+        pass
+
+    litellm = types.ModuleType("litellm")
+    integrations = types.ModuleType("litellm.integrations")
+    custom_logger = types.ModuleType("litellm.integrations.custom_logger")
+    custom_logger.CustomLogger = CustomLogger
+    litellm.integrations = integrations
+    integrations.custom_logger = custom_logger
+    sys.modules["litellm"] = litellm
+    sys.modules["litellm.integrations"] = integrations
+    sys.modules["litellm.integrations.custom_logger"] = custom_logger
+
+
+_stub_litellm()
+
+
+def _load_shim():
+    """The shim, loaded from the file the deployment mounts."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "custom_callbacks.py")
+    spec = importlib.util.spec_from_file_location("custom_callbacks", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+shim = _load_shim()
+
+
+# The LiteLLM release the payloads below were measured on. The deployment
+# pins the same release, and PinnedImageTest keeps the two tied together.
+MEASURED_LITELLM_VERSION = "v1.110.0"
+
+
+# The payloads the pinned image produced. Only the fields the shim reads are
+# written down; the rest of a real payload is not part of the contract.
+def payload(**overrides):
+    """One measured payload, with the given fields replaced."""
+    base = {
+        "status": "success",
+        "model": "openai/MiniMax-M2.7",
+        "model_group": "minimax/MiniMax-M2.7",
+        "custom_llm_provider": "openai",
+        "prompt_tokens": 11,
+        "completion_tokens": 7,
+        "total_tokens": 18,
+        "stream": None,
+        "startTime": 1795968804.757194,
+        "endTime": 1795968804.797115,
+        "completionStartTime": 1795968804.797115,
+        "error_str": None,
+        "error_information": {
+            "error_code": "",
+            "error_class": "",
+            "error_message": "",
+        },
+        "metadata": {
+            "requester_metadata": {
+                "request_id": "req-abc",
+                "attempt": 2,
+                "decision_id": "dec-7",
+                "headers": {"x-request-id": "req-abc"},
+                "used_client_oauth_token": False,
+            },
+            "requester_custom_headers": {"x-request-id": "req-abc"},
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+def kwargs_of(payload, stream=False):
+    """The callback arguments of one event."""
+    return {
+        "standard_logging_object": payload,
+        "stream": stream,
+        "model": "openai/MiniMax-M2.7",
+        "custom_llm_provider": "openai",
+        "litellm_call_id": "1f594cb8-e91b-4012-85b6-4fabc2792477",
+    }
+
+
+class ReportTest(unittest.TestCase):
+    def test_success_carries_the_providers_own_counts(self):
+        report = shim.build_report(payload(), False, False)
+        self.assertEqual(report["request_id"], "req-abc")
+        self.assertEqual(report["attempt"], 2)
+        self.assertEqual(report["decision_id"], "dec-7")
+        self.assertEqual(report["provider"], "minimax")
+        self.assertEqual(report["model"], "minimax/MiniMax-M2.7")
+        self.assertEqual(report["outcome"], "SUCCESS")
+        self.assertEqual(report["stream_state"], "not_streamed")
+        self.assertEqual(report["input_tokens"], 11)
+        self.assertEqual(report["output_tokens"], 7)
+        self.assertEqual(report["input_provenance"], "provider_reported")
+        self.assertEqual(report["output_provenance"], "provider_reported")
+        self.assertEqual(report["provenance"], "reported")
+        self.assertEqual(report["source"], "litellm.callback")
+
+    def test_a_response_without_a_usage_object_keeps_the_counts_missing(self):
+        # A response without a usage object reaches the callback as a usage
+        # object full of zeros, so a zero count is no count at all.
+        report = shim.build_report(payload(prompt_tokens=0, completion_tokens=0), False, False)
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+        self.assertNotIn("input_provenance", report)
+        self.assertNotIn("output_provenance", report)
+        self.assertNotIn("provenance", report)
+        self.assertEqual(report["outcome"], "SUCCESS")
+
+    def test_a_zero_count_is_dropped_and_the_observed_one_is_kept(self):
+        # A zero is not a measurement, so it is left out; the count that was
+        # observed is reported.
+        report = shim.build_report(payload(prompt_tokens=0, completion_tokens=5), False, False)
+        self.assertNotIn("input_tokens", report)
+        self.assertEqual(report["output_tokens"], 5)
+
+    def test_a_failure_before_the_first_token_carries_no_counts(self):
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=0,
+                completion_tokens=0,
+                error_str="litellm.InternalServerError",
+                error_information={
+                    "error_code": "500",
+                    "error_class": "InternalServerError",
+                    "error_message": "boom",
+                },
+            ),
+            False,
+            True,
+        )
+        self.assertEqual(report["outcome"], "FAILED_BEFORE_FIRST_TOKEN")
+        self.assertEqual(report["stream_state"], "not_streamed")
+        self.assertEqual(report["error_class"], "provider_error")
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+        # Nothing was delivered, so there is no first token to measure.
+        self.assertNotIn("ttft_ms", report)
+
+    def test_a_broken_stream_is_a_partial_stream_with_the_proxy_counts(self):
+        # The measured broken stream of the pinned image: it delivered a chunk
+        # before it broke, so its first token came before the end of the
+        # attempt.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=8,
+                completion_tokens=4,
+                startTime=1795983274.165963,
+                endTime=1795983275.082102,
+                completionStartTime=1795983275.005902,
+                error_str="Stream ended before a finish_reason was received",
+                error_information={
+                    "error_code": "",
+                    "error_class": "RemoteProtocolError",
+                    "error_message": "Stream ended before a finish_reason was received",
+                },
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "PARTIAL_STREAM")
+        self.assertEqual(report["stream_state"], "interrupted")
+        self.assertEqual(report["error_class"], "network")
+        self.assertEqual(report["input_tokens"], 8)
+        self.assertEqual(report["output_tokens"], 4)
+        self.assertEqual(report["output_provenance"], "proxy_reported")
+        self.assertEqual(report["provenance"], "estimated")
+        # The stream delivered a chunk, so its first token was measured.
+        self.assertEqual(report["ttft_ms"], 839)
+
+    def test_a_whole_answer_carries_no_time_to_the_first_token(self):
+        # A whole answer has no first token: the proxy reports the end of the
+        # attempt as its completion time, so a ttft there would be the request
+        # duration under the wrong name.
+        report = shim.build_report(payload(), False, False)
+        self.assertNotIn("ttft_ms", report)
+        self.assertEqual(report["latency_ms"], 39)
+
+    def test_a_stream_carries_the_measured_time_to_the_first_token(self):
+        # The measured stream of the pinned image: its first token came before
+        # the end of the attempt, so the time to it is a measurement.
+        report = shim.build_report(
+            payload(
+                status="success",
+                prompt_tokens=8,
+                completion_tokens=7,
+                startTime=1795983274.165963,
+                endTime=1795983275.082102,
+                completionStartTime=1795983275.005902,
+            ),
+            True,
+            False,
+        )
+        self.assertEqual(report["outcome"], "SUCCESS")
+        self.assertEqual(report["stream_state"], "complete")
+        self.assertEqual(report["ttft_ms"], 839)
+
+    def test_a_broken_stream_without_counts_is_still_a_partial_stream(self):
+        # The counts say how much arrived, the timing says whether anything
+        # arrived at all: a stream that delivered a chunk and then broke is a
+        # partial stream even when it carries no usable counts.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=0,
+                completion_tokens=0,
+                startTime=1795983274.165963,
+                endTime=1795983275.082102,
+                completionStartTime=1795983275.005902,
+                error_str="Stream ended before a finish_reason was received",
+                error_information={
+                    "error_code": "",
+                    "error_class": "RemoteProtocolError",
+                    "error_message": "Stream ended before a finish_reason was received",
+                },
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "PARTIAL_STREAM")
+        self.assertEqual(report["stream_state"], "interrupted")
+        # The counts were never observed, so they stay missing - not zero.
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+        self.assertNotIn("provenance", report)
+
+    def test_a_failure_before_the_first_token_is_not_a_partial_stream(self):
+        # The measured failure of the pinned image: nothing was delivered, so
+        # the first token and the end of the attempt are the same moment.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=0,
+                completion_tokens=0,
+                startTime=1795983278.154433,
+                endTime=1795983278.161692,
+                completionStartTime=1795983278.161692,
+                error_str="litellm.InternalServerError",
+                error_information={
+                    "error_code": "500",
+                    "error_class": "InternalServerError",
+                    "error_message": "boom",
+                },
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "FAILED_BEFORE_FIRST_TOKEN")
+        self.assertEqual(report["stream_state"], "not_streamed")
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+
+    def test_a_cancelled_stream_has_no_counts(self):
+        # The proxy estimates the delivered part of a cancelled stream, but
+        # that estimate is no usage object: the counts stay missing, not zero.
+        report = shim.build_report(
+            payload(
+                prompt_tokens=8,
+                completion_tokens=2,
+                error_str="Client disconnected the request",
+                error_information={
+                    "error_code": "499",
+                    "error_class": "ClientDisconnected",
+                    "error_message": "Client disconnected the request",
+                },
+            ),
+            True,
+            False,
+        )
+        self.assertEqual(report["outcome"], "CANCELLED")
+        self.assertEqual(report["stream_state"], "interrupted")
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+        # The caller stopped the attempt, so no failure class applies.
+        self.assertNotIn("error_class", report)
+
+    def test_a_transport_failure_is_a_network_failure(self):
+        # The proxy names a failure that happened while it read the answer
+        # "ReadError" and gives it no status code of its own. It is a broken
+        # connection, so it is a network failure and not an unknown one.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=8,
+                completion_tokens=1,
+                startTime=1795984046.000000,
+                endTime=1795984046.284000,
+                completionStartTime=1795984046.029000,
+                error_str="Response payload is not completed",
+                error_information={
+                    "error_code": "",
+                    "error_class": "ReadError",
+                    "error_message": "Response payload is not completed",
+                },
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "PARTIAL_STREAM")
+        self.assertEqual(report["error_class"], "network")
+
+    def test_a_broken_stream_without_a_class_is_a_network_failure(self):
+        # The proxy does not always name the failure that broke the stream.
+        # A stream that delivered output and then ended badly has only one
+        # explanation the payload leaves out: the answer was cut off, so the
+        # connection broke.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=8,
+                completion_tokens=1,
+                startTime=1795984046.000000,
+                endTime=1795984046.284000,
+                completionStartTime=1795984046.029000,
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "PARTIAL_STREAM")
+        self.assertEqual(report["error_class"], "network")
+
+    def test_a_failure_before_the_first_token_keeps_its_unknown_class(self):
+        # Nothing was delivered, so the payload is the only witness of what
+        # went wrong: an unnamed failure stays unknown.
+        report = shim.build_report(
+            payload(
+                status="failure",
+                prompt_tokens=0,
+                completion_tokens=0,
+                startTime=1795984046.000000,
+                endTime=1795984046.284000,
+                completionStartTime=1795984046.284000,
+            ),
+            True,
+            True,
+        )
+        self.assertEqual(report["outcome"], "FAILED_BEFORE_FIRST_TOKEN")
+        self.assertEqual(report["error_class"], "unknown")
+
+    def test_a_request_without_an_id_is_not_reported(self):
+        # A report of the shim's own would be a second row for an attempt the
+        # caller may have reported already.
+        without = payload()
+        without["metadata"]["requester_metadata"] = {"headers": {}}
+        self.assertIsNone(shim.build_report(without, False, False))
+
+    def test_a_request_without_an_attempt_is_its_first_attempt(self):
+        # The contract is 1-based, so a request that names no attempt is the
+        # first one.
+        without = payload()
+        del without["metadata"]["requester_metadata"]["attempt"]
+        report = shim.build_report(without, False, False)
+        self.assertEqual(report["attempt"], 1)
+
+    def test_an_attempt_of_zero_is_its_first_attempt(self):
+        # Zero is what the route means by "the first attempt", so the report
+        # is kept and stored under the attempt number the contract names.
+        zero = payload()
+        zero["metadata"]["requester_metadata"]["attempt"] = 0
+        report = shim.build_report(zero, False, False)
+        self.assertEqual(report["attempt"], 1)
+
+    def test_an_attempt_that_cannot_be_a_number_is_refused(self):
+        # The controller refuses such an attempt, so the report is dropped and
+        # the mistake is logged rather than losing the usage silently.
+        for attempt in (-1, 1.5, "two"):
+            with self.subTest(attempt=attempt):
+                broken = payload()
+                broken["metadata"]["requester_metadata"]["attempt"] = attempt
+                with self.assertLogs(shim.log, level="WARNING") as logged:
+                    self.assertIsNone(shim.build_report(broken, False, False))
+                self.assertIn("attempt", logged.output[0])
+
+    def test_an_attempt_too_large_for_the_controller_is_refused(self):
+        # The controller decodes the attempt into a bounded integer, so a
+        # number above that range would overflow the decode and take the
+        # whole report down with it.
+        huge = payload()
+        huge["metadata"]["requester_metadata"]["attempt"] = 2**63
+        with self.assertLogs(shim.log, level="WARNING") as logged:
+            self.assertIsNone(shim.build_report(huge, False, False))
+        self.assertIn("attempt", logged.output[0])
+
+    def test_the_largest_attempt_the_controller_can_decode_is_kept(self):
+        # The bound itself is a valid attempt number.
+        largest = payload()
+        largest["metadata"]["requester_metadata"]["attempt"] = 2**63 - 1
+        report = shim.build_report(largest, False, False)
+        self.assertEqual(report["attempt"], 2**63 - 1)
+
+    def test_a_count_too_large_for_the_controller_is_no_count(self):
+        # A count the controller cannot decode is dropped here, so it does not
+        # take the whole report down with it.
+        report = shim.build_report(
+            payload(prompt_tokens=2**63, completion_tokens=7), False, False
+        )
+        self.assertNotIn("input_tokens", report)
+        self.assertEqual(report["output_tokens"], 7)
+
+    def test_a_timing_too_large_for_the_controller_is_no_timing(self):
+        # A distance the controller cannot decode is no measurement.
+        report = shim.build_report(
+            payload(
+                startTime=0,
+                endTime=2**70 + 1,
+                completionStartTime=2**70,
+            ),
+            True,
+            False,
+        )
+        self.assertNotIn("latency_ms", report)
+        self.assertNotIn("ttft_ms", report)
+
+    def test_a_negative_count_is_no_count(self):
+        # A negative count is refused by the controller, so it is dropped here
+        # instead of taking the whole report down with it.
+        report = shim.build_report(payload(prompt_tokens=-1, completion_tokens=7), False, False)
+        self.assertNotIn("input_tokens", report)
+        self.assertEqual(report["output_tokens"], 7)
+
+    def test_the_decision_is_forwarded_only_when_it_was_supplied(self):
+        without = payload()
+        del without["metadata"]["requester_metadata"]["decision_id"]
+        report = shim.build_report(without, False, False)
+        self.assertNotIn("decision_id", report)
+
+    def test_an_unknown_task_class_is_left_out(self):
+        # The controller refuses a report whose task class it does not know,
+        # so the class is left out: the usage of the attempt matters more.
+        unknown = payload()
+        unknown["metadata"]["requester_metadata"]["task_class"] = "research"
+        report = shim.build_report(unknown, False, False)
+        self.assertNotIn("task_class", report)
+        self.assertEqual(report["outcome"], "SUCCESS")
+        self.assertEqual(report["input_tokens"], 11)
+
+    def test_a_known_task_class_is_forwarded(self):
+        known = payload()
+        known["metadata"]["requester_metadata"]["task_class"] = "coding"
+        report = shim.build_report(known, False, False)
+        self.assertEqual(report["task_class"], "coding")
+
+    def test_a_decision_id_too_long_for_the_column_is_left_out(self):
+        # A decision id the controller cannot store would take the whole
+        # report down with it, so it is left out instead.
+        long_decision = payload()
+        long_decision["metadata"]["requester_metadata"]["decision_id"] = "d" * 257
+        report = shim.build_report(long_decision, False, False)
+        self.assertNotIn("decision_id", report)
+        self.assertEqual(report["outcome"], "SUCCESS")
+
+    def test_a_request_id_too_long_for_the_column_is_not_reported(self):
+        # The identity does not fit the controller's column, so the report
+        # would be refused whole: nothing of it would be kept.
+        long_request = payload()
+        long_request["metadata"]["requester_metadata"]["request_id"] = "r" * 257
+        self.assertIsNone(shim.build_report(long_request, False, False))
+
+    def test_the_provider_comes_from_the_request_when_the_alias_names_none(self):
+        # A routing alias ("fast") names no provider, so the caller names it.
+        aliased = payload(model_group="fast")
+        self.assertEqual(shim.build_report(aliased, False, False)["provider"], "unknown")
+        named = payload(model_group="fast")
+        named["metadata"]["requester_metadata"]["provider"] = "minimax"
+        self.assertEqual(shim.build_report(named, False, False)["provider"], "minimax")
+
+    def test_the_report_carries_no_content(self):
+        report = shim.build_report(payload(), False, False)
+        body = json.dumps(report)
+        for secret in ("messages", "content", "prompt", "x-request-id", "authorization"):
+            self.assertNotIn(secret, body)
+
+
+class IdentityTest(unittest.TestCase):
+    def test_two_callbacks_for_one_attempt_produce_the_same_report(self):
+        # The store absorbs a repeated report of the same attempt, so the
+        # repeat has to be the same report: no arrival time of its own.
+        first = shim.build_report(payload(), False, False)
+        second = shim.build_report(payload(), False, False)
+        self.assertEqual(first, second)
+        self.assertNotIn("observed_at", first)
+
+    def test_a_retry_is_a_second_attempt(self):
+        first = payload()
+        first["metadata"]["requester_metadata"]["attempt"] = 1
+        second = payload()
+        second["metadata"]["requester_metadata"]["attempt"] = 2
+        one = shim.build_report(first, False, False)
+        two = shim.build_report(second, False, False)
+        self.assertEqual(one["request_id"], two["request_id"])
+        self.assertEqual(one["attempt"], 1)
+        self.assertEqual(two["attempt"], 2)
+
+
+class PostingTest(unittest.TestCase):
+    def test_a_report_that_cannot_be_sent_breaks_nothing(self):
+        calls = []
+
+        def boom(*args, **kwargs):
+            calls.append(args)
+            raise urllib.error.URLError("the controller is down")
+
+        original = shim.urllib.request.urlopen
+        shim.urllib.request.urlopen = boom
+        try:
+            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+        finally:
+            shim.urllib.request.urlopen = original
+        self.assertEqual(len(calls), 1)
+
+    def test_a_report_the_controller_refuses_is_logged(self):
+        # The report is not on record, so the refusal has to be visible: a
+        # wrong token, a report the controller does not accept, a busy
+        # database. Only the status is logged - never the report and never the
+        # token.
+        for status in (400, 401, 500):
+            with self.subTest(status=status):
+
+                def refuse(*args, **kwargs):
+                    raise urllib.error.HTTPError(
+                        "http://quota-controller:8080/v1/usage", status, "refused", {}, None
+                    )
+
+                original_urlopen, original_token = shim.urllib.request.urlopen, shim.TOKEN
+                shim.urllib.request.urlopen = refuse
+                shim.TOKEN = "secret-token"
+                try:
+                    with self.assertLogs(shim.log, level="WARNING") as logged:
+                        asyncio.run(
+                            shim._send(
+                                {
+                                    "request_id": "req-abc",
+                                    "attempt": 1,
+                                    "input_tokens": 4242,
+                                }
+                            )
+                        )
+                finally:
+                    shim.urllib.request.urlopen = original_urlopen
+                    shim.TOKEN = original_token
+                self.assertIn(str(status), logged.output[0])
+                self.assertNotIn("secret-token", logged.output[0])
+                self.assertNotIn("4242", logged.output[0])
+
+    def test_a_report_the_controller_accepts_is_not_logged(self):
+        class Answer:
+            status = 202
+
+            def read(self):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        original_urlopen = shim.urllib.request.urlopen
+        shim.urllib.request.urlopen = lambda *args, **kwargs: Answer()
+        try:
+            with self.assertNoLogs(shim.log, level="WARNING"):
+                asyncio.run(shim._send({"request_id": "req-abc", "attempt": 1}))
+        finally:
+            shim.urllib.request.urlopen = original_urlopen
+
+    def test_the_callback_posts_the_report_in_the_background(self):
+        sent = []
+
+        async def fake_send(report):
+            sent.append(report)
+
+        original_send, original_token = shim._send, shim.TOKEN
+        shim._send = fake_send
+        shim.TOKEN = "test-token"
+        try:
+
+            async def run():
+                logger = shim.QuotaRouterUsageLogger()
+                await logger.async_log_success_event(kwargs_of(payload()), None, None, None)
+                # The report leaves the request path, so it is posted by a
+                # task of its own: the callback returns before it is sent.
+                await asyncio.sleep(0.05)
+
+            asyncio.run(run())
+        finally:
+            shim._send, shim.TOKEN = original_send, original_token
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["request_id"], "req-abc")
+
+    def test_without_a_token_nothing_is_sent(self):
+        sent = []
+
+        async def fake_send(report):
+            sent.append(report)
+
+        original_send, original_token = shim._send, shim.TOKEN
+        shim._send = fake_send
+        shim.TOKEN = ""
+        try:
+
+            async def run():
+                logger = shim.QuotaRouterUsageLogger()
+                await logger.async_log_success_event(kwargs_of(payload()), None, None, None)
+                await asyncio.sleep(0.05)
+
+            asyncio.run(run())
+        finally:
+            shim._send, shim.TOKEN = original_send, original_token
+        self.assertEqual(sent, [])
+
+
+class PinnedImageTest(unittest.TestCase):
+    def test_the_deployment_pins_the_measured_litellm_release(self):
+        # The payloads above are measured, not guessed, so they belong to one
+        # release of the proxy. The deployment pins that release, and this test
+        # keeps the two tied together: an upgrade of the image has to come
+        # with a re-measurement of the payloads, because a new release may
+        # name the fields differently.
+        compose = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compose.yaml")
+        with open(compose, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        image = next((line for line in lines if "ghcr.io/berriai/litellm:" in line), "")
+        self.assertNotEqual(image, "", "the deployment pins no LiteLLM image")
+        version = image.split("ghcr.io/berriai/litellm:", 1)[1].split("@", 1)[0]
+        self.assertEqual(
+            version,
+            MEASURED_LITELLM_VERSION,
+            "the deployment pins %s, but these payloads were measured on %s: "
+            "measure them again and update MEASURED_LITELLM_VERSION"
+            % (version, MEASURED_LITELLM_VERSION),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
