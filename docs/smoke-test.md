@@ -200,7 +200,9 @@ usage row, the same rows a working agent produces.
 
 What it does do is spend the provider's quota: the proxy call is a real model
 call. The mode is therefore off by default and only the script turns it on, so
-an ordinary smoke run never reaches a real provider.
+an ordinary smoke run never reaches a real provider. The deterministic runner
+sets `QUOTA_ROUTER_LIVE=0` for its own run, so an exported variable in the
+shell cannot turn an ordinary smoke run into a real one.
 
 | Variable | What it is | Default |
 |---|---|---|

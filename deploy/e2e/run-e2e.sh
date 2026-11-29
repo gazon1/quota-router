@@ -131,6 +131,8 @@ curl -fsS -o /dev/null "$PROXY_URL/health/liveliness" || {
 
 echo "==> running the smoke scenarios"
 set +e
+# The live verification is off here, whatever the shell says: this run must
+# never reach a real provider.
 (
 	cd "$REPO" &&
 		E2E_CONTROLLER_URL="$CONTROLLER_URL" \
@@ -139,6 +141,7 @@ set +e
 		E2E_PROXY_KEY=sk-e2e-master-key \
 		E2E_STATE_DIR="$STATE" \
 		E2E_COMPOSE_PROJECT="$PROJECT" \
+		QUOTA_ROUTER_LIVE=0 \
 		go test -tags e2e -count=1 -timeout 20m ./deploy/e2e/
 )
 STATUS=$?

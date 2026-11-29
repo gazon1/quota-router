@@ -449,6 +449,10 @@ func TestDeploymentSmoke(t *testing.T) {
 		// The controller is stopped first, so the database is closed and its
 		// write-ahead log is checkpointed before it is read.
 		mustCompose(t, "stop", "quota-controller")
+		// It is started again whatever the check says: a run that leaves the
+		// deployment behind has to leave a deployment that serves, and the
+		// next run needs a controller that answers.
+		defer restartController(t)
 		dir := t.TempDir()
 		if out, err := compose(t, "cp", "quota-controller:"+dbPathInContainer, dir); err != nil {
 			t.Fatalf("copy the database: %v\n%s", err, out)
@@ -793,6 +797,7 @@ func decisionOnRecord(t *testing.T, id string) bool {
 
 // waitController waits until the controller answers (or stops answering) on the
 // host's loopback.
+// waitController waits until the controller answers or stops answering.
 func waitController(t *testing.T, up bool) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -804,6 +809,28 @@ func waitController(t *testing.T, up bool) {
 		time.Sleep(250 * time.Millisecond)
 	}
 	t.Fatalf("the controller did not come %s in time", map[bool]string{true: "up", false: "down"}[up])
+}
+
+// restartController starts the stopped controller again and waits until it
+// answers.
+//
+// It reports the failure instead of failing the test: it runs after the
+// assertions of the accounting check, and a test that already failed must not
+// be turned into a panic by a second failure in a deferred call.
+func restartController(t *testing.T) {
+	t.Helper()
+	if out, err := compose(t, "start", "quota-controller"); err != nil {
+		t.Errorf("start the controller again: %v\n%s", err, out)
+		return
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if reachable(t, controllerAddr) {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Error("the controller did not come up again in time")
 }
 
 // proxyServes reports whether the proxy still answers a model call.
