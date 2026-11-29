@@ -201,7 +201,11 @@ before the writer started.
 `400 invalid_request` for an unreadable window bound, `503 unavailable` when
 the store cannot read the shadow evaluations, `200` otherwise. The report is
 read-only: it writes nothing and never computes a winner. A suggestion is
-counterfactual metadata — the suggested route was never called. See
+counterfactual metadata — the suggested route was never called. The `totals`
+section separates the evaluations that are evidence of the policy's own
+selection (`policy_evidence`) from the ones whose request named its route with
+an explicit override (`override_backed`): the latter are kept as audit records
+and excluded from the readiness evidence. See
 [docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`

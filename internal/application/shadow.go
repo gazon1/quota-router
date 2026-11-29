@@ -201,15 +201,22 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 	// a second evaluation of the one policy, not a second policy.
 	//
 	// The request is evaluated as it was, override included. The branch must
-	// reproduce the live decision: the readiness report compares the suggestion
-	// with the route the live decision returned, and a branch that left the
-	// override out could never reproduce a decision made under one. A request
-	// that names its route answers no policy question, so it says nothing about
-	// the policy — but it must not be counted as a deviation either.
+	// reproduce the live decision: the suggestion is compared with the route
+	// the live decision returned, and a branch that left the override out
+	// could never reproduce a decision made under one.
+	//
+	// The record is the audit trail of the evaluation, and an evaluation of a
+	// request that named its route stays in it. It is not evidence, though:
+	// such a request answers no policy question, so the report excludes it
+	// from the readiness evidence (see overrideBacked in shadow_report.go).
 	suggestion := s.selector.Select(req, state)
 	if s.shadowSelect != nil {
 		suggestion = s.shadowSelect(req, state)
 	}
+	// The record says whether the request named its own route. The flag is
+	// taken from the request, not from the selector, so the marker holds even
+	// when the branch was stubbed.
+	suggestion.OverrideRequested = req.Override != nil
 	payload, err := json.Marshal(suggestion)
 	if err != nil {
 		s.logShadow("encode shadow evaluation", err)

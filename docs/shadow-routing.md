@@ -108,7 +108,7 @@ used, and aggregates them into fixed sections:
 | `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read — and whether either read was cut short |
 | `policy` | Whether shadow evaluation is running now (`shadow_enabled`), the effective routing mode (`routing_mode`), and the policy versions and configuration fingerprints the evidence belongs to |
 | `thresholds` | The configured minimum duration and minimum correlated observations |
-| `totals` | Evaluations, completed, unavailable (failures), correlated, uncorrelated, ambiguous |
+| `totals` | Evaluations, completed, unavailable (failures), override backed (excluded), policy evidence, correlated, uncorrelated, ambiguous |
 | `recommendations` | The distribution of the suggestions by alias and provider, including the no-route bucket |
 | `comparison` | Matched and mismatched counts against the route actually used, with the reason counts |
 | `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
@@ -148,11 +148,39 @@ information and cannot certify completeness either.
 
 | Gate | Demand | Not met |
 |---|---|---|
+| `policy_evidence` | The evidence comes from requests the policy routed on its own | `INSUFFICIENT_DATA` |
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
 | `evidence_completeness` | No evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
-| `policy_reproduction` | Every completed evaluation suggests the same route (alias and provider) its live decision returned | `FAIL` |
+| `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
+
+### Overridden requests are not evidence
+
+A request that names its route with an explicit override answers no policy
+question: the route came from the caller, not from the policy. The shadow
+branch still evaluates such a request — the evaluation must reproduce the live
+decision — and the record is kept, because it is the audit trail of what the
+caller asked for. But it is **not** evidence of what the policy would have
+selected.
+
+So an override-backed evaluation is counted in `totals.evaluations`,
+`totals.completed` and `totals.override_backed`, and it is excluded from
+everything the readiness is read from:
+
+- it is not a correlated observation (`totals.correlated`), and its observed
+  attempts are not in the outcome summaries;
+- it is not a policy reproduction: it is neither a match nor a mismatch, and
+  it never makes the `policy_reproduction` gate fail;
+- it is not in the recommendation distribution, and it does not stretch the
+  span of the evidence the duration gate is measured on.
+
+`totals.policy_evidence` is what is left of the completed evaluations once
+the override-backed ones are removed, and it is the number every count above
+is computed on. A deployment whose traffic is entirely made of overridden
+requests therefore reports `policy_evidence: 0`, the `policy_evidence` gate is
+not met, and the report cannot read `PASS` — however consistently the
+overrides matched the routes that were used.
 
 The duration gate is measured on the **evaluations**, not on the requested
 window: a day-long window that holds ten minutes of evaluations is ten

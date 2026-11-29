@@ -357,6 +357,53 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 	}
 }
 
+// shadowOverrideFixture builds one persisted evaluation of a request that
+// named its own route with an explicit override.
+func shadowOverrideFixture(t *testing.T, id, alias, provider string, at time.Time) store.ShadowDecisionRecord {
+	t.Helper()
+	decision := routing.Decision{
+		PolicyVersion:      routing.PolicyVersion,
+		DecisionID:         id,
+		SelectedAlias:      alias,
+		SelectedProvider:   provider,
+		SelectedReasonCode: routing.ReasonSelectedByOverride,
+		OverrideRequested:  true,
+		OverrideApplied:    true,
+		OverrideReasonCode: routing.ReasonSelectedByOverride,
+		Request: routing.RouteRequest{
+			SessionID: "s1",
+			Override:  &routing.ManualOverride{Provider: provider, ModelAlias: alias},
+		},
+		Candidates: []routing.CandidateEvaluation{{
+			Alias:            alias,
+			Provider:         provider,
+			QuotaState:       "AVAILABLE",
+			QuotaObservedAt:  &at,
+			HealthState:      "HEALTHY",
+			HealthObservedAt: &at,
+		}},
+	}
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	snapshot := at
+	return store.ShadowDecisionRecord{
+		ShadowID:          "shadow-" + id,
+		DecisionID:        id,
+		SessionID:         "s1",
+		PolicyVersion:     routing.PolicyVersion,
+		ConfigFingerprint: "fingerprint",
+		SuggestedAlias:    alias,
+		SuggestedProvider: provider,
+		LiveAlias:         alias,
+		LiveProvider:      provider,
+		ReasonCode:        string(routing.ReasonSelectedByOverride),
+		Status:            store.ShadowStatusOK,
+		SnapshotAt:        &snapshot,
+		Payload:           string(payload),
+		CreatedAt:         at,
+	}
+}
+
 func shadowConfig() config.Config {
 	cfg := config.Default()
 	cfg.Shadow = config.Shadow{
@@ -365,6 +412,108 @@ func shadowConfig() config.Config {
 	}
 	cfg.Routing.Mode = settings.RoutingModeShadow
 	return cfg
+}
+
+// A request that named its own route answers no policy question: the route
+// came from the caller, not from the policy. Traffic that is entirely made of
+// such requests must not be able to produce a passing report, however
+// consistently the overrides match the routes that were used.
+func TestShadowReportCannotPassOnOverrideBackedTraffic(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	records := []store.ShadowDecisionRecord{}
+	usage := []store.UsageRecord{}
+	for i := range 5 {
+		at := first.Add(time.Duration(i) * 30 * time.Minute)
+		id := fmt.Sprintf("d%d", i)
+		records = append(records, shadowOverrideFixture(t, id, "mm-fast", "minimax", at))
+		// The override matched the route that was used, every time.
+		usage = append(usage, store.UsageRecord{
+			RequestID: "r" + id, Attempt: 1, Provider: "minimax", Model: "mm-fast",
+			Outcome: store.OutcomeSuccess, DecisionID: id, ObservedAt: at,
+		})
+	}
+	fake := &fakeShadowStore{records: records, usage: usage}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: first.Add(-2 * time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: first.Add(4 * time.Hour),
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"override-backed traffic produced a passing report: reasons=%v", report.Readiness.Reasons)
+
+	// The evaluations are kept — they are the audit record of what the
+	// callers asked for — but they are no evidence.
+	assert.Equal(t, 5, report.Totals.Evaluations)
+	assert.Equal(t, 5, report.Totals.Completed)
+	assert.Equal(t, 5, report.Totals.OverrideBacked)
+	assert.Equal(t, 0, report.Totals.PolicyEvidence)
+	assert.Equal(t, 0, report.Totals.Correlated, "an override-backed evaluation was counted as policy evidence")
+	assert.Empty(t, report.Recommendations, "an override-backed evaluation reached the recommendation distribution")
+	assert.Equal(t, 0, report.Comparison.Matched)
+	assert.Equal(t, 0, report.Comparison.Mismatched)
+	assert.Empty(t, report.ActualRoutes, "an override-backed evaluation reached the outcome summaries")
+
+	var evidence *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "policy_evidence" {
+			evidence = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, evidence, "the report has no policy evidence gate")
+	assert.False(t, evidence.Met)
+	assert.Contains(t, evidence.Observed, "5 were excluded", "the gate does not report the excluded evaluations")
+}
+
+// The evaluations of overridden requests are excluded from the evidence, and
+// the evaluations of requests the policy routed are not: the exclusion is
+// selective.
+func TestShadowReportKeepsPolicyEvidenceBesideOverrideBackedEvaluations(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	policy := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	override := shadowOverrideFixture(t, "d2", "mm-fast", "minimax", at)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{policy, override},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+			{RequestID: "r2", Attempt: 1, Provider: "minimax", Model: "mm-fast", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.OverrideBacked)
+	assert.Equal(t, 1, report.Totals.PolicyEvidence)
+	assert.Equal(t, 1, report.Totals.Correlated)
+	require.Len(t, report.Recommendations, 1)
+	assert.Equal(t, "cc-coding", report.Recommendations[0].Alias)
+	assert.InDelta(t, 1.0, report.Recommendations[0].Share, 0.0001)
+	require.Len(t, report.ActualRoutes, 1)
+	assert.Equal(t, "cc-coding", report.ActualRoutes[0].Alias)
+}
+
+// The evaluation of an overridden request says that the request named its
+// route: the report has to be able to tell it from a policy evaluation.
+func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
+	svc, dec, _ := newShadowService(t, true)
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{Provider: "minimax", ModelAlias: "mm-fast"}
+	_, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+
+	svc.Close()
+	records := dec.shadow()
+	require.Len(t, records, 1)
+	decision, ok := shadowPayload(records[0])
+	require.True(t, ok, "the evaluation does not carry the decision it evaluated")
+	assert.True(t, decision.OverrideRequested, "the evaluation does not say that the request named its route")
+	require.NotNil(t, decision.Request.Override)
+	assert.Equal(t, "mm-fast", decision.Request.Override.ModelAlias)
 }
 
 // A report over a thin window says so: it does not call the evidence

@@ -192,8 +192,8 @@ curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
 
 | Readiness | Meaning |
 |---|---|
-| `PASS` | The gates are met: the evidence spans the configured duration, the correlated sample is large enough, no evaluation failed, no read was truncated, and every completed evaluation reproduced the live route. |
-| `INSUFFICIENT_DATA` | Not enough evidence yet, or the evidence has a hole (a dropped write, a truncated read, a window that predates the writer). |
+| `PASS` | The gates are met: the evidence comes from requests the policy routed on its own, it spans the configured duration, the correlated sample is large enough, no evaluation failed, no read was truncated, and every evaluation of policy evidence reproduced the live route. |
+| `INSUFFICIENT_DATA` | Not enough evidence yet, or the evidence has a hole (a dropped write, a truncated read, a window that predates the writer), or the traffic carried explicit overrides that answer no policy question. |
 | `FAIL` | The evidence contradicts the policy: an evaluation suggested a different route than the one that was used. |
 
 `PASS` is evidence for a review, not an authorization. Shadow mode cannot
@@ -212,6 +212,11 @@ Only after all of the following hold:
 
 - the shadow report reads `PASS` over a window of real traffic, and the
   mismatch count is zero;
+- that traffic is evidence of the policy's own selection: requests that named
+  their route with an explicit override are kept as audit records but are
+  excluded from the evidence, so a deployment whose traffic is mostly
+  overridden cannot reach `PASS` (see
+  [shadow-routing.md](./shadow-routing.md));
 - the smoke deployment runs the routing path end to end
   ([docs/smoke-test.md](./smoke-test.md), `deploy/e2e/`): that deployment uses
   its own configuration and a provider double, not the operator's, so it proves

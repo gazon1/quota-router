@@ -143,7 +143,8 @@ type ShadowReportWindow struct {
 	// of it.
 	DurationSeconds int64 `json:"duration_seconds"`
 	// ObservationStartedAt and ObservationEndedAt bound the evaluations the
-	// window actually holds.
+	// window actually holds. Evaluations whose request named its route with an
+	// explicit override are left out: they are audit records, not evidence.
 	ObservationStartedAt *time.Time `json:"observation_started_at,omitempty"`
 	ObservationEndedAt   *time.Time `json:"observation_ended_at,omitempty"`
 	// ObservationSpanSeconds is how long the evaluations in the window are
@@ -205,6 +206,19 @@ type ShadowReportTotals struct {
 	// Unavailable is the evaluations that could not run: no consistent
 	// snapshot was available, so they carry no suggestion.
 	Unavailable int `json:"unavailable"`
+	// OverrideBacked is the completed evaluations whose request named its own
+	// route with an explicit override. Such a request answers no policy
+	// question: the route came from the caller, not from the policy. The
+	// evaluations are kept — they are the audit record of what the caller
+	// asked for — but they are no evidence of the policy's own selection.
+	OverrideBacked int `json:"override_backed"`
+	// PolicyEvidence is the completed evaluations that are evidence of the
+	// policy's own selection: the completed ones that were not override
+	// backed. Every count the readiness is read from — the recommendation
+	// distribution, the comparison against the route actually used, the
+	// correlated observations and the span of the evidence — is computed on
+	// these and on nothing else.
+	PolicyEvidence int `json:"policy_evidence"`
 	// Uncorrelated is the completed evaluations no observed request could be
 	// tied to. They are excluded from the matched comparison.
 	Uncorrelated int `json:"uncorrelated"`
@@ -629,8 +643,16 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		a.totals.Evaluations++
 		a.policyVersions = appendUnique(a.policyVersions, rec.PolicyVersion)
 		a.fingerprints = appendUnique(a.fingerprints, rec.ConfigFingerprint)
-		a.observationStart = earlier(a.observationStart, rec.CreatedAt)
-		a.observationEnd = later(a.observationEnd, rec.CreatedAt)
+		decision, payloadOK := shadowPayload(rec)
+		override := overrideBacked(rec, decision, payloadOK)
+		if !override {
+			// The span of the evidence is the span of the evaluations that
+			// count as evidence: an evaluation of a request that named its
+			// route says nothing about the policy, so it does not stretch the
+			// window the evidence covers.
+			a.observationStart = earlier(a.observationStart, rec.CreatedAt)
+			a.observationEnd = later(a.observationEnd, rec.CreatedAt)
+		}
 		if rec.Status != store.ShadowStatusOK {
 			// An evaluation that could not run against a consistent snapshot
 			// is a failed evaluation. It suggests nothing and is compared
@@ -639,8 +661,17 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			continue
 		}
 		a.totals.Completed++
+		if override {
+			// The request named its own route, so the route was not the
+			// policy's choice. The evaluation is kept as the audit record of
+			// what the caller asked for, and it is excluded from every count
+			// the readiness is read from.
+			a.totals.OverrideBacked++
+			continue
+		}
+		a.totals.PolicyEvidence++
 		a.addRecommendation(rec)
-		a.addObservations(rec)
+		a.addObservations(rec, decision, payloadOK)
 		suggested := shadowRoute{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
 		live := shadowRoute{Alias: rec.LiveAlias, Provider: rec.LiveProvider}
 		if suggested != live {
@@ -700,6 +731,26 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 	}
 }
 
+// overrideBacked says whether the evaluation belongs to a request that named
+// its route with an explicit override.
+//
+// Such a request answers no policy question: the route came from the caller,
+// not from the policy, so the evaluation cannot show that the policy would
+// have selected the same route. The record is kept — it is the audit trail of
+// what the caller asked for — but it is no evidence of the policy's own
+// selection.
+//
+// The decision is read from the persisted payload, so the classification
+// survives the record: it does not depend on the report being able to see the
+// live request. When the payload cannot be read, the reason code still names
+// an override when the override chose the route.
+func overrideBacked(rec store.ShadowDecisionRecord, decision routing.Decision, ok bool) bool {
+	if !ok {
+		return rec.ReasonCode == string(routing.ReasonSelectedByOverride)
+	}
+	return decision.OverrideRequested || decision.Request.Override != nil
+}
+
 // addRecommendation counts one suggestion in the distribution.
 func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
 	key := rec.SuggestedAlias + "\x00" + rec.SuggestedProvider
@@ -716,8 +767,7 @@ func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
 
 // addObservations counts the quota and health observations one evaluation was
 // made from.
-func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord) {
-	decision, ok := shadowPayload(rec)
+func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord, decision routing.Decision, ok bool) {
 	if !ok {
 		return
 	}
@@ -836,8 +886,8 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 
 	recommendations := make([]ShadowRecommendation, 0, len(a.recommend))
 	for _, bucket := range a.recommend {
-		if a.totals.Completed > 0 {
-			bucket.Share = float64(bucket.Count) / float64(a.totals.Completed)
+		if a.totals.PolicyEvidence > 0 {
+			bucket.Share = float64(bucket.Count) / float64(a.totals.PolicyEvidence)
 		}
 		recommendations = append(recommendations, *bucket)
 	}
@@ -875,18 +925,27 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 	covered, coverage := writerCoverage(report)
 	gates := []ShadowGate{
 		{
+			Name:     "policy_evidence",
+			Required: "the evidence comes from requests the policy routed on its own: a request that named its route answers no policy question",
+			Observed: fmt.Sprintf("%d evaluations are evidence of the policy's own selection, %d were excluded because the request named its route",
+				a.totals.PolicyEvidence, a.totals.OverrideBacked),
+			Met:    a.totals.PolicyEvidence > 0,
+			Detail: "an evaluation of a request that carried an explicit override says what the caller asked for, not what the policy would have chosen, so it is kept as an audit record and excluded from the evidence",
+		},
+		{
 			Name:     "observation_duration",
 			Required: fmt.Sprintf("the evaluations span at least %d seconds", a.thresholds.MinObservationDurationSeconds),
-			Observed: fmt.Sprintf("%d seconds of evaluations across %d evaluations", report.Window.ObservationSpanSeconds, a.totals.Evaluations),
+			Observed: fmt.Sprintf("%d seconds of evaluations across %d evaluations", report.Window.ObservationSpanSeconds, a.totals.PolicyEvidence),
 			Met:      report.Window.ObservationSpanSeconds >= a.thresholds.MinObservationDurationSeconds,
 			Detail:   "the configured minimum observation duration, measured on the evaluations the window holds and not on the requested window",
 		},
 		{
 			Name:     "correlated_observations",
 			Required: fmt.Sprintf("at least %d evaluations are correlated to an observed request", a.thresholds.MinCorrelatedObservations),
-			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous", a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous),
-			Met:      a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
-			Detail:   "the configured minimum number of correlated observations",
+			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous, %d excluded as override backed",
+				a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous, a.totals.OverrideBacked),
+			Met:    a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
+			Detail: "the configured minimum number of correlated observations",
 		},
 		{
 			Name:     "evaluation_failures",
@@ -907,7 +966,7 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "policy_reproduction",
-			Required: "every completed evaluation suggests the same route (alias and provider) its live decision returned",
+			Required: "every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned",
 			Observed: fmt.Sprintf("%d deviations", a.policyViolations),
 			Met:      a.policyViolations == 0,
 			Detail:   "the shadow branch re-evaluates the same policy, so this gate is a self-consistency check: the branch must reproduce the live decision",
