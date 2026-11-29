@@ -156,6 +156,15 @@ information and cannot certify completeness either.
 | `evidence_completeness` | No evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
+### The gates that state an invariant
+
+The `policy_evidence` gate states an invariant rather than adding a demand of
+its own: a correlated evaluation is always an evaluation of policy evidence,
+so the gate follows from `correlated_observations` and never refuses a window
+that the other gates accept. It is reported because a window without policy
+evidence is the first thing to look at when a deployment is refused, and
+because it names the denominator every other evidence counter is read from.
+
 ### The evidence must describe the running configuration
 
 Every evaluation stores the fingerprint of the configuration it was made under,
