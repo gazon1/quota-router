@@ -17,6 +17,11 @@ const (
 	// RoutingModeShadow keeps the live route the policy decision and evaluates
 	// the policy on a branch of its own, recording the hypothetical selection
 	// beside it. The evaluation never changes the live alias.
+	//
+	// This is the behaviour the controller had before the mode existed: it
+	// answered every request with the policy decision and recorded a second
+	// evaluation of the same policy beside it. The mode keeps that behaviour and
+	// replaces the old shadow.enabled switch with the mode itself.
 	RoutingModeShadow RoutingMode = "shadow"
 	// RoutingModeActive makes the policy decision the route the agent is told
 	// to use.
