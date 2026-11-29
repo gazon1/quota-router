@@ -227,7 +227,11 @@ overrides matched the routes that were used.
 The duration gate is measured on the **evaluations**, not on the requested
 window: a day-long window that holds ten minutes of evaluations is ten
 minutes of evidence, and the report says so in `window.observation_span_seconds`
-however wide the window was.
+however wide the window was. The span is the span of the evaluations that
+carry evidence: a failed evaluation observed nothing, an override-backed
+evaluation says nothing about the policy and an evaluation that cannot be
+read cannot be judged, so none of them stretches the evidence the gate is
+measured on.
 
 A threshold is never treated as satisfied by records that are missing,
 uncorrelated, stale or failed: only evaluations that completed and correlated

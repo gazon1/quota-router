@@ -666,14 +666,6 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		a.fingerprints = appendUnique(a.fingerprints, rec.ConfigFingerprint)
 		decision, payloadOK := shadowPayload(rec)
 		override := overrideBacked(rec, decision, payloadOK)
-		if !override {
-			// The span of the evidence is the span of the evaluations that
-			// count as evidence: an evaluation of a request that named its
-			// route says nothing about the policy, so it does not stretch the
-			// window the evidence covers.
-			a.observationStart = earlier(a.observationStart, rec.CreatedAt)
-			a.observationEnd = later(a.observationEnd, rec.CreatedAt)
-		}
 		if rec.Status != store.ShadowStatusOK {
 			// An evaluation that could not run against a consistent snapshot
 			// is a failed evaluation. It suggests nothing and is compared
@@ -697,6 +689,14 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			a.totals.Unreadable++
 			continue
 		}
+		// The span of the evidence is the span of the evaluations that count
+		// as evidence: an evaluation of a request that named its route says
+		// nothing about the policy, a failed evaluation observed nothing, and
+		// an evaluation that cannot be read cannot be judged. None of them
+		// stretches the window the evidence covers, so the duration gate
+		// cannot be met by evaluations that carry no evidence.
+		a.observationStart = earlier(a.observationStart, rec.CreatedAt)
+		a.observationEnd = later(a.observationEnd, rec.CreatedAt)
 		a.totals.PolicyEvidence++
 		a.addRecommendation(rec)
 		a.addObservations(rec, decision)

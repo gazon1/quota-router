@@ -586,6 +586,56 @@ func TestShadowReportConfigConsistencyGateHoldsOnItsOwn(t *testing.T) {
 		"the gate accepts a window that mixes two configurations")
 }
 
+// The span of the evidence is the span of the evaluations that carry
+// evidence. A failed evaluation observed nothing, and an evaluation of a
+// request that named its route says nothing about the policy: neither of
+// them may stretch the window the duration gate is measured on.
+func TestShadowReportDoesNotStretchTheEvidenceSpanWithEvaluationsThatCarryNoEvidence(t *testing.T) {
+	now := time.Now().UTC()
+
+	// A failed evaluation from two days ago.
+	failed := shadowFixture(t, "d0", "cc-coding", "cc-coding", now.Add(-48*time.Hour))
+	failed.Status = store.ShadowStatusUnavailable
+
+	// Two successful policy evaluations in the last minute.
+	first := shadowFixture(t, "d1", "cc-coding", "cc-coding", now.Add(-time.Minute))
+	second := shadowFixture(t, "d2", "cc-coding", "cc-coding", now)
+
+	// An override-backed evaluation from a day ago.
+	overridden := shadowOverrideFixture(t, "d3", "mm-fast", "minimax", now.Add(-24*time.Hour))
+
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{failed, first, second, overridden},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: now.Add(-time.Minute)},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: now},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: now.Add(-72 * time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 4, report.Totals.Evaluations)
+	assert.Equal(t, 3, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.Unavailable)
+	assert.Equal(t, 1, report.Totals.OverrideBacked)
+	assert.Equal(t, 2, report.Totals.PolicyEvidence)
+	assert.Less(t, report.Window.ObservationSpanSeconds, int64(3600),
+		"an evaluation that carries no evidence stretched the span of the evidence")
+
+	var duration *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "observation_duration" {
+			duration = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, duration, "the report has no observation duration gate")
+	assert.False(t, duration.Met,
+		"the duration gate is met by evaluations that carry no evidence")
+}
+
 // The evaluation of an overridden request says that the request named its
 // route: the report has to be able to tell it from a policy evaluation.
 func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
