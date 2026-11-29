@@ -336,6 +336,9 @@ type liteLLMConfig struct {
 		DisableCooldowns bool `yaml:"disable_cooldowns"`
 		NumRetries       int  `yaml:"num_retries"`
 	}
+	settings struct {
+		Callbacks []string `yaml:"callbacks"`
+	}
 }
 
 type liteLLMModel struct {
@@ -365,9 +368,13 @@ func readLiteLLMConfig(t *testing.T) liteLLMConfig {
 			DisableCooldowns bool `yaml:"disable_cooldowns"`
 			NumRetries       int  `yaml:"num_retries"`
 		} `yaml:"router_settings"`
+		Settings struct {
+			Callbacks []string `yaml:"callbacks"`
+		} `yaml:"litellm_settings"`
 	}
 	require.NoError(t, yaml.Unmarshal(raw, &doc), "parse litellm-config.yaml")
 	cfg := liteLLMConfig{raw: string(raw), router: doc.Router}
+	cfg.settings.Callbacks = doc.Settings.Callbacks
 	for _, m := range doc.ModelList {
 		cfg.models = append(cfg.models, liteLLMModel{
 			name: m.ModelName, model: m.Parameters.Model,
@@ -375,6 +382,39 @@ func readLiteLLMConfig(t *testing.T) liteLLMConfig {
 		})
 	}
 	return cfg
+}
+
+// TestUsageCallbackWiring guards the wiring of the usage callback shim
+// (issue #69). The proxy loads the shim from the file next to its config, so
+// three things have to hold together: the file is mounted under the name the
+// config names it by, the config names the instance, and both services hold
+// the token the reports are sent with.
+func TestUsageCallbackWiring(t *testing.T) {
+	const callback = "custom_callbacks.quota_router_usage"
+
+	compose, err := os.ReadFile("compose.yaml")
+	require.NoError(t, err, "read compose.yaml")
+	assert.Contains(t, string(compose), "./custom_callbacks.py:/app/custom_callbacks.py:ro",
+		"compose.yaml: the shim is not mounted next to the proxy's config")
+	// The controller refuses every report without a token, so the proxy has
+	// to hold the same one the controller holds.
+	assert.Contains(t, string(compose), "QUOTA_ROUTER_AUTH__TOKEN",
+		"compose.yaml: the proxy has no controller token, so the shim's reports are refused")
+
+	cfg := readLiteLLMConfig(t)
+	assert.Equal(t, []string{callback}, cfg.settings.Callbacks,
+		"litellm-config.yaml: litellm_settings.callbacks")
+
+	// The smoke deployment runs the same shim, so its config names it too.
+	e2e, err := os.ReadFile("e2e/litellm-config.yaml")
+	require.NoError(t, err, "read e2e/litellm-config.yaml")
+	assert.Contains(t, string(e2e), callback,
+		"e2e/litellm-config.yaml: the smoke deployment does not load the shim")
+
+	env, err := os.ReadFile(".env.example")
+	require.NoError(t, err, "read .env.example")
+	assert.Contains(t, string(env), "QUOTA_ROUTER_AUTH__TOKEN=",
+		".env.example does not declare the controller token the shim reports with")
 }
 
 // TestEnvExampleCoversConfig reads the variables litellm-config.yaml injects and

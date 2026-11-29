@@ -37,5 +37,10 @@ router_settings:
   # decides; the proxy does not silently repeat inference requests.
   num_retries: 0
 
+litellm_settings:
+  # The usage callback shim (issue #69), the same one the production
+  # deployment loads. The smoke deployment mounts it next to this config.
+  callbacks: ["custom_callbacks.quota_router_usage"]
+
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

@@ -72,7 +72,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
 | `outcome` | no | `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`, `CANCELLED`, `AMBIGUOUS`, or `UNKNOWN` when absent. |
 | `error_class` | no | Normalized failure reason: `timeout`, `rate_limited`, `auth`, `invalid_request`, `provider_error`, `network`, `unknown`. A raw provider message is not one of these and is rejected. |
 | `stream_state` | no | `not_streamed`, `complete` or `interrupted`. |
-| `ttft_ms` | no | Time to first token in milliseconds, when the reporting boundary measured it. Absent is not `0`. |
+| `ttft_ms` | no | Time to first token in milliseconds, when the reporting boundary measured it. Absent is not `0`. A whole answer has no first token, so the shim reports it only for a stream that delivered one. |
 | `latency_ms` | no | Total duration in milliseconds, when the reporting boundary measured it. Absent is not `0`. |
 | `decision_id` | no | Routing decision that routed the attempt. Routing history owns that record; this only references it. |
 | `observed_at` | no | RFC 3339. Absent means the time the report arrived. |
@@ -159,12 +159,13 @@ What any reporter must do:
 5. Report the task class the request named and where the route came from
    (`route_source`), so the event says what was asked for and how it was routed.
 
-### Why the LiteLLM callback is a follow-up
+### Why the LiteLLM callback is a deployment file
 
 Issue #14's criterion is "supported LiteLLM callbacks/events **or** agent usage
 reports"; the agent report channel satisfies it, and its contract belongs to
-[#20](https://github.com/gazon1/quota-router/issues/20). A LiteLLM callback shim
-is separate work for three concrete reasons:
+[#20](https://github.com/gazon1/quota-router/issues/20). The callback channel
+([#69](https://github.com/gazon1/quota-router/issues/69)) is separate work, and
+it stays in the deployment for three concrete reasons:
 
 - **It is not Go and not in this service.** A `CustomLogger` is a Python file
   loaded by the proxy (`litellm_settings.callbacks: custom_callbacks.instance`),
@@ -179,11 +180,162 @@ is separate work for three concrete reasons:
   way [litellm-provider-compatibility.md](./litellm-provider-compatibility.md)
   asserts the request path — not copied from the current docs.
 
-The shim also would not be free of the duplicate-report problem: a proxy retry
-and a client retry can both produce a terminal callback for the same attempt.
-That is exactly what `(request_id, attempt)` already absorbs, but the shim has to
-derive the attempt number, and `x-litellm-call-id` identifies a *call*, not an
-attempt the agent retried.
+## The proxy channel: the LiteLLM callback shim
+
+`deploy/custom_callbacks.py` is the proxy's own reporter. It is mounted into
+the proxy as `/app/custom_callbacks.py`, next to the proxy's config, and named
+by it (`litellm_settings.callbacks: ["custom_callbacks.quota_router_usage"]`).
+LiteLLM resolves that name to the file next to its config and to the instance in
+it, so the file is mounted under the name the config uses.
+
+It reports **one attempt per terminal event**: a success, a failure or a
+cancellation. Two things follow from that:
+
+- The **identity is the caller's**. The shim reads the request id, the attempt
+  number and the decision from the request's `metadata` object. Without a
+  request id it reports nothing: a report of its own would be a second row for
+  an attempt somebody else may have reported already. `x-litellm-call-id` names
+  a *call*, not an attempt, so it is never used as an identity.
+- The **duplicate is absorbed**. `(request_id, attempt)` is unique in the store,
+  so a repeated report of the same attempt writes nothing. The report carries no
+  `observed_at`, so the repeat is byte-identical to the first one and the store
+  reads it as the same event rather than as a disagreement.
+
+### The request metadata the shim reads
+
+The metadata travels with the chat request and reaches the shim inside the
+proxy's logging payload; it is not forwarded to the provider.
+
+| Metadata field | Meaning |
+|---|---|
+| `request_id` | The stable identity of the request. **Without it the shim reports nothing.** |
+| `attempt` | The attempt number within the request, 1-based. A retry is the next number, not a repeat of the first. A request that names no attempt — or names `0` — is its first attempt (1), which is what the route means by `0`. An attempt that cannot be a number at all (a negative one, a fraction, one too large for the controller to decode) is refused, and the refusal is logged. |
+| `decision_id` | The routing decision that chose the model. Forwarded when it is there, absent otherwise. A decision id too long for the controller's column is left out: the usage of the attempt matters more than the decision that routed it. |
+| `provider` | The provider that served the attempt. Needed when the served model name is a routing alias (`fast`), because an alias names no provider. |
+| `task_class` | The class of work the request named (`routine`, `coding`, `reasoning`). A class outside that vocabulary is left out — the controller refuses the whole report for it. |
+
+```sh
+curl -fsS -X POST http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"fast","messages":[{"role":"user","content":"hi"}],
+       "metadata":{"request_id":"req-abc","attempt":1,"decision_id":"dec-7","provider":"minimax"}}'
+```
+
+### What the shim reports
+
+The mapping was measured against the pinned image `v1.110.0`, not copied from
+LiteLLM's documentation: the field names are the ones of its
+`StandardLoggingPayload`.
+
+| Event | Outcome | Stream state | Counts | Channel |
+|---|---|---|---|---|
+| A response that arrived | `SUCCESS` | `complete` (stream) or `not_streamed` | the response's usage object | `provider_reported`, row `reported` |
+| A response without a usage object | `SUCCESS` | as above | **none** — a missing count, never a zero | — |
+| A streamed response | `SUCCESS` | `complete` | the proxy's own accounting | `proxy_reported`, row `estimated` |
+| A failure before any output | `FAILED_BEFORE_FIRST_TOKEN` | `not_streamed` | **none** | — |
+| A stream that broke after output | `PARTIAL_STREAM` | `interrupted` | the proxy's own accounting — or none, when the attempt carried no counts | `proxy_reported`, row `estimated` |
+| A cancelled attempt | `CANCELLED` | `interrupted` | **none** — a cancelled stream has no usage object | — |
+
+Three rules are worth spelling out:
+
+- **A zero count is no count.** A response without a usage object reaches the
+  callback as a usage object full of zeros, so the shim treats a zero count as
+  a missing count and sends no count at all. Nothing is stored as `0`. A
+  provider that really counted zero tokens is indistinguishable from a
+  response without a usage object, so that row carries no count either: the
+  choice loses a real zero, and a missing count is never the wrong number.
+- **A stream's counts are the proxy's.** The pinned release does not say whether
+  the provider sent the final usage chunk or the proxy counted the tokens
+  itself, so a streamed row names the proxy as the channel and is not claimed as
+  `reported`.
+- **Whether output was delivered is a fact of the attempt's timing, not of its
+  counts.** A stream that broke after it delivered a chunk is a
+  `PARTIAL_STREAM` even when the attempt carries no usable counts: the counts
+  say how much arrived, the timing says whether anything arrived at all. The
+  shim reads the timing from the pinned release's own first-token measurement
+  (`completionStartTime`), which differs from the end of the attempt exactly
+  when a chunk was delivered before it ended — the rule LiteLLM's own proxy
+  uses. A broken stream without counts therefore stays a partial stream, and
+  its counts stay missing: they are never stored as zero.
+
+The time to the first token is a measurement of a delivered token, so the shim
+reports `ttft_ms` only for a stream that delivered one. A whole answer has no
+first token: the proxy reports the end of the attempt as its completion time,
+so a `ttft_ms` there would be the request duration under the wrong name. A
+stream that broke keeps the measurement of the token it did deliver; a stream
+that delivered nothing has no `ttft_ms` either.
+
+A failure carries a normalized `error_class` (`rate_limited`, `auth`,
+`invalid_request`, `timeout`, `provider_error`, `network`, `unknown`) and never
+the provider's own message. A stream that broke is a `network` failure: the
+connection to the provider broke while the proxy read the answer — also when
+the proxy names no class of its own, since a stream that delivered output and
+then ended badly has only that explanation. A cancellation carries none: the
+caller stopped the attempt, so no failure class applies.
+
+The shim reports **no** `route_source`: the proxy never sees the routing
+decision, so it cannot say whether the route came from the controller or was a
+manual one, and the store accepts only those two values. The row says nothing
+rather than guessing.
+
+### What the shim never sends
+
+The prompt, the messages and the response are never read, and the requester
+headers are never forwarded: the report carries the identity, the counts, the
+outcome and the timings, and nothing else. The `messages` of the request are
+never touched — the identity comes from the metadata alone.
+
+### What happens when the controller is down
+
+The report leaves the request path: a background task posts it, with a five
+second timeout. A controller that is down, slow or busy delays nothing and
+breaks nothing — the proxied request is answered as usual and the failure is
+logged. The proxy and the controller have no `depends_on` edge for the same
+reason.
+
+A controller that **answers and refuses** the report is the same case: the
+report is not on record, so the refusal is logged — the status only, never the
+report itself and never the token. A `4xx` means the report will not be
+accepted as it stands (a wrong token, a report the controller does not
+accept, a conflict with a row it already holds); a `5xx` means the controller
+could not take it right now. The shim does not retry either: the report is
+best-effort, and a retry would need a backoff of its own.
+
+### The tests
+
+`deploy/test_custom_callbacks.py` covers the mapping with the payloads the
+pinned image really produced: a repeated callback for one attempt, a retry
+pair, a cancelled stream, a response without a usage object, a failure before
+the first token and a broken stream — with counts and without them. It covers
+the identity rules too — a request without an attempt number, an attempt of
+`0`, an attempt that cannot be a number, an attempt too large for the
+controller to decode — and the refusals of the controller: a
+`400`, a `401` and a `500` are logged, and an accepted report is not. It covers
+the timings too: a whole answer carries no time to the first token, a stream
+carries the measured one, and a broken stream keeps the measurement of the
+token it did deliver. It covers the optional metadata as well: a task class
+outside the controller's vocabulary and a decision id too long for its column
+are left out instead of taking the whole report down. The payloads belong to
+one release of the proxy, and a test ties them to the image the deployment
+pins: an upgrade of the image fails the test until the payloads are measured
+again. They are stdlib `unittest` tests and need nothing but Python:
+
+```sh
+python3 -m unittest discover -s deploy -p 'test_*.py'
+```
+
+CI runs them as its own `shim` job. The smoke deployment runs the shim for
+real and asserts that its row is on record
+([deploy/e2e/e2e_test.go](../deploy/e2e/e2e_test.go)). It drives the two
+streaming cases for real as well: a provider stream that breaks after a chunk
+has to be on record as a `PARTIAL_STREAM`, and a caller that walks away in the
+middle of a stream has to be on record as a `CANCELLED` with no counts.
+
+The agent's own channel is a different one, and the two do not overlap: the Go
+agent reports its attempts itself and sends no request metadata, so the shim
+stays silent for its requests
+([docs/agent-integration.md](./agent-integration.md)).
 
 
 ## Boundaries

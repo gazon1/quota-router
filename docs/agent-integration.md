@@ -117,6 +117,23 @@ a reporter that cannot tell the two apart names one channel and stays simple,
 while one that can — a provider count beside a locally counted one — names
 both.
 
+## The proxy channel is opt-in, and this agent does not use it
+
+The proxy can report attempts itself: `deploy/custom_callbacks.py` is a LiteLLM
+callback that posts one usage row per attempt
+([docs/request-usage.md](./request-usage.md#the-proxy-channel-the-litellm-callback-shim)).
+It is **opt-in**, and the switch is the request's `metadata`: without a
+`request_id` in the metadata the shim reports nothing, because a report of its
+own would be a second row for an attempt somebody else may have reported
+already.
+
+The Go agent in `internal/agent` sends **no** `metadata` object — `ProxyRequest`
+rewrites the `model` field and sets the `X-Request-Id` header, and nothing
+else — so the shim stays silent for its requests and the two channels never
+write the same attempt twice. A client that wants the proxy channel instead of
+the agent's own report sends the metadata itself and does not report the
+attempt itself.
+
 ## When the controller is unavailable
 
 The rule is **fail closed, with one explicit and auditable exception**:
@@ -376,8 +393,10 @@ Two measured behaviours worth knowing:
   Switching models mid-turn is a context rebuild from a checkpoint, not a retry,
   and it is the agent's decision.
 - **A LiteLLM callback shim** — [#69](https://github.com/gazon1/quota-router/issues/69).
-  The agent report channel is the one this document covers.
-- **Agent-side telemetry** — [#23](https://github.com/gazon1/quota-router/issues/23),
+  It exists, as a deployment file (`deploy/custom_callbacks.py`), and is opt-in
+  per request through the request metadata. This document covers the agent
+  report channel, and the agent sends no metadata, so the two never overlap.
+- **Prometheus metrics and telemetry** — [#23](https://github.com/gazon1/quota-router/issues/23),
   [#26](https://github.com/gazon1/quota-router/issues/26). The controller's own
   Prometheus endpoint is a separate surface
   ([docs/metrics.md](./metrics.md)); the usage rows are accounting, not a metrics

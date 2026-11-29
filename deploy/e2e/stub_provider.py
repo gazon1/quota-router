@@ -18,6 +18,8 @@ between scenarios, so a scenario is deterministic and needs no provider key:
   down       inference answers 503
   rate       inference answers 429
   truncated  inference answers 200 with a body that stops short
+  stream     a streamed answer that stays open, so a caller can walk away
+  streamcut  a streamed answer that stops short after a chunk
 
 It is a Litestar application served by uvicorn. The dependencies are declared
 in deploy/e2e/pyproject.toml and installed with uv, so the image builds the
@@ -35,6 +37,7 @@ same reason: it writes the request path back.
 
 Run: uv run stub_provider.py <port>
 """
+import asyncio
 import inspect
 import json
 import logging
@@ -78,6 +81,11 @@ FAILURES = {
     "down": (503, "provider unavailable"),
     "rate": (429, "rate limit reached"),
 }
+
+# The modes that answer with a stream. The double speaks the OpenAI-shaped
+# streaming protocol for them, so the proxy's streaming path is exercised the
+# way a real provider exercises it.
+STREAM_MODES = ("stream", "streamcut")
 
 
 def mode() -> str:
@@ -157,6 +165,63 @@ def truncated_response(model: str) -> Stream:
     )
 
 
+def sse_chunk(model: str, content: str, finish_reason=None) -> bytes:
+    """One chunk of an OpenAI-shaped stream."""
+    chunk = {
+        "id": "chatcmpl-stub-1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": finish_reason,
+        }],
+    }
+    return b"data: " + json.dumps(chunk).encode() + b"\n\n"
+
+
+def stream_response(model: str, cut: bool) -> Stream:
+    """A streamed answer, whole or cut short.
+
+    The cut answer stops before its end and declares a length it does not
+    deliver, so the client sees a stream that began and did not arrive whole:
+    the case a partial stream is. The whole answer stays open long enough for
+    the caller to walk away in the middle of it.
+    """
+    if cut:
+        chunks = [sse_chunk(model, "po"), sse_chunk(model, "ng")]
+
+        async def broken():
+            # The first chunk is delivered before the stream breaks, and the
+            # pause makes it so: the scenario is the same every time, and the
+            # caller really got part of the answer.
+            yield chunks[0]
+            await asyncio.sleep(0.5)
+            yield chunks[1]
+
+        return Stream(
+            broken(),
+            status_code=200,
+            media_type="text/event-stream",
+            headers={"Content-Length": str(sum(len(c) for c in chunks) + 64)},
+        )
+
+    async def whole():
+        for _ in range(40):
+            yield sse_chunk(model, "po")
+            await asyncio.sleep(0.25)
+        yield sse_chunk(model, "", "stop")
+        yield b"data: [DONE]\n\n"
+
+    return Stream(
+        whole(),
+        status_code=200,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
 @post(CHAT_PATH, status_code=200)
 async def chat(request: Request) -> Response:
     raw, body = await read_body(request)
@@ -169,6 +234,8 @@ async def chat(request: Request) -> Response:
     model = safe_model(body.get("model"))
     if m == "truncated":
         return truncated_response(model)
+    if m in STREAM_MODES and body.get("stream"):
+        return stream_response(model, cut=m == "streamcut")
     return Response(completion(model, "pong", "stop", COMPLETION_TOKENS), status_code=200)
 
 

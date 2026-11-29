@@ -46,3 +46,15 @@ jobs:
           GOTOOLCHAIN: go1.27.4
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  shim:
+    # The usage callback shim (issue #69) is Python and runs inside the proxy
+    # image, so its tests run here: the standard library alone, no install.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: the usage callback shim's tests
+        run: python3 -m unittest discover -s deploy -p "test_*.py"
