@@ -5,11 +5,12 @@
 # against a provider double. This script verifies the deployment the operator
 # actually configured, with the credentials it actually uses.
 #
-# It changes nothing: it does not start, stop or reconfigure a single
-# container. It asks the controller for one route, calls the proxy once with
-# the alias that route returned and reports one usage attempt. The deployment
-# keeps serving exactly as before; the only additions are one routing decision
-# and one usage row.
+# It does not change the deployment's configuration or its container lifecycle:
+# it does not start, stop or reconfigure a single container. It asks the
+# controller for one route, calls the proxy once with the alias that route
+# returned and reports one usage attempt. The deployment keeps serving exactly
+# as before; what the run leaves behind is one routing decision and one usage
+# row, and those stay in the database.
 #
 # It does spend the provider's quota: the proxy call is a real model call.
 #
