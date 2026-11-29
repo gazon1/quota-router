@@ -214,7 +214,9 @@ container, rewrites no configuration and restarts nothing. The deployment keeps
 serving exactly as it did; the only additions are one routing decision and one
 usage row, the same rows a working agent produces. The session pin the route
 created is deleted again at the end of the run, so the run leaves no session
-behind either - a session the operator named in
+behind either - and the deletion is registered as a cleanup right after the
+route succeeded, so a run that fails later (a proxy that answers an error, a
+timeout) releases the pin too. A session the operator named in
 `QUOTA_ROUTER_LIVE_SESSION` is not released, because its pin is not the run's
 to delete.
 

@@ -12,7 +12,8 @@
 // proxy with the alias that route returned and reports one usage attempt - the
 // same traffic the agent produces in production. The only additions to the
 // deployment's state are one routing decision and one usage row; the session
-// pin the route created is deleted again at the end of the run.
+// pin the route created is deleted again at the end of the run, and also when
+// the run fails earlier.
 //
 // It is off unless QUOTA_ROUTER_LIVE=1: the ordinary smoke run must never
 // reach a real provider.
@@ -21,6 +22,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -154,6 +156,23 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 	}
 	t.Logf("the controller routed the request to %s/%s", routed.Provider, routed.Alias)
 
+	// The route pinned this session to the provider it picked. The deployment
+	// is left as it was found, so the pin is deleted again. The cleanup is
+	// registered here, right after the route succeeded: a later failure - a
+	// proxy that answers an error, a timeout - must not leave the pin in the
+	// deployment's database.
+	released := false
+	if cfg.ownSession {
+		t.Cleanup(func() {
+			if released {
+				return
+			}
+			if err := releaseLiveSession(cfg); err != nil {
+				t.Errorf("release the temporary session: %v", err)
+			}
+		})
+	}
+
 	// The proxy call is made in the test's own scope, like the route: the
 	// report below carries what it answered, so a failed call must stop the
 	// run instead of reporting an attempt that never happened.
@@ -219,38 +238,48 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		if !cfg.ownSession {
 			t.Skip("the session is the operator's own; its pin is not this run's to delete")
 		}
-		// The route pinned this session to the provider it picked. The
-		// deployment is left as it was found, so the pin is deleted again:
-		// the next decision for this session starts from the normal
-		// candidate set.
-		url := cfg.controllerURL + "/v1/sessions/" + pathEscape(cfg.session) + "/release"
-		req, err := http.NewRequest(http.MethodPost, url, nil)
-		if err != nil {
-			t.Fatalf("build the release request: %v", err)
+		if err := releaseLiveSession(cfg); err != nil {
+			t.Fatalf("release the temporary session: %v", err)
 		}
-		if cfg.token != "" {
-			req.Header.Set("Authorization", "Bearer "+cfg.token)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("release the session: %v", err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("read the release answer: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("the release answered %d", resp.StatusCode)
-		}
-		var out struct {
-			Status string `json:"status"`
-		}
-		decode(t, body, &out)
-		if out.Status != "released" {
-			t.Errorf("the release answered %q, want %q", out.Status, "released")
-		}
+		released = true
 	})
+}
+
+// releaseLiveSession deletes the pin the route put on the session.
+//
+// The deployment is left as it was found, so the pin is deleted again: the
+// next decision for this session starts from the normal candidate set.
+func releaseLiveSession(cfg liveConfig) error {
+	url := cfg.controllerURL + "/v1/sessions/" + pathEscape(cfg.session) + "/release"
+	req, err := http.NewRequest(http.MethodPost, url, nil)
+	if err != nil {
+		return fmt.Errorf("build the release request: %w", err)
+	}
+	if cfg.token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("release the session: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read the release answer: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the release answered %d", resp.StatusCode)
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return fmt.Errorf("decode the release answer: %w", err)
+	}
+	if out.Status != "released" {
+		return fmt.Errorf("the release answered %q, want %q", out.Status, "released")
+	}
+	return nil
 }
 
 // pathEscape escapes a path segment. The session id is the only part of the
