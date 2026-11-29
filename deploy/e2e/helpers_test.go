@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -280,20 +281,74 @@ func (r *smokeRun) decisionOnRecord(t *testing.T, ctx context.Context, id string
 		t.Fatalf("read the decisions: %v", err)
 	}
 	defer resp.Body.Close()
+	found, err := decisionInAnswer(resp, id)
+	if err != nil {
+		t.Fatalf("read the decisions: %v", err)
+	}
+	return found
+}
+
+// decisionInAnswer reports whether the controller's answer holds the decision.
+//
+// An answer that does not say whether the decision is there is an error and
+// not an absent decision: a controller that fails must not be read as a
+// controller that forgot the decision.
+func decisionInAnswer(resp *http.Response, id string) (bool, error) {
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("the controller answered %d", resp.StatusCode)
+	}
 	var out struct {
 		Decisions []struct {
 			DecisionID string `json:"decision_id"`
 		} `json:"decisions"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatalf("decode the decisions: %v", err)
+		return false, fmt.Errorf("decode the decisions: %w", err)
 	}
 	for _, d := range out.Decisions {
 		if d.DecisionID == id {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// TestDecisionInAnswer proves that only a successful answer can say that a
+// decision is gone: an answer of a failing controller is an error.
+func TestDecisionInAnswer(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+		fails  bool
+	}{
+		{name: "the decision is on record", status: http.StatusOK, body: `{"decisions":[{"decision_id":"d1"}]}`, want: true},
+		{name: "the decision is not on record", status: http.StatusOK, body: `{"decisions":[]}`},
+		{name: "the controller fails with an empty list", status: http.StatusInternalServerError, body: `{"decisions":[]}`, fails: true},
+		{name: "the controller fails with an error", status: http.StatusBadGateway, body: `{"error":"bad gateway"}`, fails: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: c.status,
+				Body:       io.NopCloser(strings.NewReader(c.body)),
+			}
+			got, err := decisionInAnswer(resp, "d1")
+			if c.fails {
+				if err == nil {
+					t.Fatalf("the answer %d was read as a decision that is gone", c.status)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("the answer was rejected: %v", err)
+			}
+			if got != c.want {
+				t.Fatalf("the answer was read as %v, want %v", got, c.want)
+			}
+		})
+	}
 }
 
 // waitController waits until the controller answers or stops answering.
