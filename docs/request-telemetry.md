@@ -2,7 +2,7 @@
 
 Issue: [gazon1/quota-router#23](https://github.com/gazon1/quota-router/issues/23)
 Code: [internal/store/types.go](../internal/store/types.go),
-[internal/store/query.go](../internal/store/query.go),
+[internal/store/usage_query.go](../internal/store/usage_query.go),
 [internal/server/usage.go](../internal/server/usage.go),
 [internal/agent/agent.go](../internal/agent/agent.go)
 
@@ -234,6 +234,12 @@ absent count is not zero. **#26** derives metrics from the same semantics and
 must aggregate on the bounded values only — outcome, error class, stream
 state, provider, task class — never on `event_id`, `request_id` or
 `decision_id`.
+
+**#24** aggregates these events into the descriptive report
+(`quota-controller performance`) and, with **#25**, feeds the performance
+preference. Neither of them reinterprets an event: a missing measurement is
+missing, a retry is one request, and an event nobody reported is not in the
+report at all ([docs/performance-analysis.md](./performance-analysis.md)).
 
 ## The route side
 

@@ -131,6 +131,37 @@ shadow:
   min_observation_duration: 24h
   min_correlated_observations: 100
 
+performance:
+  # The performance preference breaks a tie the configured order leaves open
+  # (#25). It is off by default: a deployment that never mentions it behaves
+  # exactly as it did before. When it is on, it is consulted after the hard
+  # constraints, after a viable session affinity and after the configured
+  # provider/model priorities, and it only compares candidates that order does
+  # not distinguish. It never overrides a hard constraint, a viable affinity or
+  # an explicit override. See docs/performance-analysis.md.
+  enabled: false
+  # The measurement the comparison uses: total_latency or ttft. The two are
+  # different measurements and are never compared with each other.
+  metric: total_latency
+  # The observation window the summaries cover. Two candidates are only
+  # compared when their summaries cover the same window.
+  window: 24h
+  # Samples a summary needs before it may influence a decision. Below it the
+  # summary is unknown, not zero.
+  min_samples: 20
+  # How old the newest observation of a summary may be. An older summary is
+  # stale and is not acted on.
+  max_age: 2h
+  # The improvement a challenger needs over the current route. At least one of
+  # the two thresholds has to be positive; both apply when both are set.
+  min_improvement_ms: 50
+  min_improvement_ratio: 0.1
+  # How far the evidence has to be spread over time: a burst of requests is not
+  # a sustained advantage.
+  sustained_window: 15m
+  # How long a session may not switch because of performance after it did.
+  cooldown: 30m
+
 sqlite:
   path: quota-router.db
   # How long to wait for another writer before reporting a busy database.

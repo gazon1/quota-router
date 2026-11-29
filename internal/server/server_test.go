@@ -81,9 +81,26 @@ type fakeStore struct {
 	// lastAttempt is the per-provider freshness anchor the status and selection
 	// reads compare the persisted observation against.
 	lastAttempt map[string]time.Time
+	// cycleIDs names the poll_cycle_id of the rows a provider holds. The
+	// SQLite contract surfaces a provider only when its snapshot, its health
+	// observation and its poll-state anchor carry the same id, so rows of
+	// different cycles must not be combined into one.
+	cycleIDs map[string]fakeCycleIDs
 	// pollErr fails the batch cycle read the status and selection paths use.
 	pollErr error
 }
+
+// fakeCycleIDs are the poll_cycle_ids of one provider's rows. A zero id means
+// the row belongs to the default cycle.
+type fakeCycleIDs struct {
+	snapshot int64
+	health   int64
+	anchor   int64
+}
+
+// defaultCycleID is the poll_cycle_id of a row the fake does not assign one
+// to.
+const defaultCycleID = 1
 
 func (f *fakeStore) SessionAffinity(_ context.Context, sessionID string) (store.SessionAffinity, bool, error) {
 	f.mu.Lock()
@@ -119,26 +136,103 @@ func (f *fakeStore) DeleteSessionAffinity(_ context.Context, sessionID string) e
 }
 
 // PollCycles maps the fake store's snapshot, health and last-attempt rows onto
-// the batch cycle read the status and selection paths use. A provider without a
-// snapshot row is absent from the map, like an absent poll cycle: nothing may be
-// fresh without one.
+// the batch cycle read the status and selection paths use. It mirrors the
+// SQLite contract: a provider is present only when its snapshot, its health
+// observation and its poll-state anchor all exist and carry the same
+// poll_cycle_id. A half-written or mismatched cycle is absent from the map, so
+// a reader treats it as stale instead of acting on rows that were never
+// committed together. The fake holds one cycle per provider, so a newer
+// incomplete cycle hiding an older complete one is not modelled.
 func (f *fakeStore) PollCycles(_ context.Context) (map[string]store.PollCycle, error) {
 	if f.pollErr != nil {
 		return nil, f.pollErr
 	}
 	out := map[string]store.PollCycle{}
 	for _, sn := range f.snaps {
-		c := out[sn.Provider]
-		c.Snapshot = sn
-		c.AttemptAt = f.lastAttempt[sn.Provider]
-		out[sn.Provider] = c
-	}
-	for _, h := range f.health {
-		c := out[h.Provider]
-		c.Health = h
-		out[h.Provider] = c
+		ids := f.rowCycles(sn.Provider)
+		health, ok := f.healthOf(sn.Provider)
+		if !ok {
+			continue
+		}
+		attemptAt, ok := f.lastAttempt[sn.Provider]
+		if !ok {
+			continue
+		}
+		if ids.snapshot != ids.health || ids.snapshot != ids.anchor {
+			continue
+		}
+		out[sn.Provider] = store.PollCycle{
+			Provider:  sn.Provider,
+			CycleID:   ids.snapshot,
+			Snapshot:  sn,
+			Health:    health,
+			AttemptAt: attemptAt,
+		}
 	}
 	return out, nil
+}
+
+// rowCycles are the poll_cycle_ids of a provider's rows, with the default
+// cycle filled in for the rows the fake does not assign one to.
+func (f *fakeStore) rowCycles(provider string) fakeCycleIDs {
+	ids := f.cycleIDs[provider]
+	if ids.snapshot == 0 {
+		ids.snapshot = defaultCycleID
+	}
+	if ids.health == 0 {
+		ids.health = defaultCycleID
+	}
+	if ids.anchor == 0 {
+		ids.anchor = defaultCycleID
+	}
+	return ids
+}
+
+// healthOf is the newest health observation of a provider.
+func (f *fakeStore) healthOf(provider string) (store.HealthRecord, bool) {
+	var out store.HealthRecord
+	found := false
+	for _, h := range f.health {
+		if h.Provider == provider {
+			out, found = h, true
+		}
+	}
+	return out, found
+}
+
+// The SQLite contract surfaces a provider only when its snapshot, its health
+// observation and its poll-state anchor were committed as one cycle. A health
+// row without a matching snapshot is not a cycle, so the provider must be
+// absent from the batch read instead of appearing with an empty snapshot.
+func TestPollCyclesOmitsHealthWithoutSnapshot(t *testing.T) {
+	st := &fakeStore{
+		health:      []store.HealthRecord{healthRec("commandcode", store.Healthy)},
+		lastAttempt: map[string]time.Time{"commandcode": time.Now().UTC()},
+	}
+
+	cycles, err := st.PollCycles(context.Background())
+	require.NoError(t, err)
+	assert.NotContains(t, cycles, "commandcode", "a health row without a snapshot was read as a cycle")
+}
+
+// Rows of different cycles are not combined: a snapshot of one cycle and a
+// health observation of another do not make a cycle, so the provider is
+// absent. A provider whose three rows share a cycle is still read.
+func TestPollCyclesDoesNotCombineDifferentCycleIDs(t *testing.T) {
+	st := &fakeStore{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
+		cycleIDs: map[string]fakeCycleIDs{"commandcode": {snapshot: 1, health: 2, anchor: 1}},
+	}
+
+	cycles, err := st.PollCycles(context.Background())
+	require.NoError(t, err)
+	assert.NotContains(t, cycles, "commandcode", "rows of different cycles were combined into a cycle")
+	require.Contains(t, cycles, "minimax", "a provider with one committed cycle is missing")
 }
 func (f *fakeStore) SaveRoutingDecision(_ context.Context, r store.RoutingDecisionRecord) error {
 	f.mu.Lock()
@@ -257,6 +351,10 @@ func TestSelectEndpointNoEligible(t *testing.T) {
 	st := &fakeStore{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaExhausted, 0), quotaSnap("minimax", store.QuotaExhausted, 0)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: st, Decisions: st})
 
@@ -325,6 +423,10 @@ func TestSelectEndpointPersistenceFailure(t *testing.T) {
 		snaps:   []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
 		health:  []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
 		saveErr: context.DeadlineExceeded,
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
 	}
 	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: st, Decisions: st})
 
@@ -589,10 +691,12 @@ func TestSelectEndpointDoesNotRouteOnMissingPollState(t *testing.T) {
 	}
 }
 
-// The status endpoint must not read a persisted quota row as current when no
-// poll ever anchored it: the row is stale, with its last-known window kept for
-// diagnostics.
-func TestStatusEndpointStaleQuotaWhenPollStateMissing(t *testing.T) {
+// A persisted quota row that no poll ever anchored is not a cycle: the cycle
+// read joins the snapshot, the health observation and the poll-state anchor,
+// so a row without its anchor is invisible. Status reports the provider
+// without quota and without health instead of reading an unanchored row as
+// current quota.
+func TestStatusEndpointIgnoresUnanchoredRows(t *testing.T) {
 	cfg := testRoutingConfig()
 	st := &fakeStore{
 		snaps:  []store.QuotaSnapshot{quotaSnap("minimax", store.QuotaAvailable, 80)},
@@ -617,17 +721,14 @@ func TestStatusEndpointStaleQuotaWhenPollStateMissing(t *testing.T) {
 			found = &resp.Providers[i]
 		}
 	}
-	if found == nil || found.Quota == nil {
-		t.Fatalf("providers=%+v quota=%+v", resp.Providers, found)
+	if found == nil {
+		t.Fatalf("providers=%+v", resp.Providers)
 	}
-	if found.Quota.State != "UNKNOWN" {
-		t.Fatalf("quota state = %q, want UNKNOWN for a row without poll state", found.Quota.State)
+	if found.Quota != nil {
+		t.Fatalf("quota=%+v, want none for a row without a committed cycle", found.Quota)
 	}
-	if found.Quota.UnknownReason != "STALE_OBSERVATION" {
-		t.Fatalf("unknown reason = %q, want STALE_OBSERVATION", found.Quota.UnknownReason)
-	}
-	if got := len(found.Quota.Windows); got != 1 {
-		t.Fatalf("windows = %d, want the last-known window retained for diagnostics", got)
+	if found.Health != nil {
+		t.Fatalf("health=%+v, want none for a row without a committed cycle", found.Health)
 	}
 }
 
@@ -643,6 +744,7 @@ func TestStatusEndpointStaleHealthNotHealthy(t *testing.T) {
 			State:      store.Healthy,
 			ObservedAt: time.Now().UTC().Add(-2 * time.Hour),
 		}},
+		lastAttempt: map[string]time.Time{"minimax": time.Now().UTC()},
 	}})
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
@@ -688,6 +790,7 @@ func TestStatusEndpointHealthFreshnessMatchesRouting(t *testing.T) {
 					State:      store.Healthy,
 					ObservedAt: tt.observedAt,
 				}},
+				lastAttempt: map[string]time.Time{"minimax": time.Now().UTC()},
 			}})
 
 			req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
@@ -722,6 +825,7 @@ func TestStatusEndpointFutureHealthIsStale(t *testing.T) {
 			State:      store.Healthy,
 			ObservedAt: time.Now().UTC().Add(2 * time.Minute),
 		}},
+		lastAttempt: map[string]time.Time{"minimax": time.Now().UTC()},
 	}})
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)

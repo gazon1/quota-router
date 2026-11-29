@@ -30,6 +30,11 @@ type recorder struct {
 	health   []store.HealthRecord
 	attempts map[string]time.Time
 	success  map[string]time.Time
+	// persistedAt is when each cycle reached the sink, in the order the cycles
+	// were persisted. A test that measures the cadence between polls reads it:
+	// the count of cycles depends on when the poller is cancelled, but the
+	// spacing between them does not.
+	persistedAt []time.Time
 	// fail rejects sink writes, and failOp names one ("snapshot", "health" or
 	// "poll") or leaves it unset to reject all of them.
 	fail   bool
@@ -55,6 +60,7 @@ func (r *recorder) SavePollResult(_ context.Context, result store.PollResult) er
 		r.snaps = append(r.snaps, result.Snapshot)
 		r.health = append(r.health, result.Health)
 		r.attempts[result.Provider] = result.AttemptedAt
+		r.persistedAt = append(r.persistedAt, time.Now())
 		if result.SuccessAt != nil {
 			r.success[result.Provider] = *result.SuccessAt
 		}
@@ -75,6 +81,13 @@ func (r *recorder) snapshots() []store.QuotaSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]store.QuotaSnapshot(nil), r.snaps...)
+}
+
+// persistedTimes returns when each cycle reached the sink, in order.
+func (r *recorder) persistedTimes() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]time.Time(nil), r.persistedAt...)
 }
 
 func (r *recorder) successAt(provider string) time.Time {
@@ -543,9 +556,24 @@ func TestRecoveryDoesNotBurst(t *testing.T) {
 	cancel()
 	<-done
 
-	// Outage, one recovery poll, then the next normal cadence: exactly one poll
-	// per interval, and the missed ticks were not replayed.
-	assert.Len(t, rec.snapshots(), 3, "one per cadence, no catch-up burst")
+	// The outage attempt, the recovery poll and the next normal cadence poll
+	// were persisted.
+	persisted := rec.persistedTimes()
+	require.GreaterOrEqual(t, len(persisted), 3, "the outage, the recovery poll and the next cadence poll were persisted")
+
+	// One poll per cadence: no two consecutive observations are closer than
+	// one interval, so the ticks the outage used up were not replayed as a
+	// burst.
+	//
+	// The number of polls is not asserted. A poll that was already in flight
+	// when the cancel landed is persisted too, so the count depends on the
+	// scheduling between the last observation and the cancellation; the
+	// spacing does not.
+	for i := 1; i < len(persisted); i++ {
+		gap := persisted[i].Sub(persisted[i-1])
+		assert.GreaterOrEqual(t, gap, p.Interval,
+			"the polls %d and %d are %s apart, want at least the interval of %s: the missed ticks were replayed", i-1, i, gap, p.Interval)
+	}
 }
 
 // The retry delay is exponential, capped, and jittered within the upper half.
@@ -707,4 +735,30 @@ func TestOutcomesSurviveStoreValidation(t *testing.T) {
 			}), "SavePollResult")
 		})
 	}
+}
+
+// The polling path persists its cycle through SavePollResult, and the
+// committed cycle must be visible through the cycle read the routing and
+// status paths use: the snapshot, the health observation and the freshness
+// anchor belong to one cycle, so a reader never sees a half-written cycle.
+func TestPolledCycleIsVisibleThroughPollCycles(t *testing.T) {
+	st, err := store.Open(store.Config{Path: filepath.Join(t.TempDir(), "test.db"), BusyTimeout: 5 * time.Second}, testLog())
+	require.NoError(t, err, "Open")
+	defer st.Close()
+	require.NoError(t, st.Migrate(context.Background()), "Migrate")
+
+	p := New(time.Hour, 3*time.Hour, testLog(), st, Target{Name: "minimax", Source: SourceFunc(func(context.Context) (quota.Snapshot, quota.ProviderState) {
+		return good(), healthy()
+	})})
+	p.Attempts = 1
+	p.poll(context.Background(), p.Targets[0], &loopState{})
+
+	cycles, err := st.PollCycles(context.Background())
+	require.NoError(t, err, "PollCycles")
+	cycle, ok := cycles["minimax"]
+	require.True(t, ok, "the polled cycle is not visible through PollCycles: %+v", cycles)
+	assert.Equal(t, store.QuotaAvailable, cycle.Snapshot.State)
+	assert.Equal(t, store.Healthy, cycle.Health.State)
+	assert.False(t, cycle.AttemptAt.IsZero(), "the committed cycle has no freshness anchor")
+	assert.Positive(t, cycle.CycleID, "the committed cycle has no cycle id")
 }
