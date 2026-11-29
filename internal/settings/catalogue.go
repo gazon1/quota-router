@@ -7,6 +7,9 @@ import "sort"
 type Catalogue struct {
 	ModelAliases map[string]Model
 	Routing      Routing
+	// Performance is the performance preference policy. It is disabled by
+	// default, and then it has no effect on any decision.
+	Performance Performance
 }
 
 // SortedAliases returns catalogue aliases in a stable order.

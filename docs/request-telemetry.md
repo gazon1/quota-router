@@ -235,6 +235,12 @@ must aggregate on the bounded values only — outcome, error class, stream
 state, provider, task class — never on `event_id`, `request_id` or
 `decision_id`.
 
+**#24** aggregates these events into the descriptive report
+(`quota-controller performance`) and, with **#25**, feeds the performance
+preference. Neither of them reinterprets an event: a missing measurement is
+missing, a retry is one request, and an event nobody reported is not in the
+report at all ([docs/performance-analysis.md](./performance-analysis.md)).
+
 ## The route side
 
 `routing_decisions` stays the record of a routing decision, and it carries the

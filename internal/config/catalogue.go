@@ -16,5 +16,5 @@ func (c Config) Catalogue() settings.Catalogue {
 	for alias, m := range c.LiteLLM.ModelAliases {
 		models[alias] = m.runtime()
 	}
-	return settings.Catalogue{ModelAliases: models, Routing: c.Routing.runtime()}
+	return settings.Catalogue{ModelAliases: models, Routing: c.Routing.runtime(), Performance: c.Performance.runtime()}
 }

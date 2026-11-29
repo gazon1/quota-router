@@ -416,6 +416,7 @@ func usageRecordByIdentity(ctx context.Context, tx *sql.Tx, requestID string, at
 func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 	var (
 		u                                                    UsageRecord
+		requestID, eventID                                   sql.NullString
 		model, taskClass, routeSource, inputProv, outputProv sql.NullString
 		errorClass, streamState                              sql.NullString
 		input, output                                        sql.NullInt64
@@ -424,12 +425,17 @@ func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 		observedAt, receivedAt                               string
 		observedAtReported                                   int
 	)
-	err := row.Scan(&u.RequestID, &u.Attempt, &u.EventID, &u.SchemaVersion, &u.Provider, &model,
+	err := row.Scan(&requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
 		&taskClass, &routeSource, &input, &inputProv, &output, &outputProv, &u.Source, &u.Outcome,
 		&errorClass, &streamState, &ttft, &latency, &decisionID, &observedAt, &observedAtReported, &receivedAt)
 	if err != nil {
 		return UsageRecord{}, err
 	}
+	// The request id and the event id are nullable: a source may report an
+	// attempt without one. They stay empty, and an empty request id means the
+	// attempt cannot be grouped with its siblings.
+	u.RequestID = requestID.String
+	u.EventID = eventID.String
 	u.Model = model.String
 	u.TaskClass = taskClass.String
 	u.RouteSource = RouteSource(routeSource.String)
@@ -1063,6 +1069,11 @@ type Retention struct {
 // even when the configuration asks for more history than the controller holds.
 const maxUsageRetention = 365 * 24 * time.Hour
 
+// performanceSessionTTL is how long a performance hysteresis row survives
+// without being touched. It bounds the table: a row nobody updated for a week
+// describes a session nobody is using.
+const performanceSessionTTL = 7 * 24 * time.Hour
+
 // pruneBatch is how many rows one cleanup statement deletes, and
 // maxPruneBatches bounds how many batches one run performs. Pruning in batches
 // keeps each statement short: a cleanup that ran as one huge delete would hold
@@ -1109,6 +1120,22 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 		}
 		if n > 0 {
 			deleted["session_affinity"] = n
+		}
+
+		// The performance hysteresis state belongs to a live session. A row
+		// nobody touched for a week describes a session nobody is using, so it
+		// goes with a fixed bound: it is not history, and no operator has to
+		// configure its age.
+		res, err = tx.ExecContext(ctx, `DELETE FROM performance_sessions WHERE updated_at < ?`, ts(now.Add(-performanceSessionTTL)))
+		if err != nil {
+			return classify(err)
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return classify(err)
+		}
+		if n > 0 {
+			deleted["performance_sessions"] = n
 		}
 
 		for _, p := range []struct {

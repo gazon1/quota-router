@@ -169,9 +169,40 @@ is scoped to its provider. When configured, every enabled catalogue alias must b
 listed. Hard constraints, request-level overrides, and decision explanations are
 owned by #16/#17/#29; this config supplies the static default order. Session
 affinity is applied before this order and is persisted per session
-([docs/session-affinity.md](./docs/session-affinity.md)); performance tie-breaks
-are implemented in the selector but no observation store feeds them yet. See
+([docs/session-affinity.md](./docs/session-affinity.md)); the performance
+preference is applied last and only among candidates this order does not
+distinguish ([docs/performance-analysis.md](./docs/performance-analysis.md)).
+See
 [docs/routing-priorities.md](./docs/routing-priorities.md).
+
+## Performance analysis and the performance preference
+
+`quota-controller performance` prints a read-only report over the canonical
+request/outcome events the controller already stores: request and outcome
+counts, latency and TTFT percentiles, the error rate with its numerator and
+denominator, a time-bucket trend and how fresh the newest observation is. It
+opens the database without migrating it, writes nothing and never changes a
+route. It is descriptive only: it does not predict future performance, it does
+not infer provider quota, and a statistic that was not measured is printed as
+`not reported`, never as zero.
+
+The same events feed a routing preference, which is **off by default**
+(`performance.enabled`). When it is on, it is a soft tie-break inside the
+existing decision: it is consulted after the hard constraints, after a viable
+session affinity and after the configured provider/model priorities, it only
+compares candidates that order does not distinguish, and it never overrides a
+hard constraint, a viable affinity or an explicit override. A challenger has to
+beat the current route by every configured threshold, on fresh, sample-sufficient
+evidence that is spread over the sustained window; a switch starts a cooldown.
+The routing path reads the evidence with the store's largest read (`100000`
+events): a read that hit that bound describes the newest events of the window
+rather than the window, so it is not compared at all and the session keeps the
+route it holds. The analysis bounds how many groups it holds as well (`200`),
+and a group set that hit that bound is not the window either, so it is not
+compared either. The decision carries the whole comparison — the two summaries,
+the difference, the thresholds, the reason and the rule that blocked a switch.
+Turning the setting off restores the previous behaviour completely. See
+[docs/performance-analysis.md](./docs/performance-analysis.md).
 
 ## Session affinity
 
@@ -181,7 +212,11 @@ missing quota observation. A durable exclusion moves it: exhausted quota, an
 unavailable provider, a disabled alias, or a provider cooldown — a cooldown is an
 explicit "no traffic" decision, not missing information, so a new request respects
 it. Expiry moves it too, and so does an explicit act:
-`POST /v1/sessions/{id}/release` or a manual override in the request. See
+`POST /v1/sessions/{id}/release` or a manual override in the request. Releasing a
+session drops its performance hysteresis with it, so a reused session id starts
+without an inherited routing preference; a release that cannot delete that state
+fails instead of claiming success, and both deletes are idempotent, so the
+retry is safe. See
 [docs/session-affinity.md](./docs/session-affinity.md).
 
 ## Turn boundaries
@@ -363,6 +398,15 @@ environment is a startup error too.
 | `QUOTA_ROUTER_SHADOW__ENABLED` | `false` | Evaluate the routing policy on a read-only shadow branch and persist the hypothetical result (#28) |
 | `QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION` | `24h` | Minimum span the observations must cover before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS` | `100` | Minimum number of evaluations correlated to an observed request before the report may call the evidence sufficient |
+| `QUOTA_ROUTER_PERFORMANCE__ENABLED` | `false` | Let measured performance break a tie the configured order leaves open (#25) |
+| `QUOTA_ROUTER_PERFORMANCE__METRIC` | `total_latency` | Measurement the comparison uses: `total_latency` or `ttft`; the two are never mixed |
+| `QUOTA_ROUTER_PERFORMANCE__WINDOW` | `24h` | Observation window the compared summaries cover |
+| `QUOTA_ROUTER_PERFORMANCE__MIN_SAMPLES` | `20` | Samples a summary needs before it may influence a decision |
+| `QUOTA_ROUTER_PERFORMANCE__MAX_AGE` | `2h` | How old the newest observation of a summary may be |
+| `QUOTA_ROUTER_PERFORMANCE__MIN_IMPROVEMENT_MS` | `50` | Absolute improvement (ms) a challenger needs over the current route; `0` disables it |
+| `QUOTA_ROUTER_PERFORMANCE__MIN_IMPROVEMENT_RATIO` | `0.1` | Relative improvement a challenger needs over the current route; `0` disables it |
+| `QUOTA_ROUTER_PERFORMANCE__SUSTAINED_WINDOW` | `15m` | How far the evidence has to be spread over time; a burst of requests is not a sustained advantage |
+| `QUOTA_ROUTER_PERFORMANCE__COOLDOWN` | `30m` | How long a session may not switch because of performance after it did |
 | `QUOTA_ROUTER_SQLITE__PATH` | `quota-router.db` | SQLite file path |
 | `QUOTA_ROUTER_SQLITE__BUSY_TIMEOUT` | `5s` | SQLite busy timeout |
 | `QUOTA_ROUTER_SQLITE__RETENTION__QUOTA_SNAPSHOTS` | `720h` | Keep quota snapshots this long (`0` keeps all) |

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/performance"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
 )
@@ -60,6 +61,10 @@ type Decision struct {
 	// PerformanceInfluenced reports whether performance data influenced the
 	// selected candidate among equal-priority candidates.
 	PerformanceInfluenced bool `json:"performance_influenced"`
+	// Performance explains what the performance preference did with this
+	// decision. It is nil when the preference is off, and then it had no
+	// effect at all.
+	Performance *PerformanceExplanation `json:"performance,omitempty"`
 	// OverrideRequested reports whether the request carried a manual override.
 	OverrideRequested bool `json:"override_requested"`
 	// OverrideApplied reports whether the manual override selected the target.
@@ -131,14 +136,33 @@ type Affinity struct {
 // PerformanceRecord is a measured performance observation for a candidate.
 // Performance can only break ties among candidates with equal configured
 // priority and only when fresh and statistically meaningful.
+//
+// The record carries the facts a comparison needs to be honest: which metric
+// was measured, over which window, for which task class, and how many
+// observations it rests on. Two records are only comparable when those match.
 type PerformanceRecord struct {
 	Alias string
+	// Provider is the provider the summary describes.
+	Provider string
 	// Score is a comparable performance value where lower is better (for example,
 	// latency in milliseconds). Only meaningful when Fresh and Sufficient are true.
 	Score      float64
 	Fresh      bool
 	Sufficient bool
 	ObservedAt time.Time
+	// Metric is the measurement the score is. Total latency and time to first
+	// token are different measurements and are never compared with each other.
+	Metric performance.Metric
+	// TaskClass is the task class the summary covers. Empty is the aggregate
+	// over all task classes.
+	TaskClass string
+	// Samples is the number of observations the score rests on.
+	Samples int
+	// Span is how far those observations are spread over time. A sustained
+	// decision needs evidence that covers a period, not a burst of requests.
+	Span time.Duration
+	// Window is the observation window the summary covers.
+	Window time.Duration
 }
 
 // Selector evaluates routing requests against configuration and runtime state.
@@ -240,6 +264,7 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			overrideRejected := overrideEliminations(candidates, target)
 			d.recordStage("manual_override", []candidate{selected}, overrideRejected, "manual override applied after hard constraints")
 			d.Rejected = append(d.Rejected, overrideRejected...)
+			d.Performance = s.notConsulted(req, "the manual override selected the route")
 			d.DecisionID = decisionID(req, state, d, s.Catalogue)
 			return d
 		}
@@ -280,33 +305,38 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			affinityRejected := affinityEliminations(candidates, affinityCandidate.Alias)
 			d.recordStage("session_affinity", []candidate{affinityCandidate}, affinityRejected, note)
 			d.Rejected = append(d.Rejected, affinityRejected...)
+			// The affinity holds the route, so the performance preference is not
+			// consulted. The decision says so: an unexplained preference would
+			// read like an absent measurement.
+			d.Performance = s.notConsulted(req, "the session affinity retained the route")
 			d.DecisionID = decisionID(req, state, d, s.Catalogue)
 			return d
 		}
 	}
 	d.recordStage("session_affinity", candidates, nil, affinityStageNote(req, state, affinityApplies, d.Rejected))
 
-	ranked, prefInfluenced, perfInfluenced, rankReasons, selectionReason := s.rankCandidates(candidates, req, state)
-	if len(ranked) == 0 {
+	rank := s.rankCandidates(candidates, req, state)
+	if len(rank.ordered) == 0 {
 		d.Reasons = append(d.Reasons, "no eligible candidate after all decision stages")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
 		return d
 	}
 
-	selected := ranked[0]
+	selected := rank.ordered[0]
 	d.SelectedAlias = selected.Alias
 	d.SelectedProvider = selected.Provider
 	d.SelectedReasonCode = ReasonSelectedByPreference
-	d.SelectedReason = selectionReason
-	d.ConfiguredPreferenceInfluenced = prefInfluenced
-	d.PerformanceInfluenced = perfInfluenced
-	d.Reasons = append(d.Reasons, rankReasons...)
+	d.SelectedReason = rank.selection
+	d.ConfiguredPreferenceInfluenced = rank.prefInfluenced
+	d.PerformanceInfluenced = rank.perfInfluenced
+	d.Performance = rank.performance
+	d.Reasons = append(d.Reasons, rank.reasons...)
 	if cp, ok := s.configuredPriority(selected.Alias); ok {
 		d.ConfiguredPriority = &cp
 	}
-	d.recordStage("configured_preference", ranked, nil, "ranked by configured preference")
-	d.recordStage("performance_preference", ranked, nil, performanceStageNote(perfInfluenced))
-	d.recordStage("tie_break", ranked, nil, "stable alias ordering")
+	d.recordStage("configured_preference", rank.ordered, nil, "ranked by configured preference")
+	d.recordStage("performance_preference", rank.ordered, nil, performanceStageNote(rank.performance))
+	d.recordStage("tie_break", rank.ordered, nil, "stable alias ordering")
 	d.DecisionID = decisionID(req, state, d, s.Catalogue)
 	return d
 }
@@ -324,6 +354,16 @@ type SelectState struct {
 	Affinity *Affinity
 	// Performance holds optional performance records keyed by alias.
 	Performance map[string]PerformanceRecord
+	// PerformanceHysteresis is the session's performance state: the route
+	// performance prefers, the candidate ahead of it and since when, and the
+	// cooldown after the last switch. It is the zero value when the session
+	// has no performance state.
+	PerformanceHysteresis PerformanceHysteresis
+	// PerformanceTruncated reports that the performance evidence is not the
+	// whole window: the read hit its limit, or the analysis dropped groups.
+	// Such evidence may not be compared: the preference keeps the route the
+	// session has and waits for a complete read.
+	PerformanceTruncated bool
 	// QuotaMaxAge bounds how old a quota snapshot may be to be acted on. Zero
 	// fails closed: quota.StateAt treats non-positive max age as unknown. The
 	// server sets this from polling interval (3*interval); direct callers should
@@ -332,9 +372,6 @@ type SelectState struct {
 	// HealthMaxAge bounds how old a provider health observation may be to be
 	// acted on. Zero defaults to QuotaMaxAge.
 	HealthMaxAge time.Duration
-	// MaxPerformanceAge bounds performance freshness. Zero disables performance
-	// influence.
-	MaxPerformanceAge time.Duration
 }
 
 type candidate struct {

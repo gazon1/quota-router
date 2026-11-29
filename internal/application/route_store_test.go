@@ -46,7 +46,7 @@ func TestRouteOnRealStoreIgnoresProvidersWithoutACommittedCycle(t *testing.T) {
 	dec := &fakeDecisions{}
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
 
-	state, err := svc.loadSelectState(ctx, "s1")
+	state, err := svc.loadSelectState(ctx, "s1", "")
 	require.NoError(t, err)
 	assert.Contains(t, state.Quota, "commandcode", "committed cycle is not visible to routing")
 	assert.NotContains(t, state.Quota, "minimax", "provider without a committed cycle is routable")
@@ -75,7 +75,7 @@ func TestRouteOnRealStoreTreatsFutureCycleAsStale(t *testing.T) {
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
 		&fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
-	state, err := svc.loadSelectState(ctx, "s1")
+	state, err := svc.loadSelectState(ctx, "s1", "")
 	require.NoError(t, err)
 	q, ok := state.Quota["commandcode"]
 	require.True(t, ok, "committed cycle is not visible to routing")
@@ -109,7 +109,7 @@ func TestRouteOnRealStoreTreatsFutureObservationAsStale(t *testing.T) {
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
 		&fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
-	state, err := svc.loadSelectState(ctx, "s1")
+	state, err := svc.loadSelectState(ctx, "s1", "")
 	require.NoError(t, err)
 	q, ok := state.Quota["commandcode"]
 	require.True(t, ok, "committed cycle is not visible to routing")

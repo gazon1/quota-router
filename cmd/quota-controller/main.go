@@ -31,6 +31,8 @@ func main() {
 		switch os.Args[1] {
 		case "init-config":
 			os.Exit(initConfig(os.Args[2:], os.Stdout, os.Stderr))
+		case "performance":
+			os.Exit(performanceReport(os.Args[2:], os.Stdout, os.Stderr, time.Now().UTC()))
 		case "-h", "--help", "help":
 			fmt.Fprint(os.Stdout, helpText())
 			os.Exit(0)

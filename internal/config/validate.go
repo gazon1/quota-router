@@ -84,6 +84,9 @@ func formatValidationError(fe validator.FieldError) error {
 			}
 			return fmt.Errorf("%s must be in [0, 1], got %v", path, fe.Value())
 		}
+		if path == "performance.min_improvement_ratio" {
+			return fmt.Errorf("%s must be in [0, 1], got %v", path, fe.Value())
+		}
 		return fmt.Errorf("%s must be <= %s, got %v", path, fe.Param(), fe.Value())
 	case "oneof":
 		if strings.HasPrefix(path, "observability.level") {
@@ -155,6 +158,12 @@ func formatValidationError(fe validator.FieldError) error {
 		return fmt.Errorf("%s must be a host:port address, got %q", path, fe.Value())
 	case "reserve_gte_low_quota":
 		return fmt.Errorf("routing.reserve_fraction (%v) must be 0 or >= routing.low_quota_threshold (%s)", fe.Value(), fe.Param())
+	case "performance_min_samples":
+		return fmt.Errorf("%s must be a positive number of samples, got %v", path, fe.Value())
+	case "performance_improvement_required":
+		return fmt.Errorf("performance.min_improvement_ms (%v) and performance.min_improvement_ratio (%s) must not both be zero: at least one improvement threshold is required", fe.Value(), fe.Param())
+	case "performance_sustained_window_lte_window":
+		return fmt.Errorf("%s (%v) must not exceed performance.window (%s): the summaries could never evidence it", path, fe.Value(), fe.Param())
 	default:
 		return fmt.Errorf("%s is invalid", path)
 	}
@@ -199,6 +208,22 @@ func validateConfigStruct(sl validator.StructLevel) {
 		if _, _, err := net.SplitHostPort(c.Observability.MetricsAddr); err != nil {
 			sl.ReportError(c.Observability.MetricsAddr, "observability.metrics_addr", "metrics_addr", "metrics_addr", "")
 		}
+	}
+	// The performance rules only apply when performance is on: a deployment
+	// that never enables it is not judged by thresholds it does not use.
+	if !c.Performance.Enabled {
+		return
+	}
+	if c.Performance.MinSamples <= 0 {
+		sl.ReportError(c.Performance.MinSamples, "performance.min_samples", "min_samples", "performance_min_samples", "")
+	}
+	if c.Performance.MinImprovementMS <= 0 && c.Performance.MinImprovementRatio <= 0 {
+		sl.ReportError(c.Performance.MinImprovementMS, "performance.min_improvement_ms", "min_improvement_ms", "performance_improvement_required", fmt.Sprint(c.Performance.MinImprovementRatio))
+	}
+	if c.Performance.SustainedWindow > c.Performance.Window {
+		// The summaries cover the window, so a sustained window longer than it
+		// could never be evidenced: the preference would be on and inert.
+		sl.ReportError(c.Performance.SustainedWindow, "performance.sustained_window", "sustained_window", "performance_sustained_window_lte_window", c.Performance.Window.String())
 	}
 }
 

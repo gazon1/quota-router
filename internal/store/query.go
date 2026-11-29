@@ -112,6 +112,96 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 	return out, nil
 }
 
+// UsageAnalysisQuery selects the events a historical analysis reads.
+//
+// The window is the primary bound: an analysis reads the events of one window,
+// never the whole table. The limit is the second bound.
+type UsageAnalysisQuery struct {
+	// Since and Until bound the observation time. A zero bound is open.
+	Since, Until time.Time
+	// Provider, Model and TaskClass narrow the events further. Empty matches
+	// any value.
+	Provider, Model, TaskClass string
+	// Limit bounds how many events are returned. Zero uses the default.
+	Limit int
+}
+
+const (
+	// defaultUsageAnalysisLimit is what an analysis query without a limit
+	// returns.
+	defaultUsageAnalysisLimit = 10000
+	// MaxUsageAnalysisLimit is the hard cap on one analysis query. It is
+	// larger than the operational query limit because an analysis aggregates
+	// a window rather than showing recent rows, and it is still a cap: an
+	// analysis never loads the whole history into memory.
+	MaxUsageAnalysisLimit = 100000
+)
+
+// QueryUsageForAnalysis returns the events of one window for aggregation.
+//
+// The events come back newest observation first, and the limit keeps the
+// newest ones: a truncated analysis describes the recent end of the window,
+// not a random sample of it. A caller that needs to know it got a truncated
+// view compares the number of rows it received with the limit it asked for.
+func (s *Store) QueryUsageForAnalysis(ctx context.Context, q UsageAnalysisQuery) ([]UsageRecord, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = defaultUsageAnalysisLimit
+	}
+	if limit > MaxUsageAnalysisLimit {
+		limit = MaxUsageAnalysisLimit
+	}
+	var (
+		where []string
+		args  []any
+	)
+	if !q.Since.IsZero() {
+		where = append(where, "observed_at >= ?")
+		args = append(args, ts(q.Since))
+	}
+	if !q.Until.IsZero() {
+		where = append(where, "observed_at <= ?")
+		args = append(args, ts(q.Until))
+	}
+	if q.Provider != "" {
+		where = append(where, "provider = ?")
+		args = append(args, q.Provider)
+	}
+	if q.Model != "" {
+		where = append(where, "model = ?")
+		args = append(args, q.Model)
+	}
+	if q.TaskClass != "" {
+		where = append(where, "task_class = ?")
+		args = append(args, q.TaskClass)
+	}
+	query := `SELECT ` + usageColumns + ` FROM usage_records`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY observed_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer rows.Close()
+
+	var out []UsageRecord
+	for rows.Next() {
+		rec, err := scanUsageRecord(rows)
+		if err != nil {
+			return nil, classify(err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classify(err)
+	}
+	return out, nil
+}
+
 // UsageConflictQuery selects the recorded conflicts between two reports of the
 // same event. Every field is optional: an empty filter matches every conflict.
 type UsageConflictQuery struct {

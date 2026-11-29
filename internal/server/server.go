@@ -124,6 +124,9 @@ func New(log *slog.Logger, opts Options) *Server {
 		affinity = s.store
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
+	if ps, ok := opts.Store.(application.PerformanceStore); ok {
+		s.routes.WithPerformance(ps)
+	}
 	if opts.Metrics != nil {
 		s.metrics = opts.Metrics
 		s.routes.SetObserver(s.metrics)
@@ -541,7 +544,7 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	pin, released, err := s.routes.Release(r.Context(), id)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "release session", "error", err, "session_id", id)
-		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "session release could not be stored", true)
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "session release could not be completed", true)
 		return
 	}
 	resp := map[string]string{"status": "released"}
