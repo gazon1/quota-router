@@ -76,6 +76,14 @@ func assertNoSecret(t *testing.T, what string, payload []byte) {
 	}
 }
 
+// smokeHTTP is the client the scenarios' own requests use.
+//
+// It has a timeout of its own: a deployment that accepts the connection and
+// then stalls must fail the scenario, not hold the run until the global test
+// timeout. The agent client has its own timeout, but that one covers the
+// route, the proxy call and the report only.
+var smokeHTTP = &http.Client{Timeout: 10 * time.Second}
+
 var (
 	controllerURL string
 	proxyURL      string
@@ -289,7 +297,7 @@ func TestDeploymentSmoke(t *testing.T) {
 		if err := c.Report(ctx, routed, attempt); err != nil {
 			t.Fatalf("repeat report: %v", err)
 		}
-		if !decisionOnRecord(t, routed.DecisionID) {
+		if !decisionOnRecord(t, ctx, routed.DecisionID) {
 			t.Errorf("the decision %q is not on record", routed.DecisionID)
 		}
 		controllerRouted = routed
@@ -360,7 +368,7 @@ print(send("/v1/` + promptMarker + `", "` + upstreamModel + `"))`
 			t.Fatalf("an outage must fail closed, got %v", err)
 		}
 		// The proxy is independent: the deployment keeps serving traffic.
-		if !proxyServes(t) {
+		if !proxyServes(t, ctx) {
 			t.Fatal("the proxy stopped serving when the controller stopped")
 		}
 	})
@@ -410,7 +418,7 @@ print(send("/v1/` + promptMarker + `", "` + upstreamModel + `"))`
 		}
 		// The decision from before the restart is still on record: the state
 		// lives in SQLite, not in the process.
-		if !decisionOnRecord(t, controllerRouted.DecisionID) {
+		if !decisionOnRecord(t, ctx, controllerRouted.DecisionID) {
 			t.Errorf("the decision %q did not survive the restart", controllerRouted.DecisionID)
 		}
 		// The manual attempt is reported now that the controller is back, so
@@ -848,12 +856,18 @@ func (s quotaStatus) matches(want quotaStatus) bool {
 // waitQuota waits until the controller reports the given quota state and
 // provider health. The controller polls the double every couple of seconds, so
 // a scenario waits for the observation instead of assuming it.
+//
+// The wait has a deadline, and so has every request it makes: a controller
+// that stalls must fail this scenario and not hold the run until the global
+// test timeout.
 func waitQuota(t *testing.T, want quotaStatus) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	last := quotaStatus{}
 	for time.Now().Before(deadline) {
-		last = readQuotaStatus(t)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		last = readQuotaStatus(t, ctx)
+		cancel()
 		if last.matches(want) {
 			return
 		}
@@ -870,14 +884,14 @@ func waitQuotaState(t *testing.T, state string) {
 
 // readQuotaStatus reads the provider's quota and health state from the status
 // endpoint.
-func readQuotaStatus(t *testing.T) quotaStatus {
+func readQuotaStatus(t *testing.T, ctx context.Context) quotaStatus {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, controllerURL+"/v1/status", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, controllerURL+"/v1/status", nil)
 	if err != nil {
 		return quotaStatus{}
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := smokeHTTP.Do(req)
 	if err != nil {
 		return quotaStatus{}
 	}
@@ -920,14 +934,17 @@ func readQuotaStatus(t *testing.T) quotaStatus {
 }
 
 // decisionOnRecord reports whether the controller still holds the decision.
-func decisionOnRecord(t *testing.T, id string) bool {
+//
+// The request carries a deadline: a controller that stalls must fail the
+// scenario and not hold the run until the global test timeout.
+func decisionOnRecord(t *testing.T, ctx context.Context, id string) bool {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, controllerURL+"/v1/routing/decisions", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, controllerURL+"/v1/routing/decisions", nil)
 	if err != nil {
 		t.Fatalf("read the decisions: %v", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := smokeHTTP.Do(req)
 	if err != nil {
 		t.Fatalf("read the decisions: %v", err)
 	}
@@ -987,15 +1004,18 @@ func restartController(t *testing.T) {
 }
 
 // proxyServes reports whether the proxy still answers a model call.
-func proxyServes(t *testing.T) bool {
+//
+// The request carries a deadline: a proxy that stalls must fail the scenario
+// and not hold the run until the global test timeout.
+func proxyServes(t *testing.T, ctx context.Context) bool {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/chat/completions", strings.NewReader(`{"model":"`+alias+`","messages":[]}`))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+"/v1/chat/completions", strings.NewReader(`{"model":"`+alias+`","messages":[]}`))
 	if err != nil {
 		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+proxyKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := smokeHTTP.Do(req)
 	if err != nil {
 		return false
 	}
@@ -1170,7 +1190,7 @@ func newRecorder(t *testing.T, target string) *recorder {
 				out.Header.Add(name, v)
 			}
 		}
-		resp, err := http.DefaultClient.Do(out)
+		resp, err := smokeHTTP.Do(out)
 		if err != nil {
 			http.Error(w, "forward the request", http.StatusBadGateway)
 			return

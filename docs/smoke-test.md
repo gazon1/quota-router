@@ -46,6 +46,10 @@ the next one expects. The accounting is checked last, because it reads the
 SQLite database after the controller is stopped, so the write-ahead log is
 checkpointed before it is read.
 
+Every request a scenario makes on its own carries a deadline: a deployment
+that accepts the connection and then stalls fails that scenario and does not
+hold the run until the global test timeout.
+
 ## The provider double
 
 `deploy/e2e/stub_provider.py` answers both sides the deployment talks to on one
