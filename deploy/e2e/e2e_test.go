@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -587,14 +588,33 @@ print("unknown_body", body)`
 		// authority on that: a fixed port on the host would be reached by
 		// whatever else runs there, so the check would answer about the
 		// machine and not about the deployment.
+		// Both API ports have to be published, each of them on the address
+		// the run checks: a deployment that publishes them elsewhere, or
+		// not at all, would leave the checks above talking to whatever else
+		// listens on the host.
+		published := map[string]string{}
 		for _, p := range publishedPorts(t) {
 			if !strings.HasPrefix(p.host, "127.0.0.1:") {
 				t.Errorf("the deployment publishes %q, it must be bound to the loopback", p.host)
 			}
 			switch p.container {
 			case "8080", "4000":
+				if _, twice := published[p.container]; twice {
+					t.Errorf("the deployment publishes the container port %s more than once", p.container)
+				}
+				published[p.container] = p.host
 			default:
 				t.Errorf("the deployment publishes %q, only the two API ports may be published", p.host)
+			}
+		}
+		for container, want := range map[string]string{"8080": controllerAddr, "4000": proxyAddr} {
+			got, ok := published[container]
+			if !ok {
+				t.Errorf("the deployment publishes no port for the container port %s", container)
+				continue
+			}
+			if got != want {
+				t.Errorf("the container port %s is published on %q, the run checks %q", container, got, want)
 			}
 		}
 		// From the compose network the API answers and the metrics endpoint
@@ -1072,6 +1092,12 @@ type publisher struct {
 	host string
 }
 
+// publisherPattern matches one published mapping in the Publishers column of
+// `docker compose ps`: the container port with its protocol, an arrow and the
+// host side of the binding. A container with two mappings of the same port
+// prints two of them, and the column is not comma separated.
+var publisherPattern = regexp.MustCompile(`(\d+)/\S+ -> (\S+)`)
+
 // publishedPorts lists the host ports the running deployment publishes.
 func publishedPorts(t *testing.T) []publisher {
 	t.Helper()
@@ -1081,21 +1107,16 @@ func publishedPorts(t *testing.T) []publisher {
 	}
 	var all []publisher
 	for _, line := range strings.Split(out, "\n") {
-		line = strings.NewReplacer("[", "", "]", "").Replace(line)
-		for _, entry := range strings.Split(line, ",") {
-			entry = strings.TrimSpace(entry)
-			if entry == "" {
-				continue
-			}
-			arrow := strings.Index(entry, "->")
-			if arrow < 0 {
-				t.Fatalf("unreadable publisher %q", entry)
-			}
-			container := strings.TrimSpace(entry[:arrow])
-			if slash := strings.Index(container, "/"); slash >= 0 {
-				container = container[:slash]
-			}
-			host := strings.TrimSpace(entry[arrow+2:])
+		line = strings.TrimSpace(strings.NewReplacer("[", "", "]", "").Replace(line))
+		if line == "" {
+			continue
+		}
+		matches := publisherPattern.FindAllStringSubmatch(line, -1)
+		if len(matches) == 0 {
+			t.Fatalf("unreadable publisher %q", line)
+		}
+		for _, m := range matches {
+			container, host := m[1], m[2]
 			// A container that exposes a port without publishing it has no
 			// host side: ":0" is the empty binding Compose prints.
 			if host == "" || strings.HasSuffix(host, ":0") {
