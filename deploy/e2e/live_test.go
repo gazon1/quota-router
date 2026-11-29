@@ -152,6 +152,33 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		t.Fatal("the controller does not report its providers")
 	}
 
+	// The route pins this session to the provider it picked. The deployment
+	// is left as it was found, so the pin is deleted again. The cleanup is
+	// registered before the route is asked for: the controller can create the
+	// pin and lose the answer on the way back, and a pin of a session the run
+	// never saw would stay in the deployment's database. Releasing a session
+	// that has no pin is safe, so the cleanup can always run.
+	released := false
+	routeAnswered := false
+	t.Cleanup(func() {
+		if released {
+			return
+		}
+		// The run's context is already cancelled by the time the cleanup
+		// runs, so the release gets a context of its own with a deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := releaseLiveSession(ctx, cfg); err != nil {
+			if routeAnswered {
+				t.Errorf("release the temporary session: %v", err)
+			} else {
+				// The route never came back, so the deployment may not have
+				// been reachable at all. The failure is already reported.
+				t.Logf("release the temporary session: %v", err)
+			}
+		}
+	})
+
 	// The route is acquired in the test's own scope, not in a subtest: every
 	// later step needs it, and a failed route must stop the run instead of
 	// failing again with an empty alias.
@@ -164,29 +191,11 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route: %v", err)
 	}
+	routeAnswered = true
 	if routed.Alias == "" || routed.Provider == "" || routed.DecisionID == "" {
 		t.Fatalf("the route is incomplete: alias %q, provider %q, decision %q", routed.Alias, routed.Provider, routed.DecisionID)
 	}
 	t.Logf("the controller routed the request to %s/%s", routed.Provider, routed.Alias)
-
-	// The route pinned this session to the provider it picked. The deployment
-	// is left as it was found, so the pin is deleted again. The cleanup is
-	// registered here, right after the route succeeded: a later failure - a
-	// proxy that answers an error, a timeout - must not leave the pin in the
-	// deployment's database.
-	released := false
-	t.Cleanup(func() {
-		if released {
-			return
-		}
-		// The run's context is already cancelled by the time the cleanup
-		// runs, so the release gets a context of its own with a deadline.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := releaseLiveSession(ctx, cfg); err != nil {
-			t.Errorf("release the temporary session: %v", err)
-		}
-	})
 
 	// The proxy call is made in the test's own scope, like the route: the
 	// report below carries what it answered, so a failed call must stop the

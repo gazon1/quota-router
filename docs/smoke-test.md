@@ -271,8 +271,11 @@ the same rows a working agent produces, and they stay in the database. The
 session the route pins
 is one the run made up, and its pin is deleted again at the end of the run, so
 the run leaves no session behind either - and the deletion is registered as a
-cleanup right after the route succeeded, so a run that fails later (a proxy
-that answers an error, a timeout) releases the pin too. The run never uses a
+cleanup before the route is even asked for, so a run that fails later (a proxy
+that answers an error, a timeout) releases the pin too, and so does a route
+whose answer never arrives: the controller can create the pin and lose the
+reply on the way back. Releasing a session that has no pin is safe, so that
+cleanup can always run. The run never uses a
 session of the operator's own: a route renews or replaces the pin of the
 session it names, so a session of the operator's would not come back the way
 it was.
