@@ -220,6 +220,10 @@ timeout) releases the pin too. A session the operator named in
 `QUOTA_ROUTER_LIVE_SESSION` is not released, because its pin is not the run's
 to delete.
 
+Every request the live mode makes on its own - the status read, the decision
+history and the session release - carries a deadline, so a deployment that
+accepts the connection and then stalls fails the run instead of hanging it.
+
 What it does do is spend the provider's quota: the proxy call is a real model
 call. The mode is therefore off by default and only the script turns it on, so
 an ordinary smoke run never reaches a real provider. The deterministic runner

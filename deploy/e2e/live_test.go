@@ -17,6 +17,10 @@
 //
 // It is off unless QUOTA_ROUTER_LIVE=1: the ordinary smoke run must never
 // reach a real provider.
+//
+// Every request the verification makes on its own carries a deadline: a
+// deployment that accepts the connection and then stalls is a failure, not a
+// run that hangs.
 package e2e
 
 import (
@@ -35,6 +39,13 @@ import (
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/settings"
 )
+
+// liveClient is the client the verification's own requests use.
+//
+// It has a timeout of its own: a controller that accepts the connection and
+// then stalls must not hang the run forever. The agent client has its own
+// timeout, but that one covers the route and the proxy call only.
+var liveClient = &http.Client{Timeout: 30 * time.Second}
 
 // liveConfig points at the configured deployment and says how to talk to it.
 type liveConfig struct {
@@ -117,7 +128,7 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 				} `json:"health"`
 			} `json:"providers"`
 		}
-		decode(t, liveGet(t, cfg.controllerURL+"/v1/status", cfg.token), &out)
+		decode(t, liveGet(t, ctx, cfg.controllerURL+"/v1/status", cfg.token), &out)
 		if len(out.Providers) == 0 {
 			t.Fatal("the controller reported no provider")
 		}
@@ -167,7 +178,11 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 			if released {
 				return
 			}
-			if err := releaseLiveSession(cfg); err != nil {
+			// The run's context is already cancelled by the time the cleanup
+			// runs, so the release gets a context of its own with a deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := releaseLiveSession(ctx, cfg); err != nil {
 				t.Errorf("release the temporary session: %v", err)
 			}
 		})
@@ -215,7 +230,7 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 				SelectedProvider string `json:"selected_provider"`
 			} `json:"decisions"`
 		}
-		decode(t, liveGet(t, cfg.controllerURL+"/v1/routing/decisions", cfg.token), &out)
+		decode(t, liveGet(t, ctx, cfg.controllerURL+"/v1/routing/decisions", cfg.token), &out)
 		for _, d := range out.Decisions {
 			if d.DecisionID != routed.DecisionID {
 				continue
@@ -238,7 +253,7 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		if !cfg.ownSession {
 			t.Skip("the session is the operator's own; its pin is not this run's to delete")
 		}
-		if err := releaseLiveSession(cfg); err != nil {
+		if err := releaseLiveSession(ctx, cfg); err != nil {
 			t.Fatalf("release the temporary session: %v", err)
 		}
 		released = true
@@ -249,16 +264,19 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 //
 // The deployment is left as it was found, so the pin is deleted again: the
 // next decision for this session starts from the normal candidate set.
-func releaseLiveSession(cfg liveConfig) error {
+//
+// The request carries a context and goes through liveClient, so a deployment
+// that stalls is a failure with a deadline and not a cleanup that hangs.
+func releaseLiveSession(ctx context.Context, cfg liveConfig) error {
 	url := cfg.controllerURL + "/v1/sessions/" + pathEscape(cfg.session) + "/release"
-	req, err := http.NewRequest(http.MethodPost, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	if err != nil {
 		return fmt.Errorf("build the release request: %w", err)
 	}
 	if cfg.token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := liveClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("release the session: %w", err)
 	}
@@ -301,16 +319,19 @@ func aliasHint(status int) string {
 
 // liveGet reads a JSON endpoint of the configured deployment. The body is not
 // printed when the call fails: it may carry provider content.
-func liveGet(t *testing.T, url, token string) []byte {
+//
+// The request carries the run's context and goes through liveClient, so a
+// deployment that stalls is a failure with a deadline and not a run that hangs.
+func liveGet(t *testing.T, ctx context.Context, url, token string) []byte {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		t.Fatalf("build the request for %s: %v", url, err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := liveClient.Do(req)
 	if err != nil {
 		t.Fatalf("call %s: %v", url, err)
 	}
