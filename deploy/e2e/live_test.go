@@ -56,10 +56,6 @@ type liveConfig struct {
 	taskClass     string
 	session       string
 	prompt        string
-	// ownSession tells that this run made the session id up. Only such a
-	// session is released again at the end: a session the operator named may
-	// be a session of their own, and its pin is not ours to delete.
-	ownSession bool
 }
 
 // liveConfigFromEnv reads the deployment's endpoints and credentials. The
@@ -68,6 +64,10 @@ type liveConfig struct {
 //
 // The controller has no unauthenticated mode, so the token is the deployment's
 // own QUOTA_ROUTER_AUTH__TOKEN. The proxy key is the proxy's master key.
+//
+// The session id is always one this run made up. A session of the operator's
+// own would keep its pin renewed or replaced by the route, and the run
+// promises to leave the deployment as it found it.
 func liveConfigFromEnv(t *testing.T) liveConfig {
 	t.Helper()
 	cfg := liveConfig{
@@ -76,14 +76,11 @@ func liveConfigFromEnv(t *testing.T) liveConfig {
 		token:         os.Getenv("QUOTA_ROUTER_LIVE_TOKEN"),
 		proxyKey:      os.Getenv("QUOTA_ROUTER_LIVE_PROXY_KEY"),
 		taskClass:     envOr("QUOTA_ROUTER_LIVE_TASK_CLASS", string(routing.TaskRoutine)),
-		session:       envOr("QUOTA_ROUTER_LIVE_SESSION", ""),
 		prompt:        envOr("QUOTA_ROUTER_LIVE_PROMPT", "ping"),
-	}
-	if cfg.session == "" {
 		// A session id that is unique per run, so a decision from an earlier
-		// run is never mistaken for this one's.
-		cfg.session = "live-smoke-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-		cfg.ownSession = true
+		// run is never mistaken for this one's and the session of the
+		// operator is never touched.
+		session: "live-smoke-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 	}
 	if !routing.TaskClass(cfg.taskClass).Known() {
 		t.Fatalf("QUOTA_ROUTER_LIVE_TASK_CLASS %q is not a known task class", cfg.taskClass)
@@ -173,20 +170,18 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 	// proxy that answers an error, a timeout - must not leave the pin in the
 	// deployment's database.
 	released := false
-	if cfg.ownSession {
-		t.Cleanup(func() {
-			if released {
-				return
-			}
-			// The run's context is already cancelled by the time the cleanup
-			// runs, so the release gets a context of its own with a deadline.
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := releaseLiveSession(ctx, cfg); err != nil {
-				t.Errorf("release the temporary session: %v", err)
-			}
-		})
-	}
+	t.Cleanup(func() {
+		if released {
+			return
+		}
+		// The run's context is already cancelled by the time the cleanup
+		// runs, so the release gets a context of its own with a deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := releaseLiveSession(ctx, cfg); err != nil {
+			t.Errorf("release the temporary session: %v", err)
+		}
+	})
 
 	// The proxy call is made in the test's own scope, like the route: the
 	// report below carries what it answered, so a failed call must stop the
@@ -250,9 +245,6 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 	})
 
 	t.Run("the temporary session is released", func(t *testing.T) {
-		if !cfg.ownSession {
-			t.Skip("the session is the operator's own; its pin is not this run's to delete")
-		}
 		if err := releaseLiveSession(ctx, cfg); err != nil {
 			t.Fatalf("release the temporary session: %v", err)
 		}

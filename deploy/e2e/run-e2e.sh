@@ -51,13 +51,22 @@ mkdir -p "$TMPDIR"
 # directory are shared by every checkout on this machine, so two concurrent
 # runs would tear down each other's deployment and each other's state. The
 # lock is machine wide for that reason: a second run is refused, not queued.
+#
+# The lock lives in /tmp and not in the user's home, because it has to
+# coordinate the users of one Docker daemon, not the runs of one user. The
+# file is opened read only: the lock works on the open file, so a run needs
+# no write permission on a file another user created.
 if ! command -v flock >/dev/null 2>&1; then
 	echo "the smoke runner needs flock to serialize the runs" >&2
 	exit 1
 fi
-LOCKFILE="$HOME/.cache/quota-router-e2e.lock"
-mkdir -p "$(dirname "$LOCKFILE")"
-exec 9>"$LOCKFILE"
+LOCKFILE="${QUOTA_ROUTER_E2E_LOCK:-/tmp/quota-router-e2e.lock}"
+if [ ! -e "$LOCKFILE" ]; then
+	# Created world readable and writable, so a run of another user can open
+	# it. The sticky bit of /tmp keeps it from being removed meanwhile.
+	(umask 000 && : >"$LOCKFILE") || true
+fi
+exec 9<"$LOCKFILE"
 if ! flock -n 9; then
 	echo "another smoke run is in progress; wait for it to finish" >&2
 	exit 1

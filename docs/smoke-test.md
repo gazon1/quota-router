@@ -176,9 +176,11 @@ The run writes the container logs to
 `build/diagnostics/e2e-smoke-<timestamp>.log` and prints the path.
 
 One run at a time: the compose project, the published ports and the state
-directory are shared by every checkout on the machine, so the runner takes a
-machine-wide lock (`$HOME/.cache/quota-router-e2e.lock`) and refuses a second
-run instead of letting it tear down the deployment of the first one.
+directory are shared by every checkout on the machine - and by every user of
+one Docker daemon - so the runner takes a machine-wide lock
+(`/tmp/quota-router-e2e.lock`, overridable with `QUOTA_ROUTER_E2E_LOCK`) and
+refuses a second run instead of letting it tear down the deployment of the
+first one.
 
 Every run recreates the deployment's containers, even the ones whose image did
 not change. The proxy keeps its own connections to the provider double, and a
@@ -216,13 +218,14 @@ each provider.
 What it does **not** do is change anything. It starts no container, stops no
 container, rewrites no configuration and restarts nothing. The deployment keeps
 serving exactly as it did; the only additions are one routing decision and one
-usage row, the same rows a working agent produces. The session pin the route
-created is deleted again at the end of the run, so the run leaves no session
-behind either - and the deletion is registered as a cleanup right after the
-route succeeded, so a run that fails later (a proxy that answers an error, a
-timeout) releases the pin too. A session the operator named in
-`QUOTA_ROUTER_LIVE_SESSION` is not released, because its pin is not the run's
-to delete.
+usage row, the same rows a working agent produces. The session the route pins
+is one the run made up, and its pin is deleted again at the end of the run, so
+the run leaves no session behind either - and the deletion is registered as a
+cleanup right after the route succeeded, so a run that fails later (a proxy
+that answers an error, a timeout) releases the pin too. The run never uses a
+session of the operator's own: a route renews or replaces the pin of the
+session it names, so a session of the operator's would not come back the way
+it was.
 
 Every request the live mode makes on its own - the status read, the decision
 history and the session release - carries a deadline, so a deployment that

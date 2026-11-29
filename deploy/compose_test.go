@@ -419,6 +419,24 @@ func TestSmokeRunKeepsTheProductionImageTag(t *testing.T) {
 				"%s builds under the production image tag %q; the smoke run must use a tag of its own", file, productionTag)
 		}
 	}
+
+	// The override file names the tag the smoke deployment is built under, and
+	// "compose build" writes it: a tag of the production deployment's there
+	// would put the smoke image behind the production tag.
+	override, err := os.ReadFile("e2e/compose.e2e.yaml")
+	require.NoError(t, err, "read e2e/compose.e2e.yaml")
+	for _, line := range strings.Split(string(override), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue // a comment may name the tag to explain the difference
+		}
+		if !strings.HasPrefix(trimmed, "image:") {
+			continue
+		}
+		tag := strings.TrimSpace(strings.TrimPrefix(trimmed, "image:"))
+		assert.NotEqual(t, productionTag, tag,
+			"e2e/compose.e2e.yaml builds the smoke image under the production image tag %q; the smoke run must use a tag of its own", productionTag)
+	}
 }
 
 // TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
