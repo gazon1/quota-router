@@ -27,6 +27,7 @@ are sanitized: keys, request IDs, user/org identifiers and subscription IDs are
 | Invalid, wrong-type, revoked, insufficient-plan credentials | **PARTIALLY reproducible** — the probe asserts invalid-key, wrong-master-key, plan-refusal and the 401-not-429 cooldown case; revoked-key and 5xx were recorded manually | [Credential matrix](#credential-matrix) |
 | 429/5xx/timeouts/malformed payloads, bounded retry | **PARTIAL** — 429 and malformed covered; 5xx not observed | [Error semantics](#error-semantics) |
 | Model aliases map to exact upstream IDs, no silent fallback | **DONE** — plus one shipped alias was rejected by LiteLLM (fixed) | [Defect 1](#defect-1-the-shipped-model_name-was-not-a-liteLLM-model-id) |
+| The proxy serves every routing alias under its own name | **DONE** — the shipped aliases were missing from the proxy (fixed) | [Defect 4](#defect-4-the-proxy-served-the-model-id-but-not-the-routing-alias) |
 | Internal LiteLLM auth; no secrets/prompts in logs or artifacts | **DONE** — asserted by the probe; fixtures keep model ids, status codes and probe measurements, never credentials, identity or provider reasoning (see the keep/drop table) | [Internal auth](#internal-litellm-auth) |
 | Unsupported quota surfaces documented as `UNKNOWN`, not zero/AVAILABLE | **DONE** | [UNKNOWN surfaces](#unsupported-or-unverified-surfaces) |
 
@@ -45,7 +46,7 @@ All proxy results below were produced by this exact image, started the way
 
 ## Defects found and fixed
 
-Three shipped defects were found by testing, not review. Each now has a
+Four shipped defects were found by testing, not review. Each now has a
 regression test in `deploy/compose_test.go`.
 
 ### Defect 1: the shipped `model_name` was not a LiteLLM model id
@@ -106,6 +107,29 @@ MiniMax serves Token Plan quota from a **different** host,
 and never see quota. Fixed to `https://www.minimax.io/v1`; LiteLLM keeps
 `api.minimax.io` for inference only. `deploy/compose_test.go` fails if a
 `www.minimax.io` host appears as a LiteLLM `api_base`.
+
+### Defect 4: the proxy served the model id but not the routing alias
+
+The agent calls the proxy with the alias the controller returned
+(`docs/agent-integration.md`), and LiteLLM resolves a request by `model_name`
+alone — this version has no configurable alias map. `deploy/litellm-config.yaml`
+listed only the model ids, so the alias of the shipped catalogue was not
+served:
+
+```
+GET  /v1/models                      -> minimax/MiniMax-M2.7, commandcode/...
+POST /v1/chat/completions {"model":"fast"}
+                                     -> 400 Invalid model name passed in model=fast
+```
+
+The controller's startup check did not catch it: it verifies the catalogue's
+*model id* against `GET /v1/models`, and that id was served.
+
+Fixed: every alias of the shipped catalogue (`fast`, `free-coding`) is an
+entry of its own in `deploy/litellm-config.yaml`, with the parameters of the
+model it names. An operator whose catalogue names other aliases adds an entry
+per alias the same way, and the live verification
+(`deploy/e2e/verify-live.sh`) says so when a request comes back with 400.
 
 ## MiniMax Token Plan
 

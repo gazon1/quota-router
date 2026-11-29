@@ -194,12 +194,24 @@ func TestLiteLLMConfigContract(t *testing.T) {
 			apiBase: "https://api.minimax.io/v1",
 			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
 		},
+		// The routing alias of that model: the agent calls the proxy with the
+		// alias, so the proxy serves it under that name as well.
+		"fast": {
+			model:   "openai/MiniMax-M2.7",
+			apiBase: "https://api.minimax.io/v1",
+			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
+		},
 		"commandcode/recursive/flint-v1.0:free": {
 			model:   "openai/recursive/flint-v1.0:free",
 			apiBase: "https://api.commandcode.ai/provider/v1",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
 		},
 		"commandcode/stealth/glyph-cluster:free": {
+			model:   "openai/stealth/glyph-cluster:free",
+			apiBase: "https://api.commandcode.ai/provider/v1",
+			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
+		},
+		"free-coding": {
 			model:   "openai/stealth/glyph-cluster:free",
 			apiBase: "https://api.commandcode.ai/provider/v1",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
@@ -344,11 +356,26 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 	require.NotEmpty(t, doc.LiteLLM.ModelAliases, "config.example.yaml: no model_aliases to check")
 	for alias, entry := range doc.LiteLLM.ModelAliases {
 		model, ok := entry.(string)
+		enabled := true
 		if !ok {
-			model, _ = entry.(map[string]any)["model"].(string)
+			full, _ := entry.(map[string]any)
+			model, _ = full["model"].(string)
+			if off, present := full["enabled"].(bool); present {
+				enabled = off
+			}
 		}
 		assert.True(t, served[model],
 			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias, model)
+		// The agent calls the proxy with the alias the controller returned, and
+		// LiteLLM resolves a request by model_name alone. A proxy that serves
+		// only the model id answers 400 "Invalid model name" to the alias. A
+		// disabled alias is out of routing, so the controller never selects it
+		// and the proxy need not serve it.
+		if !enabled {
+			continue
+		}
+		assert.True(t, served[alias],
+			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias)
 	}
 }
 

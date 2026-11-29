@@ -224,6 +224,13 @@ same name there), a usage report the controller does not accept, a decision
 that is not on record. Nothing is printed that could carry a credential or a
 prompt.
 
+A rejected alias is explained rather than reported as a bare status code: the
+proxy resolves requests by model name, so it needs an entry of its own for
+every alias the catalogue names. The shipped `deploy/litellm-config.yaml`
+serves the aliases of the shipped catalogue; an operator who names other
+aliases adds an entry per alias
+([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md)).
+
 The scenarios live in `deploy/e2e/live_test.go` behind the same `e2e` build
 tag, so `go test ./...` does not run them and no Docker is needed for the
 ordinary test run.

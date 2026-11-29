@@ -164,7 +164,8 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		t.Fatalf("call the proxy: %v", err)
 	}
 	if reply.Status < 200 || reply.Status >= 300 {
-		t.Fatalf("the proxy answered %d (error class %q) for the alias %q", reply.Status, reply.ErrorClass, routed.Alias)
+		t.Fatalf("the proxy answered %d (error class %q) for the alias %q%s",
+			reply.Status, reply.ErrorClass, routed.Alias, aliasHint(reply.Status))
 	}
 
 	t.Run("the usage report is accepted", func(t *testing.T) {
@@ -206,6 +207,17 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		}
 		t.Errorf("the decision %s is not among the last %d decisions", routed.DecisionID, len(out.Decisions))
 	})
+}
+
+// aliasHint explains what a rejected alias means. LiteLLM resolves a request
+// by model name and this version has no alias map, so an alias the proxy does
+// not list is a configuration gap and not a provider failure: the proxy needs
+// an entry of its own for that name.
+func aliasHint(status int) string {
+	if status == http.StatusBadRequest {
+		return "; the proxy resolves requests by model name, so it has to serve this alias as a model_name of its own - an operator whose catalogue names other aliases adds an entry per alias (deploy/litellm-config.yaml)"
+	}
+	return ""
 }
 
 // liveGet reads a JSON endpoint of the configured deployment. The body is not
