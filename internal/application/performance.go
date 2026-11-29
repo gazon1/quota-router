@@ -28,6 +28,7 @@ type PerformanceStore interface {
 	QueryUsageForAnalysis(ctx context.Context, q store.UsageAnalysisQuery) ([]store.UsageRecord, error)
 	PerformanceSession(ctx context.Context, sessionID string) (store.PerformanceSessionState, bool, error)
 	SavePerformanceSessionState(ctx context.Context, p store.PerformanceSessionState) error
+	DeletePerformanceSession(ctx context.Context, sessionID string) error
 }
 
 // performanceEvidence is the performance evidence one decision is made from.
@@ -118,6 +119,23 @@ func (s *RouteService) savePerformanceState(ctx context.Context, sessionID strin
 	})
 	if err != nil {
 		s.warn("save performance session state", err)
+	}
+}
+
+// releasePerformanceState drops the hysteresis state of a released session.
+//
+// The state belongs to the session: a released session leaves no preferred
+// route and no cooldown behind, so a session id that is used again inside the
+// retention period starts without an inherited routing preference.
+//
+// The delete is best effort, like the save: the preference is soft, so a
+// failed cleanup must not fail the release. It is said out loud instead.
+func (s *RouteService) releasePerformanceState(ctx context.Context, sessionID string) {
+	if s.performance == nil {
+		return
+	}
+	if err := s.performance.DeletePerformanceSession(ctx, sessionID); err != nil {
+		s.warn("delete performance session state", err)
 	}
 }
 

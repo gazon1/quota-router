@@ -101,7 +101,11 @@ Two explicit acts move a session:
   `{"status":"released"}` plus `released_alias` when a pin was there. Repeating it
   succeeds and omits `released_alias`: a release that finds nothing to release is
   not an error, so a retried HTTP call is safe. It never touches quota or health.
-  The next decision for that session starts from the full candidate set.
+  The next decision for that session starts from the full candidate set. It also
+  drops the session's performance hysteresis — the preferred route and the cooldown
+  the performance preference stored — so a session id that is used again inside
+  the retention period does not inherit a routing preference from the released
+  session ([performance analysis](./performance-analysis.md)).
 - `override.model_alias` in the request. The override is explicit and auditable,
   and it re-pins: the pin is written from the decision, so it replaces the route
   it was pinned to instead of being refused by it.

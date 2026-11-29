@@ -148,6 +148,10 @@ A route that the hard constraints removed is dropped from the candidate set
 immediately, and the hysteresis resets — a hard-ineligible route is never kept
 because of it.
 
+The state belongs to the session: releasing a session deletes its row together
+with its route pin, so a session id that is used again inside the retention
+period starts without an inherited preferred route or cooldown.
+
 ### The decision explanation
 
 Every decision carries a `performance` block:

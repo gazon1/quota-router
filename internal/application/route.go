@@ -252,6 +252,11 @@ func (s *RouteService) aliasProvider(alias string) (string, bool) {
 
 // Release ends one session's route use: the pin is deleted, so the next decision
 // starts from the normal candidate set. Deleting an absent pin is not an error.
+//
+// The performance hysteresis of the session goes with it: a released session
+// leaves no preferred route and no cooldown behind, so a session id that is
+// used again inside the retention period starts without an inherited routing
+// preference.
 func (s *RouteService) Release(ctx context.Context, sessionID string) (store.SessionAffinity, bool, error) {
 	if s.affinity == nil {
 		return store.SessionAffinity{}, false, errors.New("session affinity store unavailable")
@@ -266,6 +271,7 @@ func (s *RouteService) Release(ctx context.Context, sessionID string) (store.Ses
 	if err := s.affinity.DeleteSessionAffinity(ctx, sessionID); err != nil {
 		return store.SessionAffinity{}, false, err
 	}
+	s.releasePerformanceState(ctx, sessionID)
 	return pin, ok, nil
 }
 

@@ -210,7 +210,9 @@ missing quota observation. A durable exclusion moves it: exhausted quota, an
 unavailable provider, a disabled alias, or a provider cooldown — a cooldown is an
 explicit "no traffic" decision, not missing information, so a new request respects
 it. Expiry moves it too, and so does an explicit act:
-`POST /v1/sessions/{id}/release` or a manual override in the request. See
+`POST /v1/sessions/{id}/release` or a manual override in the request. Releasing a
+session drops its performance hysteresis with it, so a reused session id starts
+without an inherited routing preference. See
 [docs/session-affinity.md](./docs/session-affinity.md).
 
 ## Turn boundaries

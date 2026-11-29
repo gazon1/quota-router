@@ -21,11 +21,13 @@ type fakePerformance struct {
 	state     store.PerformanceSessionState
 	hasState  bool
 	saved     []store.PerformanceSessionState
+	deleted   []string
 	queries   int
 	lastQuery store.UsageAnalysisQuery
 	queryErr  error
 	stateErr  error
 	saveErr   error
+	deleteErr error
 }
 
 func (f *fakePerformance) QueryUsageForAnalysis(_ context.Context, q store.UsageAnalysisQuery) ([]store.UsageRecord, error) {
@@ -51,6 +53,16 @@ func (f *fakePerformance) SavePerformanceSessionState(_ context.Context, p store
 	f.saved = append(f.saved, p)
 	f.state = p
 	f.hasState = true
+	return nil
+}
+
+func (f *fakePerformance) DeletePerformanceSession(_ context.Context, sessionID string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.deleted = append(f.deleted, sessionID)
+	f.state = store.PerformanceSessionState{}
+	f.hasState = false
 	return nil
 }
 
@@ -230,6 +242,42 @@ func TestPerformanceTruncatedReadIsNoEvidence(t *testing.T) {
 	evidence := svc.loadPerformance(context.Background(), "s1", "coding", time.Now().UTC())
 	assert.True(t, evidence.Truncated, "a read that hit the limit was not reported as truncated")
 	assert.Empty(t, evidence.Records, "a truncated read produced comparable records")
+}
+
+// TestReleaseDropsThePerformanceHysteresis proves that a released session
+// leaves no routing preference behind: a session id that is used again inside
+// the retention period starts without the preferred route of the old session.
+func TestReleaseDropsThePerformanceHysteresis(t *testing.T) {
+	cfg := performanceConfig()
+	svc, _, _, _ := newTestServiceWith(cfg)
+	perf := &fakePerformance{recs: performanceEvents(time.Now().UTC())}
+	svc.WithPerformance(perf)
+
+	// The session settles on the faster candidate, and the hysteresis keeps it.
+	d, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	require.Equal(t, "cc-fast", d.SelectedAlias)
+	require.Len(t, perf.saved, 1)
+	require.Equal(t, "cc-fast", perf.saved[0].Route)
+
+	// The session is released: its hysteresis goes with it.
+	_, _, err = svc.Release(context.Background(), "s1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"s1"}, perf.deleted, "the released session left its hysteresis behind")
+
+	// The same id is used again. The fast candidate is no longer faster, so
+	// only an inherited preference could keep the old route.
+	for i := range perf.recs {
+		if perf.recs[i].Model == "commandcode/fast:free" {
+			perf.recs[i].LatencyMS = int64Ptr(500)
+		}
+	}
+	d, err = svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Equal(t, "cc-coding", d.SelectedAlias, "the new session inherited the released session's route")
+	require.NotNil(t, d.Performance)
+	require.NotNil(t, d.Performance.Hysteresis)
+	assert.Empty(t, d.Performance.Hysteresis.Route, "the new session inherited the released session's hysteresis")
 }
 
 // newTestServiceWith is newTestService for a given configuration.
