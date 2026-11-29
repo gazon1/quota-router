@@ -14,6 +14,7 @@ import (
 
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -225,6 +226,9 @@ func testConfig() config.Config {
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
 		"minimax":     {Priority: 2, Models: map[string]int{"mm-fast": 1}},
 	}
+	// The safe default is manual, where the policy selects nothing. These
+	// tests exercise the policy itself, so they ask for it explicitly.
+	cfg.Routing.Mode = settings.RoutingModeActive
 	return cfg
 }
 
@@ -744,9 +748,9 @@ func TestRoutePersistsCandidateSetInPayload(t *testing.T) {
 	assert.Equal(t, "selected_by_preference", payload.Candidates[0].ReasonCode)
 }
 
-// A rejected manual override leaves its own reason in the decision, but the
-// stored selected_reason must describe the route that actually won. Otherwise
-// the history explains the request that failed instead of the route in use.
+// A rejected manual override refuses the request: nothing is selected, so the
+// stored selected_reason stays empty and the refusal lives in the decision
+// payload. The history must not explain a route that was never used.
 func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	cfg := testConfig()
 	on := true
@@ -754,7 +758,7 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
 
 	// The override target is out of quota, so the override cannot be applied
-	// and the normal selection decides.
+	// and the request is refused.
 	state := &fakeState{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaExhausted, 0)},
 		health: []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
@@ -771,14 +775,13 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}
 	got, err := svc.Route(context.Background(), req)
 	require.NoError(t, err)
-	require.Equal(t, "cc-coding", got.SelectedAlias)
+	require.Empty(t, got.SelectedAlias, "a refused override was answered with another route")
 	require.Len(t, dec.records, 1)
 
 	rec := dec.records[0]
-	assert.Equal(t, "selected_by_preference", rec.SelectedReasonCode)
-	assert.Contains(t, rec.SelectedReason, "cc-coding", "the stored reason does not name the chosen route")
-	assert.NotContains(t, rec.SelectedReason, "mm-general", "the stored reason describes the rejected override")
-	assert.NotContains(t, rec.SelectedReason, "override", "the stored reason describes the rejected override")
+	assert.Empty(t, rec.SelectedAlias, "the record claims a route that was never used")
+	assert.Empty(t, rec.SelectedReasonCode, "the record explains a route that was never used")
+	assert.Empty(t, rec.SelectedReason, "the record explains a route that was never used")
 
 	// The general reason list is still the full explanation of the decision,
 	// including why the override was rejected.
@@ -786,11 +789,11 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 		Reasons []string `json:"reasons"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &payload), "payload")
-	assert.Contains(t, payload.Reasons[0], "manual override \"mm-general\" rejected", "the decision lost the reason of the rejected request")
+	assert.Contains(t, payload.Reasons[0], "manual override rejected", "the decision lost the reason of the rejected request")
 }
 
-// The same rule holds when the route is chosen by affinity: the stored reason
-// explains the pin that won, not the override that was rejected.
+// The same rule holds when the session holds a viable lease: the override is
+// refused, so the affinity route is not used either.
 func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	cfg := testConfig()
 	on := true
@@ -816,12 +819,10 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}
 	got, err := svc.Route(context.Background(), req)
 	require.NoError(t, err)
-	require.Equal(t, "cc-coding", got.SelectedAlias)
+	require.Empty(t, got.SelectedAlias, "a refused override was answered with another route")
 	require.Len(t, dec.records, 1)
 
 	rec := dec.records[0]
-	assert.Equal(t, "selected_by_affinity", rec.SelectedReasonCode)
-	assert.Contains(t, rec.SelectedReason, "cc-coding", "the stored reason does not name the chosen route")
-	assert.Contains(t, rec.SelectedReason, "affinity")
-	assert.NotContains(t, rec.SelectedReason, "mm-general", "the stored reason describes the rejected override")
+	assert.Empty(t, rec.SelectedAlias, "the record claims a route that was never used")
+	assert.Empty(t, rec.SelectedReasonCode, "the record explains a route that was never used")
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -68,13 +69,18 @@ type RouteService struct {
 
 // NewRouteService creates a route use-case service.
 //
+// The routing mode in the configuration is the one mode of the service: it is
+// handed to the selector, so every decision is made under it, and it decides
+// whether the shadow branch runs at all.
+//
 // The shadow branch is optional: when the decision writer also persists shadow
-// evaluations, the shadow branch is available; otherwise it stays off. The
-// shadow switch in the configuration decides whether it runs at all.
+// evaluations and the mode is shadow, the shadow branch is available;
+// otherwise it stays off.
 //
 // The shadow evaluations are written by a bounded writer, not by the request:
 // the live route never waits for the store.
 func NewRouteService(cfg config.Config, selector routing.Selector, state StateReader, affinity AffinityStore, decisions DecisionWriter) *RouteService {
+	selector.Mode = cfg.Routing.Mode.OrDefault()
 	s := &RouteService{
 		cfg:       cfg,
 		selector:  selector,
@@ -82,11 +88,15 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 		affinity:  affinity,
 		decisions: decisions,
 	}
-	if sw, ok := decisions.(ShadowRecorder); ok && cfg.Shadow.Enabled {
+	if sw, ok := decisions.(ShadowRecorder); ok && s.mode() == settings.RoutingModeShadow {
 		s.shadow = newShadowWriter(sw, shadowQueueCapacity)
 	}
 	return s
 }
+
+// mode is the effective routing mode of the service. An unset mode is manual:
+// a controller that was never told how to route must not route automatically.
+func (s *RouteService) mode() settings.RoutingMode { return s.cfg.Routing.Mode.OrDefault() }
 
 // WithLogger attaches the operational logger. Without one, shadow failures are
 // silent: the live route is unaffected either way.

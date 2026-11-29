@@ -140,7 +140,7 @@ func hasStage(d Decision, stage string) bool {
 
 func TestSelectDeterministic(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	state := SelectState{
 		Now:         selNow,
@@ -166,8 +166,8 @@ func TestDecisionIDChangesWhenConfigChanges(t *testing.T) {
 	cfg2.Routing.Providers["minimax"] = settings.ProviderRouting{Priority: 5, Models: map[string]int{"mm-general": 1}}
 	req := baseRequest()
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour}
-	d1 := (Selector{Catalogue: settings.Catalogue{ModelAliases: cfg1.ModelAliases, Routing: cfg1.Routing}}).Select(req, state)
-	d2 := (Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}).Select(req, state)
+	d1 := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg1.ModelAliases, Routing: cfg1.Routing}}).Select(req, state)
+	d2 := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}).Select(req, state)
 	assert.Equal(t, "cc-coding", d1.SelectedAlias)
 	assert.Equal(t, "cc-coding", d2.SelectedAlias)
 	assert.NotEqual(t, d1.DecisionID, d2.DecisionID, "decision id should change when routing configuration changes")
@@ -176,7 +176,7 @@ func TestDecisionIDChangesWhenConfigChanges(t *testing.T) {
 func TestSelectNeverSelectsIneligible(t *testing.T) {
 	cfg := testConfig()
 	cfg.ModelAliases["cc-coding"] = settings.Model{Model: "commandcode/glyph:free", Enabled: boolPtr(false), Capabilities: cfg.ModelAliases["cc-coding"].Capabilities, Tasks: cfg.ModelAliases["cc-coding"].Tasks}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	state := SelectState{
 		Now:         selNow,
@@ -220,7 +220,7 @@ func TestSelectNeverSelectsIneligible(t *testing.T) {
 func TestSelectReserveForReasoningCoding(t *testing.T) {
 	cfg := testConfig()
 	cfg.Routing.ReserveFraction = 0.2
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	q := availableQuota(selNow, "commandcode", "minimax")
 	limit, rem, used := 100.0, 15.0, 85.0 // LOW_QUOTA and below reserve
@@ -244,7 +244,7 @@ func TestSelectReserveForReasoningCoding(t *testing.T) {
 
 func TestSelectHealthFreshness(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	h := healthyProviders(selNow, "commandcode", "minimax")
 	h["commandcode"] = quota.NewProviderState("commandcode", quota.Healthy, quota.ReasonNone, selNow.Add(-2*time.Hour))
 	d := sel.Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: h, QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour})
@@ -276,7 +276,7 @@ func TestSelectHealthFreshness(t *testing.T) {
 
 func TestSelectUnknownQuotaAndHealth(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	// Unknown quota is conservative - not eligible
 	q := availableQuota(selNow, "commandcode", "minimax")
@@ -310,7 +310,7 @@ func TestSelectUnknownQuotaAndHealth(t *testing.T) {
 
 func TestSelectAffinityOnlyAmongViable(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "session-1"
 
@@ -342,7 +342,7 @@ func TestSelectAffinityOnlyAmongViable(t *testing.T) {
 
 func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -364,7 +364,7 @@ func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 	// Performance can break ties among equal-priority candidates.
 	cfg2 := testConfig()
 	cfg2.Routing.Providers["commandcode"] = settings.ProviderRouting{Priority: 1, Models: map[string]int{"cc-coding": 1, "cc-fast": 1}}
-	sel2 := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing, Performance: perfPolicy()}}
+	sel2 := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing, Performance: perfPolicy()}}
 	state.Performance = map[string]PerformanceRecord{
 		PerformanceKey("cc-coding", ""): perfRecord("cc-coding", 100),
 		PerformanceKey("cc-fast", ""):   perfRecord("cc-fast", 10),
@@ -409,7 +409,7 @@ func TestSelectConfiguredPriorityAndPerformance(t *testing.T) {
 
 func TestSelectManualOverride(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "mm-general"}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour}
@@ -418,14 +418,19 @@ func TestSelectManualOverride(t *testing.T) {
 	assert.Equal(t, "mm-general", d.SelectedAlias)
 	assert.True(t, d.OverrideRequested)
 	assert.True(t, d.OverrideApplied)
+	assert.Equal(t, ReasonSelectedByOverride, d.SelectedReasonCode)
 
-	// Override cannot bypass hard constraints
+	// Override cannot bypass hard constraints, and it is not reinterpreted as a
+	// request for automatic routing: the request is refused.
 	h := healthyProviders(selNow, "commandcode", "minimax")
 	h["minimax"] = quota.NewProviderState("minimax", quota.Unavailable, quota.ReasonServerError, selNow)
 	state.Health = h
 	d = sel.Select(req, state)
-	assert.NotEqual(t, "mm-general", d.SelectedAlias, "override bypassed unavailable provider")
+	assert.Empty(t, d.SelectedAlias, "a refused override fell through to an automatic selection")
 	assert.False(t, d.OverrideApplied, "override should not be marked applied")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonProviderUnavailable, d.OverrideReasonCode)
+	assert.Equal(t, ReasonProviderUnavailable, d.NoRouteReasonCode)
 	assert.Contains(t, strings.Join(d.Reasons, " "), "rejected")
 
 	// Override cannot bypass capabilities
@@ -435,6 +440,8 @@ func TestSelectManualOverride(t *testing.T) {
 	state.Health = healthyProviders(selNow, "commandcode", "minimax")
 	d = sel.Select(req2, state)
 	assert.NotEqual(t, "cc-fast", d.SelectedAlias, "override bypassed capability constraint")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonCapabilityMismatch, d.OverrideReasonCode)
 
 	// Unconfigured override target
 	req3 := baseRequest()
@@ -442,11 +449,13 @@ func TestSelectManualOverride(t *testing.T) {
 	d = sel.Select(req3, state)
 	assert.False(t, d.OverrideApplied, "missing override applied")
 	assert.NotEqual(t, "missing", d.SelectedAlias, "missing alias selected")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonOverrideTargetUnknown, d.OverrideReasonCode)
 }
 
 func TestSelectDecisionExplanation(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	q := availableQuota(selNow, "commandcode", "minimax")
 	limit, rem, used := 100.0, 0.0, 100.0
 	q["commandcode"] = quota.Observed("commandcode", "test", selNow, []quota.Window{{Name: "5h", Limit: &limit, Remaining: &rem, Used: &used, ResetsAt: selNow.Add(time.Hour)}}, 0.1)
@@ -472,7 +481,7 @@ func TestSelectDecisionExplanation(t *testing.T) {
 
 func TestSelectNoEligible(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	d := sel.Select(baseRequest(), SelectState{Now: selNow, Quota: map[string]quota.Snapshot{}, Health: map[string]quota.ProviderState{}, QuotaMaxAge: time.Hour})
 	assert.Equal(t, "", d.SelectedAlias)
 	assert.NotEmpty(t, d.DecisionID, "decision id should be set")
@@ -486,7 +495,7 @@ func TestSelectDeterministicTieBreak(t *testing.T) {
 		"b": {Model: "p1/m2", Enabled: boolPtr(true), Capabilities: settings.Capabilities{Streaming: settings.CapabilitySupported}},
 	}
 	// No configured routing priorities: stable alias tie-break should apply.
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Capabilities = &RequiredCapabilities{Streaming: true}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "p1"), Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour}
@@ -506,7 +515,7 @@ func TestSelectModelPriorityNotComparedAcrossProviders(t *testing.T) {
 		"provider-a": {Priority: 1, Models: map[string]int{"a1": 10}},
 		"provider-b": {Priority: 1, Models: map[string]int{"b1": 1}},
 	}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := RouteRequest{Version: 1, SessionID: "s1", Capabilities: &RequiredCapabilities{}}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "provider-a", "provider-b"), Health: healthyProviders(selNow, "provider-a", "provider-b"), QuotaMaxAge: time.Hour}
 	d := sel.Select(req, state)
@@ -520,7 +529,7 @@ func TestSelectProviderOnlyPriorityReported(t *testing.T) {
 		"commandcode": {Priority: 1},
 		"minimax":     {Priority: 2},
 	}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	d := sel.Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
 	assert.True(t, d.ConfiguredPreferenceInfluenced, "provider-only configured priority should influence selection")
 	require.NotNil(t, d.ConfiguredPriority, "ConfiguredPriority should be reported for provider-only priority")
@@ -531,7 +540,7 @@ func TestSelectProviderOnlyPriorityReported(t *testing.T) {
 
 func TestSelectAffinityRejectionsInDecisionRejected(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), Affinity: &Affinity{SessionID: req.SessionID, Alias: "mm-general", ExpiresAt: selNow.Add(time.Hour)}, QuotaMaxAge: time.Hour}
 	d := sel.Select(req, state)
@@ -543,7 +552,7 @@ func TestSelectAffinityRejectionsInDecisionRejected(t *testing.T) {
 
 func TestSelectOverrideRejectionsInDecisionRejected(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "mm-general"}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour}
@@ -556,7 +565,7 @@ func TestSelectOverrideRejectionsInDecisionRejected(t *testing.T) {
 
 func TestSelectRequestPreferenceDoesNotOverrideConfiguredPriority(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Preference = &RoutePreference{ModelAlias: "mm-general"}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour}
@@ -578,7 +587,7 @@ func TestSelectRequestPreferenceBreaksEqualPriority(t *testing.T) {
 		"b": {Model: "p1/m2", Enabled: boolPtr(true)},
 	}
 	cfg.Routing.Providers = map[string]settings.ProviderRouting{"p1": {Priority: 1, Models: map[string]int{"a": 1, "b": 1}}}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Preference = &RoutePreference{ModelAlias: "b"}
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "p1"), Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour}
@@ -593,7 +602,7 @@ func TestSelectPerformanceNotInfluencedWhenPreferenceDecides(t *testing.T) {
 		"b": {Model: "p1/m2", Enabled: boolPtr(true)},
 	}
 	cfg.Routing.Providers = map[string]settings.ProviderRouting{"p1": {Priority: 1, Models: map[string]int{"a": 1, "b": 1}}}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
 	req := baseRequest()
 	req.Preference = &RoutePreference{ModelAlias: "a"}
 	state := SelectState{
@@ -613,7 +622,7 @@ func TestSelectPerformanceNotInfluencedWhenPreferenceDecides(t *testing.T) {
 
 func TestSelectAffinityDifferentSessionNoInfluence(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "s2"
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), Affinity: &Affinity{SessionID: "s1", Alias: "mm-general", ExpiresAt: selNow.Add(time.Hour)}, QuotaMaxAge: time.Hour}
@@ -624,7 +633,7 @@ func TestSelectAffinityDifferentSessionNoInfluence(t *testing.T) {
 
 func TestSelectAffinityEmptySessionIDIgnored(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "s1"
 	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), Affinity: &Affinity{SessionID: "", Alias: "mm-general", ExpiresAt: selNow.Add(time.Hour)}, QuotaMaxAge: time.Hour}
@@ -635,7 +644,7 @@ func TestSelectAffinityEmptySessionIDIgnored(t *testing.T) {
 
 func TestSelectInvalidRequest(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	d := sel.Select(RouteRequest{}, SelectState{Now: selNow})
 	assert.Equal(t, "", d.SelectedAlias)
 	assert.NotEmpty(t, d.DecisionID, "decision id should be set")
@@ -645,7 +654,7 @@ func TestSelectInvalidRequest(t *testing.T) {
 
 func TestSelectPreferredCandidateIneligibleFallsThrough(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	q := availableQuota(selNow, "commandcode", "minimax")
 	limit, rem, used := 100.0, 0.0, 100.0
 	q["commandcode"] = quota.Observed("commandcode", "test", selNow, []quota.Window{{Name: "5h", Limit: &limit, Remaining: &rem, Used: &used, ResetsAt: selNow.Add(time.Hour)}}, 0.1)
@@ -657,7 +666,7 @@ func TestSelectPreferredCandidateIneligibleFallsThrough(t *testing.T) {
 
 func TestSelectStageCoverage(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.TaskClass = TaskCoding
 	req.Capabilities = &RequiredCapabilities{ToolCalling: true}
@@ -673,7 +682,7 @@ func TestSelectSkipsExhaustedProviderButKeepsOtherProviderPriority(t *testing.T)
 	// Add second model in minimax with lower priority than mm-general.
 	cfg.ModelAliases["mm-cheap"] = settings.Model{Model: "minimax/cheap", Enabled: boolPtr(true), Capabilities: settings.Capabilities{Streaming: settings.CapabilitySupported}}
 	cfg.Routing.Providers["minimax"] = settings.ProviderRouting{Priority: 2, Models: map[string]int{"mm-general": 1, "mm-cheap": 2}}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	q := availableQuota(selNow, "commandcode", "minimax")
 	limit, rem, used := 100.0, 0.0, 100.0
 	q["commandcode"] = quota.Observed("commandcode", "test", selNow, []quota.Window{{Name: "5h", Limit: &limit, Remaining: &rem, Used: &used, ResetsAt: selNow.Add(time.Hour)}}, 0.1)
@@ -683,7 +692,7 @@ func TestSelectSkipsExhaustedProviderButKeepsOtherProviderPriority(t *testing.T)
 
 func TestSelectOverrideCannotBypassQuotaOrCooldown(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	// exhausted
 	q := availableQuota(selNow, "commandcode", "minimax")
@@ -707,14 +716,14 @@ func TestSelectOverrideCannotBypassQuotaOrCooldown(t *testing.T) {
 	m := cfg2.ModelAliases["mm-general"]
 	m.Enabled = boolPtr(false)
 	cfg2.ModelAliases["mm-general"] = m
-	d = Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}.Select(req, SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
+	d = Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}.Select(req, SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
 	assert.False(t, d.OverrideApplied, "override selected disabled")
 	assert.NotEqual(t, "mm-general", d.SelectedAlias, "override selected disabled")
 }
 
 func TestSelectTableDrivenStages(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	limit100b, rem0, used100 := 100.0, 0.0, 100.0
 	exhaustedWin := []quota.Window{{Name: "5h", Limit: &limit100b, Remaining: &rem0, Used: &used100, ResetsAt: selNow.Add(time.Hour)}}
@@ -726,7 +735,7 @@ func TestSelectTableDrivenStages(t *testing.T) {
 		off := false
 		m.Enabled = &off
 		c.ModelAliases["cc-coding"] = m
-		d := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
+		d := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
 		assert.NotEqual(t, "cc-coding", d.SelectedAlias, "disabled selected")
 		r, ok := findRejected(d, "cc-coding")
 		require.True(t, ok, "disabled rejection missing")
@@ -813,7 +822,7 @@ func TestSelectTableDrivenStages(t *testing.T) {
 	{
 		c := testConfig()
 		c.Routing.Providers["commandcode"] = settings.ProviderRouting{Priority: 1, Models: map[string]int{"cc-coding": 1, "cc-fast": 1}}
-		d := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing, Performance: perfPolicy()}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour, Performance: map[string]PerformanceRecord{PerformanceKey("cc-fast", ""): perfRecord("cc-fast", 10), PerformanceKey("cc-coding", ""): perfRecord("cc-coding", 100)}})
+		d := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing, Performance: perfPolicy()}}).Select(baseRequest(), SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour, Performance: map[string]PerformanceRecord{PerformanceKey("cc-fast", ""): perfRecord("cc-fast", 10), PerformanceKey("cc-coding", ""): perfRecord("cc-coding", 100)}})
 		assert.True(t, d.PerformanceInfluenced, "perf tie break: %+v", d)
 		assert.Equal(t, "cc-fast", d.SelectedAlias)
 	}
@@ -823,8 +832,8 @@ func TestSelectTableDrivenStages(t *testing.T) {
 		c := defaultCatalogue()
 		c.ModelAliases = map[string]settings.Model{"b": {Model: "p1/b", Enabled: boolPtr(true)}, "a": {Model: "p1/a", Enabled: boolPtr(true)}}
 		q := availableQuota(selNow, "p1")
-		d1 := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: q, Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour})
-		d2 := (Selector{Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: q, Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour})
+		d1 := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: q, Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour})
+		d2 := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: c.ModelAliases, Routing: c.Routing}}).Select(baseRequest(), SelectState{Now: selNow, Quota: q, Health: healthyProviders(selNow, "p1"), QuotaMaxAge: time.Hour})
 		assert.Equal(t, "a", d1.SelectedAlias)
 		assert.Equal(t, d1.DecisionID, d2.DecisionID)
 	}
@@ -835,7 +844,7 @@ func TestSelectTableDrivenStages(t *testing.T) {
 // full candidate set, and the explanation says so rather than "no match".
 func TestSelectExpiredAffinityReevaluates(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "s1"
 	state := SelectState{
@@ -868,7 +877,7 @@ func TestSelectExpiredAffinityReevaluates(t *testing.T) {
 // route it names and silently override every later decision.
 func TestSelectUnboundedAffinityIgnored(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	state := SelectState{
 		Now:         selNow,
@@ -889,7 +898,7 @@ func TestSelectUnboundedAffinityIgnored(t *testing.T) {
 // even when the session would rather stay.
 func TestSelectAffinityHeldThroughTransientExclusions(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "s1"
 
@@ -966,7 +975,7 @@ func TestSelectAffinityHeldThroughTransientExclusions(t *testing.T) {
 	m := cfg2.ModelAliases["mm-general"]
 	m.Enabled = &off
 	cfg2.ModelAliases["mm-general"] = m
-	d := (Selector{Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}).Select(req, SelectState{
+	d := (Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}).Select(req, SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
 		Health:      healthyProviders(selNow, "commandcode", "minimax"),
@@ -984,7 +993,7 @@ func TestSelectAffinityHeldThroughTransientExclusions(t *testing.T) {
 // whatever is selected then.
 func TestSelectCooldownMovesPinnedSessionAndExpiryAllowsReturn(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.SessionID = "s1"
 
@@ -1034,7 +1043,7 @@ func TestSelectAffinityNoteNamesEarlyExclusion(t *testing.T) {
 	m := cfg.ModelAliases["mm-general"]
 	m.Enabled = &off
 	cfg.ModelAliases["mm-general"] = m
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	state := SelectState{
 		Now:         selNow,

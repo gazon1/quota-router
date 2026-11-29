@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/application"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -67,7 +68,7 @@ func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, q store.UsageQuer
 func shadowReportServer(t *testing.T, st *fakeShadowStore) *Server {
 	t.Helper()
 	cfg := testRoutingConfig()
-	cfg.Shadow.Enabled = true
+	cfg.Routing.Mode = settings.RoutingModeShadow
 	return New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: st})
 }
 

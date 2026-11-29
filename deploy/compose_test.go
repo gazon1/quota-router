@@ -73,6 +73,50 @@ func TestComposeContract(t *testing.T) {
 	}
 }
 
+// TestComposeNamesTheRoutingMode requires the deployment to state which
+// routing mode it runs in (issue #29). The mode decides whether the controller
+// selects a route on its own, so it must be visible in the deployment file
+// rather than only in a code default, and the shipped deployment must stay in
+// the safe mode.
+func TestComposeNamesTheRoutingMode(t *testing.T) {
+	raw, err := os.ReadFile("compose.yaml")
+	require.NoError(t, err, "read compose.yaml")
+	services, ok := serviceBlocks(stripComments(string(raw)))
+	require.True(t, ok, "compose.yaml: no top-level services: mapping")
+
+	pattern := regexp.MustCompile(`QUOTA_ROUTER_ROUTING__MODE:\s*(\w+)`)
+	match := pattern.FindStringSubmatch(services["quota-controller"])
+	require.Len(t, match, 2, "compose.yaml: quota-controller must set QUOTA_ROUTER_ROUTING__MODE")
+	assert.Contains(t, []string{"manual", "shadow", "active"}, match[1],
+		"compose.yaml: unknown routing mode %q", match[1])
+	assert.Equal(t, "manual", match[1],
+		"compose.yaml: the shipped deployment must run in the safe manual mode; the rollout to shadow and active is an operator action")
+}
+
+// TestBackupScriptsUseTheVerifiedProcedure guards the operator-level backup
+// path (issue #30): the scripts must take the snapshot with the controller's
+// own backup command — the one that uses VACUUM INTO and verifies the file —
+// and must not fall back to copying the live database while it is written.
+func TestBackupScriptsUseTheVerifiedProcedure(t *testing.T) {
+	for _, name := range []string{"backup.sh", "restore.sh"} {
+		info, err := os.Stat(name)
+		require.NoError(t, err, "deploy/%s must exist", name)
+		assert.NotZero(t, info.Mode().Perm()&0o111, "deploy/%s must be executable", name)
+		raw, err := os.ReadFile(name)
+		require.NoError(t, err, "read %s", name)
+		body := string(raw)
+		assert.Contains(t, body, "quota-controller", "deploy/%s must use the controller binary", name)
+		assert.Contains(t, body, "verify-backup", "deploy/%s must verify the backup file", name)
+	}
+	raw, err := os.ReadFile("backup.sh")
+	require.NoError(t, err, "read backup.sh")
+	body := string(raw)
+	assert.Contains(t, body, "quota-controller backup",
+		"backup.sh must take the snapshot with the controller's backup command, not a plain copy")
+	assert.NotContains(t, stripComments(body), "cp quota-router.db",
+		"backup.sh must not copy the live database file")
+}
+
 // stripComments drops inline comments so a comment that mentions a value cannot
 // satisfy an assertion the real value fails, e.g. `mem_limit: 64m  # was 128m`.
 func stripComments(doc string) string {

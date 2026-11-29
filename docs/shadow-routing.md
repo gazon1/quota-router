@@ -5,15 +5,21 @@ traffic, keeps the hypothetical result beside the live decision, and reports
 how the two line up. It is the evidence gate for the active-mode decision
 (issue #29): a report that says `PASS` is evidence for an operator review, not
 an authorization, and nothing here switches the controller into active mode.
+The activation procedure and the rollback are in
+[routing-modes.md](./routing-modes.md).
 
-Shadow mode is **off by default**. A deployment that never mentions it behaves
-exactly as it did before.
+Shadow evaluation is part of the routing mode, not a switch of its own. The
+controller runs in one of three modes — `manual`, `shadow`, `active` — and the
+evaluation branch runs in the `shadow` mode. The default mode is `manual`, so a
+deployment that never names a mode makes no automatic selection at all. See
+[routing-modes.md](./routing-modes.md) for the mode contract.
 
 ## Enabling it
 
 ```yaml
+routing:
+  mode: shadow
 shadow:
-  enabled: true
   min_observation_duration: 24h
   min_correlated_observations: 100
 ```
@@ -21,10 +27,14 @@ shadow:
 The same settings from the environment:
 
 ```bash
-QUOTA_ROUTER_SHADOW__ENABLED=true
+QUOTA_ROUTER_ROUTING__MODE=shadow
 QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION=24h
 QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS=100
 ```
+
+Shadow mode is not a dry run: the policy decision is the live route the agent
+receives, and the evaluation records the hypothetical selection beside it. The
+evaluation never changes that alias.
 
 Both thresholds are validated at startup: a duration of zero or less, or a
 sample count of zero or less, is a startup error. The defaults are
@@ -96,7 +106,7 @@ used, and aggregates them into fixed sections:
 | Section | What it says |
 |---|---|
 | `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read — and whether either read was cut short |
-| `policy` | Whether shadow was enabled, and the policy versions and configuration fingerprints the evidence belongs to |
+| `policy` | Whether shadow evaluation is running now (`shadow_enabled`), the effective routing mode (`routing_mode`), and the policy versions and configuration fingerprints the evidence belongs to |
 | `thresholds` | The configured minimum duration and minimum correlated observations |
 | `totals` | Evaluations, completed, unavailable (failures), correlated, uncorrelated, ambiguous |
 | `recommendations` | The distribution of the suggestions by alias and provider, including the no-route bucket |
@@ -131,7 +141,7 @@ started (`started_at`) for that reason. A reset counter is never read as
 proof that an earlier window was complete — and the completeness gate holds
 the report to it: a window that opens before the writer started cannot be
 certified complete, and the gate says how much of the window the writer never
-saw. A deployment with no writer at all — shadow switched off — has no writer
+saw. A deployment with no writer at all — a mode other than `shadow` — has no writer
 information and cannot certify completeness either.
 
 ### Readiness gates
@@ -153,10 +163,13 @@ A threshold is never treated as satisfied by records that are missing,
 uncorrelated, stale or failed: only evaluations that completed and correlated
 count towards the correlated-sample gate.
 
-Switching shadow off stops the collection, not the reading. The report always
-works, and a window whose evidence was collected while shadow was on still shows
-that evidence; the `policy` section says whether shadow is on now. A window with
-no evaluations at all says so.
+Leaving the shadow mode stops the collection, not the reading. The report always
+works, and a window whose evidence was collected in the shadow mode still shows
+that evidence; the `policy` section says whether shadow evaluation is running
+now. A window with no evaluations at all says so — and if the mode is not
+`shadow` and the window holds no evaluations, the readiness says
+`INSUFFICIENT_DATA`: "shadow evaluation is not running: the routing mode is not
+shadow".
 
 ## How to read it
 
@@ -212,18 +225,22 @@ answer for a thin window; it is not a failure of the policy.
 - The shadow policy is the deployed policy. The report re-evaluates the same
   selector on the same snapshot, so `policy_reproduction` is a self-consistency
   check: it proves the shadow branch still behaves like the live path. It does
-  not measure how an alternative routing policy would behave — that needs an
-  independently configured shadow policy, which issue #29 owns.
+  not measure how an alternative routing policy would behave — a second,
+  independently configured shadow policy is not implemented, and the report
+  never invents one.
 - The evidence is per configuration. The report names the policy version and
   the configuration fingerprint the evaluations were made under, so a window
   that mixes configurations is visible rather than blended.
-- A `PASS` report is evidence for an operator review. Enabling active routing,
-  overriding a route manually and rolling back are owned by issue #29.
+- A `PASS` report is evidence for an operator review. Enabling the active mode,
+  overriding a route manually and rolling back are documented in
+  [routing-modes.md](./routing-modes.md).
 
 ## See also
 
 - [routing-decision-history.md](./routing-decision-history.md) — the live
   decision history the shadow evaluations are compared against
+- [routing-modes.md](./routing-modes.md) — the routing mode contract, the
+  activation procedure and the rollback
 - [request-usage.md](./request-usage.md) — the request/outcome events that
   carry the observed outcomes
 - [api.md](./api.md) — the HTTP surface

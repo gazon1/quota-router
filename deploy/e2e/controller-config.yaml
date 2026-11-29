@@ -35,6 +35,12 @@ polling:
   request_timeout: 2s
 
 routing:
+  # The routing mode of the smoke deployment. It is named explicitly because
+  # the safe default is manual, and the smoke run has to exercise the policy
+  # selection path: the route it asks for must come from the deterministic
+  # policy, the same way it does in the operator's deployment once the mode
+  # is switched on. See docs/routing-modes.md.
+  mode: active
   low_quota_threshold: 0.1
   providers:
     minimax:

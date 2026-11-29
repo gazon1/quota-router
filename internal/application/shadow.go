@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -193,12 +194,20 @@ func (w *shadowWriter) logWarn(reason string) {
 // The evaluation is written off the response path: the live route does not wait
 // for the store. A shadow failure is a diagnostic, never a routing error.
 func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Decision, state routing.SelectState) {
-	if !s.cfg.Shadow.Enabled || s.shadow == nil {
+	if s.mode() != settings.RoutingModeShadow || s.shadow == nil {
 		return
 	}
 	// The same selector, the same request, the same snapshot: the suggestion is
 	// a second evaluation of the one policy, not a second policy.
-	suggestion := s.selector.Select(req, state)
+	//
+	// The manual override is left out of the evaluation. The suggestion is the
+	// policy's own choice, so it is what the policy would have routed to had
+	// the caller not named a route itself. With the override included, the
+	// evaluation would only repeat the live decision and would say nothing
+	// about the policy.
+	shadowReq := req
+	shadowReq.Override = nil
+	suggestion := s.selector.Select(shadowReq, state)
 	payload, err := json.Marshal(suggestion)
 	if err != nil {
 		s.logShadow("encode shadow evaluation", err)
@@ -234,7 +243,7 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 // evaluation is stored as unavailable with its reason rather than compared
 // against decisions made from unrelated state.
 func (s *RouteService) recordShadowUnavailable(req routing.RouteRequest, reason string) {
-	if !s.cfg.Shadow.Enabled || s.shadow == nil || req.SessionID == "" {
+	if s.mode() != settings.RoutingModeShadow || s.shadow == nil || req.SessionID == "" {
 		return
 	}
 	payload, err := json.Marshal(map[string]string{"status": store.ShadowStatusUnavailable, "reason": reason})

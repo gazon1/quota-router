@@ -65,7 +65,7 @@ func candidateByAliasEval(ev []CandidateEvaluation, alias string) (CandidateEval
 
 func TestCandidatesCoverEveryAliasInEvaluationOrder(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -85,7 +85,7 @@ func TestCandidatesCoverEveryAliasInEvaluationOrder(t *testing.T) {
 
 func TestCandidatesCarrySelectedAndRejectedCodes(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -113,7 +113,7 @@ func TestCandidatesCarrySelectedAndRejectedCodes(t *testing.T) {
 
 func TestCandidatesRejectedByHardStageAreNotEligible(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	quotaState := availableQuota(selNow, "commandcode", "minimax")
 	// commandcode quota is exhausted: both its aliases are eliminated.
 	limit, rem := 100.0, 0.0
@@ -140,7 +140,7 @@ func TestCandidatesRejectedByHardStageAreNotEligible(t *testing.T) {
 
 func TestCandidatesOverrideMarksOthersNotSelectedButEligible(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -166,7 +166,7 @@ func TestCandidatesOverrideMarksOthersNotSelectedButEligible(t *testing.T) {
 
 func TestCandidatesUnknownObservationsStayUnknown(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	// commandcode quota failed to be observed; minimax health is stale.
 	quotaState := availableQuota(selNow, "commandcode", "minimax")
 	quotaState["commandcode"] = quota.Failed("commandcode", "test", selNow, quota.TransientFetchFailure)
@@ -195,7 +195,7 @@ func TestCandidatesUnknownObservationsStayUnknown(t *testing.T) {
 
 func TestCandidatesWithoutObservationCarryNothing(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode"),
@@ -215,7 +215,7 @@ func TestCandidatesWithoutObservationCarryNothing(t *testing.T) {
 
 func TestCandidatesNoEligibleCandidateSelectsNothing(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -243,7 +243,7 @@ func TestCandidatesNoEligibleCandidateSelectsNothing(t *testing.T) {
 
 func TestCandidatesInvalidRequestEvaluatesNothing(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -263,7 +263,7 @@ func TestCandidatesInvalidRequestEvaluatesNothing(t *testing.T) {
 // payload.
 func TestCandidatesSelectedCarriesTheExplanation(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
@@ -279,16 +279,15 @@ func TestCandidatesSelectedCarriesTheExplanation(t *testing.T) {
 	assert.Equal(t, d.SelectedReasonCode, selected.ReasonCode)
 }
 
-// A rejected manual override must not become the explanation of the route that
-// won instead. The candidate's reason says why this candidate was selected;
-// the rejected override stays in the decision's general reasons.
-func TestRejectedOverrideDoesNotExplainTheSelectedCandidate(t *testing.T) {
+// A refused manual override refuses the request: it is never answered with
+// another route, so there is no selected candidate whose reason could explain
+// the rejection. The decision names the cause and selects nothing.
+func TestRejectedOverrideRefusesTheRequest(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "mm-general"}
-	// minimax is unavailable, so the override target fails a hard constraint
-	// and the normal ranking picks another candidate.
+	// minimax is unavailable, so the override target fails a hard constraint.
 	health := healthyProviders(selNow, "commandcode", "minimax")
 	health["minimax"] = quota.NewProviderState("minimax", quota.Unavailable, quota.ReasonServerError, selNow)
 	state := SelectState{
@@ -299,43 +298,36 @@ func TestRejectedOverrideDoesNotExplainTheSelectedCandidate(t *testing.T) {
 	}
 	d := sel.Select(req, state)
 
-	require.NotEqual(t, "mm-general", d.SelectedAlias, "the override target was ineligible")
-	selected, ok := candidateByAliasEval(d.Candidates, d.SelectedAlias)
-	require.True(t, ok)
-	assert.Equal(t, ReasonSelectedByPreference, selected.ReasonCode)
-	assert.NotContains(t, selected.Reason, "override", "the selected candidate explains the rejected override")
-	assert.NotContains(t, selected.Reason, "rejected")
-	assert.Contains(t, selected.Reason, d.SelectedAlias, "the explanation does not name the selected route")
+	assert.Empty(t, d.SelectedAlias, "a refused override was answered with another route")
+	assert.Empty(t, d.SelectedReason, "a refused override selected a route")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonProviderUnavailable, d.OverrideReasonCode)
+	assert.Equal(t, d.OverrideReason, d.NoRouteReason)
 
-	// The rejection is still part of the decision: the general reason list
-	// explains the request, the selection reason explains the route.
+	// The rejection is still part of the decision: the reason list explains
+	// the request.
 	assert.Contains(t, strings.Join(d.Reasons, " "), "rejected")
-	assert.Equal(t, d.SelectedReason, selected.Reason)
 }
 
-// The same holds when the rejected override is followed by an affinity
-// selection: the reason of the pin explains the route, not the override.
-func TestRejectedOverrideDoesNotExplainTheAffinitySelection(t *testing.T) {
+// An override that names another route than the one the session holds a
+// viable lease on is refused: switching mid-turn would rebuild the
+// conversation's context. The way out is an explicit release.
+func TestRejectedOverrideConflictsWithViableSessionLease(t *testing.T) {
 	cfg := testConfig()
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "mm-general"}
-	health := healthyProviders(selNow, "commandcode", "minimax")
-	health["minimax"] = quota.NewProviderState("minimax", quota.Unavailable, quota.ReasonServerError, selNow)
 	state := SelectState{
 		Now:         selNow,
 		Quota:       availableQuota(selNow, "commandcode", "minimax"),
-		Health:      health,
+		Health:      healthyProviders(selNow, "commandcode", "minimax"),
 		Affinity:    &Affinity{SessionID: req.SessionID, Alias: "cc-fast", ExpiresAt: selNow.Add(time.Hour)},
 		QuotaMaxAge: time.Hour,
 	}
 	d := sel.Select(req, state)
 
-	require.Equal(t, "cc-fast", d.SelectedAlias)
-	selected, ok := candidateByAliasEval(d.Candidates, d.SelectedAlias)
-	require.True(t, ok)
-	assert.Equal(t, ReasonSelectedByAffinity, selected.ReasonCode)
-	assert.Contains(t, selected.Reason, "affinity")
-	assert.NotContains(t, selected.Reason, "override")
-	assert.Equal(t, d.SelectedReason, selected.Reason)
+	assert.Empty(t, d.SelectedAlias, "a refused override was answered with another route")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonOverrideAffinityConflict, d.OverrideReasonCode)
+	assert.Contains(t, d.OverrideReason, "release the session", "the reason must name the documented way out")
 }

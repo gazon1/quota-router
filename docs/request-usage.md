@@ -65,8 +65,8 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
 | `route_source` | no | `controller` (the controller selected the route) or `manual` (the agent used its manual fallback). |
 | `input_tokens` | no | Prompt tokens, only if supplied. Absent stays unknown, never `0`. |
 | `output_tokens` | no | Completion tokens, only if supplied. Absent stays unknown, never `0`. |
-| `input_provenance` | no | Channel that produced `input_tokens`: `provider_reported`, `proxy_reported`, `agent_reported` or `estimated`. |
-| `output_provenance` | no | Channel that produced `output_tokens`. The two counts may come from different channels. |
+| `input_provenance` | no | Channel that produced `input_tokens`: `provider_reported`, `proxy_reported`, `agent_reported` or `estimated`. `reported` is accepted for rows written before the per-count fields existed. |
+| `output_provenance` | no | Channel that produced `output_tokens`. The two counts may come from different channels. `reported` is accepted for rows written before the per-count fields existed. |
 | `provenance` | no | Row-level fallback (`reported`/`estimated`) for reporters that do not name a channel per count. The per-count fields win. |
 | `source` | yes | Channel that reported the row, for example `litellm.callback` or `agent.usage_report`. |
 | `outcome` | no | `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`, `CANCELLED`, `AMBIGUOUS`, or `UNKNOWN` when absent. |

@@ -61,6 +61,21 @@ const (
 
 	// ReasonProviderCooldown means routing policy cooled the provider down.
 	ReasonProviderCooldown ReasonCode = "provider_cooldown"
+
+	// ReasonOverrideTargetUnknown means the manual override named an alias the
+	// catalogue does not have.
+	ReasonOverrideTargetUnknown ReasonCode = "override_target_unknown"
+	// ReasonOverrideProviderMismatch means the manual override named a provider
+	// the alias does not belong to.
+	ReasonOverrideProviderMismatch ReasonCode = "override_provider_mismatch"
+	// ReasonOverrideAffinityConflict means the manual override named another
+	// route than the one the session holds a viable lease on.
+	ReasonOverrideAffinityConflict ReasonCode = "override_affinity_conflict"
+	// ReasonManualModeNoRoute means the controller is in manual mode and the
+	// request named no explicit route.
+	ReasonManualModeNoRoute ReasonCode = "manual_mode_no_route"
+	// ReasonNoEligibleCandidate means no candidate passed the hard constraints.
+	ReasonNoEligibleCandidate ReasonCode = "no_eligible_candidate"
 )
 
 // Known reports whether the code is one of the documented reason codes.
@@ -75,7 +90,9 @@ func (c ReasonCode) Known() bool {
 		ReasonModelDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
 		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
 		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
-		ReasonQuotaIneligible, ReasonProviderCooldown:
+		ReasonQuotaIneligible, ReasonProviderCooldown,
+		ReasonOverrideTargetUnknown, ReasonOverrideProviderMismatch,
+		ReasonOverrideAffinityConflict, ReasonManualModeNoRoute, ReasonNoEligibleCandidate:
 		return true
 	}
 	return false

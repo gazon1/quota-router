@@ -33,6 +33,8 @@ func main() {
 			os.Exit(initConfig(os.Args[2:], os.Stdout, os.Stderr))
 		case "performance":
 			os.Exit(performanceReport(os.Args[2:], os.Stdout, os.Stderr, time.Now().UTC()))
+		case "backup", "verify-backup":
+			os.Exit(backupCmd(os.Args[1:], os.Stdout, os.Stderr))
 		case "-h", "--help", "help":
 			fmt.Fprint(os.Stdout, helpText())
 			os.Exit(0)
@@ -106,6 +108,10 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		log.Error("polling configuration error", "error", err)
 		return 1
 	}
+	// The routing mode is a configuration change, so it takes effect here and
+	// is recorded with the moment it took effect: the log line is the mode
+	// transition an operator looks for after a rollback.
+	log.Info("routing mode in effect", "mode", cfg.Routing.Mode.OrDefault(), "effective_since", time.Now().UTC().Format(time.RFC3339))
 	// The metrics read the same persisted state the selector reads, so the
 	// endpoint and the routing decisions cannot disagree about a provider.
 	obs := metrics.New(cfg, st)

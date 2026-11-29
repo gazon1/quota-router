@@ -16,14 +16,18 @@ serving when the Controller is stopped.
 | `Dockerfile.controller` | Builds the controller (static Go binary on Alpine, non-root) |
 | `litellm-config.yaml` | LiteLLM model list and master key |
 | `.env.example` | Template for `.env` (secrets; `deploy/.gitignore` excludes it) |
+| `backup.sh` | Takes a consistent snapshot of the controller database and verifies it |
+| `restore.sh` | Restores a backup into the `controller-db` volume with the controller stopped |
 | `compose_test.go` | Contract test for the acceptance criteria below |
 | `../.dockerignore` | Keeps `.git`, `deploy/.env` and `config.yaml` out of the controller's build context |
 | `../config.example.yaml` | Placeholder controller config; see [Configuration](../README.md#configuration) |
 
 ## Controller configuration in containers
 
-The controller starts on built-in defaults and takes no config file here, so
-none is baked into the image. To change a setting, pass it as an environment
+The controller takes no config file here, so none is baked into the image; the
+compose stack overrides two defaults explicitly: the SQLite path
+(`QUOTA_ROUTER_SQLITE__PATH`) and the routing mode
+(`QUOTA_ROUTER_ROUTING__MODE`). To change a setting, pass it as an environment
 variable and to inject a credential, mount it as a secret file:
 
 ```yaml
@@ -60,6 +64,10 @@ one carries the routing API, so it must not stay open.
 
 ## Setup
 
+The commands run from the `deploy/` directory of a checkout. Docker Compose
+builds the controller from this checkout, so the working directory is the
+repository root's `deploy/`.
+
 ```sh
 cd deploy
 test -f .env || install -m 600 .env.example .env   # only on first setup
@@ -77,6 +85,135 @@ key, breaking every client that already holds it.
 rather than accept unauthenticated requests. `.env.example` ships it empty on
 purpose — a placeholder like `sk-change-me` is a *working* credential, so a
 forgotten replacement would silently authenticate anyone who guessed it.
+
+`.env` holds secrets only and is git-ignored (`deploy/.gitignore`); it is read
+by LiteLLM, not by the controller. The provider keys in it are placeholders
+until they are replaced with real ones — the controller's own credentials come
+from the environment or from a mounted secret file.
+
+### Controller configuration
+
+The controller takes no configuration file in this deployment; every setting
+comes from the environment or from the built-in defaults. Precedence is
+defaults < YAML file < environment, and the full list of keys, defaults and
+the `QUOTA_ROUTER_…` naming is in
+[README.md](../README.md#configuration). A configuration file can be created
+with `quota-controller init-config`, which never overwrites an existing file.
+
+The credentials belong in the environment or in a mounted secret file, never in
+the YAML file: a `Secret` in the file is a startup error.
+
+### First verification
+
+`docker compose up -d --wait` returns when both services are healthy. Check
+that:
+
+```sh
+docker compose ps                                # both services "healthy"
+curl -sS http://127.0.0.1:8080/health            # {"status":"ok"}
+curl -sS http://127.0.0.1:4000/health/liveliness # the proxy answers
+docker compose logs quota-controller | grep "routing mode in effect"
+```
+
+The controller logs the routing mode it started in. Without a bearer token
+every `/v1/*` endpoint refuses the request, so set
+`QUOTA_ROUTER_AUTH__TOKEN` before using the API.
+
+## The routing mode in this deployment
+
+The mode is named in `compose.yaml`, not left to a code default:
+
+```yaml
+      QUOTA_ROUTER_ROUTING__MODE: manual
+```
+
+`manual` is the safe mode: the controller selects nothing on its own, and a
+request has to name the route it wants. The rollout to `shadow` and then to
+`active` is an operator action — edit the value, then
+`docker compose up -d --wait quota-controller`. The mode is read at startup;
+there is no hot reload. The full mode contract, the activation checklist and
+the rollback are in [routing-modes.md](./routing-modes.md).
+
+Check the mode that is actually running:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/status -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+  | jq -r .routing_mode
+docker compose logs quota-controller | grep "routing mode in effect"
+```
+
+## Day-to-day operation
+
+```sh
+# Status and health
+docker compose ps                                   # services, state, health
+curl -sS http://127.0.0.1:8080/health               # controller liveness, no auth
+curl -sS http://127.0.0.1:4000/health/liveliness    # proxy liveness
+curl -sS http://127.0.0.1:4000/health/readiness     # proxy readiness
+curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+  http://127.0.0.1:8080/v1/status | jq .            # mode, quota and health per provider
+
+# Logs
+docker compose logs -f quota-controller
+docker compose logs -f litellm
+docker compose logs --since 1h quota-controller     # the last hour
+
+# Restart one service without touching the other
+docker compose restart quota-controller
+docker compose stop litellm                        # the controller keeps routing state
+```
+
+The `/v1/status` payload is the quota and health view: `routing_mode`, and per
+provider the quota `state` (`AVAILABLE`, `LOW_QUOTA`, `EXHAUSTED`, `UNKNOWN`),
+its `unknown_reason`, its `source` and `observed_at`, and the health `state`
+with its `reason` and `observed_at`. A quota row that is stale reads as
+`UNKNOWN` with `STALE_OBSERVATION` — the controller never serves a stale
+number as a fresh one. The Prometheus endpoint carries the same picture as
+counters (`quota_router_provider_quota_state`,
+`quota_router_poll_errors_total`, `quota_router_route_decisions_total`); it
+serves `GET /metrics` without a bearer token and is not published
+([metrics.md](./metrics.md)).
+
+Inspect decisions and usage through the API, not the database file:
+
+```sh
+curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+  http://127.0.0.1:8080/v1/routing/decisions | jq '.decisions[0].decision'
+curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+  http://127.0.0.1:8080/v1/routing/shadow/report | jq .readiness
+```
+
+Validate a credential without printing it — a `grep -c` on the variable, never
+the value:
+
+```sh
+test -n "$QUOTA_ROUTER_AUTH__TOKEN" && echo "controller token set"
+test -n "$MINIMAX_TOKEN_PLAN_KEY" && echo "provider key set"
+grep -c '^LITELLM_MASTER_KEY=.\+' deploy/.env     # 1 = a key is present
+```
+
+A sanitized diagnostic bundle for a bug report: the version, the effective
+configuration without secrets and the recent logs. The logs carry no prompt,
+transcript, tool argument or credential — the controller logs request metadata
+and reason codes only — but read them before attaching them.
+
+```sh
+{
+  echo "== versions =="
+  docker compose version
+  docker compose images
+  echo "== controller log (last 200 lines) =="
+  docker compose logs --tail 200 quota-controller
+  echo "== proxy log (last 100 lines) =="
+  docker compose logs --tail 100 litellm
+  echo "== status =="
+  curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+    http://127.0.0.1:8080/v1/status
+} > ~/quota-router-diagnostics-$(date +%F).txt
+```
+
+Redact the `Authorization` header values and the `.env` file before sharing
+anything.
 
 ## Startup, shutdown, logs
 
@@ -101,8 +238,9 @@ host reboot or a Docker daemon restart until you explicitly stop them.
 | `quota-controller` | `127.0.0.1:8080` | The routing API, for an agent that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
 
 The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
-`/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
-`/v1/sessions/{id}/release` all require the bearer token except `/health`.
+`/v1/routing/select`, `/v1/routing/decisions`, `/v1/routing/shadow/report`,
+`/v1/usage` and `/v1/sessions/{id}/release` all require the bearer token except
+`/health`.
 
 A usage reporter running on the same compose network posts to
 `http://quota-controller:8080/v1/usage`; that reporter needs no published
@@ -116,6 +254,29 @@ another machine needs a TLS terminator in front of it, exactly like the proxy.
 
 LiteLLM's admin UI lives on the same port under `/ui`. It is not a separate
 port, so the `127.0.0.1` binding covers it too.
+
+### Security boundaries
+
+| Surface | Protection |
+|---|---|
+| `/v1/*` on the controller | Bearer token (`QUOTA_ROUTER_AUTH__TOKEN` or its `_FILE` form). An unset token refuses every request — the intended default. The comparison is constant time. |
+| `GET /health` on the controller | Unauthenticated on purpose: it is the container health check. It returns `{"status":"ok"}` and nothing else — no quota, no provider names, no configuration. |
+| `GET /metrics` | Unauthenticated on purpose, and therefore bound to the container's loopback. A non-loopback address is logged as a warning at startup. |
+| LiteLLM inference and admin ports | The proxy's master key. `LITELLM_MASTER_KEY` must not be empty. |
+
+The routing API answers route decisions and takes usage reports, so publishing
+it beyond loopback means exposing an API that can steer traffic. If it has to
+be reachable from another machine, put a TLS terminator in front of it and
+restrict it with a firewall rule — the bearer token is a shared secret, not a
+transport. The same applies to the proxy's port: `127.0.0.1` keeps it off the
+LAN, and `"4000:4000"` serves the LAN, so a TLS terminator and a firewall rule
+come with it.
+
+Logs and diagnostic output carry operational metadata only — provider names,
+reason codes, error text — never prompts, conversation history, model
+responses, tool arguments, authorization headers or raw provider payloads.
+Credentials print as `[REDACTED]`. A diagnostic bundle is still worth reading
+before it is attached to a bug report.
 
 The Prometheus endpoint is a second listener, on `observability.metrics_addr`
 (`127.0.0.1:9100` by default). It serves only `GET /metrics`, needs no bearer
@@ -145,9 +306,9 @@ Measured on this host with `docker stats` and `/proc/1/status` `VmHWM`:
 
 The 128 MiB controller limit is the measurement target from issue #6. SQLite
 persistence (issue #12) raised idle VmHWM from 5.8 to **10.2 MiB**, so the limit
-keeps ~12x headroom for the `/health`-only workload. **Quota polling (issue #13)
-is still unmeasured** — it adds in-memory state and a request path, so re-measure
-before relying on the number. Likewise, 1 GiB is a starting point for LiteLLM,
+keeps ~12x headroom for the `/health`-only workload. **The 128 MiB figure was
+measured without quota polling enabled** — polling adds in-memory state and a
+request path, so re-measure before relying on the number. Likewise, 1 GiB is a starting point for LiteLLM,
 not a measurement of it under model load.
 
 Check current values with:
@@ -157,6 +318,50 @@ docker stats --no-stream
 ```
 
 ## Upgrading
+
+### The controller
+
+The controller is built locally from this checkout, so upgrading it is
+`git pull && docker compose up -d --build --wait quota-controller`.
+
+**Take a verified backup first.** The schema is migrated forward at startup
+and the migrations are embedded in the binary — there are no down migrations —
+so a controller that has run a newer migration may not be readable by an older
+binary. When a release may migrate the schema, a rollback is
+*restore the pre-upgrade backup*, not *restart the old image*.
+
+```sh
+cd deploy
+# 1. Back up and verify (see storage.md#backup-and-restore)
+sh ./backup.sh                        # writes quota-router-<date>.db and checks it
+
+# 2. Upgrade
+git pull
+docker compose up -d --build --wait quota-controller
+docker compose logs --tail 50 quota-controller   # "routing mode in effect …"
+
+# 3. Verify
+curl -sS http://127.0.0.1:8080/health
+curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+  http://127.0.0.1:8080/v1/status | jq .
+```
+
+Rollback:
+
+```sh
+git checkout <previous-tag-or-commit>
+docker compose up -d --build --wait quota-controller   # may fail: the old
+# binary may not read the migrated schema
+# If it does fail, restore the backup taken in step 1:
+sh ./restore.sh quota-router-<date>.db
+docker compose up -d --wait quota-controller
+```
+
+A migration failure is fatal at startup and is not retried in-process: the
+controller logs `database migration failed` and exits. The database is left as
+it was, so the backup is the way back.
+
+### LiteLLM
 
 LiteLLM is pinned by tag **and** digest:
 
@@ -222,8 +427,8 @@ the request path is **Python regardless of `LITELLM_RUST`**, because the route i
 Setting `LITELLM_RUST=true` adds Rust to Anthropic `messages`; that is untested
 here and should be measured before adoption.
 
-`Dockerfile.controller` builds against the `go 1.23.0` / `toolchain go1.27.4`
-directive in `go.mod` (koanf v2 requires 1.23) and pins `golang:1.27.4-alpine`.
+`Dockerfile.controller` builds against the `go 1.24.0` / `toolchain go1.27.4`
+directive in `go.mod` and pins `golang:1.27.4-alpine`.
 
 ## Backup and recovery
 
@@ -232,9 +437,44 @@ The only stateful data is the controller's SQLite database, in the
 means pulling the pinned LiteLLM image, rebuilding the controller from this
 checkout, restoring `.env`, and restoring the database volume.
 
-Back up with `VACUUM INTO` — a plain copy of the file misses rows still in
-`-wal`. The full procedure, the sidecar rules and the restore steps are in
+A backup must be taken with `VACUUM INTO` — a plain copy of the file misses
+rows still in `-wal`. The controller ships the procedure, so no `sqlite3` CLI
+is needed on the host:
+
+```sh
+cd deploy
+sh ./backup.sh            # snapshot into ./backups, verified
+sh ./restore.sh ./backups/quota-router-<stamp>.db
+```
+
+`backup.sh` takes the snapshot with `VACUUM INTO` while the controller keeps
+serving, copies it out of the volume and verifies the copy (integrity check and
+schema version). `restore.sh` verifies the file, stops the controller, replaces
+the database in the volume, removes the stale `-wal`/`-shm` sidecars, hands the
+file back to the container user and starts the controller again.
+
+The full procedure, the sidecar rules and the manual equivalents are in
 [storage.md](./storage.md#backup-and-restore).
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| **Controller does not start** | Read the first log line: `configuration error` names the setting (`invalid configuration: …`), `storage unavailable` names the SQLite path and its permissions, `database migration failed` means the schema could not be migrated — restore a backup, because a migration failure is fatal at startup and is not retried. A port that cannot be bound shows up as `http server failed`; the shipped binding is `127.0.0.1:8080`. |
+| **LiteLLM does not start** | `LITELLM_MASTER_KEY` must be non-empty — the proxy refuses to start without it. A syntax error in `litellm-config.yaml` is reported by the proxy itself. The image is pinned by tag **and** digest; a changed digest means the deployment file and the tested version disagree. A missing provider credential is reported by the proxy when it loads the model list. |
+| **Provider authentication failure** | Distinguish it from an exhausted quota: the quota row reads `UNKNOWN` with `AUTHENTICATION_OR_PERMISSION_FAILURE`, while an exhausted plan reads `EXHAUSTED` with a remaining of zero. Rotate the key in the environment (or its `_FILE` secret) and restart the controller; never put the key in the configuration file — a `Secret` there is a startup error. |
+| **HTTP 429 from a provider** | A 429 is rate limiting, not proof that the subscription quota is gone. Two of the Command Code models are free-tier with a daily request cap, so a 429 there is the plan signal. The routing policy treats a rate-limited provider as cooled down (`provider_cooldown`) and routes around it; the controller never retries a request on its own. |
+| **Quota is UNKNOWN or stale** | `/v1/status` shows the source, `observed_at` and the `unknown_reason` (`UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`, `TRANSIENT_FETCH_FAILURE`, `STALE_OBSERVATION`, `MALFORMED_RESPONSE`, `AUTHENTICATION_OR_PERMISSION_FAILURE`, `NOT_YET_OBSERVED`). A provider without a documented, permitted quota source stays UNKNOWN — local usage, a successful inference request and provider health never prove subscription quota. |
+| **Both providers unavailable / no route** | The controller fails closed: the route request answers `409` with `no_route_reason_code: "no_eligible_candidate"` and the decision lists every candidate with the stage that eliminated it. There is no implicit third-party fallback. The way out is an explicit route: a per-request override, or the agent's own manual route. |
+| **Controller unavailable** | LiteLLM keeps serving — there is no dependency edge. An agent that cannot reach the controller uses its operator-configured manual route, or fails closed if none is configured ([agent-integration.md](./agent-integration.md)). A controller `409` is *not* an outage: it is a no-route answer, and it never triggers the manual fallback. |
+| **LiteLLM unavailable** | A proxy transport outage is separate from route selection: the controller still answers route requests, but the agent's call to the proxy fails. Check `docker compose logs litellm` and the proxy's `/health/liveliness`. |
+| **SQLite busy / full disk / corruption** | `ErrBusy` is retryable and changes nothing; `ErrFull` means the disk or the database is full and the write did not happen — free space, then the retention bounds (`sqlite.retention.*`). A corrupt file is not repairable in place: restore the last verified backup. Stop the writes (stop the controller) before restoring. |
+| **Wrong model or route selected** | Read the decision: `selected_reason_code`, the `rejected` list with its stage and code, `configured_priority`, `affinity_influenced` and `routing_mode` say why the route was chosen. Check the mode first: in `manual` mode the controller selects nothing. |
+| **Active routing regression** | Switch back to the safe mode (`routing.mode: manual`) and restart — nothing is deleted, and the decisions, evaluations and leases stay. Release a session lease only at a safe turn boundary (`POST /v1/sessions/{id}/release`); never switch a model mid-stream and never replay a partially streamed answer ([turn-boundary-migration.md](./turn-boundary-migration.md), [routing-modes.md](./routing-modes.md)). |
+
+The routing-specific failures — the modes, the override refusals, the shadow
+readiness — have their own matrix in
+[routing-modes.md](./routing-modes.md#troubleshooting).
 
 ## Known gaps
 
@@ -253,6 +493,9 @@ Back up with `VACUUM INTO` — a plain copy of the file misses rows still in
   polling and routing are wired: the controller polls the provider quotas and
   answers the route requests, and the quota of a provider stays `UNKNOWN`
   until its adapter can read it.
-- Command Code subscription quota is read from undocumented `/alpha` routes and
-  is `UNKNOWN` as a supported contract; see
+- Command Code subscription quota has no documented source: the adapter makes
+  no request and reports `UNKNOWN` with
+  `UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`, so it is never selectable as if its
+  quota were known. See
+  [docs/commandcode-quota-adapter.md](./commandcode-quota-adapter.md) and
   [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).

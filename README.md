@@ -2,6 +2,17 @@
 
 Minimal Go quota controller bootstrap.
 
+## Prerequisites
+
+- Go **1.24** or newer to build (`go.mod` says `go 1.24.0`, toolchain
+  `go1.27.4`).
+- Docker Engine **28.0.0** or newer with Compose v2 for the deployment. On an
+  older Engine a port published to `127.0.0.1` can still be reached from the
+  LAN — see [docs/deployment.md](./docs/deployment.md#prerequisites).
+- A LiteLLM proxy and at least one provider credential for a deployment that
+  routes traffic. A fresh checkout builds and runs without either: the
+  controller starts on defaults with no provider configured.
+
 ## Build
 
 ```sh
@@ -133,13 +144,39 @@ Decision and candidates are written in one transaction, so a partially persisted
 decision does not exist. See
 [docs/routing-decision-history.md](./docs/routing-decision-history.md).
 
+## Routing modes
+
+The controller runs in exactly one routing mode, set with `routing.mode` (env
+`QUOTA_ROUTER_ROUTING__MODE`). It is one setting, not a set of booleans:
+
+| Mode | What the controller does |
+|---|---|
+| `manual` (default) | No policy-driven selection. A route comes only from an explicit per-request override; a request without one is refused with the no-route answer (`manual_mode_no_route`). |
+| `shadow` | The policy decision is the live route, and the policy is evaluated on a second branch that records the hypothetical selection beside it. |
+| `active` | The policy decision is the route the agent is told to use. No shadow evaluation. |
+
+An unknown mode is a startup error, never a silent fallback, and the mode is
+read at startup — there is no hot reload. `GET /v1/status` reports the
+effective mode as `routing_mode`, and the startup log names it:
+
+```
+routing mode in effect mode=manual effective_since=2026-11-26T09:15:00Z
+```
+
+The old `shadow.enabled` setting is gone: a configuration that still carries it
+fails to start with a message naming the replacement. Rollout is
+manual → shadow → active, and the rollback is a configuration edit back to
+`manual` plus a restart; it deletes nothing. See
+[docs/routing-modes.md](./docs/routing-modes.md) for the mode contract, the
+per-request override, the activation checklist and the rollback.
+
 ## Shadow routing
 
 Shadow routing evaluates the deterministic routing policy on the same request
 and the same state snapshot the live decision was made from, keeps the
 hypothetical result in its own table, and reports how it lines up with the
-route that was actually used. It is off by default
-(`shadow.enabled`), and it never changes the alias the agent receives: the
+route that was actually used. It runs in the `shadow` routing mode, and it
+never changes the alias the agent receives: the
 branch calls the same selector again, makes no provider request, polls no
 quota, probes no health, and touches no affinity, cooldown or quota state. The
 evaluation is written off the response path, by a bounded writer, so a slow
@@ -391,11 +428,11 @@ environment is a startup error too.
 | `QUOTA_ROUTER_PROVIDERS__<NAME>__API_KEY` | unset | Provider credential (secret) |
 | `QUOTA_ROUTER_POLLING__INTERVAL` | `30s` | Quota polling interval |
 | `QUOTA_ROUTER_POLLING__REQUEST_TIMEOUT` | `10s` | Per-poll request timeout |
+| `QUOTA_ROUTER_ROUTING__MODE` | `manual` | Routing mode: `manual` (no automatic selection), `shadow` (policy route plus shadow evaluation) or `active` (policy route only). An unknown mode is a startup error. See [routing-modes.md](./docs/routing-modes.md) |
 | `QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD` | `0.1` | Scarce-quota fraction, in `(0, 1]` |
 | `QUOTA_ROUTER_ROUTING__RESERVE_FRACTION` | `0` | Remaining-quota fraction reserved for reasoning/coding workloads, in `[0, 1]`; `0` disables it. Must be `0` or `>= low_quota_threshold`. |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__PRIORITY` | unset | Static provider preference rank; lower positive integer means higher preference |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__MODELS__<ALIAS>` | unset | Per-provider model alias preference rank; lower positive integer means higher preference, scoped to that provider. The alias may be written with literal hyphens, with the `_H_` escape (`FREE_H_CODING` for alias `free-coding`) or with underscores (`FREE_CODING`), which the loader maps to the hyphenated catalogue alias only when unambiguous. Two variables that address one alias are rejected at startup. |
-| `QUOTA_ROUTER_SHADOW__ENABLED` | `false` | Evaluate the routing policy on a read-only shadow branch and persist the hypothetical result (#28) |
 | `QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION` | `24h` | Minimum span the observations must cover before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS` | `100` | Minimum number of evaluations correlated to an observed request before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_PERFORMANCE__ENABLED` | `false` | Let measured performance break a tie the configured order leaves open (#25) |
@@ -443,7 +480,8 @@ Migrate and drop the flat names; they are removed in a later change.
 Secrets are injected at runtime and never committed: they are read from an
 environment variable or, in containers, from a mounted secret file. A `_FILE`
 variable names a file whose trimmed contents become the setting; it works only
-for secret settings (`auth.token`, `providers.<name>.api_key`), and any other
+for secret settings (`auth.token`, `litellm.api_key`, `providers.<name>.api_key`),
+and any other
 `_FILE` is a startup error rather than a silently read path:
 
 ```sh
@@ -465,7 +503,8 @@ a `user:password@host` cannot reach a log. `.env` is loaded only by Docker
 Compose for local development, never by the service.
 
 The config file accepts no credentials: a `Secret` there (`auth.token`,
-`providers.<name>.api_key`) is a startup error naming the setting, because the
+`litellm.api_key`, `providers.<name>.api_key`) is a startup error naming the
+setting, because the
 file is meant to be copied into a deployment or a repository. Use the
 environment or a mounted secret file.
 
@@ -492,6 +531,17 @@ before the listener starts; a database this build cannot migrate fails startup.
 WAL, the backup procedure and the failure behaviour are in
 [docs/storage.md](./docs/storage.md).
 
+The backup is one command, and it verifies what it wrote:
+
+```sh
+cd deploy
+sh ./backup.sh                                   # consistent snapshot + integrity check
+sh ./restore.sh ./backups/quota-router-<stamp>.db   # restore into the volume
+```
+
+The snapshot is taken with `VACUUM INTO`, so it is consistent while the
+controller keeps serving and the file needs no `-wal`/`-shm` sidecar to restore.
+
 ## Deploy
 
 ```sh
@@ -502,9 +552,14 @@ docker compose up -d --build --wait
 ```
 
 LiteLLM listens on `127.0.0.1:4000` and the controller API on `127.0.0.1:8080`;
-both are bound to the loopback, so neither is on the LAN. See
-[docs/deployment.md](./docs/deployment.md) for ports, limits, health checks, upgrade
-and rollback commands.
+both are bound to the loopback, so neither is on the LAN. The routing mode of
+the deployment is named in `deploy/compose.yaml`
+(`QUOTA_ROUTER_ROUTING__MODE: manual`) — the safe mode. See
+[docs/deployment.md](./docs/deployment.md) for the first install, the ports, the
+limits, the health checks, the day-to-day commands, the troubleshooting matrix
+and the upgrade and rollback procedures, and
+[docs/routing-modes.md](./docs/routing-modes.md) for the routing mode contract,
+the per-request override, the activation checklist and the rollback.
 
 ## Smoke test
 

@@ -321,9 +321,29 @@ docker compose start quota-controller
 ```
 
 **Live backup, no downtime:** `VACUUM INTO` takes a consistent snapshot while the
-controller runs. It needs a `sqlite3` CLI, which the controller image does not
-ship (it is not there to be an attack surface), so run it from the host against
-a file you can reach, or call `Store.Backup` from Go:
+controller runs. The controller ships the procedure, so no `sqlite3` CLI is
+needed — the image does not carry one (it is not there to be an attack
+surface):
+
+```sh
+cd deploy
+sh ./backup.sh                        # snapshot into ./backups, then verified
+```
+
+`backup.sh` takes the snapshot with the controller's own `backup` subcommand
+(`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
+volume and verifies the copy. The same command works outside Compose:
+
+```sh
+quota-controller backup --path /var/lib/quota-router/quota-router.db   /backup/quota-router-$(date +%F).db
+quota-controller verify-backup /backup/quota-router-$(date +%F).db
+```
+
+`verify-backup` opens the file read-only, runs SQLite's integrity check and
+reads the schema version, so a backup is checked before it is relied on — and
+checking it never modifies it.
+
+With a `sqlite3` CLI on the host the same snapshot is one command:
 
 ```sh
 sqlite3 quota-router.db "VACUUM INTO '/backup/quota-router-$(date +%F).db'"
@@ -337,9 +357,18 @@ failed run removes only its own temporary file.
 Either way the result is a single file. Do **not** back up with a plain `cp`
 while the controller runs: rows still in `-wal` are missed.
 
-Restore. **`docker compose cp` writes the file owned by root, and the controller
-runs as uid 65532**, so the ownership fix is not optional: without it the
-controller fails startup with `sqlite: database is read-only` and restart-loops.
+Restore. **`deploy/restore.sh` does the whole sequence** — verify, stop, replace,
+remove the stale sidecars, fix the ownership, start:
+
+```sh
+cd deploy
+sh ./restore.sh ./backups/quota-router-2026-11-26.db
+```
+
+The steps it performs are the ones below. **`docker compose cp` writes the file
+owned by root, and the controller runs as uid 65532**, so the ownership fix is
+not optional: without it the controller fails startup with
+`sqlite: database is read-only` and restart-loops.
 
 ```sh
 cd deploy
@@ -376,6 +405,17 @@ A backup is only useful if it opens and answers:
 sqlite3 /backup/quota-router-2026-11-26.db \
   'SELECT provider, state, observed_at FROM quota_snapshots ORDER BY observed_at DESC LIMIT 5'
 ```
+
+Or, without a `sqlite3` CLI:
+
+```sh
+quota-controller verify-backup /backup/quota-router-2026-11-26.db
+# backup /backup/quota-router-2026-11-26.db: 180224 bytes, schema version 11, integrity ok
+```
+
+The reported schema version is the highest applied migration. Compare it with
+the running controller before a restore: a backup from a newer build is not
+readable by an older binary.
 
 `TestBackupIsConsistentUnderWAL` asserts the same in CI: the backup has no
 sidecars and returns rows that were still in the WAL.

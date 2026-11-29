@@ -24,6 +24,7 @@ import (
 	"github.com/knadh/koanf/v2"
 
 	"github.com/gazon1/quota-router/internal/performance"
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // EnvPrefix prefixes every environment variable the loader reads. EnvDelim
@@ -152,6 +153,10 @@ func Default() Config {
 		Providers: map[string]Provider{},
 		Polling:   Polling{Interval: 30 * time.Second, RequestTimeout: 10 * time.Second},
 		Routing: Routing{
+			// Manual is the safe default: the controller makes no automatic
+			// selection until an operator names a mode. A fresh installation and
+			// an upgraded one stay non-active.
+			Mode:              settings.RoutingModeManual,
 			LowQuotaThreshold: 0.1,
 			ReserveFraction:   0,
 			Providers:         map[string]ProviderRouting{},
@@ -171,12 +176,11 @@ func Default() Config {
 			SustainedWindow:     15 * time.Minute,
 			Cooldown:            30 * time.Minute,
 		},
-		// Shadow stays off until an operator asks for it. The thresholds are
-		// conservative on purpose: a day of traffic and a hundred correlated
-		// observations are evidence a reviewer can read, not a number tuned to
-		// make a report pass.
+		// The shadow thresholds stay conservative on purpose: a day of traffic
+		// and a hundred correlated observations are evidence a reviewer can
+		// read, not a number tuned to make a report pass. Whether the
+		// evaluation runs at all is the routing mode, not a second switch.
 		Shadow: Shadow{
-			Enabled:                   false,
 			MinObservationDuration:    24 * time.Hour,
 			MinCorrelatedObservations: 100,
 		},
@@ -300,6 +304,15 @@ func load(src []string, path string) (Config, error) {
 	}
 	if err := loadEnv(k, src); err != nil {
 		return Config{}, err
+	}
+
+	// shadow.enabled was replaced by the routing mode. A configuration that
+	// still sets it is refused with the migration instruction instead of being
+	// silently reinterpreted: two switches for one behaviour is exactly what the
+	// mode replaced, and an upgraded deployment must not keep a switch nobody
+	// reads any more.
+	if k.Exists("shadow.enabled") {
+		return Config{}, errors.New(`configuration: shadow.enabled was replaced by routing.mode; set routing.mode to "shadow" to keep the shadow evaluation, or to "manual" to turn it off`)
 	}
 
 	// Decoding into the defaults keeps every value the file and environment do

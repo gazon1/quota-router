@@ -16,6 +16,7 @@ import (
 
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -73,9 +74,13 @@ func newShadowService(t *testing.T, enabled bool) (*RouteService, *fakeShadowDec
 	t.Helper()
 	cfg := testConfig()
 	cfg.Shadow = config.Shadow{
-		Enabled:                   enabled,
 		MinObservationDuration:    time.Hour,
 		MinCorrelatedObservations: 2,
+	}
+	// The shadow branch runs in shadow mode and nowhere else.
+	cfg.Routing.Mode = settings.RoutingModeActive
+	if enabled {
+		cfg.Routing.Mode = settings.RoutingModeShadow
 	}
 	state := &fakeState{
 		snaps: []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
@@ -335,10 +340,10 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 func shadowConfig() config.Config {
 	cfg := config.Default()
 	cfg.Shadow = config.Shadow{
-		Enabled:                   true,
 		MinObservationDuration:    time.Hour,
 		MinCorrelatedObservations: 2,
 	}
+	cfg.Routing.Mode = settings.RoutingModeShadow
 	return cfg
 }
 
@@ -817,36 +822,37 @@ func TestShadowReportFailsWhenThePolicyDoesNotReproduce(t *testing.T) {
 	assert.Equal(t, ShadowReadinessFAIL, report.Readiness.Status)
 }
 
-// A report over a window in which shadow is switched off still shows the
-// evidence that was collected: the switch state is reported, not the evidence
+// A report over a window in which the shadow evaluation does not run still
+// shows the evidence that was collected: the mode is reported, not the evidence
 // hidden.
 func TestShadowReportKeepsEvidenceWhenShadowIsDisabled(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
 	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)}}
 	cfg := shadowConfig()
-	cfg.Shadow.Enabled = false
+	cfg.Routing.Mode = settings.RoutingModeActive
 	svc := NewShadowReportService(cfg, fake, fake)
 
 	report, err := svc.Report(context.Background(), ShadowReportRequest{})
 	require.NoError(t, err)
 	assert.False(t, report.Policy.ShadowEnabled)
+	assert.Equal(t, string(settings.RoutingModeActive), report.Policy.RoutingMode)
 	assert.Equal(t, 1, report.Totals.Evaluations, "the evidence of a disabled window was hidden")
 	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status)
-	assert.NotContains(t, report.Readiness.Summary, "shadow evaluation is disabled")
+	assert.NotContains(t, report.Readiness.Summary, "the routing mode is not shadow")
 }
 
-// A window without any evaluation and with shadow switched off says why it
-// holds no evidence.
+// A window without any evaluation and with the shadow evaluation not running
+// says why it holds no evidence.
 func TestShadowReportExplainsAnEmptyDisabledWindow(t *testing.T) {
 	cfg := shadowConfig()
-	cfg.Shadow.Enabled = false
+	cfg.Routing.Mode = settings.RoutingModeActive
 	svc := NewShadowReportService(cfg, &fakeShadowStore{}, &fakeShadowStore{})
 
 	report, err := svc.Report(context.Background(), ShadowReportRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, 0, report.Totals.Evaluations)
 	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status)
-	assert.Contains(t, report.Readiness.Summary, "shadow evaluation is disabled")
+	assert.Contains(t, report.Readiness.Summary, "the routing mode is not shadow")
 }
 
 // The writer counters are process-local: a window that opens before the

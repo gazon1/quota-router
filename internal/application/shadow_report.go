@@ -21,6 +21,7 @@ import (
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -174,6 +175,9 @@ type ShadowReportWindow struct {
 type ShadowReportPolicy struct {
 	// ShadowEnabled says whether shadow evaluation was on for this report.
 	ShadowEnabled bool `json:"shadow_enabled"`
+	// RoutingMode is the effective routing mode the controller runs in. The
+	// shadow evaluation runs in shadow mode only.
+	RoutingMode string `json:"routing_mode"`
 	// PolicyVersions are the policy versions the evaluations were made under.
 	// More than one means the window mixes policy versions.
 	PolicyVersions []string `json:"policy_versions"`
@@ -391,6 +395,12 @@ func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageR
 	return &ShadowReportService{cfg: cfg, shadow: shadow, usage: usage}
 }
 
+// mode is the effective routing mode of the deployment the report describes.
+// An unset mode is manual: without a mode the shadow evaluation does not run.
+func (s *ShadowReportService) mode() settings.RoutingMode {
+	return s.cfg.Routing.Mode.OrDefault()
+}
+
 // WithWriterStats attaches the shadow writer whose state the report shows. The
 // writer is optional: a report without it says nothing about dropped or failed
 // evaluations, and cannot certify that the evidence of its window is complete.
@@ -426,7 +436,10 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 			DurationSeconds: int64(until.Sub(since).Seconds()),
 			EvaluationLimit: limit,
 		},
-		Policy: ShadowReportPolicy{ShadowEnabled: s.cfg.Shadow.Enabled},
+		Policy: ShadowReportPolicy{
+			ShadowEnabled: s.mode() == settings.RoutingModeShadow,
+			RoutingMode:   string(s.mode()),
+		},
 		Thresholds: ShadowReportThresholds{
 			MinObservationDurationSeconds: int64(s.cfg.Shadow.MinObservationDuration.Seconds()),
 			MinCorrelatedObservations:     s.cfg.Shadow.MinCorrelatedObservations,
@@ -467,8 +480,8 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 	agg := newShadowAggregation(report.Thresholds)
 	agg.add(records, usage.events, usage.decisions)
 	agg.fill(&report)
-	if !s.cfg.Shadow.Enabled && report.Totals.Evaluations == 0 {
-		report.Readiness = insufficient("shadow evaluation is disabled: no evaluations were recorded")
+	if s.mode() != settings.RoutingModeShadow && report.Totals.Evaluations == 0 {
+		report.Readiness = insufficient("shadow evaluation is not running: the routing mode is not shadow")
 	}
 	return report, nil
 }

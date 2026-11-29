@@ -21,6 +21,7 @@ import (
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/server"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,6 +103,26 @@ func TestAgentNoRouteIsNotAnOutage(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.ErrorContains(t, err, agent.ErrNoRoute.Error())
+}
+
+// A controller in manual mode answers a request without an explicit route
+// with the no-route result. That is a policy answer, so the agent must not
+// replace it with its local manual route: the fallback belongs to a controller
+// outage, not to a refusal.
+func TestAgentManualModeIsNotAnOutage(t *testing.T) {
+	h := newHarnessInMode(t, settings.RoutingModeManual)
+	h.client.Manual = agent.ManualRoute{Alias: "mm-fast", Provider: "minimax"}
+	h.seed(t, "commandcode", store.QuotaAvailable, 80)
+	h.seed(t, "minimax", store.QuotaAvailable, 80)
+
+	_, err := h.client.Route(context.Background(), routing.RouteRequest{
+		Version:      routing.RouteRequestVersionV1,
+		SessionID:    "session-1",
+		Capabilities: &routing.RequiredCapabilities{},
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, agent.ErrNoRoute.Error())
+	assert.ErrorContains(t, err, "explicit route is required", "the agent lost the reason of the refusal")
 }
 
 // TestAgentReportsRouteTelemetry is the reporting-boundary half of the event
@@ -395,6 +416,15 @@ func (p *proxyStub) last() proxyCall {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessInMode(t, settings.RoutingModeActive)
+}
+
+// newHarnessInMode builds the harness with the controller in the given routing
+// mode. The mode decides whether the controller routes automatically, so a
+// test about the agent's own behaviour needs a controller that answers the way
+// the deployment does.
+func newHarnessInMode(t *testing.T, mode settings.RoutingMode) *harness {
+	t.Helper()
 	ctx := context.Background()
 
 	path := filepath.Join(t.TempDir(), "test.db")
@@ -411,8 +441,10 @@ func newHarness(t *testing.T) *harness {
 	h.proxy.srv = httptest.NewServer(http.HandlerFunc(h.proxy.handle))
 	t.Cleanup(h.proxy.srv.Close)
 
+	cfg := contractConfig()
+	cfg.Routing.Mode = mode
 	ctl := server.New(nil, server.Options{
-		Config:    contractConfig(),
+		Config:    cfg,
 		AuthToken: contractToken,
 		Store:     st,
 		Usage:     st,
@@ -459,6 +491,9 @@ func contractConfig() config.Config {
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
 		"minimax":     {Priority: 2, Models: map[string]int{"mm-fast": 1}},
 	}
+	// The contract test exercises the policy route, so the deployment asks for
+	// it explicitly: the safe default is manual.
+	cfg.Routing.Mode = settings.RoutingModeActive
 	return cfg
 }
 

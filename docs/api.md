@@ -56,12 +56,11 @@ One stable error envelope is returned by every error response:
 | Trailing content after the JSON object | 400 | `invalid_request` | no |
 | Body over the bound (64 KiB on usage and route) | 413 | `payload_too_large` | no |
 | Missing / invalid bearer token | 401 | `unauthorized` | no |
-| Valid request, no eligible candidate | 409 | `conflict` | no |
+| Valid request, no eligible candidate | 409 | decision body (see below) | no |
 | Conflicting usage event-id reuse | 409 | `conflict` | no |
 | Known path with wrong method | 405 | `method_not_allowed` | no |
 | State or persistence temporarily unavailable | 503 | `unavailable` | yes |
 | Internal failure | 500 | `internal_error` | no |
-| Rate-limited condition | 429 | `rate_limited` | yes |
 
 Mapping notes:
 
@@ -73,6 +72,52 @@ Mapping notes:
   comparison is constant time.
 - No prompt/context fields are accepted or persisted: request bodies use closed
   field sets with unknown-field rejection.
+
+### The 409 no-route answer is a decision, not an error envelope
+
+A route request that cannot be answered with a route answers `409` with the
+**decision body** — the same shape a `200` carries — so the caller can read
+*why* there is no route:
+
+```json
+{
+  "decision": {
+    "request": { "version": 1, "session_id": "sess-1" },
+    "selected_alias": "",
+    "decision_id": "…",
+    "policy_version": "routing.v1",
+    "routing_mode": "manual",
+    "override_requested": false,
+    "override_applied": false,
+    "override_rejected": false,
+    "no_route_reason_code": "manual_mode_no_route",
+    "no_route_reason": "routing mode is manual: an explicit route is required",
+    "reasons": ["routing mode is manual: an explicit route is required"]
+  }
+}
+```
+
+The `{"error":{…}}` envelope is used for the other failures — a malformed body,
+a failed validation, a missing token, an unavailable store. A no-route is a
+decision about the request, not a failure of the API, so it carries the
+decision and its stable reason codes:
+
+- `no_route_reason_code` — why there is no route:
+  `manual_mode_no_route` (the controller runs in the manual mode and the
+  request named no route), `no_eligible_candidate` (every candidate was
+  eliminated) or the elimination code of a refused override.
+- `override_requested` / `override_applied` / `override_rejected` — what
+  happened to the request's manual override. A refused override refuses the
+  request; it is never answered with a different, automatically selected route.
+- `override_reason_code` — the stable code of the override's outcome:
+  `selected_by_override`, `override_target_unknown`,
+  `override_provider_mismatch`, `override_affinity_conflict`, or the
+  elimination code of the target (`quota_exhausted`, `model_disabled`,
+  `capability_mismatch`, `model_unavailable_window`, `provider_unavailable`, …).
+- `routing_mode` — the mode the decision was made under.
+
+See [routing-modes.md](./routing-modes.md) for the mode contract and the
+override rules.
 
 ## Endpoints in detail
 
@@ -88,18 +133,26 @@ provider, applies the same freshness bound the selector uses, and returns:
 
 ```json
 {
+  "routing_mode": "manual",
   "providers": [
     {
       "provider": "minimax",
-      "quota": { "state": "AVAILABLE", "source": "…", "observed_at": "…", "windows": [ … ] },
-      "health": { "state": "HEALTHY", "reason": null, "observed_at": "…" }
+      "quota": { "state": "AVAILABLE", "source": "…", "observed_at": "…", "confidence": "…", "windows": [ … ] },
+      "health": { "state": "HEALTHY", "observed_at": "…" }
     }
   ]
 }
 ```
 
+`routing_mode` is the effective routing mode of the controller (`manual`,
+`shadow` or `active`), resolved to the safe default when the setting is
+absent, so a consumer never has to guess whether automatic routing is on. See
+[routing-modes.md](./routing-modes.md).
+
 Quota entries are omitted per provider until an observation exists; `quota.state`
-is the actionable state and `unknown_reason` explains `UNKNOWN`.
+is the actionable state and `unknown_reason` explains `UNKNOWN`. `health.reason`
+appears only when there is a reason to report — an omitted key means there is
+none, not that the state is unknown.
 
 ### `POST /v1/route` / `POST /v1/routing/select`
 
@@ -108,6 +161,9 @@ capabilities, optional task class / preference / override). Bounded to 64 KiB.
 `400` invalid, `409` no eligible candidate, `503` state or audit persistence
 unavailable, `200` with the decision otherwise. Decision audit persistence is
 mandatory.
+
+The `409` answer carries the decision body, not the error envelope — see
+[The 409 no-route answer](#the-409-no-route-answer-is-a-decision-not-an-error-envelope).
 
 ### `GET /v1/routing/decisions`
 
@@ -172,6 +228,13 @@ Session affinity is applied by `POST /v1/route`: the first decision pins the
 session, and later decisions keep that route while it is still viable, so a
 released session is the only way to get an unconditional re-selection. See
 [docs/session-affinity.md](./session-affinity.md).
+
+## See also
+
+- [routing-modes.md](./routing-modes.md) — the routing mode contract, the
+  per-request override and the rollback
+- [shadow-routing.md](./shadow-routing.md) — the shadow evaluation report
+- [agent-integration.md](./agent-integration.md) — how an agent calls this API
 
 ## Out of scope
 
