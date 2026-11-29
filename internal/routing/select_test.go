@@ -701,15 +701,13 @@ func TestSelectOverrideCannotBypassQuotaOrCooldown(t *testing.T) {
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "mm-general"}
 	d := sel.Select(req, SelectState{Now: selNow, Quota: q, Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
-	assert.False(t, d.OverrideApplied, "override bypassed exhaustion")
-	assert.NotEqual(t, "mm-general", d.SelectedAlias, "override bypassed exhaustion")
+	assertRefusedOverride(t, d, ReasonQuotaExhausted)
 
 	// cooldown
 	h := healthyProviders(selNow, "commandcode", "minimax")
 	h["minimax"] = quota.ProviderState{Provider: "minimax", Health: quota.Healthy, ObservedAt: selNow, CooldownUntil: selNow.Add(time.Minute)}
 	d = sel.Select(req, SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: h, QuotaMaxAge: time.Hour})
-	assert.False(t, d.OverrideApplied, "override bypassed cooldown")
-	assert.NotEqual(t, "mm-general", d.SelectedAlias, "override bypassed cooldown")
+	assertRefusedOverride(t, d, ReasonProviderCooldown)
 
 	// disabled
 	cfg2 := testConfig()
@@ -717,8 +715,23 @@ func TestSelectOverrideCannotBypassQuotaOrCooldown(t *testing.T) {
 	m.Enabled = boolPtr(false)
 	cfg2.ModelAliases["mm-general"] = m
 	d = Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg2.ModelAliases, Routing: cfg2.Routing}}.Select(req, SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour})
-	assert.False(t, d.OverrideApplied, "override selected disabled")
-	assert.NotEqual(t, "mm-general", d.SelectedAlias, "override selected disabled")
+	assertRefusedOverride(t, d, ReasonModelDisabled)
+}
+
+// assertRefusedOverride checks that a refused override refuses the request.
+//
+// The refusal has to be complete: no route, no override applied, the refusal
+// flagged, and the stable code that names the cause. A decision that merely
+// "did not select the target" is not enough: it would also be true of a
+// fallback to another route, which the caller did not ask for.
+func assertRefusedOverride(t *testing.T, d Decision, code ReasonCode) {
+	t.Helper()
+	assert.False(t, d.OverrideApplied, "the override was applied")
+	assert.True(t, d.OverrideRejected, "the refusal was not flagged")
+	assert.Empty(t, d.SelectedAlias, "the request was answered with another route")
+	assert.Empty(t, d.SelectedProvider, "the request was answered with another route")
+	assert.Equal(t, code, d.OverrideReasonCode, "the override refusal names the wrong cause")
+	assert.Equal(t, code, d.NoRouteReasonCode, "the no-route code does not match the override refusal")
 }
 
 func TestSelectTableDrivenStages(t *testing.T) {

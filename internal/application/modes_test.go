@@ -93,6 +93,19 @@ func TestShadowModeRoutesAndRecordsTheEvaluation(t *testing.T) {
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
 	t.Cleanup(svc.Close)
+	// The shadow branch is made to disagree with the live decision. Without a
+	// difference the two are the same call and the record proves nothing: this
+	// is the only way to see that the live route is not taken from the branch
+	// and that the record keeps the two apart.
+	svc.shadowSelect = func(routing.RouteRequest, routing.SelectState) routing.Decision {
+		return routing.Decision{
+			DecisionID:         "shadow-only-decision",
+			PolicyVersion:      routing.PolicyVersion,
+			SelectedAlias:      "mm-fast",
+			SelectedProvider:   "minimax",
+			SelectedReasonCode: routing.ReasonSelectedByPreference,
+		}
+	}
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -102,8 +115,8 @@ func TestShadowModeRoutesAndRecordsTheEvaluation(t *testing.T) {
 	svc.Close()
 	records := dec.shadow()
 	require.Len(t, records, 1)
-	assert.Equal(t, "cc-coding", records[0].SuggestedAlias)
-	assert.Equal(t, "cc-coding", records[0].LiveAlias)
+	assert.Equal(t, "mm-fast", records[0].SuggestedAlias, "the record does not carry the suggestion")
+	assert.Equal(t, "cc-coding", records[0].LiveAlias, "the record does not carry the live route")
 	assert.Equal(t, got.DecisionID, records[0].DecisionID)
 }
 
@@ -165,6 +178,30 @@ func TestNoRouteWhenBothProvidersAreUnavailable(t *testing.T) {
 	assert.Empty(t, aff.m, "a request without a route pinned a route")
 }
 
+// A provider that reports itself unavailable is not routable, whatever its
+// quota says. Both providers down is a different situation from both
+// exhausted, and it has to be refused on its own evidence.
+func TestNoRouteWhenBothProvidersAreHealthUnavailable(t *testing.T) {
+	cfg := testConfig()
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeDecisions{}
+	state := &fakeState{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Unavailable), healthRec("minimax", store.Unavailable)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
+	}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+
+	got, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Empty(t, got.SelectedAlias, "an unavailable provider was routed to")
+	assert.Equal(t, routing.ReasonNoEligibleCandidate, got.NoRouteReasonCode)
+	assert.Empty(t, aff.m, "a request without a route pinned a route")
+}
+
 // Rollback is a mode change, not a data change: the decisions, the quota
 // history and the session leases stay, and the controller stops routing
 // automatically.
@@ -194,4 +231,49 @@ func TestRollbackToManualPreservesHistoryAndStopsRouting(t *testing.T) {
 	assert.Len(t, dec.records, 2, "the rollback dropped a decision")
 	assert.NotEmpty(t, aff.m["s1"], "the rollback dropped the session lease")
 	assert.Equal(t, "cc-coding", aff.m["s1"].Alias, "the rollback moved the session")
+}
+
+// The quota history lives in the database, and the rollback must leave it
+// there: it is the evidence an operator needs to decide whether to roll
+// forward again. This runs against the real store, because a fake cannot show
+// that the rows are still in SQLite.
+func TestRollbackToManualKeepsTheQuotaHistory(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+
+	now := time.Now().UTC()
+	require.NoError(t, st.SavePollResult(ctx, store.PollResult{
+		Provider:    "commandcode",
+		Snapshot:    quotaSnap("commandcode", store.QuotaAvailable, 80),
+		Health:      healthRec("commandcode", store.Healthy),
+		AttemptedAt: now,
+		SuccessAt:   &now,
+	}))
+
+	cfg := testConfig()
+	cfg.Routing.Mode = settings.RoutingModeActive
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeDecisions{}
+	active := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
+
+	got, err := active.Route(ctx, routeReq("s1"))
+	require.NoError(t, err)
+	require.Equal(t, "cc-coding", got.SelectedAlias)
+
+	// The rollback: manual mode on the same database.
+	cfg.Routing.Mode = settings.RoutingModeManual
+	rolled := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
+
+	after, err := rolled.Route(ctx, routeReq("s2"))
+	require.NoError(t, err)
+	assert.Empty(t, after.SelectedAlias, "the rollback did not stop the automatic routing")
+	assert.Equal(t, routing.ReasonManualModeNoRoute, after.NoRouteReasonCode)
+
+	snaps, err := st.LatestQuotaSnapshot(ctx)
+	require.NoError(t, err)
+	providers := []string{}
+	for _, s := range snaps {
+		providers = append(providers, s.Provider)
+	}
+	assert.Contains(t, providers, "commandcode", "the rollback dropped the quota history")
 }

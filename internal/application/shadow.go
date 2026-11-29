@@ -207,6 +207,9 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 	// that names its route answers no policy question, so it says nothing about
 	// the policy — but it must not be counted as a deviation either.
 	suggestion := s.selector.Select(req, state)
+	if s.shadowSelect != nil {
+		suggestion = s.shadowSelect(req, state)
+	}
 	payload, err := json.Marshal(suggestion)
 	if err != nil {
 		s.logShadow("encode shadow evaluation", err)

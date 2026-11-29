@@ -64,7 +64,12 @@ type RouteService struct {
 	performance PerformanceStore
 	// observer receives one report per decision. Nil records nothing.
 	observer Observer
-	log      *slog.Logger
+	// shadowSelect evaluates the shadow branch. It is the selector by
+	// default. A test replaces it to make the shadow evaluation differ from
+	// the live decision, which is the only way to show that the two are kept
+	// apart and that the live route never comes from the branch.
+	shadowSelect func(req routing.RouteRequest, state routing.SelectState) routing.Decision
+	log          *slog.Logger
 }
 
 // NewRouteService creates a route use-case service.
