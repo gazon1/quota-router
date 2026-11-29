@@ -119,11 +119,13 @@ answer is `409` with the decision body:
     "override_reason": "manual override rejected: …",
     "no_route_reason_code": "override_affinity_conflict",
     "routing_mode": "manual",
-    "selected_alias": "",
     "decision_id": "…"
   }
 }
 ```
+
+A refused override selects nothing: `selected_alias` and `selected_provider` are
+absent from the body, because a decision that chose nothing names no route.
 
 The refusal codes are stable:
 
