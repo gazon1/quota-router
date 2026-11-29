@@ -195,23 +195,14 @@ func TestLiteLLMConfigContract(t *testing.T) {
 			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
 		},
 		// The routing alias of that model: the agent calls the proxy with the
-		// alias, so the proxy serves it under that name as well.
-		"fast": {
-			model:   "openai/MiniMax-M2.7",
-			apiBase: "https://api.minimax.io/v1",
-			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
-		},
+		// alias, so the proxy serves it under that name as well. The alias
+		// entries are added below, derived from the catalogue.
 		"commandcode/recursive/flint-v1.0:free": {
 			model:   "openai/recursive/flint-v1.0:free",
 			apiBase: "https://api.commandcode.ai/provider/v1",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
 		},
 		"commandcode/stealth/glyph-cluster:free": {
-			model:   "openai/stealth/glyph-cluster:free",
-			apiBase: "https://api.commandcode.ai/provider/v1",
-			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
-		},
-		"free-coding": {
 			model:   "openai/stealth/glyph-cluster:free",
 			apiBase: "https://api.commandcode.ai/provider/v1",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
@@ -223,6 +214,21 @@ func TestLiteLLMConfigContract(t *testing.T) {
 			apiBase: "https://api.commandcode.ai/provider",
 			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
 		},
+	}
+	// The routing aliases of the catalogue are entries of their own: the same
+	// upstream model under the name the agent calls with. Their names come
+	// from the catalogue, so the alias list is written down once.
+	for _, alias := range catalogueAliases(t) {
+		if !alias.enabled {
+			continue
+		}
+		base, ok := want[alias.model]
+		if !ok {
+			assert.Fail(t, "unknown catalogue model",
+				"config.example.yaml: alias %q names %q, which this contract does not pin", alias.name, alias.model)
+			continue
+		}
+		want[alias.name] = base
 	}
 	assert.Equal(t, len(want), len(cfg.models), "litellm-config.yaml: models configured")
 	// A duplicate would otherwise pay for a missing model in the count check.
@@ -333,16 +339,22 @@ func TestEnvExampleCoversConfig(t *testing.T) {
 	}
 }
 
-// TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
-// aliases against the LiteLLM configuration": the shipped example catalogue and
-// the proxy config are two files that must name the same models, and nothing else
-// ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
-func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
-	served := map[string]liteLLMModel{}
-	for _, m := range readLiteLLMConfig(t).models {
-		served[m.name] = m
-	}
+// catalogueAlias is one entry of the shipped catalogue's model_aliases.
+type catalogueAlias struct {
+	// name is the routing alias the controller returns.
+	name string
+	// model is the LiteLLM model id the alias names.
+	model string
+	// enabled reports whether the alias is in routing. A disabled alias is
+	// configured but never selected, so the proxy need not serve it.
+	enabled bool
+}
 
+// catalogueAliases reads the aliases of the shipped example catalogue. The
+// alias list lives in that file and nowhere else, so the tests that need it
+// read it from there instead of writing it down a second time.
+func catalogueAliases(t *testing.T) []catalogueAlias {
+	t.Helper()
 	raw, err := os.ReadFile("../config.example.yaml")
 	require.NoError(t, err, "read ../config.example.yaml")
 	var doc struct {
@@ -354,30 +366,48 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 	}
 	require.NoError(t, yaml.Unmarshal(raw, &doc), "parse ../config.example.yaml")
 	require.NotEmpty(t, doc.LiteLLM.ModelAliases, "config.example.yaml: no model_aliases to check")
-	for alias, entry := range doc.LiteLLM.ModelAliases {
-		model, ok := entry.(string)
-		enabled := true
-		if !ok {
+	var out []catalogueAlias
+	for name, entry := range doc.LiteLLM.ModelAliases {
+		alias := catalogueAlias{name: name, enabled: true}
+		if model, ok := entry.(string); ok {
+			alias.model = model
+		} else {
 			full, _ := entry.(map[string]any)
-			model, _ = full["model"].(string)
+			alias.model, _ = full["model"].(string)
 			if off, present := full["enabled"].(bool); present {
-				enabled = off
+				alias.enabled = off
 			}
 		}
-		_, ok = served[model]
+		out = append(out, alias)
+	}
+	return out
+}
+
+// TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
+// aliases against the LiteLLM configuration": the shipped example catalogue and
+// the proxy config are two files that must name the same models, and nothing else
+// ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
+func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
+	served := map[string]liteLLMModel{}
+	for _, m := range readLiteLLMConfig(t).models {
+		served[m.name] = m
+	}
+
+	for _, alias := range catalogueAliases(t) {
+		_, ok := served[alias.model]
 		assert.True(t, ok,
-			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias, model)
+			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias.name, alias.model)
 		// The agent calls the proxy with the alias the controller returned, and
 		// LiteLLM resolves a request by model_name alone. A proxy that serves
 		// only the model id answers 400 "Invalid model name" to the alias. A
 		// disabled alias is out of routing, so the controller never selects it
 		// and the proxy need not serve it.
-		if !enabled {
+		if !alias.enabled {
 			continue
 		}
-		aliasEntry, ok := served[alias]
+		aliasEntry, ok := served[alias.name]
 		assert.True(t, ok,
-			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias)
+			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias.name)
 		if !ok {
 			continue
 		}
@@ -385,16 +415,16 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 		// upstream model, base URL and credential as the entry the catalogue
 		// points at. Otherwise the agent would talk to another model than the
 		// catalogue names, at another price and with other capabilities.
-		modelEntry, ok := served[model]
+		modelEntry, ok := served[alias.model]
 		if !ok {
 			continue
 		}
 		assert.Equal(t, modelEntry.model, aliasEntry.model,
-			"config.example.yaml: alias %q names a different upstream model than %q", alias, model)
+			"config.example.yaml: alias %q names a different upstream model than %q", alias.name, alias.model)
 		assert.Equal(t, modelEntry.apiBase, aliasEntry.apiBase,
-			"config.example.yaml: alias %q names a different api_base than %q", alias, model)
+			"config.example.yaml: alias %q names a different api_base than %q", alias.name, alias.model)
 		assert.Equal(t, modelEntry.apiKey, aliasEntry.apiKey,
-			"config.example.yaml: alias %q names a different api_key than %q", alias, model)
+			"config.example.yaml: alias %q names a different api_key than %q", alias.name, alias.model)
 	}
 }
 

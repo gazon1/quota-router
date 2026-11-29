@@ -53,6 +53,24 @@ const (
 	dbPathInContainer = "/var/lib/quota-router"
 )
 
+// forbiddenSecrets are the strings that must not reach a log, a database or a
+// payload: the prompt the test sends, the proxy key and the controller token.
+var forbiddenSecrets = []string{
+	promptMarker, "sk-e2e-master-key", "sk-e2e-stub-key", "e2e-controller-token",
+}
+
+// assertNoSecret fails when a payload carries the prompt or a credential. The
+// provider's answer comes back through the proxy, so the payload the caller
+// sees is part of what the deployment must keep clean.
+func assertNoSecret(t *testing.T, what string, payload []byte) {
+	t.Helper()
+	for _, secret := range forbiddenSecrets {
+		if strings.Contains(string(payload), secret) {
+			t.Errorf("%s carries %q", what, secret)
+		}
+	}
+}
+
 var (
 	controllerURL string
 	proxyURL      string
@@ -230,6 +248,11 @@ func TestDeploymentSmoke(t *testing.T) {
 				t.Errorf("the agent sent the model %q to the proxy, want the route's alias %q", call.Model, routed.Alias)
 			}
 		}
+		// The provider's answer comes back through the proxy. It must not
+		// carry the prompt or a credential back to the caller.
+		for i, answer := range rec.answers() {
+			assertNoSecret(t, fmt.Sprintf("the proxy answer %d", i), answer)
+		}
 		if reply.Outcome != agent.OutcomeSuccess {
 			t.Errorf("the attempt outcome is %q, want %q", reply.Outcome, agent.OutcomeSuccess)
 		}
@@ -367,7 +390,12 @@ func TestDeploymentSmoke(t *testing.T) {
 			t.Run(tc.mode, func(t *testing.T) {
 				setMode(t, tc.mode)
 				before := len(calls(t))
+				// The proxy traffic goes through a recorder, so the payload of
+				// the provider's refusal is visible: an upstream error must
+				// not carry the prompt or a credential back to the caller.
+				rec := newRecorder(t, proxyURL)
 				c := newClient(false)
+				c.ProxyURL = rec.server.URL
 				routed, err := c.Route(ctx, routeRequest("e2e-session-"+tc.mode))
 				if err != nil {
 					t.Fatalf("route: %v", err)
@@ -387,6 +415,9 @@ func TestDeploymentSmoke(t *testing.T) {
 				}
 				if attempt.Outcome != tc.outcome {
 					t.Errorf("the attempt outcome is %q, want %q", attempt.Outcome, tc.outcome)
+				}
+				for i, answer := range rec.answers() {
+					assertNoSecret(t, fmt.Sprintf("the refusal of the provider (%s, answer %d)", tc.mode, i), answer)
 				}
 				// Exactly one upstream call: the proxy must not repeat a
 				// request that already reached the provider.
@@ -472,7 +503,7 @@ func TestDeploymentSmoke(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read the logs: %v\n%s", err, out)
 		}
-		secrets := []string{promptMarker, "sk-e2e-master-key", "sk-e2e-stub-key", "e2e-controller-token"}
+		secrets := forbiddenSecrets
 		for _, secret := range secrets {
 			if strings.Contains(out, secret) {
 				t.Errorf("the container logs carry %q", secret)
@@ -1035,9 +1066,10 @@ func findFile(t *testing.T, dir, name string) string {
 // recorder stands in front of the controller and records the request bodies it
 // forwards, so the test can prove what the controller was asked.
 type recorder struct {
-	mu      sync.Mutex
-	records [][]byte
-	server  *httptest.Server
+	mu        sync.Mutex
+	records   [][]byte
+	responses [][]byte
+	server    *httptest.Server
 }
 
 func newRecorder(t *testing.T, target string) *recorder {
@@ -1068,13 +1100,21 @@ func newRecorder(t *testing.T, target string) *recorder {
 			return
 		}
 		defer resp.Body.Close()
+		answer, err := io.ReadAll(resp.Body)
+		if err != nil {
+			http.Error(w, "read the answer", http.StatusBadGateway)
+			return
+		}
+		r.mu.Lock()
+		r.responses = append(r.responses, answer)
+		r.mu.Unlock()
 		for name, values := range resp.Header {
 			for _, v := range values {
 				w.Header().Add(name, v)
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, resp.Body)
+		w.Write(answer)
 	}))
 	t.Cleanup(r.server.Close)
 	return r
@@ -1084,4 +1124,11 @@ func (r *recorder) bodies() [][]byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([][]byte(nil), r.records...)
+}
+
+// answers returns the bodies the proxy answered with.
+func (r *recorder) answers() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.responses...)
 }
