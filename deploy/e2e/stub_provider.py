@@ -21,7 +21,9 @@ between scenarios, so a scenario is deterministic and needs no provider key:
 
 Every request is recorded in /state/calls.jsonl without its body: the record
 proves how many upstream calls happened and with which model, and it never
-holds a prompt, a key or a conversation.
+holds a prompt, a key or a conversation. The model name is untrusted input, so
+it is recorded only when it is one of the names the deployment expects
+(STUB_EXPECTED_MODELS); anything else is recorded as "unexpected".
 
 Run: python3 stub_provider.py <port>
 """
@@ -35,6 +37,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE_DIR = os.environ.get("STUB_STATE_DIR", "/state")
 MODE_FILE = os.path.join(STATE_DIR, "mode")
 CALLS_FILE = os.path.join(STATE_DIR, "calls.jsonl")
+
+# The model names the deployment is expected to ask for. The model field of a
+# request is untrusted input: without this list a prompt or a key sent as the
+# model would end up in the call log.
+EXPECTED_MODELS = [m for m in os.environ.get("STUB_EXPECTED_MODELS", "").split(",") if m]
 
 PROMPT_TOKENS = 11
 COMPLETION_TOKENS = 7
@@ -51,12 +58,24 @@ def mode():
         return "ok"
 
 
+def safe_model(value):
+    """The model name to keep: one the deployment expects, or a placeholder.
+
+    The model of a request is untrusted input. Only a name the deployment
+    expects is kept, so the call log can never hold a prompt or a credential
+    that was sent in its place.
+    """
+    if isinstance(value, str) and value in EXPECTED_MODELS:
+        return value
+    return "unexpected"
+
+
 def record(path, m, model, size, stream):
     """Append one call record. No body, no headers: nothing sensitive."""
     line = json.dumps({
         "path": path,
         "mode": m,
-        "model": model,
+        "model": safe_model(model),
         "body_bytes": size,
         "stream": bool(stream),
         "at": time.time(),
@@ -100,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
             "id": "chatcmpl-stub-1",
             "object": "chat.completion",
             "created": 1700000000,
-            "model": body.get("model", "unknown"),
+            "model": safe_model(body.get("model")),
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": "pong"},
@@ -158,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
             "id": "chatcmpl-stub-1",
             "object": "chat.completion",
             "created": 1700000000,
-            "model": body.get("model", "unknown"),
+            "model": safe_model(body.get("model")),
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": "po"},

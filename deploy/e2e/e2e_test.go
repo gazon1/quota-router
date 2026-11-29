@@ -46,6 +46,11 @@ const (
 	alias = "fast"
 	// providerName is the provider the alias belongs to.
 	providerName = "minimax"
+	// upstreamModel is the model the provider is asked for. The proxy serves
+	// the alias and the model id under different names, so the provider sees
+	// the model id behind the alias. The double records only a name from its
+	// allowlist, so this is the only model name the call log can hold.
+	upstreamModel = "MiniMax-M2.7"
 	// promptMarker is the marker the test looks for when it asserts that no
 	// prompt reached the controller, the logs or the database.
 	promptMarker = "e2e-secret-prompt-9f3a"
@@ -225,6 +230,8 @@ func TestDeploymentSmoke(t *testing.T) {
 		if routed.DecisionID == "" || routed.RequestID == "" {
 			t.Errorf("the route carried no ids: %+v", routed)
 		}
+		// The provider's own view of the call is in the double's call log.
+		upstreamBefore := len(calls(t))
 		reply, attempt, err := c.ChatAttempt(ctx, routed, chatBody())
 		if err != nil {
 			t.Fatalf("chat: %v", err)
@@ -246,6 +253,18 @@ func TestDeploymentSmoke(t *testing.T) {
 			}
 			if call.Model != routed.Alias {
 				t.Errorf("the agent sent the model %q to the proxy, want the route's alias %q", call.Model, routed.Alias)
+			}
+		}
+		// The provider is asked for the model behind the alias, not for the
+		// alias: the proxy resolves the name the agent sent.
+		upstream := calls(t)[upstreamBefore:]
+		if len(upstream) == 0 {
+			t.Errorf("the provider saw no call")
+		} else {
+			for _, c := range upstream {
+				if c.Model != upstreamModel {
+					t.Errorf("the provider was asked for the model %q, want %q", c.Model, upstreamModel)
+				}
 			}
 		}
 		// The provider's answer comes back through the proxy. It must not
@@ -274,6 +293,38 @@ func TestDeploymentSmoke(t *testing.T) {
 			t.Errorf("the decision %q is not on record", routed.DecisionID)
 		}
 		controllerRouted = routed
+	})
+
+	t.Run("the call log keeps no untrusted model name", func(t *testing.T) {
+		// A request may carry anything in its model field, so the double must
+		// not write that field down: only a name the deployment expects is
+		// kept, everything else is recorded as "unexpected".
+		script := `import json, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:8081/v1/chat/completions",
+    data=json.dumps({"model": "` + promptMarker + `", "messages": []}).encode(),
+    headers={"Content-Type": "application/json"})
+urllib.request.urlopen(req).read()`
+		before := len(calls(t))
+		out, err := compose(t, "exec", "-T", "provider-double", "python3", "-c", script)
+		if err != nil {
+			t.Fatalf("send the request with an untrusted model: %v\n%s", err, out)
+		}
+		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
+		if err != nil {
+			t.Fatalf("read the call log: %v", err)
+		}
+		if strings.Contains(string(data), promptMarker) {
+			t.Errorf("the call log carries the model %q", promptMarker)
+		}
+		// The record has to be there: a log that holds nothing proves
+		// nothing about the field it left out.
+		newCalls := calls(t)[before:]
+		if len(newCalls) != 1 {
+			t.Errorf("the call log holds %d records for the request, want exactly 1", len(newCalls))
+		} else if newCalls[0].Model != "unexpected" {
+			t.Errorf("the call log records the model %q, want %q", newCalls[0].Model, "unexpected")
+		}
 	})
 
 	t.Run("a controller outage fails closed", func(t *testing.T) {

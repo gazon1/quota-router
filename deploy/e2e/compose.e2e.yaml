@@ -34,6 +34,11 @@ services:
       QUOTA_ROUTER_LITELLM__API_KEY: sk-e2e-master-key
       QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: sk-e2e-stub-key
       STUB_STATE_DIR: /state
+      # The model names the double may record in its call log. A request's
+      # model field is untrusted input, so the double keeps only a name from
+      # this list and records anything else as "unexpected". The proxy sends
+      # the model without its provider prefix.
+      STUB_EXPECTED_MODELS: MiniMax-M2.7
 
   # The provider double that serves the inference calls. It is a container of
   # its own, so the proxy keeps serving while the controller is stopped: the
@@ -47,6 +52,7 @@ services:
       - ./e2e/.state:/state
     environment:
       STUB_STATE_DIR: /state
+      STUB_EXPECTED_MODELS: MiniMax-M2.7
     networks: [internal]
 
   litellm:
