@@ -135,7 +135,12 @@ func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectS
 	// The preference had a say in the decision when it switched the route or
 	// when the route it prefers is not the one the configured order picks on
 	// its own.
-	out.perfInfluenced = perf.influenced || (perf.selected != "" && perf.selected != winner.c.Alias)
+	//
+	// A truncated read is no say at all: the evidence does not cover the
+	// window, so the preference may not claim that it broke a tie. The
+	// session keeps the route it holds, and the explanation says why.
+	truncated := perf.explanation != nil && perf.explanation.Blocked == "truncated"
+	out.perfInfluenced = perf.influenced || (!truncated && perf.selected != "" && perf.selected != winner.c.Alias)
 
 	out.prefInfluenced = hasConfiguredPref && (selectedRank.hasProviderPref || selectedRank.hasModelPref)
 	reasons := make([]string, 0, 3)
@@ -166,6 +171,9 @@ func (s Selector) rankCandidates(cs []candidate, req RouteRequest, state SelectS
 		selection += "; performance broke the tie among equal-priority candidates"
 	} else if perf.explanation != nil && perf.explanation.Blocked != "" {
 		reasons = append(reasons, fmt.Sprintf("performance did not change the route: %s", perf.explanation.Reason))
+		if truncated {
+			selection += "; the performance evidence was truncated, so the session kept its route"
+		}
 	}
 	if req.Preference != nil {
 		prefReason := preferenceReason(req.Preference, selected)

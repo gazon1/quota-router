@@ -217,7 +217,7 @@ func renderPerformanceReport(w io.Writer, report performance.Report, catalogue s
 		return nil
 	}
 	for _, g := range groups {
-		renderGroup(w, g, loc)
+		renderGroup(w, g, loc, f.minSamples)
 	}
 	return nil
 }
@@ -263,7 +263,7 @@ func reportGroups(report performance.Report, catalogue settings.Catalogue) []per
 }
 
 // renderGroup prints one group of the report.
-func renderGroup(w io.Writer, g performance.Summary, loc *time.Location) {
+func renderGroup(w io.Writer, g performance.Summary, loc *time.Location, minSamples int) {
 	class := g.TaskClass
 	if class == "" {
 		class = "(all)"
@@ -275,7 +275,8 @@ func renderGroup(w io.Writer, g performance.Summary, loc *time.Location) {
 	fmt.Fprintf(w, "  latency: %s samples=%d missing=%d\n", percentileText(g.LatencyP50, g.LatencyP95), g.LatencySamples, g.MissingLatency)
 	fmt.Fprintf(w, "  ttft:    %s samples=%d missing=%d\n", percentileText(g.TTFTP50, g.TTFTP95), g.TTFTSamples, g.MissingTTFT)
 	if g.ErrorRate == nil {
-		fmt.Fprintf(w, "  errors:  rate=not reported numerator=%d denominator=%d\n", g.ErrorNumerator, g.ErrorDenominator)
+		fmt.Fprintf(w, "  errors:  rate=not reported numerator=%d denominator=%d (%s)\n",
+			g.ErrorNumerator, g.ErrorDenominator, errorRateReason(g, minSamples))
 	} else {
 		fmt.Fprintf(w, "  errors:  rate=%.3f numerator=%d denominator=%d\n", *g.ErrorRate, g.ErrorNumerator, g.ErrorDenominator)
 	}
@@ -290,6 +291,17 @@ func renderGroup(w io.Writer, g performance.Summary, loc *time.Location) {
 			b.Start.In(loc).Format(time.RFC3339), b.Requests, b.Completed, b.Failed,
 			percentileText(b.LatencyP50, b.LatencyP95), b.Samples)
 	}
+}
+
+// errorRateReason says why the error rate was not reported. The error rate has
+// its own denominator — the requests whose outcome was decided — and its own
+// sample minimum, so a group can report a latency percentile and no error rate
+// at the same time.
+func errorRateReason(g performance.Summary, minSamples int) string {
+	if g.ErrorDenominator == 0 {
+		return "no request had a decided outcome"
+	}
+	return fmt.Sprintf("fewer decided requests than the configured minimum of %d", minSamples)
 }
 
 // percentileText renders a percentile pair. A percentile that was not reported

@@ -81,6 +81,7 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 	write("perf_hysteresis", state.PerformanceHysteresis.Route,
 		optionalTime(state.PerformanceHysteresis.SwitchedAt),
 		optionalTime(state.PerformanceHysteresis.CooldownUntil))
+	write("perf_truncated", fmt.Sprintf("%t", state.PerformanceTruncated))
 	write("selected", d.SelectedAlias, d.SelectedProvider)
 	for _, r := range d.Rejected {
 		write("rej", r.Alias, r.Provider, r.Stage, r.Reason)

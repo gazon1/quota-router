@@ -258,3 +258,50 @@ func TestMetricValueExposesTheContract(t *testing.T) {
 	assert.Nil(t, value)
 	assert.Equal(t, 2, samples)
 }
+
+// TestStatisticsAreIndependent proves that every statistic has its own sample
+// threshold. A group with enough latency samples but too few decided requests
+// reports its latency percentiles and no error rate: the latency evidence is
+// not gated by the error rate's denominator.
+func TestStatisticsAreIndependent(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	var o []Observation
+	// 25 requests with a latency measurement, of which 5 completed and 20
+	// ended as partial or cancelled.
+	for i := 0; i < 25; i++ {
+		outcome := OutcomePartial
+		if i < 5 {
+			outcome = OutcomeCompleted
+		}
+		o = append(o, obs(Observation{
+			Provider: "p", Model: "m", RequestID: string(rune('a' + i)), Attempt: 1,
+			Outcome: outcome, LatencyMS: ms(int64(100 + i)), ObservedAt: now,
+		}))
+	}
+	report := Analyze(o, Options{Now: now, MinSamples: 20})
+	require.Len(t, report.Groups, 1)
+	g := report.Groups[0]
+
+	assert.Equal(t, 25, g.LatencySamples)
+	require.NotNil(t, g.LatencyP50, "the latency percentile was suppressed by the error rate's denominator")
+	require.NotNil(t, g.LatencyP95)
+	assert.Equal(t, int64(112), *g.LatencyP50, "the p50 of 25 samples is the 13th")
+	assert.Equal(t, 5, g.ErrorDenominator, "the decided requests are the denominator")
+	assert.Nil(t, g.ErrorRate, "the error rate has too few decided requests")
+	assert.Equal(t, StateOK, g.State, "the group has a statistic to report")
+}
+
+// TestGroupStateNeedsEveryStatisticToBeMissing proves that the group state is
+// the state of the group as a whole: a group whose latency reached the minimum
+// is not "insufficient" because its error rate did not.
+func TestGroupStateNeedsEveryStatisticToBeMissing(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	report := Analyze([]Observation{
+		obs(Observation{Provider: "p", Model: "m", RequestID: "a", Attempt: 1, Outcome: OutcomeCancelled, ObservedAt: now}),
+	}, Options{Now: now, MinSamples: 5})
+	g := report.Groups[0]
+	assert.Equal(t, StateInsufficientSamples, g.State)
+	assert.Nil(t, g.LatencyP50)
+	assert.Nil(t, g.ErrorRate)
+	assert.Contains(t, g.Reason, "no statistic reached")
+}

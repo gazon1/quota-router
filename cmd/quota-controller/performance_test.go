@@ -74,6 +74,18 @@ func TestPerformanceReportSaysNotReported(t *testing.T) {
 	assert.NotContains(t, text, "p50=0ms")
 }
 
+// The error rate has its own denominator and its own sample minimum, so a
+// report says why it was not reported instead of printing a bare number.
+func TestPerformanceReportExplainsTheMissingErrorRate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	path := performanceDB(t, now)
+
+	var out, errOut bytes.Buffer
+	require.Equal(t, 0, performanceReport([]string{"--db", path, "--min-samples", "10"}, &out, &errOut, now))
+
+	assert.Contains(t, out.String(), "errors:  rate=not reported numerator=0 denominator=3 (fewer decided requests than the configured minimum of 10)")
+}
+
 // The report reads the database it is given and refuses to work without one.
 func TestPerformanceReportNeedsADatabase(t *testing.T) {
 	var out, errOut bytes.Buffer

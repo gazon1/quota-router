@@ -131,13 +131,14 @@ func (b BucketSize) Valid() bool { return b == BucketHour || b == BucketDay }
 type State string
 
 const (
-	// StateOK means the statistic is reported and may be compared.
+	// StateOK means the group may be compared: at least one of its statistics
+	// reached the configured minimum.
 	StateOK State = "ok"
-	// StateInsufficientSamples means the statistic had fewer samples than the
-	// configured minimum, so it is not reported.
+	// StateInsufficientSamples means none of the group's statistics reached the
+	// configured minimum, so none of them is reported.
 	StateInsufficientSamples State = "insufficient_samples"
 	// StateStale means the newest observation is older than the freshness
-	// bound, so the statistic is not reported as current.
+	// bound, so no statistic is reported as current.
 	StateStale State = "stale"
 	// StateNoData means the group has no observation at all.
 	StateNoData State = "no_data"
@@ -222,8 +223,10 @@ type Summary struct {
 	Completed, Failed, Partial, Cancelled, Ambiguous, Unknown int
 	// LatencySamples is the number of requests with a valid total-latency
 	// measurement; LatencyP50 and LatencyP95 are its percentiles in
-	// milliseconds. The percentiles are nil unless the sample count reaches
-	// the configured minimum and the group is fresh.
+	// milliseconds. The percentiles are reported when the latency samples
+	// reach the configured minimum and the group is fresh — and only then: the
+	// latency statistic is not gated by the error rate's denominator or by any
+	// other statistic.
 	LatencySamples int
 	LatencyP50     *int64
 	LatencyP95     *int64
@@ -253,6 +256,10 @@ type Summary struct {
 	OldestObservation time.Time
 	Age               time.Duration
 	// State says whether the group may be compared, and Reason says why not.
+	// It is the state of the group as a whole: a group is
+	// insufficient_samples when none of its statistics reached the configured
+	// minimum, and a statistic that did reach it is reported even when another
+	// one did not.
 	State  State
 	Reason string
 	// Buckets is the trend of the group, oldest bucket first.
@@ -559,26 +566,30 @@ func summarize(reqs []*request, opts Options, now time.Time, taskClass string) S
 	}
 
 	fresh := opts.MaxAge <= 0 || s.Age <= opts.MaxAge
-	switch {
-	case !fresh:
-		s.State = StateStale
-		s.Reason = "newest observation is older than the freshness bound"
-	case s.LatencySamples < opts.MinSamples:
-		s.State = StateInsufficientSamples
-		s.Reason = "fewer latency samples than the configured minimum"
-	case s.ErrorDenominator < opts.MinSamples:
-		s.State = StateInsufficientSamples
-		s.Reason = "fewer decided requests than the configured minimum"
-	default:
-		s.State = StateOK
-	}
-	if s.State == StateOK {
+	// Every statistic has its own sample threshold: the latency percentiles
+	// rest on the latency samples, the TTFT percentiles on the TTFT samples
+	// and the error rate on the requests whose outcome was decided. One of
+	// them reaching the minimum says nothing about the others, so none of them
+	// is gated by another.
+	if s.LatencySamples >= opts.MinSamples && fresh {
 		s.LatencyP50 = percentile(latencies, 50)
 		s.LatencyP95 = percentile(latencies, 95)
 	}
 	if s.TTFTSamples >= opts.MinSamples && fresh {
 		s.TTFTP50 = percentile(ttfts, 50)
 		s.TTFTP95 = percentile(ttfts, 95)
+	}
+	switch {
+	case !fresh:
+		s.State = StateStale
+		s.Reason = "newest observation is older than the freshness bound"
+	case s.LatencySamples < opts.MinSamples && s.TTFTSamples < opts.MinSamples && s.ErrorDenominator < opts.MinSamples:
+		// The group is too small for every one of its statistics, so it has
+		// nothing to report.
+		s.State = StateInsufficientSamples
+		s.Reason = "no statistic reached the configured sample minimum"
+	default:
+		s.State = StateOK
 	}
 	s.Buckets = bucketize(reqs, opts, now)
 	return s

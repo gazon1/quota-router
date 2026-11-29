@@ -112,6 +112,16 @@ func (s *RouteService) warn(msg string, err error) {
 	s.log.Warn(msg, "error", err)
 }
 
+// warnf reports a non-fatal problem with structured details. Without a logger
+// there is nowhere to report it, and the operation it belongs to continues
+// either way.
+func (s *RouteService) warnf(msg string, args ...any) {
+	if s.log == nil {
+		return
+	}
+	s.log.Warn(msg, args...)
+}
+
 // sessionAffinityTTL is how long a pin outlives its last use. Long enough that a
 // working session keeps its model across a pause, short enough that an abandoned
 // session stops being pinned without anyone releasing it. It is deliberately not
@@ -300,7 +310,10 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	if ok && pin.ExpiresAt.After(now) {
 		state.Affinity = &routing.Affinity{SessionID: pin.SessionID, Alias: pin.Alias, ExpiresAt: pin.ExpiresAt}
 	}
-	state.Performance, state.PerformanceHysteresis = s.loadPerformance(ctx, sessionID, taskClass, now)
+	evidence := s.loadPerformance(ctx, sessionID, taskClass, now)
+	state.Performance = evidence.Records
+	state.PerformanceHysteresis = evidence.Hysteresis
+	state.PerformanceTruncated = evidence.Truncated
 	return state, nil
 }
 

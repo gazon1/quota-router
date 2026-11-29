@@ -194,9 +194,12 @@ compares candidates that order does not distinguish, and it never overrides a
 hard constraint, a viable affinity or an explicit override. A challenger has to
 beat the current route by every configured threshold, on fresh, sample-sufficient
 evidence that is spread over the sustained window; a switch starts a cooldown.
-The decision carries the whole comparison — the two summaries, the difference,
-the thresholds, the reason and the rule that blocked a switch. Turning the
-setting off restores the previous behaviour completely. See
+The routing path reads the evidence with the store's largest read (`100000`
+events): a read that hit that bound describes the newest events of the window
+rather than the window, so it is not compared at all and the session keeps the
+route it holds. The decision carries the whole comparison — the two summaries,
+the difference, the thresholds, the reason and the rule that blocked a switch.
+Turning the setting off restores the previous behaviour completely. See
 [docs/performance-analysis.md](./docs/performance-analysis.md).
 
 ## Session affinity

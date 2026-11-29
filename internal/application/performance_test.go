@@ -17,18 +17,20 @@ import (
 
 // fakePerformance is the store the performance preference reads from.
 type fakePerformance struct {
-	recs     []store.UsageRecord
-	state    store.PerformanceSessionState
-	hasState bool
-	saved    []store.PerformanceSessionState
-	queries  int
-	queryErr error
-	stateErr error
-	saveErr  error
+	recs      []store.UsageRecord
+	state     store.PerformanceSessionState
+	hasState  bool
+	saved     []store.PerformanceSessionState
+	queries   int
+	lastQuery store.UsageAnalysisQuery
+	queryErr  error
+	stateErr  error
+	saveErr   error
 }
 
-func (f *fakePerformance) QueryUsageForAnalysis(context.Context, store.UsageAnalysisQuery) ([]store.UsageRecord, error) {
+func (f *fakePerformance) QueryUsageForAnalysis(_ context.Context, q store.UsageAnalysisQuery) ([]store.UsageRecord, error) {
 	f.queries++
+	f.lastQuery = q
 	if f.queryErr != nil {
 		return nil, f.queryErr
 	}
@@ -196,6 +198,38 @@ func TestPerformanceKeepsTheStoredRoute(t *testing.T) {
 	assert.Equal(t, "cc-fast", d.SelectedAlias)
 	require.NotNil(t, d.Performance)
 	assert.Equal(t, "cc-fast", d.Performance.Hysteresis.Route)
+}
+
+// TestPerformanceReadsTheWholeWindow proves that the routing path asks for the
+// biggest read the store allows, so the evidence covers the configured window
+// instead of an arbitrary subset of it.
+func TestPerformanceReadsTheWholeWindow(t *testing.T) {
+	cfg := performanceConfig()
+	svc, _, _, _ := newTestServiceWith(cfg)
+	perf := &fakePerformance{recs: performanceEvents(time.Now().UTC())}
+	svc.WithPerformance(perf)
+
+	now := time.Now().UTC()
+	evidence := svc.loadPerformance(context.Background(), "s1", "coding", now)
+	assert.Equal(t, store.MaxUsageAnalysisLimit, perf.lastQuery.Limit, "the read used a smaller limit than the store allows")
+	assert.Equal(t, now.Add(-cfg.Performance.Window).Truncate(time.Second), perf.lastQuery.Since.Truncate(time.Second))
+	assert.Equal(t, now.Truncate(time.Second), perf.lastQuery.Until.Truncate(time.Second))
+	assert.False(t, evidence.Truncated)
+	assert.NotEmpty(t, evidence.Records)
+}
+
+// TestPerformanceTruncatedReadIsNoEvidence proves that a read that hit its
+// limit is reported as truncated and produces no records: the newest events of
+// the window are not evidence about the window.
+func TestPerformanceTruncatedReadIsNoEvidence(t *testing.T) {
+	cfg := performanceConfig()
+	svc, _, _, _ := newTestServiceWith(cfg)
+	perf := &fakePerformance{recs: make([]store.UsageRecord, store.MaxUsageAnalysisLimit)}
+	svc.WithPerformance(perf)
+
+	evidence := svc.loadPerformance(context.Background(), "s1", "coding", time.Now().UTC())
+	assert.True(t, evidence.Truncated, "a read that hit the limit was not reported as truncated")
+	assert.Empty(t, evidence.Records, "a truncated read produced comparable records")
 }
 
 // newTestServiceWith is newTestService for a given configuration.

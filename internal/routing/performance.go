@@ -75,7 +75,7 @@ type PerformanceExplanation struct {
 	// Reason says what the comparison concluded.
 	Reason string `json:"reason,omitempty"`
 	// Blocked names the rule that stopped a switch that was otherwise
-	// warranted: "sustained_window" or "cooldown".
+	// warranted: "sustained_window", "cooldown" or "truncated".
 	Blocked string `json:"blocked,omitempty"`
 	// Hysteresis is the state the decision left behind.
 	Hysteresis *PerformanceHysteresis `json:"hysteresis,omitempty"`
@@ -154,6 +154,17 @@ func (s Selector) evaluatePerformance(cs []candidate, req RouteRequest, state Se
 	base := route
 	if base == "" {
 		base = winner.Alias
+	}
+	if state.PerformanceTruncated {
+		// The evidence was read from a truncated query, so it describes the
+		// newest events of the window and not the window itself. It may not be
+		// compared: the session keeps the route it holds and the preference
+		// waits for a complete read.
+		expl.Blocked = "truncated"
+		expl.Reason = "the performance evidence read was truncated, so it does not cover the observation window"
+		out.selected = base
+		out.hysteresis = hyst
+		return out
 	}
 	baseRec, baseOK := s.usablePerformance(state, policy, base, taskClass)
 	if !baseOK {

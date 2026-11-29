@@ -64,10 +64,20 @@ Every group carries a state that says how much it can be trusted:
 
 | state | meaning |
 | --- | --- |
-| `ok` | the statistic is reported and may be compared |
-| `insufficient_samples` | fewer samples than the configured minimum, so the statistic is not reported |
+| `ok` | at least one of the group's statistics reached the sample minimum |
+| `insufficient_samples` | no statistic reached the minimum, so none of them is reported |
 | `stale` | the newest observation is older than the freshness bound |
 | `no_data` | the group has no observation at all |
+
+The state describes the **group**, not a single statistic. Every statistic has
+its own sample threshold: the latency percentiles need `min_samples` latency
+measurements, the TTFT percentiles need `min_samples` TTFT measurements, and the
+error rate needs `min_samples` requests whose outcome was decided. One
+statistic reaching the minimum says nothing about the others, so a group can
+report a latency percentile and no error rate at the same time — 25 requests
+with a latency measurement of which 5 completed report their latency
+percentiles, and their error rate stays `not reported` because only 5 of them
+had a decided outcome.
 
 A group whose percentile is not reported prints `p50=not reported p95=not
 reported` — never `p50=0ms`. A configured alias without any observation in the
@@ -78,7 +88,9 @@ The error rate is printed with its numerator and denominator, and the
 denominator counts only the requests whose outcome was decided (completed or
 failed). A cancelled, partial or ambiguous request is neither a success nor a
 failure, so it is not in the denominator — and a rate with an empty denominator
-is `not reported`, not `0`.
+is `not reported`, not `0`. The report says which of the two reasons applies:
+no request had a decided outcome, or there were fewer decided requests than the
+configured minimum.
 
 ## The performance preference
 
@@ -115,7 +127,15 @@ is:
   zero, and never competes with a real measurement;
 - **sustained**: the observations behind the score have to be spread over at
   least `sustained_window` (`span` in the decision explanation). A burst of
-  requests in one minute is not a sustained advantage.
+  requests in one minute is not a sustained advantage;
+- **complete**: the read that produced the evidence has to cover the whole
+  window. The routing path asks the store for the biggest read it allows
+  (`100000` events). A read that hit that bound describes the newest events of
+  the window, not the window itself, so it is reported as truncated and is not
+  compared at all: the session keeps the route it holds, the hysteresis is
+  left alone, the decision says the evidence was truncated, and the preference
+  is not reported as having influenced the decision. A biased subset never
+  qualifies as evidence about the configured window.
 
 An exact tie keeps the configured order. A switch starts the **cooldown**:
 for `cooldown` afterwards the session may not switch because of performance
@@ -141,12 +161,16 @@ Every decision carries a `performance` block:
 | `improvement_ms`, `improvement_ratio` | the difference, absolute and relative |
 | `threshold_ms`, `threshold_ratio` | the thresholds the difference had to reach |
 | `reason` | what the comparison concluded |
-| `blocked` | the rule that stopped an otherwise warranted switch: `sustained_window` or `cooldown` |
+| `blocked` | the rule that stopped an otherwise warranted switch: `sustained_window`, `cooldown` or `truncated` |
 | `hysteresis` | the state the decision left behind |
 
 When the preference was not consulted — a manual override, or a session
 affinity that retained the route — the block says `considered: false` and
 names the reason. A missing explanation would read like an absent measurement.
+
+A truncated read is not a performance decision: `blocked: truncated` and
+`influenced: false` say that the preference did not act, that the session kept
+the route it holds, and that the hysteresis was left alone.
 
 ## Configuration
 
@@ -195,8 +219,12 @@ The environment overrides the file:
   ([docs/request-telemetry.md](./request-telemetry.md)). A request that was
   never reported is not in the report; the report covers what the controller
   saw, not what happened.
-- The read is bounded: at most `100000` events per report. A report that hit
+- The read is bounded: at most `100000` events per read. A report that hit
   the bound says `truncated: yes` and covers the newest events of the window.
+  The routing path reads with the same bound and refuses to compare evidence
+  from a read that hit it. A read that returned exactly the bound counts as
+  truncated: the store cannot say whether more events were left out, and
+  evidence that may be incomplete is not compared.
 - The evidence is one installation's traffic. A low-traffic alias stays
   UNKNOWN rather than being compared on two samples.
 - Latency and TTFT are different measurements of different things and are

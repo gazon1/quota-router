@@ -30,40 +30,72 @@ type PerformanceStore interface {
 	SavePerformanceSessionState(ctx context.Context, p store.PerformanceSessionState) error
 }
 
+// performanceEvidence is the performance evidence one decision is made from.
+type performanceEvidence struct {
+	// Records are the summaries the selector compares, keyed by alias and task
+	// class. They are empty when the preference has no evidence to compare.
+	Records map[string]routing.PerformanceRecord
+	// Hysteresis is the session's performance state: the route the preference
+	// prefers, when it last switched and until when the cooldown blocks
+	// another switch.
+	Hysteresis routing.PerformanceHysteresis
+	// Truncated reports that the read hit its limit, so the evidence describes
+	// the newest events of the window and not the window itself.
+	Truncated bool
+}
+
 // loadPerformance reads the performance evidence for one decision: the
 // summaries of the window and the session's hysteresis state.
 //
 // Both reads are optional. A failure leaves the preference with no evidence,
 // which means the configured order decides — the same outcome as a deployment
 // that never enabled performance.
-func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass string, now time.Time) (map[string]routing.PerformanceRecord, routing.PerformanceHysteresis) {
+//
+// A read that hits its limit is not evidence about the configured window: it
+// describes the newest events of it. Such a read is reported as truncated and
+// may not be compared, so the decision keeps the route it has and waits for a
+// complete read.
+func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass string, now time.Time) performanceEvidence {
 	policy := s.cfg.Catalogue().Performance
 	if !policy.Enabled || s.performance == nil {
-		return nil, routing.PerformanceHysteresis{}
+		return performanceEvidence{}
 	}
+	limit := store.MaxUsageAnalysisLimit
 	records, err := s.performance.QueryUsageForAnalysis(ctx, store.UsageAnalysisQuery{
 		Since: now.Add(-policy.Window),
 		Until: now,
+		Limit: limit,
 	})
 	if err != nil {
 		s.warn("read usage events for performance analysis", err)
 		records = nil
 	}
-	evidence := performanceRecords(records, s.cfg.Catalogue(), policy, now)
+	evidence := performanceEvidence{}
+	if len(records) >= limit {
+		// shortcut: the store cannot say whether more events were left out, so a
+		// read that returned exactly the limit counts as truncated. It is the
+		// same convention the report uses; upgrade it when the store returns
+		// the total row count alongside the rows.
+		evidence.Truncated = true
+		s.warnf("performance evidence read was truncated", "limit", limit, "window", policy.Window)
+	} else {
+		evidence.Records = performanceRecords(records, s.cfg.Catalogue(), policy, now)
+	}
 
 	state, ok, err := s.performance.PerformanceSession(ctx, sessionID)
 	if err != nil {
 		s.warn("read performance session state", err)
-		return evidence, routing.PerformanceHysteresis{}
+		return evidence
 	}
 	if !ok {
-		return evidence, routing.PerformanceHysteresis{}
+		return evidence
 	}
-	return evidence, routing.PerformanceHysteresis{
+	evidence.Hysteresis = routing.PerformanceHysteresis{
 		Route:         state.Route,
 		SwitchedAt:    state.SwitchedAt,
 		CooldownUntil: state.CooldownUntil,
 	}
+	return evidence
 }
 
 // savePerformanceState persists the hysteresis state the decision left behind.

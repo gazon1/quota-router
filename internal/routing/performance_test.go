@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -238,6 +239,31 @@ func TestPerformanceMetricIsNeverMixed(t *testing.T) {
 	d := sel.Select(baseRequest(), state)
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "a different metric influenced the decision")
 	assert.False(t, d.PerformanceInfluenced)
+}
+
+// TestPerformanceTruncatedEvidenceIsNotCompared proves that evidence read from
+// a truncated query does not count as evidence about the configured window:
+// the route the session holds is kept and the explanation names the truncation.
+func TestPerformanceTruncatedEvidenceIsNotCompared(t *testing.T) {
+	sel := perfSelector(perfPolicy())
+	state := perfState()
+	state.PerformanceTruncated = true
+	state.PerformanceHysteresis = PerformanceHysteresis{Route: "cc-fast"}
+
+	d := sel.Select(baseRequest(), state)
+	assert.Equal(t, "cc-fast", d.SelectedAlias, "the truncated evidence changed the route")
+	require.NotNil(t, d.Performance)
+	assert.True(t, d.Performance.Considered)
+	assert.Contains(t, d.Performance.Reason, "truncated")
+	assert.Equal(t, "truncated", d.Performance.Blocked)
+	assert.Nil(t, d.Performance.Candidate, "a truncated read must not be compared")
+	assert.Nil(t, d.Performance.Base)
+	require.NotNil(t, d.Performance.Hysteresis)
+	assert.Equal(t, "cc-fast", d.Performance.Hysteresis.Route, "the hysteresis was reset by a truncated read")
+	// A truncated read is no evidence, so the preference may not claim that it
+	// broke a tie: the route was kept, not won.
+	assert.False(t, d.PerformanceInfluenced, "a truncated read was reported as a performance decision")
+	assert.Contains(t, strings.Join(d.Reasons, " | "), "truncated", "the audit trail does not name the truncation")
 }
 
 // perfRecordClass is a usable record for one task class.
