@@ -106,10 +106,13 @@ not arrive whole. The server's protocol error for that fault is the scenario,
 not a defect, so the double filters it out of its log; every other error the
 server reports still gets through.
 
-Every upstream request is recorded in `deploy/e2e/.state/calls.jsonl` without
-its body: the record proves how many calls happened and with which model, and
-it never holds a prompt, a key or a conversation. The model and the path of a
-request are untrusted input, so only a model the deployment expects
+Every upstream request is recorded in the call log of the provider double
+without its body: the record proves how many calls happened and with which
+model, and it never holds a prompt, a key or a conversation. The log lives in
+the volume of the smoke deployment (`/state/calls.jsonl` in the containers),
+and the scenarios read it through the container that writes it, so the run
+leaves nothing behind on the host. The model and the path of a request are
+untrusted input, so only a model the deployment expects
 (`STUB_EXPECTED_MODELS` in `deploy/e2e/compose.e2e.yaml`) and a path the
 double answers are written down; anything else is recorded as `unexpected` and
 `other`. The paths are matched exactly, so a path that merely ends in a

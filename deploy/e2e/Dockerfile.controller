@@ -34,6 +34,11 @@ COPY deploy/e2e/pyproject.toml deploy/e2e/uv.lock /usr/local/share/quota-router/
 RUN cd /usr/local/share/quota-router/double && \
     uv sync --frozen --no-dev --no-managed-python --python /usr/bin/python3
 COPY deploy/e2e/stub_provider.py /usr/local/share/quota-router/double/stub_provider.py
+# The state of the double - its mode file and its call log - lives in a
+# volume. The directory belongs to the runtime user, so a fresh volume
+# inherits that ownership and the double can write there without a
+# world-writable directory on the host.
+RUN mkdir -p /state && chown nonroot:nonroot /state
 ENV PYTHONDONTWRITEBYTECODE=1
 # The venv's interpreter answers to python3 as well, so the double and the
 # scenarios that run python inside the container use the same environment.

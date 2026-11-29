@@ -1,5 +1,6 @@
-# Runtime state of the smoke deployment: the double's mode file and its call
-# log. The run creates them; they are not part of the repository.
+# The state of an older smoke run: the double's mode file and its call log.
+# The run keeps its state in a volume of its own now, so the run creates
+# nothing here; the entry is kept for the checkouts that still have it.
 .state/
 
 # The virtual environment uv builds for the double (uv sync / uv run).

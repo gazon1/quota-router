@@ -23,9 +23,11 @@ services:
       - "127.0.0.1:${E2E_CONTROLLER_PORT:-18080}:8080"
     volumes:
       - ./e2e/controller-config.yaml:/etc/quota-router/config.yaml:ro
-      # The state directory holds the double's mode and its call log. It is a
-      # bind mount so the test can read what the deployment did.
-      - ./e2e/.state:/state
+      # The state volume holds the double's mode and its call log. It belongs
+      # to the deployment, not to the host: the test reads and writes it
+      # through the containers, so no shared directory on the host has to be
+      # writable by everybody.
+      - state:/state
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
       # Test credentials, not secrets: the double and the proxy both accept
@@ -49,7 +51,7 @@ services:
     image: quota-controller:e2e
     command: ["python3 /usr/local/share/quota-router/double/stub_provider.py 8081"]
     volumes:
-      - ./e2e/.state:/state
+      - state:/state
     environment:
       STUB_STATE_DIR: /state
       STUB_EXPECTED_MODELS: MiniMax-M2.7
@@ -67,3 +69,9 @@ services:
     environment:
       LITELLM_MASTER_KEY: sk-e2e-master-key
       STUB_PROVIDER_KEY: sk-e2e-stub-key
+
+volumes:
+  # The state of the provider double: its mode file and its call log. The
+  # volume belongs to the deployment and is removed with it, so nothing of
+  # the run is left on the host.
+  state:

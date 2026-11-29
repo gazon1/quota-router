@@ -94,7 +94,6 @@ var (
 	proxyAddr      string
 	token          string
 	proxyKey       string
-	stateDir       string
 	project        string
 	baseFile       string
 	overrideFile   string
@@ -110,7 +109,6 @@ func TestMain(m *testing.M) {
 	deployDir = filepath.Join(wd, "..")
 	baseFile = filepath.Join(deployDir, "compose.yaml")
 	overrideFile = filepath.Join(wd, "compose.e2e.yaml")
-	stateDir = envOr("E2E_STATE_DIR", filepath.Join(wd, ".state"))
 	project = envOr("E2E_COMPOSE_PROJECT", "quota-router-e2e")
 	controllerURL = envOr("E2E_CONTROLLER_URL", "http://127.0.0.1:8080")
 	proxyURL = envOr("E2E_PROXY_URL", "http://127.0.0.1:4000")
@@ -361,11 +359,8 @@ print("unknown_body", body)`
 		if strings.Contains(out, promptMarker) {
 			t.Errorf("the answer to an unknown path carries %q", promptMarker)
 		}
-		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
-		if err != nil {
-			t.Fatalf("read the call log: %v", err)
-		}
-		if strings.Contains(string(data), promptMarker) {
+		data := callLog(t)
+		if strings.Contains(data, promptMarker) {
 			t.Errorf("the call log carries %q", promptMarker)
 		}
 		// The records have to be there: a log that holds nothing proves
@@ -642,12 +637,9 @@ print("unknown_body", body)`
 		}
 		// The double's own call log holds what it saw of every request, so
 		// it has to be clean as well.
-		data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
-		if err != nil {
-			t.Fatalf("read the call log: %v", err)
-		}
+		data := callLog(t)
 		for _, secret := range secrets {
-			if strings.Contains(string(data), secret) {
+			if strings.Contains(data, secret) {
 				t.Errorf("the call log carries %q", secret)
 			}
 		}
@@ -841,10 +833,15 @@ type reportedFailure struct {
 }
 
 // setMode tells the provider double how to behave next.
+//
+// The mode file lives in the deployment's own volume, so the test writes it
+// through the container that owns it: the file never travels over a
+// world-writable directory on the host.
 func setMode(t *testing.T, mode string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(stateDir, "mode"), []byte(mode), 0o644); err != nil {
-		t.Fatalf("write the mode file: %v", err)
+	out, err := compose(t, "exec", "-T", "provider-double", "sh", "-c", `printf %s "$1" > /state/mode`, "sh", mode)
+	if err != nil {
+		t.Fatalf("write the mode file: %v\n%s", err, out)
 	}
 }
 
@@ -858,18 +855,28 @@ type call struct {
 	Stream    bool   `json:"stream"`
 }
 
+// callLog reads the double's call log. The log lives in the deployment's own
+// volume, so the test reads it through the container that writes it.
+func callLog(t *testing.T) string {
+	t.Helper()
+	out, err := compose(t, "exec", "-T", "provider-double", "cat", "/state/calls.jsonl")
+	if err != nil {
+		// An empty log is a valid state: the double writes it on its
+		// first request.
+		if strings.Contains(out, "No such file") {
+			return ""
+		}
+		t.Fatalf("read the call log: %v\n%s", err, out)
+	}
+	return out
+}
+
 // calls reads the double's call log.
 func calls(t *testing.T) []call {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		t.Fatalf("read the call log: %v", err)
-	}
+	data := callLog(t)
 	var out []call
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
 		if line == "" {
 			continue
 		}

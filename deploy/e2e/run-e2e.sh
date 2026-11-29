@@ -21,7 +21,6 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 DEPLOY="$REPO/deploy"
-STATE="$DEPLOY/e2e/.state"
 PROJECT=quota-router-e2e
 KEEP=${1:-}
 
@@ -86,15 +85,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "==> preparing the double's state directory"
-mkdir -p "$STATE"
-# The double runs as the container's unprivileged user, and the test writes the
-# mode file from the host, so the directory has to be writable by both. It holds
-# the mode and the call log and nothing else: no credential, no prompt.
-chmod 777 "$STATE"
-printf 'ok' >"$STATE/mode"
-rm -f "$STATE/calls.jsonl"
-
 echo "==> checking that compose reads the override file"
 if ! out=$(compose config 2>&1); then
 	echo "$out" >&2
@@ -143,6 +133,11 @@ curl -fsS -o /dev/null "$PROXY_URL/health/liveliness" || {
 	exit 1
 }
 
+echo "==> resetting the double's state"
+# The state volume can still hold the mode and the call log of an earlier run,
+# so the run starts from a known state: the default mode and an empty log.
+compose exec -T provider-double sh -c 'printf %s ok > /state/mode; : > /state/calls.jsonl'
+
 echo "==> running the smoke scenarios"
 set +e
 # The live verification is off here, whatever the shell says: this run must
@@ -153,7 +148,6 @@ set +e
 		E2E_PROXY_URL="$PROXY_URL" \
 		E2E_TOKEN=e2e-controller-token \
 		E2E_PROXY_KEY=sk-e2e-master-key \
-		E2E_STATE_DIR="$STATE" \
 		E2E_COMPOSE_PROJECT="$PROJECT" \
 		QUOTA_ROUTER_LIVE=0 \
 		go test -tags e2e -count=1 -timeout 20m ./deploy/e2e/
