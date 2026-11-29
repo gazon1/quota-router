@@ -3,7 +3,8 @@
 Issue: [gazon1/quota-router#6](https://github.com/gazon1/quota-router/issues/6)
 
 Two containers on one host: the **LiteLLM Proxy** serves model traffic, the **Go
-Quota Controller** is a separate service that will hold quota state. There is no
+Quota Controller** is a separate service that owns the quota state, polls the
+providers and answers the routing decisions. There is no
 `depends_on` edge between them — LiteLLM starts and serves on its own, and keeps
 serving when the Controller is stopped.
 

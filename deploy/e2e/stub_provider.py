@@ -41,7 +41,6 @@ import logging
 import os
 import sys
 import time
-import traceback
 from pathlib import Path
 
 import click
@@ -58,6 +57,13 @@ MODE_FILE = STATE_DIR / "mode"
 CALLS_FILE = STATE_DIR / "calls.jsonl"
 
 EXPECTED_MODELS = {m for m in os.environ.get("STUB_EXPECTED_MODELS", "").split(",") if m}
+
+# The protocol error the truncated mode causes: the server ends a response
+# whose body stopped short of the declared Content-Length. h11 raises it, and
+# the framework wraps it - the type and the message identify it exactly.
+PROTOCOL_ERROR_PACKAGE = "h11"
+PROTOCOL_ERROR_NAME = "LocalProtocolError"
+PROTOCOL_ERROR_MESSAGE = "Too little data for declared Content-Length"
 
 CHAT_PATH = "/v1/chat/completions"
 QUOTA_PATH = "/v1/token_plan/remains"
@@ -218,12 +224,35 @@ def expected_fault(entry: dict) -> bool:
     server logs a protocol error for every such response. That error is the
     scenario, not a defect, so it does not belong in the container logs. Every
     other error the server logs still gets through.
+
+    The error is recognised by its type and its exact message, not by a word
+    that happens to appear somewhere in a traceback: an unrelated error that
+    mentions the message still gets through.
     """
     exception = entry["exception"]
     if exception is None:
         return True
-    text = "".join(traceback.format_exception(*exception))
-    return "Too little data for declared Content-Length" not in text
+    return not is_protocol_error(exception[1])
+
+
+def is_protocol_error(exc: BaseException | None) -> bool:
+    """Whether the error, or an error it was raised from, is the protocol
+    error of the truncated mode.
+
+    The server raises it when it ends a response whose body stopped short of
+    the declared Content-Length; the framework wraps it in a group of errors,
+    so the error is looked up along the chain of causes and inside the groups.
+    """
+    while exc is not None:
+        module = type(exc).__module__.split(".")[0]
+        if module == PROTOCOL_ERROR_PACKAGE and type(exc).__name__ == PROTOCOL_ERROR_NAME:
+            if str(exc) == PROTOCOL_ERROR_MESSAGE:
+                return True
+        for grouped in getattr(exc, "exceptions", ()):
+            if is_protocol_error(grouped):
+                return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 class InterceptHandler(logging.Handler):

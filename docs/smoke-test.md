@@ -104,7 +104,9 @@ The `truncated` mode injects a transport fault on purpose: the answer declares
 a length it does not deliver, so the client sees a response that began and did
 not arrive whole. The server's protocol error for that fault is the scenario,
 not a defect, so the double filters it out of its log; every other error the
-server reports still gets through.
+server reports still gets through. The filter recognises that one error by its
+type and its exact message, so an unrelated error that happens to mention the
+message is not filtered away.
 
 Every upstream request is recorded in the call log of the provider double
 without its body: the record proves how many calls happened and with which
@@ -156,10 +158,15 @@ tag the production deployment uses: the running production container keeps its
 image, but the tag behind it would otherwise change under the next production
 deployment.
 
-The differences from production are only the provider double and the test
-credentials. The inherited `deploy/.env` is cleared (`env_file: !reset []`), so
-the run never reads a real provider key, and the credentials it uses are fixed
-dummies: `e2e-controller-token`, `sk-e2e-master-key`, `sk-e2e-stub-key`.
+The differences from production are deliberate and named: the provider double
+stands in for the provider, the catalogue is reduced to the one provider and
+the one alias the scenarios need, the polling interval is three seconds
+instead of the production thirty, and the proxy points at the double. The
+topology - the two services, their independence and the loopback binding - is
+the production one. The inherited `deploy/.env` is cleared
+(`env_file: !reset []`), so the run never reads a real provider key, and the
+credentials it uses are fixed dummies: `e2e-controller-token`,
+`sk-e2e-master-key`, `sk-e2e-stub-key`.
 
 The deployment runs under its own compose project, `quota-router-e2e`, so it
 never touches the production deployment's containers, network or volume. Its
@@ -228,7 +235,7 @@ go test -tags e2e -count=1 ./deploy/e2e/
 
 The test reads the endpoints and the compose project from the environment
 (`E2E_CONTROLLER_URL`, `E2E_PROXY_URL`, `E2E_TOKEN`, `E2E_PROXY_KEY`,
-`E2E_STATE_DIR`, `E2E_COMPOSE_PROJECT`), which `run-e2e.sh` sets.
+`E2E_COMPOSE_PROJECT`), which `run-e2e.sh` sets.
 
 ## Verifying the deployment you configured
 
@@ -284,8 +291,8 @@ needs nothing but the two credentials.
 
 The run stops at the first step that fails, and the step that failed is named:
 a routing decision that cannot be acquired, an alias the proxy does not serve
-(the proxy resolves by model name, so the alias and the model id have to be the
-same name there), a usage report the controller does not accept, a decision
+(the proxy resolves by model name, so every alias needs an entry of its own
+there), a usage report the controller does not accept, a decision
 that is not on record. Nothing is printed that could carry a credential or a
 prompt.
 

@@ -111,7 +111,10 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 
 	var reply agent.Reply
 
-	t.Run("the controller reports its providers", func(t *testing.T) {
+	// The status check gates the rest of the run: a controller that does not
+	// report its providers is broken, and the run must not go on to spend real
+	// quota on a request the deployment cannot account for.
+	if ok := t.Run("the controller reports its providers", func(t *testing.T) {
 		var out struct {
 			Providers []struct {
 				Provider string `json:"provider"`
@@ -145,7 +148,9 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 			}
 			t.Logf("provider %s: quota %s, health %s", p.Provider, quota, health)
 		}
-	})
+	}); !ok {
+		t.Fatal("the controller does not report its providers")
+	}
 
 	// The route is acquired in the test's own scope, not in a subtest: every
 	// later step needs it, and a failed route must stop the run instead of
