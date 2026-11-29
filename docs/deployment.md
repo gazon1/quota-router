@@ -196,11 +196,13 @@ test -n "$MINIMAX_TOKEN_PLAN_KEY" && echo "provider key set"
 grep -c '^LITELLM_MASTER_KEY=.\+' deploy/.env     # 1 = a key is present
 ```
 
-A sanitized diagnostic bundle for a bug report: the version, the status view,
-the routing configuration fingerprint and the recent logs. The logs carry no
-prompt,
-transcript, tool argument or credential — the controller logs request metadata
-and reason codes only — but read them before attaching them.
+A diagnostic bundle for a bug report: the version, the status view, the
+routing configuration fingerprint and the recent logs. The **controller's** log
+carries no prompt, transcript, tool argument or credential — the controller logs
+request metadata and reason codes only. The **proxy's** log is written by
+LiteLLM, not by the controller: the controller's guarantees do not extend to
+it, so the bundle as a whole is not sanitized. Read both logs before
+attaching them, and redact what you did not expect to see.
 
 The bundle does **not** contain the configuration file: the controller exports
 no configuration, because a configuration dump is a secret-leak risk. The
