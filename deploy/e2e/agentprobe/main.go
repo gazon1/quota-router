@@ -36,6 +36,9 @@ type result struct {
 	// Alias is the catalogue alias the route returned. The probe called the
 	// proxy with it.
 	Alias string `json:"alias"`
+	// Provider is the provider the alias belongs to. The usage report names
+	// it, so the test can match the stored row.
+	Provider string `json:"provider"`
 	// DecisionID and RequestID correlate the route, the call and the report.
 	DecisionID string `json:"decision_id"`
 	RequestID  string `json:"request_id"`
@@ -91,6 +94,7 @@ func run() error {
 
 	out, err := json.Marshal(result{
 		Alias:      routed.Alias,
+		Provider:   routed.Provider,
 		DecisionID: routed.DecisionID,
 		RequestID:  routed.RequestID,
 		Status:     reply.Status,

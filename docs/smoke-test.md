@@ -263,10 +263,12 @@ and checks that the decision is on record. The controller's status is read and
 printed, so the run also shows what the deployment currently believes about
 each provider.
 
-What it does **not** do is change anything. It starts no container, stops no
-container, rewrites no configuration and restarts nothing. The deployment keeps
-serving exactly as it did; the only additions are one routing decision and one
-usage row, the same rows a working agent produces. The session the route pins
+What it does **not** do is change the deployment's configuration or its
+container lifecycle: it starts no container, stops no container, rewrites no
+configuration and restarts nothing. The deployment keeps serving exactly as it
+did. What the run does leave behind is one routing decision and one usage row,
+the same rows a working agent produces, and they stay in the database. The
+session the route pins
 is one the run made up, and its pin is deleted again at the end of the run, so
 the run leaves no session behind either - and the deletion is registered as a
 cleanup right after the route succeeded, so a run that fails later (a proxy

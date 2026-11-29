@@ -147,6 +147,9 @@ func TestDeploymentSmoke(t *testing.T) {
 		controllerRouted agent.Routed
 		manualRouted     agent.Routed
 		manualAttempt    agent.Attempt
+		// networkAgent is what the agent inside the compose network reported,
+		// so the accounting can be checked against it as well.
+		networkAgent probeResult
 		// reported holds the provider failures the client reported, so the
 		// accounting can be checked against them.
 		reported []reportedFailure
@@ -661,6 +664,8 @@ print("unknown_body", body)`
 		if !decisionOnRecord(t, ctx, res.DecisionID) {
 			t.Errorf("the decision %q of the agent inside the network is not on record", res.DecisionID)
 		}
+		// The accounting check below needs the ids of this attempt.
+		networkAgent = res
 	})
 
 	t.Run("no prompt and no key in the logs", func(t *testing.T) {
@@ -766,6 +771,32 @@ print("unknown_body", body)`
 				t.Errorf("the manual row carries decision %q, want none", r.decisionID.String)
 			}
 		}
+		// The attempt of the agent inside the compose network is on record as
+		// well: a report the controller accepts but does not store would leave
+		// the second topology unaccounted.
+		if networkAgent.RequestID == "" {
+			t.Fatal("the agent inside the compose network reported no request id")
+		}
+		if got := len(byRequest[networkAgent.RequestID]); got != 1 {
+			t.Errorf("the request of the agent inside the compose network has %d rows, want exactly 1", got)
+		}
+		for _, r := range byRequest[networkAgent.RequestID] {
+			if r.routeSource != agent.RouteSourceController {
+				t.Errorf("the row of the agent inside the compose network says route_source %q, want %q", r.routeSource, agent.RouteSourceController)
+			}
+			if r.decisionID.String != networkAgent.DecisionID {
+				t.Errorf("the row of the agent inside the compose network carries decision %q, want %q", r.decisionID.String, networkAgent.DecisionID)
+			}
+			if r.provider != networkAgent.Provider {
+				t.Errorf("the row of the agent inside the compose network names provider %q, want %q", r.provider, networkAgent.Provider)
+			}
+			if r.model != networkAgent.Alias {
+				t.Errorf("the row of the agent inside the compose network names model %q, want %q", r.model, networkAgent.Alias)
+			}
+			if r.outcome != agent.OutcomeSuccess {
+				t.Errorf("the row of the agent inside the compose network says %q, want %q", r.outcome, agent.OutcomeSuccess)
+			}
+		}
 		// A failed attempt is never stored as a success.
 		for _, r := range all {
 			if r.errorClass.Valid && r.errorClass.String != "" && r.outcome == agent.OutcomeSuccess {
@@ -814,6 +845,7 @@ print("unknown_body", body)`
 // the attempt.
 type probeResult struct {
 	Alias      string `json:"alias"`
+	Provider   string `json:"provider"`
 	DecisionID string `json:"decision_id"`
 	RequestID  string `json:"request_id"`
 	Status     int    `json:"status"`
