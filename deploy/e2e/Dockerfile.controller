@@ -13,7 +13,11 @@
 # The controller binary itself is the production one: this image adds the
 # double, not a different controller. The base image must be built first
 # (deploy/e2e/run-e2e.sh does that).
-FROM quota-controller:local
+#
+# The base carries the smoke run's own tag, not the production one: the
+# production deployment uses quota-controller:local, and a smoke run that
+# overwrote that tag would change what the next production deployment starts.
+FROM quota-controller:e2e-base
 
 USER root
 # python3 is the double's runtime; the production image has no interpreter.

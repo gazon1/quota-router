@@ -106,6 +106,13 @@ The smoke deployment publishes on its own loopback ports, so a run never
 collides with the production deployment on the same host. The binding is the
 production one: loopback only.
 
+The smoke run builds the controller image under its own tags
+(`quota-controller:e2e-base` for the production image, `quota-controller:e2e`
+for the one with the double). It never writes `quota-controller:local`, the
+tag the production deployment uses: the running production container keeps its
+image, but the tag behind it would otherwise change under the next production
+deployment.
+
 The differences from production are only the provider double and the test
 credentials. The inherited `deploy/.env` is cleared (`env_file: !reset []`), so
 the run never reads a real provider key, and the credentials it uses are fixed

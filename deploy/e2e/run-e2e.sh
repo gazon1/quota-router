@@ -95,7 +95,12 @@ if ! out=$(compose config 2>&1); then
 fi
 
 echo "==> building the production controller image"
-docker build -f "$DEPLOY/Dockerfile.controller" -t quota-controller:local "$REPO"
+# The base image is tagged for the smoke run only. The production deployment
+# uses quota-controller:local, and a smoke run must not overwrite that tag:
+# the running production container keeps its image, but the next
+# "docker compose up" of the production deployment would pick up whatever the
+# smoke run left under the tag.
+docker build -f "$DEPLOY/Dockerfile.controller" -t quota-controller:e2e-base "$REPO"
 
 echo "==> building the smoke deployment image"
 compose build

@@ -383,6 +383,44 @@ func catalogueAliases(t *testing.T) []catalogueAlias {
 	return out
 }
 
+// TestSmokeRunKeepsTheProductionImageTag guards the image tags of the
+// production deployment. The smoke run builds the controller image itself, and
+// writing it under the tag the production deployment uses would change what
+// the next production deployment starts: the running container keeps its
+// image, but the tag behind it would no longer be the one that was deployed.
+func TestSmokeRunKeepsTheProductionImageTag(t *testing.T) {
+	const productionTag = "quota-controller:local"
+
+	raw, err := os.ReadFile("compose.yaml")
+	require.NoError(t, err, "read compose.yaml")
+	assert.Contains(t, string(raw), productionTag,
+		"compose.yaml: the production image tag changed; this test has to follow it")
+
+	for _, file := range []string{"e2e/Dockerfile.controller", "e2e/run-e2e.sh"} {
+		body, err := os.ReadFile(file)
+		require.NoError(t, err, "read %s", file)
+		for _, line := range strings.Split(string(body), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue // a comment may name the tag to explain the difference
+			}
+			if !strings.Contains(trimmed, productionTag) {
+				continue
+			}
+			// Only the lines that build or base an image matter; a file may
+			// mention the tag to say why it does not use it.
+			if file == "e2e/Dockerfile.controller" && !strings.HasPrefix(trimmed, "FROM") {
+				continue
+			}
+			if file == "e2e/run-e2e.sh" && !strings.Contains(trimmed, "docker build") {
+				continue
+			}
+			assert.Fail(t, "the production image tag is used",
+				"%s builds under the production image tag %q; the smoke run must use a tag of its own", file, productionTag)
+		}
+	}
+}
+
 // TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
 // aliases against the LiteLLM configuration": the shipped example catalogue and
 // the proxy config are two files that must name the same models, and nothing else
