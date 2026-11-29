@@ -453,8 +453,13 @@ func requestedAlias(req routing.RouteRequest) string {
 }
 
 // requestedProvider is the provider the request asked for, empty when it named
-// none.
+// none. An override names it first, like requestedAlias does for the alias: a
+// request that asked for a provider through the override asked for it, whether
+// or not it also carried a preference.
 func requestedProvider(req routing.RouteRequest) string {
+	if req.Override != nil && strings.TrimSpace(req.Override.Provider) != "" {
+		return strings.TrimSpace(req.Override.Provider)
+	}
 	if req.Preference == nil {
 		return ""
 	}

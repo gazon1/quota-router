@@ -697,6 +697,22 @@ func TestRouteRecordsRequestedMetadata(t *testing.T) {
 	assert.Empty(t, dec.records[1].RequestedProvider)
 }
 
+// A provider named by the override is a provider the request asked for: the
+// record must say so even when the request carried no preference at all.
+func TestRouteRecordsOverrideProvider(t *testing.T) {
+	svc, _, _, dec := newTestService()
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{Provider: "commandcode", ModelAlias: "cc-coding"}
+	_, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, dec.records, 1)
+
+	rec := dec.records[0]
+	assert.Equal(t, "commandcode", rec.RequestedProvider, "the provider the override named is not recorded")
+	assert.Equal(t, "cc-coding", rec.RequestedAlias)
+}
+
 // A decision that selected nothing records nothing about a selection: the
 // history must not claim a route that was never chosen.
 func TestRouteWithoutEligibleCandidateRecordsNoSelection(t *testing.T) {
