@@ -353,7 +353,7 @@ git checkout <previous-tag-or-commit>
 docker compose up -d --build --wait quota-controller   # may fail: the old
 # binary may not read the migrated schema
 # If it does fail, restore the backup taken in step 1:
-sh ./restore.sh quota-router-<date>.db
+sh ./restore.sh ./backups/quota-router-<date>.db
 docker compose up -d --wait quota-controller
 ```
 
