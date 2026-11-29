@@ -547,6 +547,45 @@ func TestShadowReportExcludesAnEvaluationThatAnySourceCallsOverrideBacked(t *tes
 		"the evaluation the reason code names an override was counted as unreadable")
 }
 
+// The gate on the configuration that is running is three separate demands, and
+// each of them has to hold on its own: one configuration, and that
+// configuration is the deployed one.
+func TestShadowReportConfigConsistencyGateHoldsOnItsOwn(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+
+	gate := func(t *testing.T, records []store.ShadowDecisionRecord) *ShadowGate {
+		t.Helper()
+		fake := &fakeShadowStore{records: records}
+		svc := NewShadowReportService(shadowConfig(), fake, fake)
+		report, err := svc.Report(context.Background(), ShadowReportRequest{})
+		require.NoError(t, err)
+		for i := range report.Readiness.Gates {
+			if report.Readiness.Gates[i].Name == "config_consistency" {
+				return &report.Readiness.Gates[i]
+			}
+		}
+		t.Fatal("the report has no configuration consistency gate")
+		return nil
+	}
+
+	current := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	stale := shadowFixture(t, "d2", "cc-coding", "cc-coding", at)
+	stale.ConfigFingerprint = "a-configuration-that-is-no-longer-deployed"
+
+	// One configuration, and it is the one that is running: the gate is met.
+	assert.True(t, gate(t, []store.ShadowDecisionRecord{current}).Met,
+		"the gate refuses a window collected under the running configuration")
+
+	// One configuration, and it is not the one that is running: the gate is
+	// not met.
+	assert.False(t, gate(t, []store.ShadowDecisionRecord{stale}).Met,
+		"the gate accepts a window collected under another configuration")
+
+	// Two configurations: the gate is not met.
+	assert.False(t, gate(t, []store.ShadowDecisionRecord{current, stale}).Met,
+		"the gate accepts a window that mixes two configurations")
+}
+
 // The evaluation of an overridden request says that the request named its
 // route: the report has to be able to tell it from a policy evaluation.
 func TestShadowRecordMarksAnOverriddenRequest(t *testing.T) {
