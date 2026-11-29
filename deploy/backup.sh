@@ -50,8 +50,17 @@ fi
 docker compose exec -T quota-controller quota-controller backup "$container_path"
 
 # 2. The copy on the host, on a temporary name: the backup's own name appears
-#    only when the copy is complete and verified.
-part="$dest/.$name.part"
+#    only when the copy is complete and verified. The name carries the process
+#    id as well as the second, so two runs never share it, and the cleanup
+#    trap removes it on every path the script leaves by.
+part="$dest/.$name.$$.part"
+keep=0
+cleanup() {
+	if [ "$keep" -eq 0 ]; then
+		rm -f "$part"
+	fi
+}
+trap cleanup EXIT
 docker compose cp "quota-controller:$container_path" "$part"
 
 # 3. The snapshot leaves the volume: the volume holds the live database only.
@@ -63,21 +72,19 @@ docker compose exec -T quota-controller rm -f "$container_path"
 #    recovery point.
 if ! docker compose run --rm --user 0 -v "$dest:/backup" \
 	--entrypoint quota-controller quota-controller verify-backup "/backup/$(basename "$part")"; then
-	rm -f "$part"
 	echo "backup $part did not verify; nothing was published" >&2
 	exit 1
 fi
 
 # 5. The publication, without overwriting. The hard link is the atomic
-#    publication: the name appears only once the copy is complete, and it
-#    fails when the name is taken. It also fails on a filesystem without hard
-#    links, and then the verified copy is renamed into place — the rename is
-#    atomic within the destination directory, so the name never appears
-#    half-written either.
+#    publication: the name appears only once the copy is complete and
+#    verified, and it fails when the name is taken — a link never replaces an
+#    existing file. On a filesystem without hard links the verified copy is
+#    renamed into place; the rename is atomic within the destination
+#    directory, so the name never appears half-written either.
 if ln "$part" "$dest/$name" 2>/dev/null; then
 	rm -f "$part"
 elif [ -e "$dest/$name" ]; then
-	rm -f "$part"
 	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
 	exit 1
 else

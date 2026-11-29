@@ -143,6 +143,22 @@ func TestBackupScriptPublishesOnlyAVerifiedCopy(t *testing.T) {
 		"backup.sh must fail when the copy does not verify")
 }
 
+// The temporary copy must not outlive the script, and two runs must not share
+// its name: a leftover file from a failed run would otherwise be picked up by
+// the next one.
+func TestBackupScriptCleansUpItsTemporaryCopy(t *testing.T) {
+	raw, err := os.ReadFile("backup.sh")
+	require.NoError(t, err, "read backup.sh")
+	body := stripComments(string(raw))
+
+	assert.Contains(t, body, "trap cleanup EXIT",
+		"backup.sh must remove the temporary copy on every path it leaves by")
+	assert.Contains(t, body, "keep=0",
+		"backup.sh must decide whether the temporary copy is kept")
+	assert.Contains(t, body, `$$`,
+		"backup.sh must give the temporary copy a name no other run uses")
+}
+
 // The restore must not write over the live database before the copy is known
 // to be good: a half-written database is worse than a refused restore.
 func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
