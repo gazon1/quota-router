@@ -200,14 +200,13 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 	// The same selector, the same request, the same snapshot: the suggestion is
 	// a second evaluation of the one policy, not a second policy.
 	//
-	// The manual override is left out of the evaluation. The suggestion is the
-	// policy's own choice, so it is what the policy would have routed to had
-	// the caller not named a route itself. With the override included, the
-	// evaluation would only repeat the live decision and would say nothing
-	// about the policy.
-	shadowReq := req
-	shadowReq.Override = nil
-	suggestion := s.selector.Select(shadowReq, state)
+	// The request is evaluated as it was, override included. The branch must
+	// reproduce the live decision: the readiness report compares the suggestion
+	// with the route the live decision returned, and a branch that left the
+	// override out could never reproduce a decision made under one. A request
+	// that names its route answers no policy question, so it says nothing about
+	// the policy — but it must not be counted as a deviation either.
+	suggestion := s.selector.Select(req, state)
 	payload, err := json.Marshal(suggestion)
 	if err != nil {
 		s.logShadow("encode shadow evaluation", err)

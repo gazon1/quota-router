@@ -145,6 +145,26 @@ func TestShadowEnabledKeepsLiveRouteIdentical(t *testing.T) {
 	assert.Equal(t, store.ShadowStatusOK, rec.Status)
 }
 
+// The shadow branch must reproduce the live decision of a request that named
+// its route: the readiness report compares the suggestion with the route that
+// was used, so a branch that left the override out would count every
+// overridden request as a policy deviation.
+func TestShadowEvaluationReproducesAnOverriddenRoute(t *testing.T) {
+	svc, dec, _ := newShadowService(t, true)
+
+	req := routeReq("s1")
+	req.Override = &routing.ManualOverride{Provider: "minimax", ModelAlias: "mm-fast"}
+	got, err := svc.Route(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "mm-fast", got.SelectedAlias)
+
+	svc.Close()
+	records := dec.shadow()
+	require.Len(t, records, 1, "the shadow branch wrote %d evaluations, want 1", len(records))
+	assert.Equal(t, got.SelectedAlias, records[0].SuggestedAlias, "the branch did not reproduce the live decision")
+	assert.Equal(t, got.SelectedProvider, records[0].SuggestedProvider, "the branch did not reproduce the live provider")
+}
+
 // A shadow write that fails is a diagnostic, not a routing error.
 func TestShadowFailureDoesNotFailLiveRoute(t *testing.T) {
 	svc, dec, aff := newShadowService(t, true)
