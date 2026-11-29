@@ -167,6 +167,16 @@ Shadow mode serves the policy decision *and* records the hypothetical
 selection beside it. The live alias the agent receives is the policy's choice,
 so shadow mode already routes by policy — it is not a dry run.
 
+**What "the existing live route behavior" means.** Before the mode existed, the
+controller answered *every* route request with the policy decision:
+`internal/application/route.go` called the selector for every request and
+returned its answer as the route. The shadow branch was a second evaluation on
+top of that, switched on by the old `shadow.enabled` boolean. Shadow mode
+preserves exactly that behaviour — the live route is still the policy decision
+— and changes only how the branch is switched on: by the mode instead of by the
+old boolean. The evaluation never changes the alias the agent receives, so the
+live route is the same with the branch on and with the branch off.
+
 Read the report:
 
 ```bash
