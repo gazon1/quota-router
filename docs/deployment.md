@@ -333,7 +333,7 @@ binary. When a release may migrate the schema, a rollback is
 ```sh
 cd deploy
 # 1. Back up and verify (see storage.md#backup-and-restore)
-sh ./backup.sh                        # writes quota-router-<date>.db and checks it
+sh ./backup.sh                        # writes quota-router-<YYYYMMDD-HHMMSS>.db and checks it
 
 # 2. Upgrade
 git pull
@@ -353,7 +353,7 @@ git checkout <previous-tag-or-commit>
 docker compose up -d --build --wait quota-controller   # may fail: the old
 # binary may not read the migrated schema
 # If it does fail, restore the backup taken in step 1:
-sh ./restore.sh ./backups/quota-router-<date>.db
+sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>.db
 docker compose up -d --wait quota-controller
 ```
 
@@ -444,7 +444,7 @@ is needed on the host:
 ```sh
 cd deploy
 sh ./backup.sh            # snapshot into ./backups, verified
-sh ./restore.sh ./backups/quota-router-<stamp>.db
+sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>.db
 ```
 
 `backup.sh` takes the snapshot with `VACUUM INTO` while the controller keeps

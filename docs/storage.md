@@ -332,7 +332,9 @@ sh ./backup.sh                        # snapshot into ./backups, then verified
 
 `backup.sh` takes the snapshot with the controller's own `backup` subcommand
 (`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
-volume and verifies the copy. The same command works outside Compose:
+volume and verifies the copy. It names the file
+`quota-router-<YYYYMMDD-HHMMSS>.db`, so the file it wrote is the file
+`restore.sh` is given. The same command works outside Compose:
 
 ```sh
 quota-controller backup --path /var/lib/quota-router/quota-router.db   /backup/quota-router-$(date +%F).db
@@ -362,7 +364,7 @@ remove the stale sidecars, fix the ownership, start:
 
 ```sh
 cd deploy
-sh ./restore.sh ./backups/quota-router-2026-11-26.db
+sh ./restore.sh ./backups/quota-router-20261126-143012.db
 ```
 
 The steps it performs are the ones below. **`docker compose cp` writes the file
