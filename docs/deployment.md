@@ -105,7 +105,8 @@ The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
 `/v1/sessions/{id}/release` all require the bearer token except `/health`.
 
 A usage reporter running on the same compose network posts to
-`http://quota-controller:8080/v1/usage`; nothing outside needs the port. Set
+`http://quota-controller:8080/v1/usage`; that reporter needs no published
+port, the compose service address is enough. Set
 `QUOTA_ROUTER_AUTH__TOKEN` (or its `_FILE` form) before enabling reports:
 with no token the route refuses every report, which is the intended default.
 
