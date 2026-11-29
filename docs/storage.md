@@ -330,13 +330,26 @@ cd deploy
 sh ./backup.sh                        # snapshot into ./backups, then verified
 ```
 
+**Free space.** A backup is a second copy of the database, and it is written
+twice: `VACUUM INTO` writes the snapshot inside the `controller-db` volume, and
+the copy is then written to the destination directory. So the volume needs
+free space for one full copy of the database, and the destination filesystem
+needs free space for the same amount again — a 2 GiB database needs roughly
+2 GiB free in the volume and 2 GiB free on the destination. Check both before
+starting: a snapshot that runs out of space fails with `SQLITE_FULL`, and
+nothing is published.
+
 `backup.sh` takes the snapshot with the controller's own `backup` subcommand
 (`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
 volume and verifies the copy. It names the file
 `quota-router-<YYYYMMDD-HHMMSS>.db`, so the file it wrote is the file
-`restore.sh` is given. An existing backup is never replaced: the copy is
-published with a hard link, which fails when the name is taken, so two runs in
-the same second cannot destroy one another's recovery point. The same command
+`restore.sh` is given. The copy is verified **before** it is published: the
+temporary copy is checked, and only a copy that passed the check is given the
+backup's own name — a file that failed the check is removed and never
+published. An existing backup is never replaced: the verified copy is
+published with a hard link, which fails when the name is taken (and a rename
+into place on a filesystem without hard links), so two runs in the same second
+cannot destroy one another's recovery point. The same command
 works outside Compose:
 
 ```sh

@@ -14,6 +14,11 @@
 # written as the invoking user and is the operator's to keep. An existing
 # backup is never overwritten: a recovery point that can be replaced by
 # accident is not a recovery point.
+#
+# The backup is published only after it has been verified: the copy lands on a
+# temporary name, the temporary copy is verified, and only a copy that passed
+# the check gets the backup's own name. A file that failed the check is
+# removed and never published.
 set -eu
 
 cd "$(dirname "$0")"
@@ -44,34 +49,39 @@ fi
 # 1. The snapshot, inside the volume, while the controller keeps serving.
 docker compose exec -T quota-controller quota-controller backup "$container_path"
 
-# 2. The copy on the host, published without overwriting: the copy lands on a
-#    temporary name and is linked to the final one, so the final name appears
-#    only complete.
+# 2. The copy on the host, on a temporary name: the backup's own name appears
+#    only when the copy is complete and verified.
 part="$dest/.$name.part"
 docker compose cp "quota-controller:$container_path" "$part"
-if ! ln "$part" "$dest/$name" 2>/dev/null; then
-	# The hard link is the atomic publication: the name appears only once
-	# the copy is complete. It fails on a filesystem without hard links, so
-	# there the copy is published exclusively instead — the file is created
-	# with noclobber, which refuses to touch an existing name.
-	if [ -e "$dest/$name" ]; then
-		rm -f "$part"
-		echo "backup $dest/$name already exists; refusing to overwrite it" >&2
-		exit 1
-	fi
-	if ! (set -C; cat "$part" >"$dest/$name") 2>/dev/null; then
-		rm -f "$part"
-		echo "backup $dest/$name could not be written; refusing to overwrite it" >&2
-		exit 1
-	fi
-fi
-rm -f "$part"
 
 # 3. The snapshot leaves the volume: the volume holds the live database only.
 docker compose exec -T quota-controller rm -f "$container_path"
 
-# 4. The host copy is verified, not the one that was in the volume.
-docker compose run --rm --user 0 -v "$dest:/backup" \
-	--entrypoint quota-controller quota-controller verify-backup "/backup/$name"
+# 4. The host copy is verified before it is published. A backup that does not
+#    verify is never published under the name an operator would restore from,
+#    and the temporary copy is removed: a file that failed the check is not a
+#    recovery point.
+if ! docker compose run --rm --user 0 -v "$dest:/backup" \
+	--entrypoint quota-controller quota-controller verify-backup "/backup/$(basename "$part")"; then
+	rm -f "$part"
+	echo "backup $part did not verify; nothing was published" >&2
+	exit 1
+fi
+
+# 5. The publication, without overwriting. The hard link is the atomic
+#    publication: the name appears only once the copy is complete, and it
+#    fails when the name is taken. It also fails on a filesystem without hard
+#    links, and then the verified copy is renamed into place — the rename is
+#    atomic within the destination directory, so the name never appears
+#    half-written either.
+if ln "$part" "$dest/$name" 2>/dev/null; then
+	rm -f "$part"
+elif [ -e "$dest/$name" ]; then
+	rm -f "$part"
+	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
+	exit 1
+else
+	mv "$part" "$dest/$name"
+fi
 
 echo "backup: $dest/$name"

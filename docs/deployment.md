@@ -196,10 +196,18 @@ test -n "$MINIMAX_TOKEN_PLAN_KEY" && echo "provider key set"
 grep -c '^LITELLM_MASTER_KEY=.\+' deploy/.env     # 1 = a key is present
 ```
 
-A sanitized diagnostic bundle for a bug report: the version, the effective
-configuration without secrets and the recent logs. The logs carry no prompt,
+A sanitized diagnostic bundle for a bug report: the version, the status view,
+the routing configuration fingerprint and the recent logs. The logs carry no
+prompt,
 transcript, tool argument or credential — the controller logs request metadata
 and reason codes only — but read them before attaching them.
+
+The bundle does **not** contain the configuration file: the controller exports
+no configuration, because a configuration dump is a secret-leak risk. The
+configuration is identified instead by its fingerprint
+(`policy.current_config_fingerprint` of the shadow report), which names the
+running configuration without revealing a key, a URL or a password. State the
+routing mode and the settings you changed in the report itself.
 
 ```sh
 {
@@ -213,6 +221,10 @@ and reason codes only — but read them before attaching them.
   echo "== status =="
   curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
     http://127.0.0.1:8080/v1/status
+  echo "== routing configuration =="
+  curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+    http://127.0.0.1:8080/v1/routing/shadow/report \
+    | jq '{policy: .policy, readiness: .readiness.status}'
 } > ~/quota-router-diagnostics-$(date +%F).txt
 ```
 

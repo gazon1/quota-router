@@ -119,6 +119,30 @@ func TestBackupScriptsUseTheVerifiedProcedure(t *testing.T) {
 		"backup.sh must not replace an existing backup")
 }
 
+// The backup must be published only after it has been verified: a file that
+// failed the check is not a recovery point, and it must not sit under the name
+// an operator would restore from.
+func TestBackupScriptPublishesOnlyAVerifiedCopy(t *testing.T) {
+	raw, err := os.ReadFile("backup.sh")
+	require.NoError(t, err, "read backup.sh")
+	body := stripComments(string(raw))
+
+	verify := strings.Index(body, "verify-backup")
+	require.NotEqual(t, -1, verify, "backup.sh must verify the copy")
+	publish := strings.Index(body, `ln "$part"`)
+	require.NotEqual(t, -1, publish, "backup.sh must publish the copy")
+	assert.Less(t, verify, publish,
+		"backup.sh must verify the copy before it publishes it under the backup name")
+	assert.Contains(t, body, `mv "$part" "$dest/$name"`,
+		"backup.sh must rename the verified copy into place when hard links are unavailable")
+	assert.NotContains(t, body, `cat "$part" >"$dest/$name"`,
+		"backup.sh must not write the copy straight to the backup name")
+	assert.Contains(t, body, "rm -f \"$part\"",
+		"backup.sh must remove a copy that failed the verification")
+	assert.Contains(t, body, "exit 1",
+		"backup.sh must fail when the copy does not verify")
+}
+
 // The restore must not write over the live database before the copy is known
 // to be good: a half-written database is worse than a refused restore.
 func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
