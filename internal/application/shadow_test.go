@@ -604,8 +604,12 @@ func TestShadowReportDoesNotStretchTheEvidenceSpanWithEvaluationsThatCarryNoEvid
 	// An override-backed evaluation from a day ago.
 	overridden := shadowOverrideFixture(t, "d3", "mm-fast", "minimax", now.Add(-24*time.Hour))
 
+	// An evaluation from a day and a half ago whose payload cannot be read.
+	unreadable := shadowFixture(t, "d4", "cc-coding", "cc-coding", now.Add(-36*time.Hour))
+	unreadable.Payload = `{"decision_id": "d4`
+
 	fake := &fakeShadowStore{
-		records: []store.ShadowDecisionRecord{failed, first, second, overridden},
+		records: []store.ShadowDecisionRecord{failed, first, second, overridden, unreadable},
 		usage: []store.UsageRecord{
 			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: now.Add(-time.Minute)},
 			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: now},
@@ -617,10 +621,11 @@ func TestShadowReportDoesNotStretchTheEvidenceSpanWithEvaluationsThatCarryNoEvid
 		Since: now.Add(-72 * time.Hour),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, 4, report.Totals.Evaluations)
-	assert.Equal(t, 3, report.Totals.Completed)
+	assert.Equal(t, 5, report.Totals.Evaluations)
+	assert.Equal(t, 4, report.Totals.Completed)
 	assert.Equal(t, 1, report.Totals.Unavailable)
 	assert.Equal(t, 1, report.Totals.OverrideBacked)
+	assert.Equal(t, 1, report.Totals.Unreadable)
 	assert.Equal(t, 2, report.Totals.PolicyEvidence)
 	assert.Less(t, report.Window.ObservationSpanSeconds, int64(3600),
 		"an evaluation that carries no evidence stretched the span of the evidence")
