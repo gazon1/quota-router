@@ -1619,32 +1619,44 @@ func TestShadowWriterStampsTheEvaluationItAccepts(t *testing.T) {
 // report would certify a window with a hole in it. The stamp is taken under the
 // lock the registration takes, so the two cannot come apart.
 //
-// The test holds the lock and lets the writer wait for it: the stamp the
-// evaluation carries has to be taken after the lock was released, or the
-// evaluation was stamped outside the registration.
+// The test decides when the stamp is taken: the clock of the writer is replaced
+// by one that waits, so the test sees the stamp in the middle of the
+// registration and can read the state while the registration holds its lock.
 func TestShadowWriterStampsTheEvaluationWhenItRegistersIt(t *testing.T) {
 	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
 	rec := store.ShadowDecisionRecord{ShadowID: "shadow-1"}
 
-	started := make(chan struct{})
-	stamped := make(chan time.Time, 1)
-	w.pendMu.Lock()
+	stamping := make(chan struct{})
+	allow := make(chan struct{})
+	w.stamp = func() time.Time {
+		close(stamping)
+		<-allow
+		return time.Now().UTC()
+	}
+	registered := make(chan struct{})
 	go func() {
-		close(started)
 		w.markPending(&rec)
-		stamped <- rec.CreatedAt
+		close(registered)
 	}()
-	<-started
-	// The writer waits for the lock. The wait gives it the time to reach the
-	// lock; it cannot stamp the evaluation before it is taken.
-	time.Sleep(50 * time.Millisecond)
-	released := time.Now().UTC()
-	w.pendMu.Unlock()
-	at := <-stamped
+	<-stamping
 
-	assert.False(t, at.Before(released),
-		"the evaluation was stamped outside the registration step")
+	// The stamp is taken under the lock the registration takes: the lock is
+	// held while the stamp is due.
+	if w.pendMu.TryLock() {
+		w.pendMu.Unlock()
+		t.Fatal("the evaluation was stamped outside the registration step")
+	}
+	select {
+	case <-registered:
+		t.Fatal("the evaluation was registered before it was stamped")
+	default:
+	}
+
+	close(allow)
+	<-registered
 	assert.Len(t, w.pendingTimes, 1, "the evaluation was not registered")
+	assert.Equal(t, rec.CreatedAt, w.state().OldestPendingAt,
+		"the state does not report the stamp of the registered evaluation")
 }
 
 // The writer counts the evaluations it has not written yet, so the report can
@@ -1732,7 +1744,7 @@ func TestShadowWriterReportsTheRealBoundsOfTheOutstandingEvaluations(t *testing.
 // count holds for every snapshot the reader takes, including the ones taken
 // while the writer is settling an evaluation.
 func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
-	const evaluations = 1000
+	const evaluations = 50
 
 	for _, tc := range []struct {
 		name string
@@ -1742,67 +1754,69 @@ func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
 		{name: "failed", err: errors.New("boom")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, shadowErr: tc.err, release: release}
-			w := newShadowWriter(dec, evaluations)
+			rec := &gatedShadowRecorder{gates: make(chan chan struct{}), err: tc.err}
+			w := newShadowWriter(rec, evaluations)
 			for i := range evaluations {
 				w.enqueue(store.ShadowDecisionRecord{ShadowID: fmt.Sprintf("shadow-%d", i)}, nil)
 			}
 			// Every evaluation is outstanding until the store lets it through.
 			require.Equal(t, int64(evaluations), w.state().Pending, "an evaluation was not outstanding")
 
-			// The reader takes snapshots while the writer settles the
-			// evaluations. It waits for the lock the transition takes, so it
-			// reads the state right after a transition began: a transition
-			// that is not one step shows up here as a lost evaluation.
-			var (
-				mu        sync.Mutex
-				lost      int64
-				stop      = make(chan struct{})
-				stopped   = make(chan struct{})
-				completed = make(chan struct{})
-			)
-			go func() {
-				defer close(stopped)
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					state := w.state()
-					accounted := state.Pending + state.Stored + state.Failed + state.Dropped
-					if accounted != int64(evaluations) {
-						mu.Lock()
-						lost++
-						mu.Unlock()
-					}
+			// The store holds every write until the test lets it through, so
+			// the test decides when the writer settles an evaluation and reads
+			// the state after every step instead of racing the worker.
+			gate := <-rec.gates
+			for k := 1; k <= evaluations; k++ {
+				// The evaluation is still outstanding while the store holds it.
+				state := w.state()
+				assert.Equal(t, int64(evaluations), state.Pending+state.Stored+state.Failed+state.Dropped,
+					"a snapshot of the writer lost an evaluation")
+				assert.Equal(t, int64(evaluations-k+1), state.Pending,
+					"an evaluation was settled before the store let it through")
+				close(gate)
+				if k == evaluations {
+					break
 				}
-			}()
-			go func() {
-				defer close(completed)
-				close(release)
-				w.close()
-			}()
-
-			select {
-			case <-completed:
-			case <-time.After(30 * time.Second):
-				t.Fatal("the writer did not drain the queue")
+				// The next write starts when the previous one was settled.
+				gate = <-rec.gates
+				state = w.state()
+				assert.Equal(t, int64(evaluations), state.Pending+state.Stored+state.Failed+state.Dropped,
+					"a snapshot of the writer lost an evaluation")
+				assert.Equal(t, int64(evaluations-k), state.Pending,
+					"a settled evaluation stayed outstanding")
+				assert.Equal(t, int64(k), state.Stored+state.Failed,
+					"a settled evaluation was neither written nor failed")
 			}
-			close(stop)
-			<-stopped
+			w.close()
 
-			mu.Lock()
-			got := lost
-			mu.Unlock()
-			assert.Zero(t, got, "a snapshot of the writer lost an evaluation")
 			state := w.state()
 			assert.Equal(t, int64(0), state.Pending, "an evaluation stayed outstanding")
 			assert.Equal(t, int64(evaluations), state.Stored+state.Failed+state.Dropped,
 				"an evaluation was neither written, failed nor dropped")
 		})
 	}
+}
+
+// gatedShadowRecorder holds every write until the test lets it through, so a
+// test decides when the writer settles an evaluation.
+type gatedShadowRecorder struct {
+	gates chan chan struct{}
+	err   error
+}
+
+func (g *gatedShadowRecorder) SaveShadowDecision(ctx context.Context, _ store.ShadowDecisionRecord) error {
+	gate := make(chan struct{})
+	select {
+	case g.gates <- gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return g.err
 }
 
 // writerStats reports the state of a writer the test drives by hand.

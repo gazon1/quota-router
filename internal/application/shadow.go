@@ -110,11 +110,20 @@ type shadowWriter struct {
 
 	log     *slog.Logger
 	started time.Time
+	// stamp takes the time an evaluation is stamped with. It is a field so a
+	// test can decide when the stamp is taken and see that it is taken under
+	// the lock the registration takes.
+	stamp func() time.Time
 }
 
 // newShadowWriter creates a writer with a bounded queue.
 func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
-	return &shadowWriter{rec: rec, queue: make(chan store.ShadowDecisionRecord, capacity), started: time.Now().UTC()}
+	return &shadowWriter{
+		rec:     rec,
+		queue:   make(chan store.ShadowDecisionRecord, capacity),
+		started: time.Now().UTC(),
+		stamp:   func() time.Time { return time.Now().UTC() },
+	}
 }
 
 // enqueue hands one evaluation to the writer. It never blocks and never waits
@@ -172,7 +181,7 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
-	rec.CreatedAt = time.Now().UTC()
+	rec.CreatedAt = w.stamp()
 	w.pendingTimes = append(w.pendingTimes, rec.CreatedAt)
 }
 
