@@ -212,6 +212,27 @@ func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
 		"restore.sh must replace the live database in one atomic move")
 }
 
+// The rename is the commit of the restore: everything that can fail has to
+// happen before it, so a failure of the restore cannot leave a database that
+// was replaced halfway. The stale sidecars are removed before the rename too:
+// a restored database must never inherit the sidecars of the file it
+// replaced.
+func TestRestoreScriptCommitsWithTheRenameAndNothingFailsAfterIt(t *testing.T) {
+	raw, err := os.ReadFile("restore.sh")
+	require.NoError(t, err, "read restore.sh")
+	body := stripComments(string(raw))
+	move := strings.Index(body, "mv -f")
+	require.GreaterOrEqual(t, move, 0, "restore.sh must replace the live database in one atomic move")
+	sidecars := strings.Index(body, `rm -f "$live-wal"`)
+	require.GreaterOrEqual(t, sidecars, 0, "restore.sh must remove the stale sidecars")
+	assert.Less(t, sidecars, move,
+		"restore.sh removes the stale sidecars after the rename: the restored database can inherit them")
+	for _, step := range []string{"chown ", "chmod ", "rm -f", "verify-backup"} {
+		assert.NotContains(t, body[move:], step,
+			"restore.sh does %q after the rename: the restore is committed by the rename, nothing may fail after it", step)
+	}
+}
+
 // The cleanup of the temporary copy is behaviour, not text: the test runs the
 // script with a stand-in for docker and looks at what is left on disk. A
 // script that keeps the fragments but does not remove the file fails here.

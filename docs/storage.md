@@ -422,8 +422,8 @@ Either way the result is a single file. Do **not** back up with a plain `cp`
 while the controller runs: rows still in `-wal` are missed.
 
 Restore. **`deploy/restore.sh` does the whole sequence** — verify, stop, stage,
-verify the staged copy, replace in one atomic move, remove the stale sidecars,
-fix the ownership, start:
+verify the staged copy, fix the ownership, remove the stale sidecars, replace
+in one atomic move, start:
 
 ```sh
 cd deploy
@@ -435,6 +435,11 @@ inside the volume, and the replacement is a rename within the volume, so it is
 atomic: the live database is either the old one or the restored one, never a
 half-written mixture. A copy that fails or does not verify leaves the live
 database untouched, and the controller is started again on it.
+
+The rename is the commit of the restore: the ownership is fixed and the stale
+sidecars are removed **before** it, so nothing that can fail happens after the
+database was replaced. The rename carries the ownership of the staged copy over
+to the live file.
 
 The steps it performs are the ones below. **`docker compose cp` writes the file
 owned by root, and the controller runs as uid 65532**, so the ownership fix is
