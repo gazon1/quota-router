@@ -449,6 +449,11 @@ the volume under a temporary name, verified there, and moved over the live
 database in one rename: the live database is either the old one or the
 restored one, never a half-written mixture.
 
+The stage needs room for one more full copy of the database: the copy is
+written next to the live file before the rename, so a volume that is nearly
+full fails the restore instead of restoring it. Check the free space of the
+controller-db volume before a restore, not while it runs.
+
 ```sh
 cd deploy
 # The backup is the file the restore reads. It is mounted under a fixed name,
