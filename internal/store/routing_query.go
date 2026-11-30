@@ -224,7 +224,8 @@ func scanShadowDecision(row interface{ Scan(...any) error }) (ShadowDecisionReco
 		liveAlias, liveProvider           sql.NullString
 		reasonCode, reason, statusReason  sql.NullString
 		overrideRequested                 int
-		snapshotAt, createdAt             string
+		snapshotAt                        sql.NullString
+		createdAt                         string
 	)
 	if err := row.Scan(&rec.ShadowID, &decisionID, &rec.SessionID, &rec.PolicyVersion, &rec.ConfigFingerprint,
 		&taskClass, &requestedAlias, &requestedProvider, &overrideRequested,
@@ -245,8 +246,10 @@ func scanShadowDecision(row interface{ Scan(...any) error }) (ShadowDecisionReco
 	rec.ReasonCode = reasonCode.String
 	rec.Reason = reason.String
 	rec.StatusReason = statusReason.String
-	if snapshotAt != "" {
-		t, err := parseTS(snapshotAt)
+	// An evaluation that could not be made has no snapshot: the column is
+	// NULL, and a NULL must not fail the reading of the whole window.
+	if snapshotAt.Valid && snapshotAt.String != "" {
+		t, err := parseTS(snapshotAt.String)
 		if err != nil {
 			return ShadowDecisionRecord{}, err
 		}

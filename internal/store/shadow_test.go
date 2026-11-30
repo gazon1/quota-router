@@ -107,6 +107,28 @@ func TestShadowDecisionRejectsAnUnavailableEvaluationWithASuggestion(t *testing.
 	require.Error(t, err, "an unavailable evaluation with a suggestion was stored")
 }
 
+// An evaluation that could not be made has no snapshot: it reads back without
+// one, and it does not fail the reading of the whole window.
+func TestShadowDecisionWithoutASnapshotIsReadBack(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	now := time.Now().UTC()
+
+	rec := shadowRecord("dec-1", now)
+	rec.Status = ShadowStatusUnavailable
+	rec.StatusReason = "routing state unavailable"
+	rec.SuggestedAlias = ""
+	rec.SuggestedProvider = ""
+	rec.SnapshotAt = nil
+	require.NoError(t, s.SaveShadowDecision(ctx, rec), "SaveShadowDecision")
+
+	records, err := s.ShadowDecisions(ctx, time.Time{}, time.Time{}, 10)
+	require.NoError(t, err, "ShadowDecisions")
+	require.Len(t, records, 1)
+	assert.Nil(t, records[0].SnapshotAt, "the evaluation claims a snapshot it does not have")
+	assert.Equal(t, ShadowStatusUnavailable, records[0].Status)
+}
+
 // Retention prunes the shadow evaluations with the routing decisions they
 // belong to.
 func TestShadowDecisionsArePrunedWithTheRoutingDecisions(t *testing.T) {
