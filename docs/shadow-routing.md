@@ -218,6 +218,13 @@ evaluation that any of them calls override-backed is excluded. A record that
 contradicts itself about the override is therefore excluded too — the safe
 direction, since counting it would be the unsafe choice.
 
+The column is backfilled when the migration that added it runs: the records
+written before it existed are classified from their payload, so a legacy record
+that carried an override is not counted as policy evidence after the upgrade. A
+legacy payload that cannot be read is **not** classified retrospectively — the
+marker says nothing about it, and the record is excluded from the evidence as
+unreadable anyway.
+
 ### An evaluation that cannot be read is not evidence either
 
 An evaluation whose stored payload cannot be decoded says nothing about the

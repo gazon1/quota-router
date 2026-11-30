@@ -199,6 +199,62 @@ func TestMigration0009LeavesLegacyPollCyclesUnanchored(t *testing.T) {
 	}
 }
 
+// TestMigration0012BackfillsTheOverrideMarkerFromLegacyPayloads asserts that
+// the records written before the marker column existed are classified from
+// their payload: a legacy record that carried an override is not counted as
+// policy evidence after the upgrade.
+func TestMigration0012BackfillsTheOverrideMarkerFromLegacyPayloads(t *testing.T) {
+	ctx := context.Background()
+	mig := t.TempDir()
+	for _, m := range []string{
+		"0001_persistence.sql", "0002_poll_state.sql", "0003_usage_attempts.sql",
+		"0004_routing_decisions.sql", "0005_provider_cooldown.sql", "0006_session_affinity.sql",
+		"0007_request_events.sql", "0008_routing_decision_candidates.sql", "0009_poll_cycle.sql",
+		"0010_shadow_decisions.sql", "0011_performance_sessions.sql",
+	} {
+		apply(t, mig, m, readMigration(t, m))
+	}
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "legacy.db"), BusyTimeout: 5e9}, testLog())
+	require.NoError(t, err, "Open")
+	defer s.Close()
+	provider, err := goose.NewProvider(goose.DialectSQLite3, s.db, os.DirFS(mig),
+		goose.WithDisableGlobalRegistry(true))
+	require.NoError(t, err, "NewProvider")
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "migrate to version 11")
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	rows := []struct {
+		shadowID string
+		payload  string
+	}{
+		{"shadow-override", `{"request":{"override":{"model_alias":"mm-fast"}},"override_requested":true}`},
+		{"shadow-policy", `{"request":{},"override_requested":false}`},
+		{"shadow-damaged", `{"request":{"override":`},
+	}
+	for _, row := range rows {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO shadow_decisions (shadow_id, session_id, policy_version, config_fingerprint,
+				status, payload, created_at)
+			 VALUES (?, 's1', 'v1', 'fp', 'ok', ?, ?)`,
+			row.shadowID, row.payload, ts(now))
+		require.NoError(t, err, "insert %s", row.shadowID)
+	}
+
+	require.NoError(t, s.Migrate(ctx), "migrate to version 12")
+
+	marker := func(shadowID string) int {
+		var v int
+		require.NoError(t, s.db.QueryRow(
+			`SELECT override_requested FROM shadow_decisions WHERE shadow_id = ?`, shadowID).Scan(&v),
+			"read the marker of %s", shadowID)
+		return v
+	}
+	assert.Equal(t, 1, marker("shadow-override"), "a legacy override was not classified")
+	assert.Equal(t, 0, marker("shadow-policy"), "a legacy policy evaluation was classified as an override")
+	assert.Equal(t, 0, marker("shadow-damaged"), "a damaged payload was classified")
+}
+
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a
 // bare "migration failed".
 func TestMigrateReportsAFailureClearly(t *testing.T) {

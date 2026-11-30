@@ -12,5 +12,21 @@
 -- +goose Up
 ALTER TABLE shadow_decisions ADD COLUMN override_requested INTEGER NOT NULL DEFAULT 0;
 
+-- The records that were written before this column existed carry the answer in
+-- their payload: a decision that names an override says so in its
+-- `override_requested` flag and in the request it evaluated. The column is
+-- backfilled from those readable payloads, so a legacy record that carried an
+-- override is not counted as policy evidence after the upgrade.
+--
+-- A payload that cannot be read is left alone: the marker says nothing about
+-- it, and the record is excluded from the evidence as unreadable anyway. An
+-- unreadable legacy payload is therefore not classified retrospectively.
+UPDATE shadow_decisions
+SET override_requested = 1
+WHERE override_requested = 0
+  AND json_valid(payload)
+  AND (json_extract(payload, '$.override_requested') = 1
+       OR json_extract(payload, '$.request.override') IS NOT NULL);
+
 -- +goose Down
 ALTER TABLE shadow_decisions DROP COLUMN override_requested;
