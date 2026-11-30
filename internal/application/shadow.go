@@ -95,7 +95,9 @@ type shadowWriter struct {
 	// pendMu guards the outstanding evaluations. The list holds the
 	// timestamps of the evaluations that are accepted but not written yet,
 	// oldest first: the writer writes them in the order they were accepted,
-	// so the head of the list is the oldest one.
+	// so the head of the list is the oldest one. The list is the only
+	// account of them: its length is how many are outstanding, so the count
+	// and the timestamps cannot come apart.
 	pendMu       sync.Mutex
 	pendingTimes []time.Time
 
@@ -104,7 +106,6 @@ type shadowWriter struct {
 	stored  atomic.Int64
 	failed  atomic.Int64
 	dropped atomic.Int64
-	pending atomic.Int64
 }
 
 // newShadowWriter creates a writer with a bounded queue.
@@ -160,7 +161,6 @@ func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
 	rec.CreatedAt = time.Now().UTC()
-	w.pending.Add(1)
 	w.pendingTimes = append(w.pendingTimes, rec.CreatedAt)
 }
 
@@ -168,7 +168,6 @@ func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 func (w *shadowWriter) settlePending() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
-	w.pending.Add(-1)
 	if len(w.pendingTimes) > 0 {
 		w.pendingTimes = w.pendingTimes[1:]
 	}
@@ -180,7 +179,6 @@ func (w *shadowWriter) settlePending() {
 func (w *shadowWriter) dropPending() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
-	w.pending.Add(-1)
 	if n := len(w.pendingTimes); n > 0 {
 		w.pendingTimes = w.pendingTimes[:n-1]
 	}
@@ -234,7 +232,7 @@ func (w *shadowWriter) state() ShadowWriterState {
 	// a report that saw one without the other could not tell whether the
 	// evaluation it is missing belongs to the window it certifies.
 	w.pendMu.Lock()
-	pending := w.pending.Load()
+	pending := int64(len(w.pendingTimes))
 	var oldest, newest time.Time
 	if len(w.pendingTimes) > 0 {
 		oldest = w.pendingTimes[0]
@@ -338,8 +336,8 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 		SnapshotAt:        &snapshotAt,
 		Payload:           string(payload),
 		// The timestamp is the writer's: it is taken when the writer accepts
-		// the evaluation, so that the evaluation and the pending counter
-		// cannot come apart.
+		// the evaluation, so that the evaluation and the account of the
+		// outstanding ones cannot come apart.
 	}, s.log)
 }
 
