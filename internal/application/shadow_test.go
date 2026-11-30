@@ -1857,6 +1857,66 @@ func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
 	}
 }
 
+// The transition of an evaluation out of the outstanding list and into the
+// counter that accounts for it is one step, and a snapshot of the writer
+// taken while the transition is held has to wait for it: the evaluation is
+// accounted for exactly once, either as outstanding before the step or as
+// stored after it, never as neither and never as both.
+func TestShadowWriterSettlesAnEvaluationInOneStep(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+	// The hook holds the transition where the test can watch it.
+	w.settleHook = func() {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+	}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		w.close()
+	})
+
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer did not settle the evaluation")
+	}
+
+	// The snapshot is taken while the transition is held. It has to wait for
+	// the transition to finish.
+	snapshots := make(chan ShadowWriterState, 1)
+	go func() { snapshots <- w.state() }()
+	select {
+	case state := <-snapshots:
+		t.Fatalf("the state was read while the accounting transition was held: %+v", state)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case state := <-snapshots:
+		assert.Equal(t, int64(0), state.Pending, "the settled evaluation stayed outstanding")
+		assert.Equal(t, int64(1), state.Stored, "the settled evaluation was not counted as written")
+		assert.Equal(t, int64(1), state.Pending+state.Stored+state.Failed+state.Dropped,
+			"the snapshot does not account for the evaluation exactly once")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the state was not read after the transition")
+	}
+
+	// Every later snapshot accounts for the evaluation once as well: it is
+	// neither outstanding nor counted twice.
+	state := w.state()
+	assert.Equal(t, int64(0), state.Pending, "the settled evaluation stayed outstanding")
+	assert.Equal(t, int64(1), state.Pending+state.Stored+state.Failed+state.Dropped,
+		"the snapshot does not account for the evaluation exactly once")
+}
+
 // gatedShadowRecorder holds every write until the test lets it through, so a
 // test decides when the writer settles an evaluation.
 type gatedShadowRecorder struct {

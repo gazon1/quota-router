@@ -114,6 +114,14 @@ type shadowWriter struct {
 	// test can decide when the stamp is taken and see that it is taken under
 	// the lock the registration takes.
 	stamp func() time.Time
+	// settleHook runs inside the accounting transition, under the lock the
+	// state is read under, before the evaluation leaves the outstanding list
+	// and the counter goes up. It is a field so a test can hold the
+	// transition there and read the state of the writer from another
+	// goroutine: the state is read under the same lock, so the snapshot
+	// waits for the transition to finish and never sees an evaluation that
+	// is half-moved.
+	settleHook func()
 }
 
 // newShadowWriter creates a writer with a bounded queue.
@@ -193,6 +201,7 @@ func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 func (w *shadowWriter) settleStored() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
+	w.holdSettle()
 	if len(w.pendingTimes) > 0 {
 		w.pendingTimes = w.pendingTimes[1:]
 	}
@@ -204,10 +213,20 @@ func (w *shadowWriter) settleStored() {
 func (w *shadowWriter) settleFailed() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
+	w.holdSettle()
 	if len(w.pendingTimes) > 0 {
 		w.pendingTimes = w.pendingTimes[1:]
 	}
 	w.failed++
+}
+
+// holdSettle holds the accounting transition where a test can watch it. It
+// runs under the lock of the transition, so a snapshot taken while it is held
+// waits for the transition to finish.
+func (w *shadowWriter) holdSettle() {
+	if w.settleHook != nil {
+		w.settleHook()
+	}
 }
 
 // dropPending records that the newest outstanding evaluation was dropped
