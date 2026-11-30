@@ -85,6 +85,20 @@ Both commands are idempotent on purpose: re-running setup must not overwrite an
 existing `.env`. A plain copy would blank the provider keys and rotate the master
 key, breaking every client that already holds it.
 
+The API examples in this file call the controller with a bearer token. The
+token is generated into `.env` above, and the shell of the operator does not
+have it yet: a request without it is refused with `401`. Load it into the
+current shell without printing it:
+
+```sh
+export QUOTA_ROUTER_AUTH__TOKEN="$(sed -n 's/^QUOTA_ROUTER_AUTH__TOKEN=//p' .env)"
+test -n "$QUOTA_ROUTER_AUTH__TOKEN" && echo "controller token loaded"
+```
+
+The token never reaches the terminal: the command reads the file, the variable
+holds the value, and only its presence is checked. The history of the shell
+holds the command, not the token.
+
 `LITELLM_MASTER_KEY` must not be empty: LiteLLM refuses to start without it
 rather than accept unauthenticated requests. `.env.example` ships it empty on
 purpose — a placeholder like `sk-change-me` is a *working* credential, so a
@@ -192,7 +206,7 @@ the value:
 
 ```sh
 test -n "$QUOTA_ROUTER_AUTH__TOKEN" && echo "controller token set"
-test -n "$MINIMAX_TOKEN_PLAN_KEY" && echo "provider key set"
+test -n "$(sed -n 's/^MINIMAX_TOKEN_PLAN_KEY=//p' .env)" && echo "provider key set"
 grep -c '^LITELLM_MASTER_KEY=.\+' deploy/.env     # 1 = a key is present
 ```
 
