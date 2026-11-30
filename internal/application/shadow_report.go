@@ -1246,12 +1246,21 @@ func routeName(alias, provider string) string {
 
 // shadowPayload reads the persisted evaluation. A payload that cannot be read
 // is treated as absent: the report says what it knows and nothing more.
-// shadowPayload reads the evaluation the policy produced.
 //
 // A payload that cannot be decoded is not readable, and neither is a payload
 // that decodes into nothing: "null" and "{}" are valid JSON that says nothing
 // about what the policy evaluated. Such a record cannot be read, so it is
 // excluded from the evidence instead of counting as one.
+//
+// The identity of a decision does not make it one: a payload that names a
+// policy version and an id, but holds no result, says nothing about what the
+// policy decided and cannot stand in for evidence. A decision that selected a
+// route names it, and a decision that selected none leaves behind the reasons
+// it eliminated the candidates — that is a decision, and it is read as one.
+//
+// The payload and the record have to agree about the selection: the
+// suggestion the record carries is the one the payload holds. A record that
+// contradicts itself cannot be read either.
 func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
 	if rec.Payload == "" {
 		return routing.Decision{}, false
@@ -1266,7 +1275,30 @@ func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
 	if decision.PolicyVersion == "" || decision.DecisionID == "" {
 		return routing.Decision{}, false
 	}
+	if !decisionCarriesResult(decision) {
+		return routing.Decision{}, false
+	}
+	if decision.SelectedAlias != rec.SuggestedAlias || decision.SelectedProvider != rec.SuggestedProvider {
+		return routing.Decision{}, false
+	}
 	return decision, true
+}
+
+// decisionCarriesResult says whether the decision holds the outcome of an
+// evaluation and not only the identity of one.
+//
+// A decision that selected a route names it, and a decision that selected none
+// names the condition that left it without one. The candidates the policy
+// looked at and the stages it ran are the detail of the evaluation: they are
+// there for a decision the policy really made.
+func decisionCarriesResult(d routing.Decision) bool {
+	if d.SelectedAlias != "" || d.SelectedProvider != "" || d.SelectedReasonCode != "" || d.SelectedReason != "" {
+		return true
+	}
+	if d.NoRouteReasonCode != "" || d.NoRouteReason != "" {
+		return true
+	}
+	return len(d.Reasons) > 0 || len(d.Stages) > 0 || len(d.Rejected) > 0 || len(d.Candidates) > 0
 }
 
 // confidence says how much a sample count supports a conclusion.

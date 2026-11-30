@@ -109,7 +109,7 @@ func TestShadowReportAnswersWithReadiness(t *testing.T) {
 			SuggestedAlias:    "cc-coding",
 			LiveAlias:         "cc-coding",
 			Status:            store.ShadowStatusOK,
-			Payload:           `{"decision_id":"dec-1","policy_version":"routing.v1"}`,
+			Payload:           `{"decision_id":"dec-1","policy_version":"routing.v1","selected_alias":"cc-coding"}`,
 			CreatedAt:         at,
 		}},
 	}

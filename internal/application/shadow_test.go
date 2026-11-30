@@ -792,6 +792,60 @@ func TestShadowReportDoesNotCountAnEmptyPayloadAsEvidence(t *testing.T) {
 	}
 }
 
+// A payload that names a policy version and an id, but holds no result, is
+// not a decision: it says which decision it claims to be and nothing about
+// what the policy decided, so it cannot stand in for evidence.
+func TestShadowReportDoesNotCountAnIdentityOnlyPayloadAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "", "", at)
+	rec.SuggestedProvider = ""
+	rec.Payload = `{"policy_version":"routing.v1","decision_id":"d1"}`
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{rec},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a payload that holds no result was counted as readable")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a payload that holds no result was counted as policy evidence")
+	assert.Empty(t, report.Recommendations,
+		"a payload that holds no result reached the recommendation distribution")
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"a window with an identity-only payload produced a passing report: reasons=%v", report.Readiness.Reasons)
+}
+
+// A payload that contradicts the record it was stored with cannot be read:
+// the suggestion the record carries and the one the payload holds have to be
+// the same selection.
+func TestShadowReportDoesNotCountAPayloadThatContradictsTheRecordAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	rec.SuggestedAlias = "another-coding"
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{rec},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a payload that contradicts its record was counted as readable")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a payload that contradicts its record was counted as policy evidence")
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"a window with a contradictory payload produced a passing report: reasons=%v", report.Readiness.Reasons)
+}
+
 // An evaluation whose payload cannot be read says nothing about the policy:
 // the report cannot know what it observed, so it is no evidence, and the
 // report says that it is there.
@@ -954,6 +1008,10 @@ func TestShadowReportCountsUnknownObservations(t *testing.T) {
 	decision := routing.Decision{
 		PolicyVersion: routing.PolicyVersion,
 		DecisionID:    "d1",
+		// The payload is the suggestion the record carries, so it names the
+		// route the record says was suggested.
+		SelectedAlias:    "cc-coding",
+		SelectedProvider: "commandcode",
 		Candidates: []routing.CandidateEvaluation{{
 			Alias:              "cc-coding",
 			Provider:           "commandcode",
