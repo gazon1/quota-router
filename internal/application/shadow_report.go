@@ -481,6 +481,13 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 			MinCorrelatedObservations:     s.cfg.Shadow.MinCorrelatedObservations,
 		},
 	}
+	// The writer state is taken before the evaluations are read, and the
+	// window was closed before that: the upper bound of the window is fixed
+	// first, and the writer stamps every evaluation when it accepts it. An
+	// evaluation accepted after this point therefore carries a later
+	// timestamp and lies outside the window, while an evaluation that
+	// belongs to the window is either in the store or still outstanding, and
+	// the outstanding ones are named in the state.
 	if s.writer != nil {
 		report.Writer = s.writer.ShadowWriterState()
 	}
@@ -1020,14 +1027,14 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped or failed, no evaluation is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d evaluations still waiting to be written, %d observed event reads truncated, %d evaluations could not be read%s%s",
-				report.Writer.Dropped, report.Writer.Failed, report.Writer.Pending, report.Window.UsageTruncatedDecisions,
+			Required: "no evaluation was dropped or failed, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %s, %d observed event reads truncated, %d evaluations could not be read%s%s",
+				report.Writer.Dropped, report.Writer.Failed, outstandingNote(report), report.Window.UsageTruncatedDecisions,
 				a.totals.Unreadable, evaluationTruncationNote(report.Window), coverage),
-			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && report.Writer.Pending == 0 &&
+			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.outstandingInWindow() &&
 				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
-			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet",
+			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet: an evaluation that belongs to the window keeps the window from being certified, and one that was accepted after the window closed belongs to a later window",
 		},
 		{
 			Name:     "policy_reproduction",
@@ -1088,6 +1095,33 @@ func evaluationTruncationNote(window ShadowReportWindow) string {
 		return ""
 	}
 	return fmt.Sprintf(", the window holds more evaluations than the %d the report read", window.EvaluationLimit)
+}
+
+// outstandingInWindow says whether an evaluation that is still waiting to be
+// written belongs to the window.
+//
+// The writer stamps an evaluation when it accepts it, and the report closes
+// its window before it reads anything, so the oldest outstanding evaluation
+// tells whether the window is missing evidence. An evaluation that was
+// accepted after the window closed belongs to a later window and says
+// nothing about this one.
+func (r *ShadowReport) outstandingInWindow() bool {
+	if r.Writer.Pending == 0 {
+		return false
+	}
+	return !r.Writer.OldestPendingAt.After(r.Window.Until)
+}
+
+// outstandingNote says what is still on its way to the store, and whether it
+// belongs to the window the report certifies.
+func outstandingNote(r *ShadowReport) string {
+	if r.Writer.Pending == 0 {
+		return "no evaluation is waiting to be written"
+	}
+	if r.outstandingInWindow() {
+		return fmt.Sprintf("%d evaluations are still waiting to be written, and one of them belongs to the window", r.Writer.Pending)
+	}
+	return fmt.Sprintf("%d evaluations are still waiting to be written, and all of them were accepted after the window closed", r.Writer.Pending)
 }
 
 // writerCoverage says whether the writer observed the whole requested window,

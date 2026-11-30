@@ -1285,7 +1285,7 @@ func TestShadowReportFailsCompletenessWhileAnEvaluationIsNotWrittenYet(t *testin
 	}
 	require.NotNil(t, completeness, "the report has no evidence completeness gate")
 	assert.False(t, completeness.Met)
-	assert.Contains(t, completeness.Observed, "1 evaluations still waiting", "the gate does not report the evaluations that are not written yet")
+	assert.Contains(t, completeness.Observed, "1 evaluations are still waiting", "the gate does not report the evaluations that are not written yet")
 }
 
 // The evaluation is timestamped by the writer, after it was registered: the
@@ -1315,12 +1315,117 @@ func TestShadowWriterCountsTheEvaluationsThatAreNotWrittenYet(t *testing.T) {
 
 	state := w.state()
 	assert.Equal(t, int64(1), state.Pending, "the outstanding evaluation was not counted")
+	assert.False(t, state.OldestPendingAt.IsZero(), "the outstanding evaluation has no timestamp")
 
 	close(release)
 	require.Eventually(t, func() bool { return w.state().Pending == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the evaluation was still outstanding after the write")
 	assert.Equal(t, int64(1), w.state().Stored)
 	w.close()
+}
+
+// writerStats reports the state of a writer the test drives by hand.
+type writerStats struct {
+	w *shadowWriter
+}
+
+func (s writerStats) ShadowWriterState() ShadowWriterState {
+	return s.w.state()
+}
+
+// racingStore lets the test accept an evaluation while the report reads the
+// store, so the race between the two is decided by the test and not by luck.
+type racingStore struct {
+	*fakeShadowStore
+	accept func()
+}
+
+func (s racingStore) ShadowDecisions(ctx context.Context, since, until time.Time, limit int) ([]store.ShadowDecisionRecord, error) {
+	if s.accept != nil {
+		s.accept()
+	}
+	return s.fakeShadowStore.ShadowDecisions(ctx, since, until, limit)
+}
+
+// An evaluation that belongs to the window and is still on its way to the
+// store is not in the evidence yet: a report that certified the window while
+// it was outstanding would certify a window it has not read.
+func TestShadowReportRefusesToCertifyAnEvaluationThatIsStillBeingWritten(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 4)
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		releaseWrite()
+		w.close()
+	})
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+	require.Eventually(t, func() bool { return w.state().Pending == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was not accepted")
+
+	reader := &fakeShadowStore{}
+	svc := NewShadowReportService(shadowConfig(), reader, reader).WithWriterStats(writerStats{w})
+	// The window opens when the writer started, so the writer covers it and
+	// the only thing that can hold the window back is the evaluation that is
+	// still on its way to the store.
+	window := ShadowReportRequest{Since: w.started}
+
+	report, err := svc.Report(context.Background(), window)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), report.Writer.Pending)
+	completeness := gateByName(t, report, "evidence_completeness")
+	assert.False(t, completeness.Met, "a window with an evaluation still on its way to the store was certified")
+	assert.Contains(t, completeness.Observed, "one of them belongs to the window",
+		"the gate does not say that the outstanding evaluation belongs to the window")
+
+	// The evaluation is written: the window is complete now.
+	releaseWrite()
+	require.Eventually(t, func() bool { return w.state().Pending == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was still outstanding after the write")
+	report, err = svc.Report(context.Background(), window)
+	require.NoError(t, err)
+	completeness = gateByName(t, report, "evidence_completeness")
+	assert.True(t, completeness.Met, "a written evaluation kept the window from being certified: %s", completeness.Observed)
+}
+
+// An evaluation accepted while the report reads the store was accepted after
+// the window closed: it belongs to a later window, so it neither belongs to
+// the evidence of this one nor keeps it from being certified.
+func TestShadowReportIgnoresAnEvaluationAcceptedWhileItReadsTheStore(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 4)
+	t.Cleanup(func() {
+		close(release)
+		w.close()
+	})
+
+	reader := &racingStore{fakeShadowStore: &fakeShadowStore{}}
+	reader.accept = func() {
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+	}
+	svc := NewShadowReportService(shadowConfig(), reader, reader).WithWriterStats(writerStats{w})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{Since: w.started})
+	require.NoError(t, err)
+	assert.Equal(t, 0, report.Window.EvaluationsRead, "an evaluation of a later window was read as evidence")
+	completeness := gateByName(t, report, "evidence_completeness")
+	assert.True(t, completeness.Met, "an evaluation of a later window kept the window from being certified: %s", completeness.Observed)
+	assert.Contains(t, completeness.Observed, "no evaluation is waiting to be written",
+		"the gate does not report that nothing was outstanding when the window closed")
+}
+
+// gateByName returns the gate the report shows under the given name.
+func gateByName(t *testing.T, report ShadowReport, name string) *ShadowGate {
+	t.Helper()
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == name {
+			return &report.Readiness.Gates[i]
+		}
+	}
+	t.Fatalf("the report has no %s gate", name)
+	return nil
 }
 
 // The same alias served by another provider is another route: the suggestion

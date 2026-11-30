@@ -50,6 +50,14 @@ type ShadowWriterState struct {
 	// they are not evidence either, so a report that certifies a window
 	// while they are outstanding would certify a window it has not read.
 	Pending int64 `json:"pending"`
+	// OldestPendingAt is when the oldest outstanding evaluation was
+	// accepted. The writer stamps every evaluation when it accepts it, so
+	// this timestamp tells a report whether an evaluation that is still on
+	// its way to the store belongs to the window the report certifies: an
+	// evaluation that was accepted after the window closed belongs to a
+	// later window and says nothing about this one. The zero time means
+	// nothing is outstanding.
+	OldestPendingAt time.Time `json:"oldest_pending_at,omitempty"`
 	// Scope says what the counters cover: they are process-local, so a
 	// restart resets them. They say nothing about a window that predates
 	// this process.
@@ -76,6 +84,13 @@ type shadowWriter struct {
 	mu     sync.Mutex
 	closed bool
 	wg     sync.WaitGroup
+
+	// pendMu guards the outstanding evaluations. The list holds the
+	// timestamps of the evaluations that are accepted but not written yet,
+	// oldest first: the writer writes them in the order they were accepted,
+	// so the head of the list is the oldest one.
+	pendMu       sync.Mutex
+	pendingTimes []time.Time
 
 	log     *slog.Logger
 	started time.Time
@@ -111,19 +126,54 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	// The counter goes up before the evaluation is handed over, because the
 	// worker may take it from the queue the moment it is sent; a counter that
 	// went up afterwards could drop below zero.
-	w.pending.Add(1)
+	//
 	// The evaluation is timestamped here, after it was registered: the report
 	// certifies a window, and an evaluation that belongs to the window has to
 	// be countable either in the store or in the pending counter. A timestamp
 	// taken before the registration could fall into a window the report
 	// already closed.
 	rec.CreatedAt = time.Now().UTC()
+	w.markPending(rec.CreatedAt)
 	select {
 	case w.queue <- rec:
 	default:
-		w.pending.Add(-1)
+		w.dropPending()
 		w.dropped.Add(1)
 		w.logWarn("the write queue is full")
+	}
+}
+
+// markPending records an accepted evaluation that is not written yet.
+//
+// The counter and the list are changed together: a report must never see an
+// outstanding evaluation without its timestamp, nor a timestamp without the
+// evaluation.
+func (w *shadowWriter) markPending(at time.Time) {
+	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
+	w.pending.Add(1)
+	w.pendingTimes = append(w.pendingTimes, at)
+}
+
+// settlePending records that the oldest outstanding evaluation was written.
+func (w *shadowWriter) settlePending() {
+	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
+	w.pending.Add(-1)
+	if len(w.pendingTimes) > 0 {
+		w.pendingTimes = w.pendingTimes[1:]
+	}
+}
+
+// dropPending records that the newest outstanding evaluation was dropped
+// instead of being written: it never reached the queue, so it is the last one
+// on the list.
+func (w *shadowWriter) dropPending() {
+	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
+	w.pending.Add(-1)
+	if n := len(w.pendingTimes); n > 0 {
+		w.pendingTimes = w.pendingTimes[:n-1]
 	}
 }
 
@@ -138,7 +188,7 @@ func (w *shadowWriter) run() {
 		err := w.rec.SaveShadowDecision(ctx, rec)
 		cancel()
 		// The evaluation is no longer outstanding, whatever the write did.
-		w.pending.Add(-1)
+		w.settlePending()
 		if err != nil {
 			w.failed.Add(1)
 			w.logError("store shadow evaluation", err)
@@ -171,14 +221,25 @@ func (w *shadowWriter) state() ShadowWriterState {
 	if w == nil {
 		return ShadowWriterState{}
 	}
+	// The counter and the oldest outstanding timestamp are read together:
+	// a report that saw one without the other could not tell whether the
+	// evaluation it is missing belongs to the window it certifies.
+	w.pendMu.Lock()
+	pending := w.pending.Load()
+	var oldest time.Time
+	if len(w.pendingTimes) > 0 {
+		oldest = w.pendingTimes[0]
+	}
+	w.pendMu.Unlock()
 	return ShadowWriterState{
-		QueueCapacity: cap(w.queue),
-		Stored:        w.stored.Load(),
-		Failed:        w.failed.Load(),
-		Dropped:       w.dropped.Load(),
-		Pending:       w.pending.Load(),
-		Scope:         "process",
-		StartedAt:     w.started,
+		QueueCapacity:   cap(w.queue),
+		Stored:          w.stored.Load(),
+		Failed:          w.failed.Load(),
+		Dropped:         w.dropped.Load(),
+		Pending:         pending,
+		OldestPendingAt: oldest,
+		Scope:           "process",
+		StartedAt:       w.started,
 	}
 }
 
