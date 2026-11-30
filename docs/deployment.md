@@ -207,7 +207,7 @@ the value:
 ```sh
 test -n "$QUOTA_ROUTER_AUTH__TOKEN" && echo "controller token set"
 test -n "$(sed -n 's/^MINIMAX_TOKEN_PLAN_KEY=//p' .env)" && echo "provider key set"
-grep -c '^LITELLM_MASTER_KEY=.\+' deploy/.env     # 1 = a key is present
+grep -c '^LITELLM_MASTER_KEY=.\+' .env            # 1 = a key is present
 ```
 
 A diagnostic bundle for a bug report: the version, the status view, the
