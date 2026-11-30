@@ -222,6 +222,11 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	// and its wait group would be raised after the wait had begun.
 	if w.closed {
 		w.countDropped()
+		// The writer has closed, but the goroutine of the messages may still
+		// be draining: the reason of the drop is handed over while the lock
+		// is held, exactly like a full queue, so an operator learns of an
+		// evaluation that arrived too late as well.
+		w.notifyLocked(shadowNotice{reason: "the writer is closed"})
 		w.mu.Unlock()
 		return
 	}

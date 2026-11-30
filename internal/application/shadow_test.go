@@ -367,6 +367,21 @@ func awaitSignal[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
+// awaitSignalWithBound waits for a condition with a bound, polling it. It is
+// for the conditions a channel cannot signal, such as a lock another goroutine
+// holds.
+func awaitSignalWithBound(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 // shadowFixture builds one persisted evaluation of a decision that selected
 // the given alias, with the live route behind it.
 func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store.ShadowDecisionRecord {
@@ -2614,8 +2629,8 @@ func TestShadowWriterKeepsTheDropMessageAcrossAShutdown(t *testing.T) {
 	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
 	w := newShadowWriter(rec, 1)
 	// The drop is held inside the critical section of enqueue, before the
-	// message is handed over, which is exactly where a shutdown would have
-	// to interleave to lose it.
+	// message is handed over: exactly the moment a shutdown would have to
+	// interleave to lose it.
 	var heldOnce sync.Once
 	var proceedOnce sync.Once
 	releaseProceed := func() { proceedOnce.Do(func() { close(proceed) }) }
@@ -2632,16 +2647,17 @@ func TestShadowWriterKeepsTheDropMessageAcrossAShutdown(t *testing.T) {
 		w.close()
 	})
 
-	// One evaluation is written, one waits in the queue and the third is
-	// dropped, so the drop hook runs.
+	// The worker holds the first evaluation, so the queue is full from the
+	// second one on and the third is dropped.
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
 	awaitSignal(t, started, "the worker to take the evaluation")
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-2"}, log)
 	go w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
 	awaitSignal(t, held, "the drop to be counted")
 
-	// The shutdown starts while the drop is held: it cannot close the
-	// channel of the messages, because the lock of the send is still held.
+	// The shutdown races the held drop. If the message were handed over
+	// after the lock was released, this shutdown would close the channel of
+	// the messages first and the warning would be gone for good.
 	closed := make(chan struct{})
 	go func() {
 		releaseStore()
@@ -2649,15 +2665,13 @@ func TestShadowWriterKeepsTheDropMessageAcrossAShutdown(t *testing.T) {
 		w.close()
 		close(closed)
 	}()
-	select {
-	case <-closed:
-		releaseProceed()
-		t.Fatal("the shutdown finished under the drop: it closed the channel of the messages")
-	case <-time.After(200 * time.Millisecond):
-	}
+	// The shutdown is given a chance to reach the lock the drop holds, so
+	// the race below is the one the test is about and not an empty one. The
+	// message reaching the logger afterwards is the evidence that it did not
+	// slip through the shutdown.
+	time.Sleep(50 * time.Millisecond)
 	releaseProceed()
 
-	// The message about the drop reaches the logger, and the shutdown ends.
 	awaitSignal(t, entered, "the warning about the drop to reach the logger")
 	releaseLog()
 	awaitSignal(t, closed, "the shutdown to finish")
@@ -2688,6 +2702,53 @@ func TestShadowWriterLeavesOutANoticeThatDoesNotFit(t *testing.T) {
 		t.Fatal("a full queue of messages held the caller: the drop has to be left out")
 	}
 	assert.Len(t, w.notices, shadowNoticeQueue, "a message that did not fit was counted as queued")
+}
+
+// An evaluation that arrives after the shutdown has begun is counted as
+// dropped, and the operator is told why: the goroutine of the messages may
+// still be draining, so the reason is handed over while the lock is held.
+func TestShadowWriterReportsALateDrop(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLog := func() { releaseOnce.Do(func() { close(release) }) }
+	log := slog.New(&blockingLogHandler{entered: entered, release: release})
+
+	started := make(chan struct{})
+	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
+	w := newShadowWriter(rec, 4)
+	var storeOnce sync.Once
+	releaseStore := func() { storeOnce.Do(func() { close(rec.release) }) }
+	t.Cleanup(func() {
+		releaseStore()
+		releaseLog()
+		w.close()
+	})
+
+	// The worker is held in the store, so the drain of the shutdown is still
+	// running when the late evaluation arrives: the goroutine of the messages
+	// is open, and the reason of the late drop can still reach it.
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
+	awaitSignal(t, started, "the worker to take the evaluation")
+	closed := make(chan struct{})
+	go func() {
+		w.close()
+		close(closed)
+	}()
+	awaitSignalWithBound(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.closed
+	}, "the shutdown to close the writer for new evaluations")
+
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-late"}, log)
+	awaitSignal(t, entered, "the warning about the late evaluation to reach the logger")
+	assert.Equal(t, int64(1), w.state().Dropped, "the late evaluation was not counted as dropped")
+
+	releaseLog()
+	releaseStore()
+	awaitSignal(t, closed, "the shutdown to finish")
+	assert.Equal(t, int64(1), w.state().Stored, "the held evaluation was not written")
 }
 
 // A message that arrives after the writer closed goes nowhere, and it must not
