@@ -108,7 +108,7 @@ used, and aggregates them into fixed sections:
 | `window` | The observation window, its length, the span the evaluations actually cover, and how many evaluations and events were read — and whether either read was cut short |
 | `policy` | Whether shadow evaluation is running now (`shadow_enabled`), the effective routing mode (`routing_mode`), and the policy versions and configuration fingerprints the evidence belongs to |
 | `thresholds` | The configured minimum duration and minimum correlated observations |
-| `totals` | Evaluations, completed, unavailable (failures), override backed (excluded), unreadable (excluded), policy evidence, correlated, uncorrelated, ambiguous |
+| `totals` | Evaluations, completed, unavailable (failures), override backed (excluded), unreadable (excluded, with the reasons why), policy evidence, correlated, uncorrelated, ambiguous |
 | `recommendations` | The distribution of the suggestions by alias and provider, including the no-route bucket |
 | `comparison` | Matched and mismatched counts against the route actually used, with the reason counts |
 | `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
@@ -247,7 +247,25 @@ An evaluation whose stored payload cannot be decoded says nothing about the
 policy: the report cannot know what it observed, what the policy suggested or
 how the decision ended. A payload that decodes into nothing counts as unreadable
 too: `null` and `{}` are valid JSON that holds no decision, so they say just as
-little as a damaged payload. Such an evaluation is counted in
+little as a damaged payload. A payload that decodes but holds no result is
+unreadable as well: a payload that names a policy version and an id and
+nothing else is the identity of a decision, not the decision. And a payload
+that contradicts the record it is stored with is unreadable: the suggestion the
+record carries and the one the payload holds have to be the same selection, so
+a record that disagrees with itself cannot stand in for evidence either.
+
+The reasons are counted in `totals.unreadable_reasons`, so an operator knows
+which of them to fix:
+
+| Reason | What it means |
+|---|---|
+| `missing_payload` | the record carries no payload at all |
+| `malformed_payload` | the payload is not valid JSON |
+| `no_identity` | the payload names neither a policy version nor a decision id |
+| `no_result` | the payload holds no outcome of an evaluation |
+| `identity_mismatch` | the payload selects a route the record does not |
+
+Such an evaluation is counted in
 `totals.evaluations` and `totals.completed` and in `totals.unreadable`, and it
 is excluded from the evidence exactly like an override-backed one — it is no
 correlated observation, no policy reproduction and no recommendation.
