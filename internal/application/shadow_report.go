@@ -1208,12 +1208,24 @@ func routeName(alias, provider string) string {
 
 // shadowPayload reads the persisted evaluation. A payload that cannot be read
 // is treated as absent: the report says what it knows and nothing more.
+// shadowPayload reads the evaluation the policy produced.
+//
+// A payload that cannot be decoded is not readable, and neither is a payload
+// that decodes into nothing: "null" and "{}" are valid JSON that says nothing
+// about what the policy evaluated. Such a record cannot be read, so it is
+// excluded from the evidence instead of counting as one.
 func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
 	if rec.Payload == "" {
 		return routing.Decision{}, false
 	}
 	var decision routing.Decision
 	if err := json.Unmarshal([]byte(rec.Payload), &decision); err != nil {
+		return routing.Decision{}, false
+	}
+	// The payload has to carry the identity of the decision it holds: a
+	// payload without a policy version and without an id is not a decision,
+	// whatever it decoded into.
+	if decision.PolicyVersion == "" || decision.DecisionID == "" {
 		return routing.Decision{}, false
 	}
 	return decision, true

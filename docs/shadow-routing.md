@@ -229,7 +229,9 @@ unreadable anyway.
 
 An evaluation whose stored payload cannot be decoded says nothing about the
 policy: the report cannot know what it observed, what the policy suggested or
-how the decision ended. Such an evaluation is counted in
+how the decision ended. A payload that decodes into nothing counts as unreadable
+too: `null` and `{}` are valid JSON that holds no decision, so they say just as
+little as a damaged payload. Such an evaluation is counted in
 `totals.evaluations` and `totals.completed` and in `totals.unreadable`, and it
 is excluded from the evidence exactly like an override-backed one — it is no
 correlated observation, no policy reproduction and no recommendation.

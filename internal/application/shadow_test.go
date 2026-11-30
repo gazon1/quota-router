@@ -754,6 +754,44 @@ func TestShadowReportCountsAnUnreadableOverrideAsUnreadable(t *testing.T) {
 		"the gate does not report the excluded evaluations")
 }
 
+// A payload that decodes into nothing is not a decision: "null" and "{}" are
+// valid JSON that says nothing about what the policy evaluated, so the record
+// cannot be read and cannot be evidence.
+func TestShadowReportDoesNotCountAnEmptyPayloadAsEvidence(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	for _, payload := range []string{`null`, `{}`, `[]`, `{"policy_version":"routing.v1"}`} {
+		t.Run(payload, func(t *testing.T) {
+			empty := shadowFixture(t, "d3", "cc-coding", "cc-coding", second)
+			empty.Payload = payload
+			fake := &fakeShadowStore{
+				records: []store.ShadowDecisionRecord{
+					shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+					shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+					empty,
+				},
+				usage: []store.UsageRecord{
+					{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+					{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+				},
+			}
+			svc := NewShadowReportService(shadowConfig(), fake, fake).
+				WithWriterStats(fakeWriterState{started: first.Add(-2 * time.Hour)})
+
+			report, err := svc.Report(context.Background(), ShadowReportRequest{
+				Since: first.Add(-time.Hour),
+				Until: second.Add(time.Hour),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 1, report.Totals.Unreadable,
+				"a payload that holds no decision was counted as readable")
+			assert.Equal(t, 2, report.Totals.PolicyEvidence)
+			assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+				"a window with an unreadable evaluation produced a passing report: reasons=%v", report.Readiness.Reasons)
+		})
+	}
+}
+
 // An evaluation whose payload cannot be read says nothing about the policy:
 // the report cannot know what it observed, so it is no evidence, and the
 // report says that it is there.
@@ -913,14 +951,17 @@ func TestShadowReportExcludesUncorrelatedAndAmbiguous(t *testing.T) {
 func TestShadowReportCountsUnknownObservations(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
 	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
-	decision := routing.Decision{Candidates: []routing.CandidateEvaluation{{
-		Alias:              "cc-coding",
-		Provider:           "commandcode",
-		QuotaState:         "UNKNOWN",
-		QuotaUnknownReason: "STALE_OBSERVATION",
-		HealthState:        "UNKNOWN",
-		HealthReason:       "NOT_PROBED",
-	}}}
+	decision := routing.Decision{
+		PolicyVersion: routing.PolicyVersion,
+		DecisionID:    "d1",
+		Candidates: []routing.CandidateEvaluation{{
+			Alias:              "cc-coding",
+			Provider:           "commandcode",
+			QuotaState:         "UNKNOWN",
+			QuotaUnknownReason: "STALE_OBSERVATION",
+			HealthState:        "UNKNOWN",
+			HealthReason:       "NOT_PROBED",
+		}}}
 	payload, err := json.Marshal(decision)
 	require.NoError(t, err)
 	rec.Payload = string(payload)
