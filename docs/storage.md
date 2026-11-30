@@ -342,17 +342,17 @@ nothing is published.
 `backup.sh` takes the snapshot with the controller's own `backup` subcommand
 (`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
 volume and verifies the copy. It names the file
-`quota-router-<YYYYMMDD-HHMMSS>.db`, so the file it wrote is the file
-`restore.sh` is given. The copy is verified **before** it is published: the
-temporary copy is checked, and only a copy that passed the check is given the
-backup's own name — a file that failed the check is removed and never
-published. An existing backup is never replaced: the verified copy is
-published with a hard link, which fails when the name is taken, so two runs in
-the same second cannot destroy one another's recovery point. The destination
-filesystem therefore has to support hard links — a local directory does. Where
-it does not, nothing is published and the script says so; the verified copy is
-kept under its temporary name, so the operator can move it into place by hand.
-The same command
+`quota-router-<YYYYMMDD-HHMMSS>-<pid>.db`, so the file it wrote is the file
+`restore.sh` is given, and two runs never share a name — not in the
+destination and not in the volume the snapshot is taken in. The copy is
+verified **before** it is published: the temporary copy is checked, and only a
+copy that passed the check is given the backup's own name — a file that failed
+the check is removed and never published. An existing backup is never
+replaced: the verified copy is published with a hard link, which fails when
+the name is taken. The destination filesystem therefore has to support hard
+links — a local directory does. Where it does not, nothing is published and
+the script says so; the verified copy is kept under its temporary name, so the
+operator can move it into place by hand. The same command
 works outside Compose:
 
 ```sh
@@ -384,7 +384,7 @@ fix the ownership, start:
 
 ```sh
 cd deploy
-sh ./restore.sh ./backups/quota-router-20261126-143012.db
+sh ./restore.sh ./backups/quota-router-20261126-143012-4821.db
 ```
 
 The live database is replaced only after the staged copy has been verified

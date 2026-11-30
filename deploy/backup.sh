@@ -28,7 +28,7 @@ mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
 
 stamp=$(date +%Y%m%d-%H%M%S)
-name="quota-router-$stamp.db"
+name="quota-router-$stamp-$$.db"
 container_path="/var/lib/quota-router/$name"
 
 if ! docker compose ps --status running --services 2>/dev/null | grep -qx quota-controller; then
@@ -38,9 +38,10 @@ if ! docker compose ps --status running --services 2>/dev/null | grep -qx quota-
 fi
 
 # A backup is a recovery point: it is never replaced. The name carries the
-# second, so two runs in the same second would collide; the destination is
-# therefore published with a hard link, which fails if the name is taken. The
-# check before the snapshot keeps the collision from costing a snapshot.
+# second and the process id, so two runs never collide, neither in the
+# destination nor in the volume the snapshot is taken in. The publication is
+# a hard link, which fails if the name is taken, and the check before the
+# snapshot keeps a taken name from costing a snapshot.
 if [ -e "$dest/$name" ]; then
 	echo "backup $dest/$name already exists; refusing to overwrite it" >&2
 	exit 1
@@ -51,9 +52,9 @@ docker compose exec -T quota-controller quota-controller backup "$container_path
 
 # 2. The copy on the host, on a temporary name: the backup's own name appears
 #    only when the copy is complete and verified. The name carries the process
-#    id as well as the second, so two runs never share it, and the cleanup
-#    trap removes it on every path the script leaves by.
-part="$dest/.$name.$$.part"
+#    id as well as the second, so the temporary name is one no other run
+#    uses, and the cleanup trap removes it on every path the script leaves by.
+part="$dest/.$name.part"
 keep=0
 cleanup() {
 	if [ "$keep" -eq 0 ]; then

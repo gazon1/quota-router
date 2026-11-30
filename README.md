@@ -536,7 +536,7 @@ The backup is one command, and it verifies what it wrote:
 ```sh
 cd deploy
 sh ./backup.sh                                   # consistent snapshot + integrity check
-sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>.db   # restore into the volume
+sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>-<pid>.db   # restore into the volume
 ```
 
 The snapshot is taken with `VACUUM INTO`, so it is consistent while the
