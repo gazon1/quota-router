@@ -200,7 +200,7 @@ the exact gates behind it. The `window` section says when a read was cut short
 `INSUFFICIENT_DATA` whenever the evidence has a hole in it — a dropped or failed
 write, an evaluation that has not been written yet, a truncated read, an
 evaluation left unread, or a window that opens
-before the writer started.
+before the writer started or that ends after the report was produced.
 
 `400 invalid_request` for an unreadable window bound, `503 unavailable` when
 the store cannot read the shadow evaluations, `200` otherwise. The report is

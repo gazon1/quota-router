@@ -141,7 +141,9 @@ started (`started_at`) for that reason. A reset counter is never read as
 proof that an earlier window was complete — and the completeness gate holds
 the report to it: a window that opens before the writer started cannot be
 certified complete, and the gate says how much of the window the writer never
-saw. A deployment with no writer at all — a mode other than `shadow` — has no writer
+saw. The other end of the window is held to the same rule: a window that ends
+after the report was produced asks about evaluations that have not happened
+yet, so it cannot be certified complete either. A deployment with no writer at all — a mode other than `shadow` — has no writer
 information and cannot certify completeness either.
 
 An evaluation that the writer has accepted but not written yet is counted as
