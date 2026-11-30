@@ -281,11 +281,23 @@ func TestBackupScriptGivesEveryRunItsOwnTemporaryCopy(t *testing.T) {
 	// go on to their temporary copy.
 	stub.failingLink(t)
 	dest := filepath.Join(t.TempDir(), "backups")
+	barrier := filepath.Join(stub.dir, "barrier")
 
-	first, firstPID := stub.start(t, dest, nil)
-	second, secondPID := stub.start(t, dest, nil)
-	_ = first.Wait()
-	_ = second.Wait()
+	first, firstPID := stub.start(t, dest, []string{"STUB_BARRIER=" + barrier})
+	second, secondPID := stub.start(t, dest, []string{"STUB_BARRIER=" + barrier})
+	firstCode := exitCode(t, first.Wait())
+	secondCode := exitCode(t, second.Wait())
+
+	// The exit code is the one of a run that could not publish its backup.
+	// A run that waited at the barrier alone would leave with its own code,
+	// so this also says that the two runs really overlapped.
+	assert.Equal(t, 1, firstCode, "the first run did not fail as it should have")
+	assert.Equal(t, 1, secondCode, "the second run did not fail as it should have")
+
+	arrivals, err := os.ReadFile(barrier)
+	require.NoError(t, err, "the runs did not reach the barrier")
+	assert.Len(t, strings.Fields(string(arrivals)), 2,
+		"the two runs did not copy the backup at the same time")
 
 	firstPart := stub.partOf(t, firstPID)
 	secondPart := stub.partOf(t, secondPID)
@@ -293,6 +305,17 @@ func TestBackupScriptGivesEveryRunItsOwnTemporaryCopy(t *testing.T) {
 	require.NotEmpty(t, secondPart, "the second run did not copy the backup to a temporary name")
 	assert.NotEqual(t, firstPart, secondPart, "two runs shared the name of their temporary copy")
 	assert.Len(t, stub.kept(t, dest), 2, "the runs did not leave a temporary copy each")
+}
+
+// exitCode is the code a finished process left with.
+func exitCode(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	exit, ok := err.(*exec.ExitError)
+	require.True(t, ok, "the process did not finish with an exit code: %v", err)
+	return exit.ExitCode()
 }
 
 // The two copies of a backup are the snapshot in the volume and the copy on
@@ -350,6 +373,20 @@ cp)
 	for last do :; done
 	printf 'backup bytes\n' >"$last"
 	printf '%s\n' "$last" >>"$STUB_LOG"
+	# The barrier holds the copy until the other run has arrived, so two
+	# runs really do overlap. A run that waits alone gives up with its own
+	# exit code: it did not overlap with anything.
+	if [ -n "${STUB_BARRIER:-}" ]; then
+		printf 'arrived\n' >>"$STUB_BARRIER"
+		waited=0
+		while [ "$(wc -l <"$STUB_BARRIER")" -lt 2 ]; do
+			if [ "$waited" -ge 200 ]; then
+				exit 42
+			fi
+			sleep 0.05 2>/dev/null || sleep 1
+			waited=$((waited+1))
+		done
+	fi
 	exit 0
 	;;
 run)
