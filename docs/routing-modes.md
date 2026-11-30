@@ -173,6 +173,15 @@ Shadow mode serves the policy decision *and* records the hypothetical
 selection beside it. The live alias the agent receives is the policy's choice,
 so shadow mode already routes by policy — it is not a dry run.
 
+**Switching from `manual` to `shadow` changes the live routing.** The manual
+baseline selects nothing: a request is served with the route it named, and a
+request that names none is refused. Shadow mode answers with the policy's
+choice instead. Shadow mode collects the evidence for the policy, it does not
+keep the live traffic where it was — the deployment that routes by policy
+already does, and the deployment that does not changes its traffic when it
+switches. Read the mode table above before the switch, and read
+[the report](#2-shadow-collect-the-evidence) before the traffic moves.
+
 **What "the existing live route behavior" means.** Before the mode existed, the
 controller answered *every* route request with the policy decision:
 `internal/application/route.go` called the selector for every request and
