@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -31,9 +32,16 @@ type fakeShadowDecisions struct {
 	// until it is closed.
 	delay   time.Duration
 	release chan struct{}
+	// started is closed when a write begins, so a test can wait until the
+	// worker has taken an evaluation.
+	started     chan struct{}
+	startedOnce sync.Once
 }
 
 func (f *fakeShadowDecisions) SaveShadowDecision(ctx context.Context, r store.ShadowDecisionRecord) error {
+	if f.started != nil {
+		f.startedOnce.Do(func() { close(f.started) })
+	}
 	if f.release != nil {
 		select {
 		case <-f.release:
@@ -2188,6 +2196,72 @@ func TestShadowWriterEnqueueAfterCloseStartsNoWorker(t *testing.T) {
 		assert.Empty(t, rec.shadow(), "the late evaluation reached the store")
 	}
 }
+
+// A logger that blocks must not hold the writer's lock: the live route and the
+// shutdown wait for that lock, and a drop that is already counted does not need
+// the lock to be reported.
+func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	log := slog.New(&blockingLogHandler{entered: entered, release: release})
+
+	started := make(chan struct{})
+	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
+	w := newShadowWriter(rec, 1)
+	t.Cleanup(func() {
+		close(rec.release)
+		w.close()
+	})
+
+	// The worker takes the first evaluation and holds it in the store, so the
+	// queue is full from the second evaluation on.
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
+	<-started
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-2"}, log)
+	// The third evaluation does not fit, so it is dropped and the warning
+	// about it blocks in the logger.
+	go w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
+	<-entered
+
+	done := make(chan struct{})
+	go func() {
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-4"}, log)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("a blocked logger held the writer's lock: the live route waits for the warning about a drop")
+	}
+	close(release)
+}
+
+// blockingLogHandler holds the first record it is given, so a test can see
+// what the code around the log does while the log is blocked.
+type blockingLogHandler struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *blockingLogHandler) Handle(context.Context, slog.Record) error {
+	blocked := false
+	h.once.Do(func() {
+		blocked = true
+		close(h.entered)
+	})
+	if blocked {
+		<-h.release
+	}
+	return nil
+}
+
+func (h *blockingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *blockingLogHandler) WithGroup(string) slog.Handler { return h }
 
 // The recommendation distribution counts the decisions that found no eligible
 // candidate as their own bucket.

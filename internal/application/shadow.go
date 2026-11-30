@@ -119,13 +119,18 @@ func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
 
 // enqueue hands one evaluation to the writer. It never blocks and never waits
 // for the store: a full queue drops the evaluation and counts it.
+//
+// The warning about a dropped evaluation is written after the lock is
+// released: a logger that blocks holds the live route and the shutdown with
+// it, and the drop is already counted when the warning is due.
 func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
+	dropped := false
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	// A closed writer starts nothing: the worker would outlive the shutdown
 	// and its wait group would be raised after the wait had begun.
 	if w.closed {
 		w.countDropped()
+		w.mu.Unlock()
 		return
 	}
 	// The worker starts under the lock that close() takes, so the wait group
@@ -144,6 +149,10 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	case w.queue <- rec:
 	default:
 		w.dropPending()
+		dropped = true
+	}
+	w.mu.Unlock()
+	if dropped {
 		w.logWarn("the write queue is full")
 	}
 }
