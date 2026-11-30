@@ -28,6 +28,11 @@ const (
 	// response path, so the bound may be generous: a write should finish,
 	// but a stuck store must not block the queue forever.
 	shadowWriteTimeout = 5 * time.Second
+	// shadowNoticeQueue is how many operational messages of the shadow branch
+	// may wait to be written. The messages are a diagnostic: the counters
+	// behind them are the fact, so a message that does not fit is left out
+	// rather than held back.
+	shadowNoticeQueue = 64
 )
 
 // ShadowWriterState is what the shadow writer reports about itself: how many
@@ -86,10 +91,12 @@ type shadowWriter struct {
 	// start runs the worker on the first evaluation, so a service that never
 	// routes keeps no goroutine.
 	start sync.Once
-	// mu guards the closed flag and the send on the queue.
-	mu     sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
+	// mu guards the closed flag, the closed flag of the notices and the
+	// sends on both channels.
+	mu            sync.Mutex
+	closed        bool
+	noticesClosed bool
+	wg            sync.WaitGroup
 
 	// pendMu guards the outstanding evaluations and the outcome counters.
 	// The list holds the timestamps of the evaluations that are accepted but
@@ -110,6 +117,9 @@ type shadowWriter struct {
 
 	log     *slog.Logger
 	started time.Time
+	// notices carries the operational messages of the shadow branch to the
+	// goroutine that writes them.
+	notices chan shadowNotice
 	// stamp takes the time an evaluation is stamped with. It is a field so a
 	// test can decide when the stamp is taken and see that it is taken under
 	// the lock the registration takes.
@@ -129,17 +139,64 @@ func newShadowWriter(rec ShadowRecorder, capacity int) *shadowWriter {
 	return &shadowWriter{
 		rec:     rec,
 		queue:   make(chan store.ShadowDecisionRecord, capacity),
+		notices: make(chan shadowNotice, shadowNoticeQueue),
 		started: time.Now().UTC(),
 		stamp:   func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// shadowNotice is an operational message of the shadow branch: an evaluation
+// that was dropped, or a write that failed.
+//
+// The messages are written by a goroutine of their own. A logger that blocks
+// must not hold the request that produced the evaluation, and it must not hold
+// the queue that has to drain either.
+type shadowNotice struct {
+	reason string
+	err    error
+}
+
+// notify hands one operational message to the goroutine that writes it. It
+// never blocks on the logger and never drops the live route for it: a message
+// that does not fit in the queue is left out, because the counters behind the
+// messages are the fact and the message is only the diagnostic.
+func (w *shadowWriter) notify(n shadowNotice) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.noticesClosed {
+		// The writer has closed and its reporting goroutine is on its way
+		// out: a message written after that point has nowhere to go. The
+		// terminal outcome of the evaluation is already counted.
+		return
+	}
+	select {
+	case w.notices <- n:
+	default:
+	}
+}
+
+// report writes the operational messages of the shadow branch until the writer
+// closes them. It runs on a goroutine of its own and is deliberately not part
+// of the wait group: a logger that blocks must hold nothing that a request or
+// the queue waits for, and the shutdown must not wait for a message that is
+// never written.
+func (w *shadowWriter) report() {
+	for n := range w.notices {
+		if n.err != nil {
+			w.logError(n.reason, n.err)
+			continue
+		}
+		w.logWarn(n.reason)
 	}
 }
 
 // enqueue hands one evaluation to the writer. It never blocks and never waits
 // for the store: a full queue drops the evaluation and counts it.
 //
-// The warning about a dropped evaluation is written after the lock is
-// released: a logger that blocks holds the live route and the shutdown with
-// it, and the drop is already counted when the warning is due.
+// The message about a dropped evaluation is written by the goroutine of the
+// operational messages, not here: a logger that blocks would hold the live
+// route, and the request that lost its evaluation is over by the time the
+// message is due. The drop is already counted when the message is due.
 func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
 	dropped := false
 	w.mu.Lock()
@@ -156,6 +213,10 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 		w.log = log
 		w.wg.Add(1)
 		go w.run()
+		// The goroutine of the operational messages is not part of the wait
+		// group: a logger that blocks holds it and nothing else, and the
+		// shutdown does not wait for a message that is never written.
+		go w.report()
 	})
 	// The evaluation is stamped and registered in one step, and the counter
 	// goes up before the evaluation is handed over, because the worker may
@@ -170,7 +231,7 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	}
 	w.mu.Unlock()
 	if dropped {
-		w.logWarn("the write queue is full")
+		w.notify(shadowNotice{reason: "the write queue is full"})
 	}
 }
 
@@ -265,7 +326,10 @@ func (w *shadowWriter) run() {
 		// report reads the writer state under.
 		if err != nil {
 			w.settleFailed()
-			w.logError("store shadow evaluation", err)
+			// The message about the failed write is handed over instead of
+			// written here: a logger that blocks must not keep the queue from
+			// draining, and the shutdown waits for the queue to drain.
+			w.notify(shadowNotice{reason: "store shadow evaluation", err: err})
 			continue
 		}
 		w.settleStored()
@@ -277,6 +341,9 @@ func (w *shadowWriter) run() {
 //
 // The queue is closed under the lock that enqueue takes, so a late evaluation
 // can neither be sent to a closed queue nor start a worker after the wait.
+// The messages of the operational goroutine are closed after the drain, so the
+// messages about the writes of the drain are still written, and that goroutine
+// stops once it has written what it holds.
 func (w *shadowWriter) close() {
 	w.mu.Lock()
 	if w.closed {
@@ -286,7 +353,16 @@ func (w *shadowWriter) close() {
 	w.closed = true
 	close(w.queue)
 	w.mu.Unlock()
+	// The drain runs while the reporting goroutine is still open: a write
+	// that fails now has to reach the log like any other.
 	w.wg.Wait()
+	// The reporter is told to stop, and the closed flag tells a message that
+	// is already on its way that the channel no longer takes one. Both
+	// happen under the lock the send takes, so a close can never race a send.
+	w.mu.Lock()
+	w.noticesClosed = true
+	close(w.notices)
+	w.mu.Unlock()
 }
 
 // state reports what the writer has done. The counters are process-local: they

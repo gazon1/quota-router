@@ -2522,10 +2522,10 @@ func TestShadowWriterEnqueueAfterCloseStartsNoWorker(t *testing.T) {
 	}
 }
 
-// A logger that blocks must not hold the writer's lock: the live route and the
-// shutdown wait for that lock, and a drop that is already counted does not need
-// the lock to be reported.
-func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
+// The warning about a drop must not be written on the caller's goroutine at
+// all: a logger that blocks would hold the request that lost its evaluation,
+// and the request is over by the time the message is due.
+func TestShadowWriterReportsADropOffTheCallerGoroutine(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -2536,35 +2536,90 @@ func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
 	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
 	w := newShadowWriter(rec, 1)
 	t.Cleanup(func() {
-		// The logger is released before the writer is closed: the worker can be
-		// inside it, and the shutdown waits for the worker.
-		releaseLog()
+		// The store is released first: the drain has to finish before the
+		// reporter is told to stop.
 		close(rec.release)
+		releaseLog()
 		w.close()
 	})
 
-	// The worker takes the first evaluation and holds it in the store, so the
-	// queue is full from the second evaluation on.
+	// The worker holds the first evaluation, so the queue is full from the
+	// second one on and the third is dropped.
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
 	awaitSignal(t, started, "the worker to take the evaluation")
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-2"}, log)
-	// The third evaluation does not fit, so it is dropped and the warning
-	// about it blocks in the logger.
-	go w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
-	awaitSignal(t, entered, "the warning about the drop to reach the logger")
 
 	done := make(chan struct{})
 	go func() {
-		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-4"}, log)
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		releaseLog()
-		t.Fatal("a blocked logger held the writer's lock: the live route waits for the warning about a drop")
+		t.Fatal("the drop was reported on the caller's goroutine: a blocked logger held the request")
+	}
+	// The message itself does reach the logger, on the goroutine of the
+	// messages.
+	awaitSignal(t, entered, "the warning about the drop to reach the logger")
+	releaseLog()
+}
+
+// A logger that blocks must not hold up the drain: the queue has to empty, and
+// the shutdown waits for it.
+func TestShadowWriterDrainsWhileALoggerBlocks(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLog := func() { releaseOnce.Do(func() { close(release) }) }
+	log := slog.New(&blockingLogHandler{entered: entered, release: release})
+
+	// Every write is refused, so the drain produces one message per
+	// evaluation and the first of them blocks in the logger.
+	rec := &failingShadowRecorder{attempted: make(chan struct{}, 8)}
+	w := newShadowWriter(rec, 8)
+	t.Cleanup(func() {
+		releaseLog()
+		w.close()
+	})
+
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
+	awaitSignal(t, entered, "the warning about the failed write to reach the logger")
+
+	// The queue drains while the logger holds the first message: three more
+	// evaluations are accepted and written, and none of them waits for it.
+	for i := range 3 {
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: fmt.Sprintf("shadow-%d", i+2)}, log)
+	}
+	for range 4 {
+		awaitSignal(t, rec.attempted, "a write while the logger is blocked")
 	}
 	releaseLog()
+}
+
+// A message that arrives after the writer closed goes nowhere, and it must not
+// panic on the closed channel of the messages.
+func TestShadowWriterDropsANoticeAfterClose(t *testing.T) {
+	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+	w.close()
+	assert.NotPanics(t, func() {
+		w.notify(shadowNotice{reason: "a late message"})
+	})
+}
+
+// failingShadowRecorder refuses every write and reports each attempt, so a
+// test can watch the worker go through the queue.
+type failingShadowRecorder struct {
+	attempted chan struct{}
+}
+
+func (f *failingShadowRecorder) SaveShadowDecision(context.Context, store.ShadowDecisionRecord) error {
+	select {
+	case f.attempted <- struct{}{}:
+	default:
+	}
+	return errors.New("the store refused the evaluation")
 }
 
 // blockingLogHandler holds the first record it is given, so a test can see
