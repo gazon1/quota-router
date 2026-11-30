@@ -353,6 +353,20 @@ func (f *fakeShadowStore) QueryUsageRecords(_ context.Context, q store.UsageQuer
 	return out, nil
 }
 
+// awaitSignal waits for a signal with a bound. A test that waits for
+// something that never comes fails with a message instead of hanging.
+func awaitSignal[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
 // shadowFixture builds one persisted evaluation of a decision that selected
 // the given alias, with the live route behind it.
 func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store.ShadowDecisionRecord {
@@ -1161,7 +1175,7 @@ func TestShadowReportEitherSeesTheEvaluationAsOutstandingOrSeesItOutsideTheWindo
 	// accepts belongs to it if its stamp says so.
 	report, err := svc.Report(context.Background(), ShadowReportRequest{Since: w.started})
 	require.NoError(t, err)
-	<-accepted
+	awaitSignal(t, accepted, "the reader to accept the evaluation")
 
 	assert.Equal(t, int64(0), report.Writer.Pending,
 		"the report saw an evaluation it had read the state before")
@@ -1688,8 +1702,14 @@ func TestShadowWriterStampsTheEvaluationWhenItRegistersIt(t *testing.T) {
 
 	stamping := make(chan struct{})
 	allow := make(chan struct{})
+	var allowOnce sync.Once
+	release := func() { allowOnce.Do(func() { close(allow) }) }
+	// The test releases the stamp even when it fails, so the goroutine that
+	// waits for it does not stay behind.
+	t.Cleanup(release)
+	var stampOnce sync.Once
 	w.stamp = func() time.Time {
-		close(stamping)
+		stampOnce.Do(func() { close(stamping) })
 		<-allow
 		return time.Now().UTC()
 	}
@@ -1698,7 +1718,7 @@ func TestShadowWriterStampsTheEvaluationWhenItRegistersIt(t *testing.T) {
 		w.markPending(&rec)
 		close(registered)
 	}()
-	<-stamping
+	awaitSignal(t, stamping, "the writer to stamp the evaluation")
 
 	// The stamp is taken under the lock the registration takes: the lock is
 	// held while the stamp is due.
@@ -1712,8 +1732,8 @@ func TestShadowWriterStampsTheEvaluationWhenItRegistersIt(t *testing.T) {
 	default:
 	}
 
-	close(allow)
-	<-registered
+	release()
+	awaitSignal(t, registered, "the evaluation to be registered")
 	assert.Len(t, w.pendingTimes, 1, "the evaluation was not registered")
 	assert.Equal(t, rec.CreatedAt, w.state().OldestPendingAt,
 		"the state does not report the stamp of the registered evaluation")
@@ -1825,7 +1845,7 @@ func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
 			// The store holds every write until the test lets it through, so
 			// the test decides when the writer settles an evaluation and reads
 			// the state after every step instead of racing the worker.
-			gate := <-rec.gates
+			gate := awaitSignal(t, rec.gates, "the writer to take an evaluation")
 			for k := 1; k <= evaluations; k++ {
 				// The evaluation is still outstanding while the store holds it.
 				state := w.state()
@@ -1838,7 +1858,7 @@ func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
 					break
 				}
 				// The next write starts when the previous one was settled.
-				gate = <-rec.gates
+				gate = awaitSignal(t, rec.gates, "the writer to take the next evaluation")
 				state = w.state()
 				assert.Equal(t, int64(evaluations), state.Pending+state.Stored+state.Failed+state.Dropped,
 					"a snapshot of the writer lost an evaluation")
@@ -2337,12 +2357,17 @@ func TestShadowWriterEnqueueAfterCloseStartsNoWorker(t *testing.T) {
 func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLog := func() { releaseOnce.Do(func() { close(release) }) }
 	log := slog.New(&blockingLogHandler{entered: entered, release: release})
 
 	started := make(chan struct{})
 	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
 	w := newShadowWriter(rec, 1)
 	t.Cleanup(func() {
+		// The logger is released before the writer is closed: the worker can be
+		// inside it, and the shutdown waits for the worker.
+		releaseLog()
 		close(rec.release)
 		w.close()
 	})
@@ -2350,12 +2375,12 @@ func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
 	// The worker takes the first evaluation and holds it in the store, so the
 	// queue is full from the second evaluation on.
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
-	<-started
+	awaitSignal(t, started, "the worker to take the evaluation")
 	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-2"}, log)
 	// The third evaluation does not fit, so it is dropped and the warning
 	// about it blocks in the logger.
 	go w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
-	<-entered
+	awaitSignal(t, entered, "the warning about the drop to reach the logger")
 
 	done := make(chan struct{})
 	go func() {
@@ -2365,10 +2390,10 @@ func TestShadowWriterDoesNotHoldTheLockWhileItReportsADrop(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		close(release)
+		releaseLog()
 		t.Fatal("a blocked logger held the writer's lock: the live route waits for the warning about a drop")
 	}
-	close(release)
+	releaseLog()
 }
 
 // blockingLogHandler holds the first record it is given, so a test can see
