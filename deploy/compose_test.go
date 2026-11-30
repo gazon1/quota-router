@@ -218,6 +218,7 @@ func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
 func TestBackupScriptRemovesItsTemporaryCopyWhenItPublishes(t *testing.T) {
 	stub := newBackupStubs(t)
 	dest := filepath.Join(t.TempDir(), "backups")
+	sentinel := operatorFile(t, dest)
 
 	code, out, part := stub.run(t, dest, nil)
 
@@ -227,6 +228,7 @@ func TestBackupScriptRemovesItsTemporaryCopyWhenItPublishes(t *testing.T) {
 		"the temporary copy does not carry a temporary name: %s", part)
 	assert.NoFileExists(t, part, "backup.sh left its temporary copy behind")
 	assert.NotEmpty(t, stub.published(t, dest), "backup.sh published no backup")
+	assert.FileExists(t, sentinel, "the cleanup removed a file of the operator's")
 }
 
 // A copy that failed the verification is not a recovery point: it must not
@@ -234,12 +236,25 @@ func TestBackupScriptRemovesItsTemporaryCopyWhenItPublishes(t *testing.T) {
 func TestBackupScriptRemovesItsTemporaryCopyWhenTheVerificationFails(t *testing.T) {
 	stub := newBackupStubs(t)
 	dest := filepath.Join(t.TempDir(), "backups")
+	sentinel := operatorFile(t, dest)
 
 	code, out, part := stub.run(t, dest, []string{"STUB_VERIFY_RC=1"})
 
 	assert.Equal(t, 1, code, "backup.sh published a copy that did not verify: %s", out)
 	assert.NoFileExists(t, part, "backup.sh kept a copy that did not verify")
 	assert.Empty(t, stub.published(t, dest), "backup.sh published a copy that did not verify")
+	assert.FileExists(t, sentinel, "the cleanup removed a file of the operator's")
+}
+
+// operatorFile puts a file of the operator's own into the destination
+// directory and reports its name: the cleanup of the temporary copy must
+// leave it alone.
+func operatorFile(t *testing.T, dest string) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dest, 0o700))
+	path := filepath.Join(dest, "operator-file")
+	require.NoError(t, os.WriteFile(path, []byte("the operator's own file\n"), 0o600))
+	return path
 }
 
 // A copy that could not be published is kept: the operator moves it into
