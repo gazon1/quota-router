@@ -255,6 +255,55 @@ func TestMigration0012BackfillsTheOverrideMarkerFromLegacyPayloads(t *testing.T)
 	assert.Equal(t, 0, marker("shadow-damaged"), "a damaged payload was classified")
 }
 
+// TestMigration0012RollsBackAndKeepsTheRecords asserts the rollback path of
+// the override marker: the column goes away with the migration, the records
+// stay, and the schema comes back whole when the migration is applied again.
+func TestMigration0012RollsBackAndKeepsTheRecords(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO shadow_decisions (shadow_id, session_id, policy_version, config_fingerprint,
+			status, payload, created_at)
+		 VALUES ('shadow-1', 's1', 'v1', 'fp', 'ok', '{"request":{}}', ?)`,
+		ts(now))
+	require.NoError(t, err, "insert the shadow record")
+
+	// The rollback drops the marker column and nothing else.
+	result, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 12, result.Source.Version, "the rollback did not undo migration 12")
+
+	columns := func() []string {
+		rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('shadow_decisions')`)
+		require.NoError(t, err, "read the columns")
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name), "scan the column")
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err(), "iterate the columns")
+		return names
+	}
+	assert.NotContains(t, columns(), "override_requested", "the marker column survived the rollback")
+	assert.Contains(t, columns(), "payload", "the rollback took a column of the table with it")
+
+	// The record is still there and still readable.
+	var shadowID string
+	require.NoError(t, s.db.QueryRowContext(ctx,
+		`SELECT shadow_id FROM shadow_decisions WHERE shadow_id = 'shadow-1'`).Scan(&shadowID), "read the record")
+	assert.Equal(t, "shadow-1", shadowID)
+
+	// And the schema comes back whole.
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "apply the migration again")
+	assert.Contains(t, columns(), "override_requested", "the marker column did not come back")
+}
+
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a
 // bare "migration failed".
 func TestMigrateReportsAFailureClearly(t *testing.T) {

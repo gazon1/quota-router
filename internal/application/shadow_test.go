@@ -1492,6 +1492,37 @@ func TestShadowReportFailsCompletenessWhenTheWindowPredatesTheWriter(t *testing.
 	assert.Contains(t, completeness.Observed, "before the writer started", "the gate does not explain the missing coverage")
 }
 
+// A window that ends after the report was produced asks about evaluations
+// that have not happened yet: the writer counters cannot speak about them, so
+// the evidence of such a window is not certified complete.
+func TestShadowReportFailsCompletenessWhenTheWindowEndsInTheFuture(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{shadowFixture(t, "d1", "cc-coding", "cc-coding", at)},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: at.Add(-time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: at.Add(-time.Hour),
+		Until: time.Now().UTC().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met)
+	assert.Contains(t, completeness.Observed, "ends after the report was produced", "the gate does not explain the missing coverage")
+}
+
 // A window with more evaluations than the report may read is truncated: the
 // report analyses the newest ones and says that the rest were left unread.
 func TestShadowReportMarksTruncatedEvaluations(t *testing.T) {

@@ -1097,7 +1097,9 @@ func evaluationTruncationNote(window ShadowReportWindow) string {
 // process wrote and nothing before it. A window that opens before the writer
 // started holds evaluations this process never saw, and their counters cannot
 // speak about them — so the evidence of such a window is not certified
-// complete.
+// complete. A window that ends after the report was produced asks about
+// evaluations that have not happened yet, and the counters cannot speak about
+// them either.
 func writerCoverage(report *ShadowReport) (bool, string) {
 	writer := report.Writer
 	switch {
@@ -1108,6 +1110,8 @@ func writerCoverage(report *ShadowReport) (bool, string) {
 	case report.Window.Since.Before(writer.StartedAt):
 		gap := writer.StartedAt.Sub(report.Window.Since).Truncate(time.Second)
 		return false, fmt.Sprintf(", the window opened %s before the writer started: the counters cannot speak about those evaluations", gap)
+	case report.Window.Until.After(report.GeneratedAt):
+		return false, ", the window ends after the report was produced: the counters cannot speak about evaluations that have not happened yet"
 	default:
 		return true, fmt.Sprintf(", the writer covered the window (its counters run since %s)", writer.StartedAt.Format(time.RFC3339))
 	}
