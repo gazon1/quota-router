@@ -114,7 +114,7 @@ used, and aggregates them into fixed sections:
 | `actual_routes` | Outcomes, error classes, latency, TTFT and tokens, grouped **only** by the route that was actually used |
 | `observations` | Quota and health coverage at decision time, with the unknown reasons and the observation timestamps |
 | `mismatches` | The disagreements themselves, bounded to 50 entries, with a machine-readable category |
-| `writer` | What the shadow writer did: how many evaluations it wrote, how many failed, how many it dropped — and the scope of those counters |
+| `writer` | What the shadow writer did: how many evaluations it wrote, how many failed, how many it dropped, how many are still waiting to be written — and the scope of those counters |
 | `readiness` | `PASS`, `INSUFFICIENT_DATA` or `FAIL`, with the exact gates and what was observed |
 
 The observed events are read **by decision id**, in bounded batches: an
@@ -144,6 +144,11 @@ certified complete, and the gate says how much of the window the writer never
 saw. A deployment with no writer at all — a mode other than `shadow` — has no writer
 information and cannot certify completeness either.
 
+An evaluation that the writer has accepted but not written yet is counted as
+`pending`. It is not a hole — it is on its way to the store — but it is not
+evidence either, so the completeness gate holds the report to it as well: a
+window that still has an evaluation on its way cannot be certified complete.
+
 ### Readiness gates
 
 | Gate | Demand | Not met |
@@ -153,7 +158,7 @@ information and cannot certify completeness either.
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
-| `evidence_completeness` | No evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
+| `evidence_completeness` | No evaluation was dropped or failed, no evaluation is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
 ### The gates that state an invariant

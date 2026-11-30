@@ -1020,14 +1020,14 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated, %d evaluations could not be read%s%s",
-				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions,
+			Required: "no evaluation was dropped or failed, no evaluation is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d evaluations still waiting to be written, %d observed event reads truncated, %d evaluations could not be read%s%s",
+				report.Writer.Dropped, report.Writer.Failed, report.Writer.Pending, report.Window.UsageTruncatedDecisions,
 				a.totals.Unreadable, evaluationTruncationNote(report.Window), coverage),
-			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 &&
+			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && report.Writer.Pending == 0 &&
 				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
-			Detail: "a hole in the evidence is a hole in the conclusion",
+			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet",
 		},
 		{
 			Name:     "policy_reproduction",

@@ -1144,6 +1144,8 @@ func TestShadowReportShowsMixedFingerprints(t *testing.T) {
 type fakeWriterState struct {
 	dropped int64
 	failed  int64
+	// pending is how many evaluations are accepted but not written yet.
+	pending int64
 	// started is when the writer began counting. The zero time means the
 	// writer covered everything: it never says when it started.
 	started time.Time
@@ -1154,6 +1156,7 @@ func (f fakeWriterState) ShadowWriterState() ShadowWriterState {
 		QueueCapacity: shadowQueueCapacity,
 		Dropped:       f.dropped,
 		Failed:        f.failed,
+		Pending:       f.pending,
 		Scope:         "process",
 		StartedAt:     f.started,
 	}
@@ -1206,6 +1209,60 @@ func TestShadowReportFailsCompletenessOnFailedWrites(t *testing.T) {
 	require.NotNil(t, completeness, "the report has no evidence completeness gate")
 	assert.False(t, completeness.Met)
 	assert.Contains(t, completeness.Observed, "1 evaluations failed", "the gate does not report the failed writes")
+}
+
+// An evaluation that is accepted but not written yet is not in the evidence:
+// a report that certified the window while it was still on its way to the
+// store would certify a window it has not read.
+func TestShadowReportFailsCompletenessWhileAnEvaluationIsNotWrittenYet(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).WithWriterStats(fakeWriterState{pending: 1})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), report.Writer.Pending)
+	assert.Equal(t, ShadowReadinessInsufficientData, report.Readiness.Status, "reasons=%v", report.Readiness.Reasons)
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met)
+	assert.Contains(t, completeness.Observed, "1 evaluations still waiting", "the gate does not report the evaluations that are not written yet")
+}
+
+// The writer counts the evaluations it has not written yet, so the report can
+// refuse to certify a window that one of them belongs to.
+func TestShadowWriterCountsTheEvaluationsThatAreNotWrittenYet(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 4)
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+
+	state := w.state()
+	assert.Equal(t, int64(1), state.Pending, "the outstanding evaluation was not counted")
+
+	close(release)
+	require.Eventually(t, func() bool { return w.state().Pending == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was still outstanding after the write")
+	assert.Equal(t, int64(1), w.state().Stored)
+	w.close()
 }
 
 // The same alias served by another provider is another route: the suggestion

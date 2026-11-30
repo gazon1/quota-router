@@ -45,6 +45,11 @@ type ShadowWriterState struct {
 	// Dropped is how many evaluations were dropped because the queue was
 	// full. A dropped evaluation is a hole in the evidence.
 	Dropped int64 `json:"dropped"`
+	// Pending is how many evaluations are accepted but not written yet: they
+	// sit in the queue or are being written. They are not a hole yet, but
+	// they are not evidence either, so a report that certifies a window
+	// while they are outstanding would certify a window it has not read.
+	Pending int64 `json:"pending"`
 	// Scope says what the counters cover: they are process-local, so a
 	// restart resets them. They say nothing about a window that predates
 	// this process.
@@ -77,6 +82,7 @@ type shadowWriter struct {
 	stored  atomic.Int64
 	failed  atomic.Int64
 	dropped atomic.Int64
+	pending atomic.Int64
 }
 
 // newShadowWriter creates a writer with a bounded queue.
@@ -102,9 +108,14 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 		w.wg.Add(1)
 		go w.run()
 	})
+	// The counter goes up before the evaluation is handed over, because the
+	// worker may take it from the queue the moment it is sent; a counter that
+	// went up afterwards could drop below zero.
+	w.pending.Add(1)
 	select {
 	case w.queue <- rec:
 	default:
+		w.pending.Add(-1)
 		w.dropped.Add(1)
 		w.logWarn("the write queue is full")
 	}
@@ -120,6 +131,8 @@ func (w *shadowWriter) run() {
 		ctx, cancel := context.WithTimeout(context.Background(), shadowWriteTimeout)
 		err := w.rec.SaveShadowDecision(ctx, rec)
 		cancel()
+		// The evaluation is no longer outstanding, whatever the write did.
+		w.pending.Add(-1)
 		if err != nil {
 			w.failed.Add(1)
 			w.logError("store shadow evaluation", err)
@@ -157,6 +170,7 @@ func (w *shadowWriter) state() ShadowWriterState {
 		Stored:        w.stored.Load(),
 		Failed:        w.failed.Load(),
 		Dropped:       w.dropped.Load(),
+		Pending:       w.pending.Load(),
 		Scope:         "process",
 		StartedAt:     w.started,
 	}
