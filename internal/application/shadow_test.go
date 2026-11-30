@@ -213,6 +213,44 @@ func TestShadowWriterDropsWhenTheQueueIsFull(t *testing.T) {
 
 	close(release)
 	w.close()
+
+	// The dropped evaluations leave no trace behind: nothing stays
+	// outstanding, and the counters say what happened to every evaluation.
+	state = w.state()
+	assert.Equal(t, int64(0), state.Pending, "a dropped evaluation stayed outstanding")
+	assert.True(t, state.OldestPendingAt.IsZero(), "a dropped evaluation kept its timestamp")
+	assert.Equal(t, int64(5), state.Stored+state.Dropped,
+		"an evaluation was neither written nor dropped")
+}
+
+// An evaluation the writer cannot take is dropped, and an evaluation it
+// cannot write is a failure: neither leaves an outstanding evaluation behind,
+// or the report would wait for a window that can never be certified.
+func TestShadowWriterSettlesTheEvaluationsItCannotWrite(t *testing.T) {
+	t.Run("closed writer", func(t *testing.T) {
+		dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
+		w := newShadowWriter(dec, 4)
+		w.close()
+
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+		state := w.state()
+		assert.Equal(t, int64(1), state.Dropped, "a closed writer did not drop the evaluation")
+		assert.Equal(t, int64(0), state.Pending, "a closed writer left an evaluation outstanding")
+		assert.True(t, state.OldestPendingAt.IsZero(), "a closed writer kept a timestamp")
+	})
+
+	t.Run("failed write", func(t *testing.T) {
+		dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, shadowErr: errors.New("boom")}
+		w := newShadowWriter(dec, 4)
+		w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+		w.close()
+
+		state := w.state()
+		assert.Equal(t, int64(1), state.Failed, "the failed write was not counted")
+		assert.Equal(t, int64(0), state.Stored, "a failed write was counted as stored")
+		assert.Equal(t, int64(0), state.Pending, "the failed evaluation stayed outstanding")
+		assert.True(t, state.OldestPendingAt.IsZero(), "the failed evaluation kept its timestamp")
+	})
 }
 
 // Without a consistent snapshot there is nothing to suggest: the evaluation is
@@ -1415,7 +1453,10 @@ func TestShadowWriterCountsTheEvaluationsThatAreNotWrittenYet(t *testing.T) {
 	close(release)
 	require.Eventually(t, func() bool { return w.state().Pending == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the evaluation was still outstanding after the write")
-	assert.Equal(t, int64(1), w.state().Stored)
+	state = w.state()
+	assert.Equal(t, int64(1), state.Stored)
+	assert.True(t, state.OldestPendingAt.IsZero(),
+		"the written evaluation kept its timestamp in the outstanding list")
 	w.close()
 }
 
