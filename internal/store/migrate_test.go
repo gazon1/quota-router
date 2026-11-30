@@ -292,16 +292,29 @@ func TestMigration0012RollsBackAndKeepsTheRecords(t *testing.T) {
 	assert.NotContains(t, columns(), "override_requested", "the marker column survived the rollback")
 	assert.Contains(t, columns(), "payload", "the rollback took a column of the table with it")
 
-	// The record is still there and still readable.
-	var shadowID string
+	// The record is still there and still readable, with the payload it was
+	// stored with: a rollback that keeps the row but loses the payload would
+	// leave an evaluation nothing can read.
+	var (
+		shadowID string
+		payload  string
+	)
 	require.NoError(t, s.db.QueryRowContext(ctx,
-		`SELECT shadow_id FROM shadow_decisions WHERE shadow_id = 'shadow-1'`).Scan(&shadowID), "read the record")
+		`SELECT shadow_id, payload FROM shadow_decisions WHERE shadow_id = 'shadow-1'`).Scan(&shadowID, &payload),
+		"read the record")
 	assert.Equal(t, "shadow-1", shadowID)
+	assert.Equal(t, `{"request":{}}`, payload, "the rollback changed the payload of the record")
 
 	// And the schema comes back whole.
 	_, err = provider.Up(ctx)
 	require.NoError(t, err, "apply the migration again")
 	assert.Contains(t, columns(), "override_requested", "the marker column did not come back")
+
+	// The record is readable through the store the application uses.
+	records, err := s.ShadowDecisions(ctx, time.Time{}, time.Time{}, 10)
+	require.NoError(t, err, "read the records through the store")
+	require.Len(t, records, 1, "the record did not survive the rollback")
+	assert.Equal(t, `{"request":{}}`, records[0].Payload, "the payload did not survive the rollback")
 }
 
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a
