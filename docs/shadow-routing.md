@@ -154,6 +154,15 @@ The writer timestamps an evaluation when it accepts it, so an evaluation that
 belongs to the window is either in the store or counted as pending: the two
 cannot come apart.
 
+The report knows *which* window an outstanding evaluation belongs to. It closes
+the window before it takes the writer state and before it reads the
+evaluations, so an evaluation the writer accepts after that carries a later
+timestamp and lies outside the window. The writer reports the timestamp of the
+oldest outstanding evaluation (`oldest_pending_at`), and the completeness gate
+holds a window back only while an evaluation **of that window** is still being
+written: an evaluation that was accepted after the window closed belongs to a
+later window and says nothing about this one.
+
 ### Readiness gates
 
 | Gate | Demand | Not met |
@@ -163,7 +172,7 @@ cannot come apart.
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
-| `evidence_completeness` | No evaluation was dropped or failed, no evaluation is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
+| `evidence_completeness` | No evaluation was dropped or failed, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
 
 ### The gates that state an invariant

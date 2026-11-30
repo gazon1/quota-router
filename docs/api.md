@@ -193,13 +193,14 @@ by the route that was actually used, the quota/health freshness and unknown
 coverage at decision time, the mismatches, what the shadow writer wrote, failed
 or dropped and how many evaluations are still waiting to be written
 (process-local counters that reset on a restart, with the scope and
-the time the writer started), and a readiness status of `PASS`,
+the time the writer started, and the timestamp of the oldest evaluation that
+is still waiting to be written), and a readiness status of `PASS`,
 `INSUFFICIENT_DATA` or `FAIL` with
 the exact gates behind it. The `window` section says when a read was cut short
 (`usage_truncated`, `evaluations_truncated`), and the readiness is
 `INSUFFICIENT_DATA` whenever the evidence has a hole in it — a dropped or failed
-write, an evaluation that has not been written yet, a truncated read, an
-evaluation left unread, or a window that opens
+write, an evaluation of the window that has not been written yet, a truncated
+read, an evaluation left unread, or a window that opens
 before the writer started or that ends after the report was produced.
 
 `400 invalid_request` for an unreadable window bound, `503 unavailable` when
