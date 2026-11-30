@@ -132,6 +132,12 @@ type shadowWriter struct {
 	// waits for the transition to finish and never sees an evaluation that
 	// is half-moved.
 	settleHook func()
+	// dropHook runs inside enqueue's critical section, right after the drop
+	// is counted and before the message about it is handed over. It is a
+	// field so a test can hold the drop exactly where a shutdown would have
+	// to interleave to lose the message, and prove that the message is
+	// handed over under the lock that shutdown takes.
+	dropHook func()
 }
 
 // newShadowWriter creates a writer with a bounded queue.
@@ -156,13 +162,25 @@ type shadowNotice struct {
 	err    error
 }
 
-// notify hands one operational message to the goroutine that writes it. It
-// never blocks on the logger and never drops the live route for it: a message
-// that does not fit in the queue is left out, because the counters behind the
-// messages are the fact and the message is only the diagnostic.
+// notify hands one operational message to the goroutine that writes it.
 func (w *shadowWriter) notify(n shadowNotice) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.notifyLocked(n)
+}
+
+// notifyLocked is notify for a caller that already holds the lock that guards
+// the notices channel. It never blocks on the logger and never drops the live
+// route for a message: a message that does not fit in the queue is left out,
+// because the counters behind the messages are the fact and the message is
+// only the diagnostic.
+//
+// The message has to be handed over under the lock that close() takes, not
+// after it is released: a caller that counted a drop and then released the
+// lock could lose the message to a shutdown that closed the channel in the
+// meantime, and the warning about a lost evaluation is exactly what an
+// operator must not have to go without.
+func (w *shadowWriter) notifyLocked(n shadowNotice) {
 	if w.noticesClosed {
 		// The writer has closed and its reporting goroutine is on its way
 		// out: a message written after that point has nowhere to go. The
@@ -198,7 +216,6 @@ func (w *shadowWriter) report() {
 // route, and the request that lost its evaluation is over by the time the
 // message is due. The drop is already counted when the message is due.
 func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger) {
-	dropped := false
 	w.mu.Lock()
 	// A closed writer starts nothing: the worker would outlive the shutdown
 	// and its wait group would be raised after the wait had begun.
@@ -227,12 +244,16 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	case w.queue <- rec:
 	default:
 		w.dropPending()
-		dropped = true
+		// The message about the drop is handed over while the lock is still
+		// held: the drop is already counted, and a shutdown that followed
+		// the release would close the channel of the messages and lose the
+		// warning about the evaluation that was just lost.
+		if w.dropHook != nil {
+			w.dropHook()
+		}
+		w.notifyLocked(shadowNotice{reason: "the write queue is full"})
 	}
 	w.mu.Unlock()
-	if dropped {
-		w.notify(shadowNotice{reason: "the write queue is full"})
-	}
 }
 
 // markPending registers an accepted evaluation that is not written yet, and

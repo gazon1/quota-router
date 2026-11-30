@@ -2598,6 +2598,73 @@ func TestShadowWriterDrainsWhileALoggerBlocks(t *testing.T) {
 	releaseLog()
 }
 
+// A drop that is counted just before a shutdown still reaches the log: the
+// message is handed over under the lock that the shutdown takes, so a close
+// cannot slip between the count and the warning.
+func TestShadowWriterKeepsTheDropMessageAcrossAShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLog := func() { releaseOnce.Do(func() { close(release) }) }
+	log := slog.New(&blockingLogHandler{entered: entered, release: release})
+
+	started := make(chan struct{})
+	held := make(chan struct{})
+	proceed := make(chan struct{})
+	rec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: make(chan struct{}), started: started}
+	w := newShadowWriter(rec, 1)
+	// The drop is held inside the critical section of enqueue, before the
+	// message is handed over, which is exactly where a shutdown would have
+	// to interleave to lose it.
+	var heldOnce sync.Once
+	var proceedOnce sync.Once
+	releaseProceed := func() { proceedOnce.Do(func() { close(proceed) }) }
+	w.dropHook = func() {
+		heldOnce.Do(func() { close(held) })
+		<-proceed
+	}
+	var storeOnce sync.Once
+	releaseStore := func() { storeOnce.Do(func() { close(rec.release) }) }
+	t.Cleanup(func() {
+		releaseProceed()
+		releaseStore()
+		releaseLog()
+		w.close()
+	})
+
+	// One evaluation is written, one waits in the queue and the third is
+	// dropped, so the drop hook runs.
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, log)
+	awaitSignal(t, started, "the worker to take the evaluation")
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-2"}, log)
+	go w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-3"}, log)
+	awaitSignal(t, held, "the drop to be counted")
+
+	// The shutdown starts while the drop is held: it cannot close the
+	// channel of the messages, because the lock of the send is still held.
+	closed := make(chan struct{})
+	go func() {
+		releaseStore()
+		releaseLog()
+		w.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		releaseProceed()
+		t.Fatal("the shutdown finished under the drop: it closed the channel of the messages")
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseProceed()
+
+	// The message about the drop reaches the logger, and the shutdown ends.
+	awaitSignal(t, entered, "the warning about the drop to reach the logger")
+	releaseLog()
+	awaitSignal(t, closed, "the shutdown to finish")
+
+	assert.Equal(t, int64(1), w.state().Dropped, "the drop was not counted")
+}
+
 // A message that arrives after the writer closed goes nowhere, and it must not
 // panic on the closed channel of the messages.
 func TestShadowWriterDropsANoticeAfterClose(t *testing.T) {

@@ -70,7 +70,9 @@ Because the branch is read-only with respect to live routing:
   never by the writer that drains the queue. A logger that blocks holds neither
   the live route nor the drain, and the shutdown does not wait for a message
   that is never written. The messages are a diagnostic and may be left out
-  under pressure; the counters in the readiness report are the fact;
+  under pressure; the counters in the readiness report are the fact. A message
+  about a drop is handed over before the writer finishes shutting down, so a
+  shutdown cannot hide the warning about an evaluation that was just lost;
 - no prompt, conversation history, model response, tool argument or secret is
   persisted — only the routing metadata the request contract already carries.
 
