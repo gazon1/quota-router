@@ -1233,6 +1233,28 @@ func TestShadowReportDoesNotCountARecordWhoseShadowIDDoesNotCarryItsDecisionIDAs
 		"a record whose shadow id does not carry its decision id was counted as policy evidence")
 }
 
+// The shadow id carries the decision id in full: it is the decision id
+// behind the fixed "shadow-" prefix and nothing else. A shadow id that only
+// ends with the decision id carries an id of its own in front of it, so it
+// names another evaluation, and a record that names two evaluations is not
+// evidence about either of them.
+func TestShadowReportDoesNotCountARecordWhoseShadowIDOnlyEndsWithItsDecisionIDAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "123456", "cc-coding", "cc-coding", at)
+	rec.ShadowID = "shadow-decision-123456"
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a record whose shadow id is more than its decision id was counted as readable")
+	assert.Equal(t, map[string]int{UnreadableIdentityMismatch: 1}, report.Totals.UnreadableReasons,
+		"the report does not say that the record contradicts itself about its identity")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a record whose shadow id is more than its decision id was counted as policy evidence")
+}
+
 // The report either sees an evaluation of its window as outstanding, or the
 // evaluation is outside the window: an evaluation that belongs to the window
 // and is in neither the store nor the outstanding list is a hole in the
