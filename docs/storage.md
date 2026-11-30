@@ -339,6 +339,46 @@ needs free space for the same amount again — a 2 GiB database needs roughly
 starting: a snapshot that runs out of space fails with `SQLITE_FULL`, and
 nothing is published.
 
+The volume needs more than that over time. A snapshot leaves the volume only
+after the backup has been published, so a run that fails earlier leaves its
+snapshot behind on purpose: the volume copy and the host copy are the two
+copies of the backup, and one of them must survive every failure. Every such
+run therefore leaves **a full copy of the database** in the volume. The free
+space the volume needs is the space those snapshots take **plus** one more
+full copy for the next run: with one abandoned snapshot of a 2 GiB database
+the volume needs about 4 GiB free, not 2 GiB. A volume that is filled with
+snapshots fails the next snapshot with `SQLITE_FULL`, and the run that fails
+then leaves its own snapshot behind as well.
+
+**The snapshots a failed run leaves behind.** They are the
+`quota-router-<YYYYMMDD-HHMMSS>-<pid>.db` files in `/var/lib/quota-router`
+of the `controller-db` volume. The live database is `quota-router.db` and the
+files next to it are `quota-router.db-wal` and `quota-router.db-shm`; none of
+them matches that pattern. Look before removing anything:
+
+```sh
+docker compose exec -T quota-controller ls -l /var/lib/quota-router/
+```
+
+The name carries the process id of the `backup.sh` that took the snapshot. A
+snapshot whose process is still running belongs to a backup that is in flight,
+and removing it would take the copy away from that run — check it on the host
+before every removal:
+
+```sh
+ps -o pid,etime,cmd -p <pid>          # for every snapshot that is listed
+```
+
+Remove only the snapshots whose run is over, and remove them one at a time,
+looking again after each one: a backup that starts meanwhile must never be
+touched, and its own snapshot is still a copy that has to survive. The name
+is the whole path, so there is nothing to delete by accident:
+
+```sh
+docker compose exec -T quota-controller rm -f \
+  /var/lib/quota-router/quota-router-<YYYYMMDD-HHMMSS>-<pid>.db
+```
+
 `backup.sh` takes the snapshot with the controller's own `backup` subcommand
 (`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
 volume and verifies the copy. It names the file
