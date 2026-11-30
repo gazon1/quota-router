@@ -273,6 +273,15 @@ which of them to fix:
 | `no_result` | the payload holds no outcome of an evaluation |
 | `identity_mismatch` | the payload contradicts the record it is stored with: the policy version, the selected route, the reason, the decision id or the shadow id |
 
+The decision id is compared conditionally: the payload holds the id of the
+decision the branch made, and the record names the live decision the evaluation
+belongs to. The two are the same id only when the branch reproduced the live
+route — a branch that suggested another route has an id of its own, and that is
+not a contradiction. The shadow id is the third copy of that identity: it is
+built from the live decision id, so a record whose shadow id does not carry the
+decision id it names is a record whose copies were changed together, and the
+agreement of the other two says nothing about it.
+
 Such an evaluation is counted in
 `totals.evaluations` and `totals.completed` and in `totals.unreadable`, and it
 is excluded from the evidence exactly like an override-backed one — it is no
