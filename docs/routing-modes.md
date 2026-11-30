@@ -192,8 +192,8 @@ curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
 
 | Readiness | Meaning |
 |---|---|
-| `PASS` | The gates are met: the evidence comes from requests the policy routed on its own, it spans the configured duration, the correlated sample is large enough, no evaluation failed, no evaluation could not be read, no read was truncated, no evaluation is still waiting to be written, and every evaluation of policy evidence reproduced the live route. |
-| `INSUFFICIENT_DATA` | Not enough evidence yet, or the evidence has a hole (a dropped write, an evaluation that could not be read, a truncated read, an evaluation that has not been written yet, a window that predates the writer), or the traffic carried explicit overrides that answer no policy question. |
+| `PASS` | The gates are met: the evidence comes from requests the policy routed on its own, it spans the configured duration, the correlated sample is large enough, no evaluation failed for want of a consistent snapshot, no write failed or was dropped, no evaluation could not be read, no read was truncated, no evaluation is still waiting to be written, and every evaluation of policy evidence reproduced the live route. |
+| `INSUFFICIENT_DATA` | Not enough evidence yet, or the evidence has a hole (a dropped write, a failed write, an evaluation that could not be read, a truncated read, an evaluation that has not been written yet, a window that predates the writer), or the traffic carried explicit overrides that answer no policy question. |
 | `FAIL` | The evidence contradicts the policy: an evaluation suggested a different route than the one that was used. |
 
 `PASS` is evidence for a review, not an authorization. Shadow mode cannot
