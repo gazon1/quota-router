@@ -2665,6 +2665,31 @@ func TestShadowWriterKeepsTheDropMessageAcrossAShutdown(t *testing.T) {
 	assert.Equal(t, int64(1), w.state().Dropped, "the drop was not counted")
 }
 
+// A full queue of messages leaves the next one out instead of holding the
+// caller: the counters are the fact and the diagnostic must never become a
+// reason to wait.
+func TestShadowWriterLeavesOutANoticeThatDoesNotFit(t *testing.T) {
+	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+	// The messages fill the queue: nothing drains it, because no worker was
+	// ever started.
+	for range shadowNoticeQueue {
+		w.notify(shadowNotice{reason: "a message"})
+	}
+	assert.Len(t, w.notices, shadowNoticeQueue, "the queue did not take the messages that fit")
+
+	done := make(chan struct{})
+	go func() {
+		w.notify(shadowNotice{reason: "the message that does not fit"})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a full queue of messages held the caller: the drop has to be left out")
+	}
+	assert.Len(t, w.notices, shadowNoticeQueue, "a message that did not fit was counted as queued")
+}
+
 // A message that arrives after the writer closed goes nowhere, and it must not
 // panic on the closed channel of the messages.
 func TestShadowWriterDropsANoticeAfterClose(t *testing.T) {
