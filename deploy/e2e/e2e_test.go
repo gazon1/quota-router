@@ -130,12 +130,42 @@ func loadSmokeConfig(t *testing.T) smokeConfig {
 // TestDeploymentSmoke walks the deployment through the scenarios it has to
 // survive. The subtests run in order, because each one leaves the deployment
 // in the state the next one expects.
+//
+// The lifecycle is written as phases. A phase names what it covers, and the
+// phase before it tells the reader what the phase needs: the outage phase
+// needs the routing decision the first phase took, and the accounting phase
+// needs the rows every phase before it wrote.
 func TestDeploymentSmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	run := &smokeRun{cfg: loadSmokeConfig(t)}
 
+	// The agent's own lifecycle: the deployment routes, serves and records.
+	phaseAgentLifecycle(t, ctx, run)
+	// What the proxy's callback channel records about the attempts it served.
+	phaseCallbackChannel(t, ctx, run)
+	// The provider double keeps no field of a request it does not expect.
+	phaseCallLogSafety(t, run)
+	// The controller fails closed, the manual route serves the outage and
+	// the controller comes back with its state.
+	phaseControllerOutage(t, ctx, run)
+	// The quota and the provider fail in the ways the deployment has to
+	// survive.
+	phaseProviderFailures(t, ctx, run)
+	// The deployment is reachable where it has to be and nowhere else.
+	phaseNetworkBoundary(t, ctx, run)
+	// The last phase reads the evidence every phase before it left.
+	phaseAccounting(t, ctx, run)
+}
+
+// phaseAgentLifecycle proves the agent's own path through the deployment: the
+// routing request carries metadata only, and a route, a call and a report
+// complete the attempt the controller stores.
+//
+// It needs nothing from another phase, and it leaves the routing decision
+// the outage phase and the accounting phase read.
+func phaseAgentLifecycle(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("the routing request carries metadata only", func(t *testing.T) {
 		scenarioRoutingMetadata(t, ctx, run)
 	})
@@ -143,23 +173,44 @@ func TestDeploymentSmoke(t *testing.T) {
 	t.Run("a route, a call and a report", func(t *testing.T) {
 		scenarioRouteCallReport(t, ctx, run)
 	})
+}
 
+// phaseCallbackChannel proves what the proxy's callback channel records
+// about the attempts it served: the attempt itself, a stream that broke
+// after a chunk and a caller that walked away in the middle of one.
+//
+// It needs the deployment that the first phase left serving.
+func phaseCallbackChannel(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("the proxy callback reports the attempt", func(t *testing.T) {
-		scenarioProxyCallbackReport(t, ctx, run)
+		scenarioCallbackAttempt(t, ctx, run)
 	})
 
 	t.Run("an interrupted stream is reported as a partial stream", func(t *testing.T) {
-		scenarioInterruptedStream(t, ctx, run)
+		scenarioCallbackPartialStream(t, ctx, run)
 	})
 
 	t.Run("a caller that walks away is reported as a cancellation", func(t *testing.T) {
-		scenarioCancelledStream(t, ctx, run)
+		scenarioCallbackCancellation(t, ctx, run)
 	})
+}
 
+// phaseCallLogSafety proves that the provider double writes down no field of
+// a request it does not expect.
+//
+// It needs the deployment that the phases before it left serving.
+func phaseCallLogSafety(t *testing.T, run *smokeRun) {
 	t.Run("the call log keeps no untrusted request field", func(t *testing.T) {
-		scenarioCallLogSafety(t, ctx, run)
+		scenarioCallLogSafety(t, run)
 	})
+}
 
+// phaseControllerOutage proves that a controller outage fails closed, that
+// the explicit manual route serves the traffic meanwhile, and that the
+// controller comes back with the state it had before.
+//
+// It needs the routing decision of the agent lifecycle: the decision has to
+// survive the restart.
+func phaseControllerOutage(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("a controller outage fails closed", func(t *testing.T) {
 		scenarioControllerOutage(t, ctx, run)
 	})
@@ -171,7 +222,13 @@ func TestDeploymentSmoke(t *testing.T) {
 	t.Run("the controller restarts and keeps its state", func(t *testing.T) {
 		scenarioControllerRestart(t, ctx, run)
 	})
+}
 
+// phaseProviderFailures proves that an unusable quota does not route and
+// that a provider failure is bounded and is not retried blindly.
+//
+// It needs the deployment that the phases before it left serving.
+func phaseProviderFailures(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("an unusable quota does not route", func(t *testing.T) {
 		scenarioUnusableQuota(t, ctx, run)
 	})
@@ -179,7 +236,14 @@ func TestDeploymentSmoke(t *testing.T) {
 	t.Run("a provider failure is bounded and is not retried blindly", func(t *testing.T) {
 		scenarioProviderFailure(t, ctx, run)
 	})
+}
 
+// phaseNetworkBoundary proves that the deployment publishes its two API ports
+// on the loopback only and that the agent works from inside the compose
+// network.
+//
+// It needs the deployment that the phases before it left serving.
+func phaseNetworkBoundary(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("the network boundary holds", func(t *testing.T) {
 		scenarioNetworkBoundary(t, ctx, run)
 	})
@@ -187,9 +251,16 @@ func TestDeploymentSmoke(t *testing.T) {
 	t.Run("the agent lifecycle works from inside the compose network", func(t *testing.T) {
 		scenarioInNetworkAgent(t, ctx, run)
 	})
+}
 
+// phaseAccounting reads the deployment's own database and checks that it
+// holds exactly the attempts the run made, and that neither the container
+// logs nor the provider double's call log carry the prompt or a credential.
+//
+// It needs every phase before it: the accounting reads the rows they wrote.
+func phaseAccounting(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("no prompt and no key in the logs", func(t *testing.T) {
-		scenarioLogsCarryNoSecret(t, ctx, run)
+		scenarioLogsCarryNoSecret(t, run)
 	})
 
 	t.Run("the accounting holds", func(t *testing.T) {

@@ -236,8 +236,9 @@ double that was recreated under it leaves those connections pointing at a
 container that is gone, so the proxy hangs instead of answering.
 
 The scenarios live in `deploy/e2e` behind the `e2e` build tag - the ordered
-lifecycle in `e2e_test.go`, the scenarios in the files named after their
-responsibility (`routing_scenarios_test.go`, `provider_scenarios_test.go`,
+lifecycle, written as the phases of the run, in `e2e_test.go`, the scenarios in
+the files named after their responsibility (`routing_scenarios_test.go`,
+`provider_scenarios_test.go`, `callback_scenarios_test.go`,
 `network_scenarios_test.go`, `accounting_test.go`) and the shared helpers in
 `helpers_test.go`. The ordinary `go test ./...` run does not need Docker and
 does not run them:

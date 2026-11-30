@@ -15,7 +15,7 @@ import (
 
 // scenarioLogsCarryNoSecret proves that neither the container logs nor the
 // provider double's own call log carry the prompt or a credential.
-func scenarioLogsCarryNoSecret(t *testing.T, ctx context.Context, run *smokeRun) {
+func scenarioLogsCarryNoSecret(t *testing.T, run *smokeRun) {
 	t.Helper()
 	out, err := run.compose(t, "logs", "--no-color")
 	if err != nil {
