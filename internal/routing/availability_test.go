@@ -38,7 +38,7 @@ func selectState(now time.Time) SelectState {
 // selNow is Friday 2026-11-27 12:00 UTC.
 func TestSelectExcludesModelInsideWindow(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	d := sel.Select(baseRequest(), selectState(selNow))
 	// cc-fast is the next route in configured order; the window removed only the
@@ -56,7 +56,7 @@ func TestSelectExcludesModelInsideWindow(t *testing.T) {
 // it ends selects the model again with no scheduler, reload or restart.
 func TestSelectEligibleImmediatelyAfterWindow(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	// Inclusive start, exclusive end: these two instants are the boundary.
 	d := sel.Select(baseRequest(), selectState(time.Date(2026, time.November, 27, 11, 0, 0, 0, time.UTC)))
@@ -76,7 +76,7 @@ func TestSelectWindowUsesConfiguredZone(t *testing.T) {
 		Timezone: "Asia/Yerevan",
 		Windows:  []settings.UnavailableWindow{{Days: []string{"saturday"}, Start: "12:00", End: "13:00"}},
 	})
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	d := sel.Select(baseRequest(), selectState(instant))
 	assert.Equal(t, "cc-fast", d.SelectedAlias, "want the Yerevan noon window to exclude cc-coding")
 
@@ -84,7 +84,7 @@ func TestSelectWindowUsesConfiguredZone(t *testing.T) {
 		Timezone: "Asia/Yerevan",
 		Windows:  []settings.UnavailableWindow{{Days: []string{"saturday"}, Start: "08:00", End: "09:00"}},
 	})
-	sel = Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	d = sel.Select(baseRequest(), selectState(instant))
 	assert.Equal(t, "cc-coding", d.SelectedAlias, "want the UTC hour not to be read as local")
 }
@@ -93,7 +93,7 @@ func TestSelectWindowUsesConfiguredZone(t *testing.T) {
 // the affinity stage, so a session on a model that entered its window moves.
 func TestSelectAffinityCannotBypassWindow(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	state := selectState(selNow)
 	state.Affinity = &Affinity{SessionID: req.SessionID, Alias: "cc-coding", ExpiresAt: selNow.Add(time.Hour)}
@@ -113,21 +113,20 @@ func TestSelectAffinityCannotBypassWindow(t *testing.T) {
 
 func TestSelectOverrideCannotBypassWindow(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	req := baseRequest()
 	req.Override = &ManualOverride{ModelAlias: "cc-coding"}
 
 	d := sel.Select(req, selectState(selNow))
 	assert.False(t, d.OverrideApplied, "override was honored for a model inside its unavailable window")
 	assert.NotEqual(t, "cc-coding", d.SelectedAlias, "want the override target rejected")
-	assert.Equal(t, "cc-fast", d.SelectedAlias, "want normal selection to continue")
-	var rejected bool
-	for _, reason := range d.Reasons {
-		if strings.Contains(reason, `manual override "cc-coding" rejected`) && strings.Contains(reason, "not eligible after hard constraints") {
-			rejected = true
-		}
-	}
-	assert.True(t, rejected, "reasons = %v, want an explanation that the override target was ineligible", d.Reasons)
+	// A refused override refuses the request: it is never answered with
+	// another route the caller did not ask for.
+	assert.Empty(t, d.SelectedAlias, "want the request refused, not answered with another route")
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonModelUnavailableWindow, d.OverrideReasonCode)
+	assert.Equal(t, ReasonModelUnavailableWindow, d.NoRouteReasonCode)
+	assert.Contains(t, strings.Join(d.Reasons, " "), "not eligible", "reasons = %v, want an explanation that the override target was ineligible", d.Reasons)
 }
 
 // Every configured route inside its window leaves the existing no-eligible-model
@@ -136,7 +135,7 @@ func TestSelectNoEligibleWhenEveryModelIsInWindow(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
 	cfg = withUnavailable(cfg, "cc-fast", inWindow([]string{"friday"}, "11:00", "13:00"))
 	cfg = withUnavailable(cfg, "mm-general", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 
 	d := sel.Select(baseRequest(), selectState(selNow))
 	assert.Equal(t, "", d.SelectedAlias, "want none")
@@ -152,7 +151,7 @@ func TestSelectNoEligibleWhenEveryModelIsInWindow(t *testing.T) {
 // the exclusion text an operator reads from the audit log.
 func TestSelectWindowExplanationIsStable(t *testing.T) {
 	cfg := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"friday"}, "11:00", "13:00"))
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
 	state := selectState(selNow)
 
 	d1 := sel.Select(baseRequest(), state)
@@ -169,8 +168,8 @@ func TestDecisionIDCoversConfiguredWindows(t *testing.T) {
 	plain := testConfig()
 	windowed := withUnavailable(testConfig(), "cc-coding", inWindow([]string{"monday"}, "11:00", "13:00"))
 	// selNow is a Friday, so neither decision is excluded by the window itself.
-	d1 := Selector{Catalogue: settings.Catalogue{ModelAliases: plain.ModelAliases, Routing: plain.Routing}}.Select(baseRequest(), selectState(selNow))
-	d2 := Selector{Catalogue: settings.Catalogue{ModelAliases: windowed.ModelAliases, Routing: windowed.Routing}}.Select(baseRequest(), selectState(selNow))
+	d1 := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: plain.ModelAliases, Routing: plain.Routing}}.Select(baseRequest(), selectState(selNow))
+	d2 := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: windowed.ModelAliases, Routing: windowed.Routing}}.Select(baseRequest(), selectState(selNow))
 	assert.Equal(t, d2.SelectedAlias, d1.SelectedAlias, "selection differs")
 	assert.NotEqual(t, d2.DecisionID, d1.DecisionID, "decision id must depend on the configured schedule")
 }

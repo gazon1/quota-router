@@ -20,6 +20,7 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 		}
 	}
 	write(PolicyVersion)
+	write(d.RoutingMode)
 	write(configFingerprint(cfg))
 	write(fmt.Sprintf("%d", req.Version), req.SessionID, string(req.TaskClass))
 	if req.Capabilities != nil {
@@ -33,7 +34,7 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 		write("no-preference")
 	}
 	if req.Override != nil {
-		write(req.Override.ModelAlias)
+		write(req.Override.Provider, req.Override.ModelAlias)
 	} else {
 		write("no-override")
 	}

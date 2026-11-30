@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // configEnvKeys is every variable the loader reads, for the empty-value test.
@@ -435,27 +437,26 @@ func cleanEnv(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 }
 
-// Shadow routing is off by default: a deployment that never mentions it
-// behaves exactly as it did before.
+// The shadow evaluation does not run by default: a deployment that never
+// mentions it behaves exactly as it did before.
 func TestLoadShadowDefaultsToDisabled(t *testing.T) {
 	cleanEnv(t)
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	assert.False(t, cfg.Shadow.Enabled)
+	assert.Equal(t, settings.RoutingModeManual, cfg.Routing.Mode, "a fresh installation must not route automatically")
 	assert.Equal(t, 24*time.Hour, cfg.Shadow.MinObservationDuration)
 	assert.Equal(t, 100, cfg.Shadow.MinCorrelatedObservations)
 }
 
-// The shadow switch and its thresholds are ordinary settings: a file sets
-// them, the environment overrides them.
+// The shadow thresholds are ordinary settings: a file sets them, the
+// environment overrides them.
 func TestLoadShadowSettings(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv(ConfigFileEnv, writeConfig(t, "shadow:\n  enabled: true\n  min_observation_duration: 48h\n  min_correlated_observations: 250"))
+	t.Setenv(ConfigFileEnv, writeConfig(t, "shadow:\n  min_observation_duration: 48h\n  min_correlated_observations: 250"))
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	assert.True(t, cfg.Shadow.Enabled)
 	assert.Equal(t, 48*time.Hour, cfg.Shadow.MinObservationDuration)
 	assert.Equal(t, 250, cfg.Shadow.MinCorrelatedObservations)
 
@@ -464,4 +465,42 @@ func TestLoadShadowSettings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 10, cfg.Shadow.MinCorrelatedObservations)
 	assert.Equal(t, 48*time.Hour, cfg.Shadow.MinObservationDuration, "the file value survives")
+}
+
+// The routing mode is one setting with a closed vocabulary: a file sets it,
+// the environment overrides it, and an unknown mode is a startup error.
+func TestLoadRoutingMode(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, "routing:\n  mode: shadow\n"))
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, settings.RoutingModeShadow, cfg.Routing.Mode)
+
+	t.Setenv("QUOTA_ROUTER_ROUTING__MODE", "active")
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.Equal(t, settings.RoutingModeActive, cfg.Routing.Mode, "the environment overrides the file")
+}
+
+// An unknown mode is a configuration error, never a silent fallback to a mode
+// nobody asked for.
+func TestLoadRoutingModeRejectsUnknownMode(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("QUOTA_ROUTER_ROUTING__MODE", "automatic")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "routing.mode must be manual, shadow or active")
+}
+
+// The old shadow switch is gone: a configuration that still names it is told
+// what to do instead of silently losing the shadow evaluation.
+func TestLoadRejectsRemovedShadowEnabled(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, "shadow:\n  enabled: true\n"))
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "shadow.enabled was replaced by routing.mode")
 }

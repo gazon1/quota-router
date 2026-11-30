@@ -327,6 +327,7 @@ func TestDecisionCandidateMigrationDownDropsTheCandidateSet(t *testing.T) {
 		"0009_poll_cycle.sql",
 		"0010_shadow_decisions.sql",
 		"0011_performance_sessions.sql",
+		"0012_shadow_override_marker.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}

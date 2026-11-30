@@ -16,11 +16,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -90,6 +92,24 @@ const (
 	MismatchOtherCandidate = "different_candidate"
 )
 
+// Reasons why a persisted evaluation cannot be read. They say what an
+// operator has to fix to make the evaluation evidence.
+const (
+	// UnreadableMissingPayload means the record carries no payload at all.
+	UnreadableMissingPayload = "missing_payload"
+	// UnreadableMalformedPayload means the payload is not valid JSON.
+	UnreadableMalformedPayload = "malformed_payload"
+	// UnreadableNoIdentity means the payload decodes but names neither a
+	// policy version nor a decision id.
+	UnreadableNoIdentity = "no_identity"
+	// UnreadableNoResult means the payload decodes but holds no outcome of an
+	// evaluation.
+	UnreadableNoResult = "no_result"
+	// UnreadableIdentityMismatch means the payload contradicts the record it
+	// is stored with about the selected route.
+	UnreadableIdentityMismatch = "identity_mismatch"
+)
+
 // ShadowReportRequest asks for a report over an observation window.
 type ShadowReportRequest struct {
 	// Since and Until bound the observation window, in UTC. A zero Since
@@ -142,7 +162,8 @@ type ShadowReportWindow struct {
 	// of it.
 	DurationSeconds int64 `json:"duration_seconds"`
 	// ObservationStartedAt and ObservationEndedAt bound the evaluations the
-	// window actually holds.
+	// window actually holds. Evaluations whose request named its route with an
+	// explicit override are left out: they are audit records, not evidence.
 	ObservationStartedAt *time.Time `json:"observation_started_at,omitempty"`
 	ObservationEndedAt   *time.Time `json:"observation_ended_at,omitempty"`
 	// ObservationSpanSeconds is how long the evaluations in the window are
@@ -174,12 +195,19 @@ type ShadowReportWindow struct {
 type ShadowReportPolicy struct {
 	// ShadowEnabled says whether shadow evaluation was on for this report.
 	ShadowEnabled bool `json:"shadow_enabled"`
+	// RoutingMode is the effective routing mode the controller runs in. The
+	// shadow evaluation runs in shadow mode only.
+	RoutingMode string `json:"routing_mode"`
 	// PolicyVersions are the policy versions the evaluations were made under.
 	// More than one means the window mixes policy versions.
 	PolicyVersions []string `json:"policy_versions"`
 	// ConfigFingerprints are the configuration fingerprints the evaluations
 	// were made under. More than one means the window mixes configurations.
 	ConfigFingerprints []string `json:"config_fingerprints"`
+	// CurrentConfigFingerprint is the fingerprint of the configuration the
+	// controller runs now. The evidence describes the deployed policy only
+	// when it was collected under this configuration.
+	CurrentConfigFingerprint string `json:"current_config_fingerprint"`
 }
 
 // ShadowReportThresholds are the configured evidence thresholds.
@@ -201,6 +229,33 @@ type ShadowReportTotals struct {
 	// Unavailable is the evaluations that could not run: no consistent
 	// snapshot was available, so they carry no suggestion.
 	Unavailable int `json:"unavailable"`
+	// OverrideBacked is the completed evaluations whose request named its own
+	// route with an explicit override. Such a request answers no policy
+	// question: the route came from the caller, not from the policy. The
+	// evaluations are kept — they are the audit record of what the caller
+	// asked for — but they are no evidence of the policy's own selection. An
+	// evaluation that is also unreadable is counted in this total as well as
+	// in Unreadable: the two reasons are independent.
+	OverrideBacked int `json:"override_backed"`
+	// Unreadable is the completed evaluations whose payload could not be
+	// decoded. The report cannot say what they observed, so they are no
+	// evidence either, and the report says that they are there. An evaluation
+	// that is also override-backed is counted in this total as well as in
+	// OverrideBacked.
+	Unreadable int `json:"unreadable"`
+	// UnreadableReasons counts the unreadable evaluations by the reason they
+	// cannot be read: a missing payload, a malformed one, one that names no
+	// identity, one that holds no result, and one that contradicts its record.
+	// The reasons are a fixed set, so the map is bounded.
+	UnreadableReasons map[string]int `json:"unreadable_reasons,omitempty"`
+	// PolicyEvidence is the completed evaluations that are evidence of the
+	// policy's own selection: the completed ones that were neither override
+	// backed nor unreadable. Every count the readiness is read from — the
+	// recommendation distribution, the comparison against the route actually
+	// used, the correlated observations and the span of the evidence — is
+	// computed on these and on nothing else. The number of the excluded
+	// completed evaluations is Completed - PolicyEvidence.
+	PolicyEvidence int `json:"policy_evidence"`
 	// Uncorrelated is the completed evaluations no observed request could be
 	// tied to. They are excluded from the matched comparison.
 	Uncorrelated int `json:"uncorrelated"`
@@ -225,7 +280,7 @@ type ShadowRecommendation struct {
 	NoRoute bool `json:"no_route,omitempty"`
 	// Count is how many evaluations suggested this route.
 	Count int `json:"count"`
-	// Share is the fraction of the completed evaluations, 0 to 1.
+	// Share is the fraction of the policy evidence, 0 to 1.
 	Share float64 `json:"share"`
 }
 
@@ -383,12 +438,27 @@ type ShadowReportService struct {
 	shadow ShadowReader
 	usage  UsageReader
 	writer ShadowWriterStatsProvider
+	// currentFingerprint identifies the configuration the controller runs now.
+	// The evidence describes the deployed policy only when it was collected
+	// under this configuration.
+	currentFingerprint string
 }
 
 // NewShadowReportService creates the report service. It reads the persisted
 // evaluations and the observed events; it never writes.
 func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageReader) *ShadowReportService {
-	return &ShadowReportService{cfg: cfg, shadow: shadow, usage: usage}
+	return &ShadowReportService{
+		cfg:                cfg,
+		shadow:             shadow,
+		usage:              usage,
+		currentFingerprint: routing.ConfigFingerprint(cfg.Catalogue()),
+	}
+}
+
+// mode is the effective routing mode of the deployment the report describes.
+// An unset mode is manual: without a mode the shadow evaluation does not run.
+func (s *ShadowReportService) mode() settings.RoutingMode {
+	return s.cfg.Routing.Mode.OrDefault()
 }
 
 // WithWriterStats attaches the shadow writer whose state the report shows. The
@@ -426,12 +496,22 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 			DurationSeconds: int64(until.Sub(since).Seconds()),
 			EvaluationLimit: limit,
 		},
-		Policy: ShadowReportPolicy{ShadowEnabled: s.cfg.Shadow.Enabled},
+		Policy: ShadowReportPolicy{
+			ShadowEnabled: s.mode() == settings.RoutingModeShadow,
+			RoutingMode:   string(s.mode()),
+		},
 		Thresholds: ShadowReportThresholds{
 			MinObservationDurationSeconds: int64(s.cfg.Shadow.MinObservationDuration.Seconds()),
 			MinCorrelatedObservations:     s.cfg.Shadow.MinCorrelatedObservations,
 		},
 	}
+	// The writer state is taken before the evaluations are read, and the
+	// window was closed before that: the upper bound of the window is fixed
+	// first, and the writer stamps every evaluation when it accepts it. An
+	// evaluation accepted after this point therefore carries a later
+	// timestamp and lies outside the window, while an evaluation that
+	// belongs to the window is either in the store or still outstanding, and
+	// the outstanding ones are named in the state.
 	if s.writer != nil {
 		report.Writer = s.writer.ShadowWriterState()
 	}
@@ -464,11 +544,11 @@ func (s *ShadowReportService) Report(ctx context.Context, req ShadowReportReques
 	report.Window.UsageTruncated = usage.cut
 	report.Window.UsageTruncatedDecisions = len(usage.decisions)
 
-	agg := newShadowAggregation(report.Thresholds)
+	agg := newShadowAggregation(report.Thresholds, s.currentFingerprint)
 	agg.add(records, usage.events, usage.decisions)
 	agg.fill(&report)
-	if !s.cfg.Shadow.Enabled && report.Totals.Evaluations == 0 {
-		report.Readiness = insufficient("shadow evaluation is disabled: no evaluations were recorded")
+	if s.mode() != settings.RoutingModeShadow && report.Totals.Evaluations == 0 {
+		report.Readiness = insufficient("shadow evaluation is not running: the routing mode is not shadow")
 	}
 	return report, nil
 }
@@ -559,6 +639,9 @@ type shadowRoute struct {
 // shadowAggregation accumulates the evidence of one report.
 type shadowAggregation struct {
 	thresholds ShadowReportThresholds
+	// currentFingerprint is the fingerprint of the configuration the
+	// controller runs now.
+	currentFingerprint string
 
 	totals    ShadowReportTotals
 	recommend map[string]*ShadowRecommendation
@@ -581,10 +664,11 @@ type shadowAggregation struct {
 }
 
 // newShadowAggregation starts an empty aggregation.
-func newShadowAggregation(thresholds ShadowReportThresholds) *shadowAggregation {
+func newShadowAggregation(thresholds ShadowReportThresholds, currentFingerprint string) *shadowAggregation {
 	return &shadowAggregation{
-		thresholds: thresholds,
-		recommend:  map[string]*ShadowRecommendation{},
+		thresholds:         thresholds,
+		currentFingerprint: currentFingerprint,
+		recommend:          map[string]*ShadowRecommendation{},
 		compare: ShadowComparison{
 			ReasonCounts: map[string]int{},
 			Basis: "the policy's suggestion against the alias and provider the request actually used; " +
@@ -616,8 +700,9 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		a.totals.Evaluations++
 		a.policyVersions = appendUnique(a.policyVersions, rec.PolicyVersion)
 		a.fingerprints = appendUnique(a.fingerprints, rec.ConfigFingerprint)
-		a.observationStart = earlier(a.observationStart, rec.CreatedAt)
-		a.observationEnd = later(a.observationEnd, rec.CreatedAt)
+		decision, unreadableReason := shadowPayloadReason(rec)
+		payloadOK := unreadableReason == ""
+		override := overrideBacked(rec, decision, payloadOK)
 		if rec.Status != store.ShadowStatusOK {
 			// An evaluation that could not run against a consistent snapshot
 			// is a failed evaluation. It suggests nothing and is compared
@@ -626,8 +711,41 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			continue
 		}
 		a.totals.Completed++
+		if !payloadOK {
+			// The evaluation cannot be read: the report does not know what it
+			// observed, so it says nothing about the policy. It is no
+			// evidence, and the report says that it is there. Whether the
+			// request named its route is a separate question, and it does not
+			// make the record readable: an override-backed evaluation whose
+			// payload is damaged is both override-backed and unreadable.
+			a.totals.Unreadable++
+			if a.totals.UnreadableReasons == nil {
+				a.totals.UnreadableReasons = map[string]int{}
+			}
+			a.totals.UnreadableReasons[unreadableReason]++
+		}
+		if override {
+			// The request named its own route, so the route was not the
+			// policy's choice. The evaluation is kept as the audit record of
+			// what the caller asked for, and it is excluded from every count
+			// the readiness is read from.
+			a.totals.OverrideBacked++
+			continue
+		}
+		if !payloadOK {
+			continue
+		}
+		// The span of the evidence is the span of the evaluations that count
+		// as evidence: an evaluation of a request that named its route says
+		// nothing about the policy, a failed evaluation observed nothing, and
+		// an evaluation that cannot be read cannot be judged. None of them
+		// stretches the window the evidence covers, so the duration gate
+		// cannot be met by evaluations that carry no evidence.
+		a.observationStart = earlier(a.observationStart, rec.CreatedAt)
+		a.observationEnd = later(a.observationEnd, rec.CreatedAt)
+		a.totals.PolicyEvidence++
 		a.addRecommendation(rec)
-		a.addObservations(rec)
+		a.addObservations(rec, decision)
 		suggested := shadowRoute{Alias: rec.SuggestedAlias, Provider: rec.SuggestedProvider}
 		live := shadowRoute{Alias: rec.LiveAlias, Provider: rec.LiveProvider}
 		if suggested != live {
@@ -687,6 +805,46 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 	}
 }
 
+// excluded is the number of the completed evaluations that are no policy
+// evidence: the ones whose request named its route, the ones that cannot be
+// read, and the ones that are both. The two reasons overlap, so the excluded
+// number is not the sum of the two totals.
+func (a *shadowAggregation) excluded() int {
+	return a.totals.Completed - a.totals.PolicyEvidence
+}
+
+// overrideBacked says whether the evaluation belongs to a request that named
+// its route with an explicit override.
+//
+// Such a request answers no policy question: the route came from the caller,
+// not from the policy, so the evaluation cannot show that the policy would
+// have selected the same route. The record is kept — it is the audit trail of
+// what the caller asked for — but it is no evidence of the policy's own
+// selection.
+//
+// The decision is read from the persisted payload, so the classification
+// survives the record: it does not depend on the report being able to see the
+// live request. When the payload cannot be read, the reason code still names
+// an override when the override chose the route.
+//
+// The record's own marker is authoritative: it says that the request carried
+// an override even when the payload is damaged, so a rejected override can
+// never be counted as evidence about the policy.
+//
+// The sources are combined, not ranked: a record that says in any of them that
+// the request named its route is excluded from the evidence. The exclusion is
+// the safe direction — a record that contradicts itself about the override is
+// not evidence either way, and counting it would be the unsafe choice.
+func overrideBacked(rec store.ShadowDecisionRecord, decision routing.Decision, ok bool) bool {
+	if rec.OverrideRequested {
+		return true
+	}
+	if ok && (decision.OverrideRequested || decision.Request.Override != nil) {
+		return true
+	}
+	return rec.ReasonCode == string(routing.ReasonSelectedByOverride)
+}
+
 // addRecommendation counts one suggestion in the distribution.
 func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
 	key := rec.SuggestedAlias + "\x00" + rec.SuggestedProvider
@@ -703,11 +861,7 @@ func (a *shadowAggregation) addRecommendation(rec store.ShadowDecisionRecord) {
 
 // addObservations counts the quota and health observations one evaluation was
 // made from.
-func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord) {
-	decision, ok := shadowPayload(rec)
-	if !ok {
-		return
-	}
+func (a *shadowAggregation) addObservations(rec store.ShadowDecisionRecord, decision routing.Decision) {
 	a.obs.Evaluations++
 	for _, c := range decision.Candidates {
 		a.obs.CandidateObservations++
@@ -806,6 +960,7 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 	report.Totals = a.totals
 	report.Policy.PolicyVersions = a.policyVersions
 	report.Policy.ConfigFingerprints = a.fingerprints
+	report.Policy.CurrentConfigFingerprint = a.currentFingerprint
 	report.Window.ObservationStartedAt = a.observationStart
 	report.Window.ObservationEndedAt = a.observationEnd
 	if a.observationStart != nil && a.observationEnd != nil {
@@ -823,8 +978,8 @@ func (a *shadowAggregation) fill(report *ShadowReport) {
 
 	recommendations := make([]ShadowRecommendation, 0, len(a.recommend))
 	for _, bucket := range a.recommend {
-		if a.totals.Completed > 0 {
-			bucket.Share = float64(bucket.Count) / float64(a.totals.Completed)
+		if a.totals.PolicyEvidence > 0 {
+			bucket.Share = float64(bucket.Count) / float64(a.totals.PolicyEvidence)
 		}
 		recommendations = append(recommendations, *bucket)
 	}
@@ -862,18 +1017,35 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 	covered, coverage := writerCoverage(report)
 	gates := []ShadowGate{
 		{
+			Name:     "policy_evidence",
+			Required: "the evidence comes from requests the policy routed on its own: a request that named its route answers no policy question",
+			Observed: fmt.Sprintf("%d evaluations are evidence of the policy's own selection, %d were excluded",
+				a.totals.PolicyEvidence, a.excluded()),
+			Met:    a.totals.PolicyEvidence > 0,
+			Detail: "an evaluation of a request that carried an explicit override says what the caller asked for, not what the policy would have chosen, and an evaluation that cannot be read says nothing at all: both are kept as audit records and excluded from the evidence",
+		},
+		{
 			Name:     "observation_duration",
 			Required: fmt.Sprintf("the evaluations span at least %d seconds", a.thresholds.MinObservationDurationSeconds),
-			Observed: fmt.Sprintf("%d seconds of evaluations across %d evaluations", report.Window.ObservationSpanSeconds, a.totals.Evaluations),
+			Observed: fmt.Sprintf("%d seconds of evaluations across %d evaluations", report.Window.ObservationSpanSeconds, a.totals.PolicyEvidence),
 			Met:      report.Window.ObservationSpanSeconds >= a.thresholds.MinObservationDurationSeconds,
 			Detail:   "the configured minimum observation duration, measured on the evaluations the window holds and not on the requested window",
 		},
 		{
 			Name:     "correlated_observations",
 			Required: fmt.Sprintf("at least %d evaluations are correlated to an observed request", a.thresholds.MinCorrelatedObservations),
-			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous", a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous),
-			Met:      a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
-			Detail:   "the configured minimum number of correlated observations",
+			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous, %d excluded",
+				a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous, a.excluded()),
+			Met:    a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
+			Detail: "the configured minimum number of correlated observations",
+		},
+		{
+			Name:     "config_consistency",
+			Required: "every evaluation in the window was made under one configuration, and that configuration is the one the controller runs now",
+			Observed: fmt.Sprintf("%d configuration fingerprints in the window, the running configuration is %s",
+				len(a.fingerprints), a.currentFingerprint),
+			Met:    a.configConsistent(),
+			Detail: "the evidence must describe the configuration that is deployed: a window that mixes configurations, or one collected under a configuration that has changed since, describes a policy that is no longer the one running",
 		},
 		{
 			Name:     "evaluation_failures",
@@ -884,17 +1056,18 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped or failed, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %d observed event reads truncated%s%s",
-				report.Writer.Dropped, report.Writer.Failed, report.Window.UsageTruncatedDecisions,
-				evaluationTruncationNote(report.Window), coverage),
-			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 &&
+			Required: "no evaluation was dropped or failed since the writer started, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped and %d evaluations failed since the writer started, %s, %d observed event reads truncated, %d evaluations could not be read%s%s%s",
+				report.Writer.Dropped, report.Writer.Failed, outstandingNote(report), report.Window.UsageTruncatedDecisions,
+				a.totals.Unreadable, unreadableReasonNote(a.totals.UnreadableReasons), evaluationTruncationNote(report.Window), coverage),
+			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.outstandingInWindow() &&
+				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
-			Detail: "a hole in the evidence is a hole in the conclusion",
+			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet: an evaluation that belongs to the window keeps the window from being certified, and one that was accepted after the window closed belongs to a later window. The dropped and the failed evaluations are counted since the writer started and not only inside the window: the writer does not remember when they happened, so one drop in the life of the process keeps the gate from being met until the process restarts",
 		},
 		{
 			Name:     "policy_reproduction",
-			Required: "every completed evaluation suggests the same route (alias and provider) its live decision returned",
+			Required: "every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned",
 			Observed: fmt.Sprintf("%d deviations", a.policyViolations),
 			Met:      a.policyViolations == 0,
 			Detail:   "the shadow branch re-evaluates the same policy, so this gate is a self-consistency check: the branch must reproduce the live decision",
@@ -928,6 +1101,46 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 	return ShadowReadiness{Status: status, Summary: summary, Gates: gates, Reasons: reasons}
 }
 
+// configConsistent says whether the evidence was collected under one
+// configuration, and under the configuration the controller runs now.
+//
+// Evidence collected under a configuration that has changed since describes a
+// policy that is no longer deployed, so it cannot be read as evidence about
+// the policy that runs. A window that mixes configurations cannot be read as
+// evidence about any of them: the comparison would blend two policies.
+//
+// A window that holds no evaluation has nothing to be inconsistent with.
+func (a *shadowAggregation) configConsistent() bool {
+	if len(a.fingerprints) == 0 {
+		return true
+	}
+	return len(a.fingerprints) == 1 && a.fingerprints[0] == a.currentFingerprint
+}
+
+// unreadableReasonNote names the reasons the unreadable evaluations could not
+// be read, so a reader of the report knows what to fix.
+func unreadableReasonNote(reasons map[string]int) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(reasons))
+	for _, reason := range []string{
+		UnreadableMissingPayload,
+		UnreadableMalformedPayload,
+		UnreadableNoIdentity,
+		UnreadableNoResult,
+		UnreadableIdentityMismatch,
+	} {
+		if count, ok := reasons[reason]; ok {
+			names = append(names, fmt.Sprintf("%d %s", count, reason))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(names, ", ") + ")"
+}
+
 // evaluationTruncationNote says that the window holds evaluations the report
 // did not read.
 func evaluationTruncationNote(window ShadowReportWindow) string {
@@ -937,6 +1150,58 @@ func evaluationTruncationNote(window ShadowReportWindow) string {
 	return fmt.Sprintf(", the window holds more evaluations than the %d the report read", window.EvaluationLimit)
 }
 
+// outstandingInWindow says whether an evaluation that is still waiting to be
+// written belongs to the window.
+//
+// The writer stamps an evaluation when it accepts it, and the report closes
+// its window before it reads anything, so the outstanding evaluations tell
+// whether the window is missing evidence. An evaluation that was accepted
+// after the window closed belongs to a later window, and one that was
+// accepted before the window opened belongs to an earlier one: neither says
+// anything about this window.
+//
+// The oldest and the newest outstanding evaluations bound the rest: when they
+// lie on one side of the window, every outstanding evaluation lies there too.
+// When they straddle the window, one of them may belong to it, and the report
+// says so.
+func (r *ShadowReport) outstandingInWindow() bool {
+	if r.Writer.Pending == 0 {
+		return false
+	}
+	oldest := r.Writer.OldestPendingAt
+	if oldest.IsZero() {
+		// The writer says that something is outstanding but not when it was
+		// accepted: the report cannot tell whether it belongs to the window,
+		// so it takes the safe side and says that it does.
+		return true
+	}
+	if oldest.After(r.Window.Until) {
+		// Everything outstanding was accepted after the window closed.
+		return false
+	}
+	newest := r.Writer.NewestPendingAt
+	if !newest.IsZero() && newest.Before(r.Window.Since) {
+		// Everything outstanding was accepted before the window opened.
+		return false
+	}
+	return true
+}
+
+// outstandingNote says what is still on its way to the store, and whether it
+// belongs to the window the report certifies.
+func outstandingNote(r *ShadowReport) string {
+	if r.Writer.Pending == 0 {
+		return "no evaluation is waiting to be written"
+	}
+	if r.outstandingInWindow() {
+		return fmt.Sprintf("%d evaluations are still waiting to be written, and one of them belongs to the window", r.Writer.Pending)
+	}
+	if !r.Writer.NewestPendingAt.IsZero() && r.Writer.NewestPendingAt.Before(r.Window.Since) {
+		return fmt.Sprintf("%d evaluations are still waiting to be written, and all of them were accepted before the window opened", r.Writer.Pending)
+	}
+	return fmt.Sprintf("%d evaluations are still waiting to be written, and all of them were accepted after the window closed", r.Writer.Pending)
+}
+
 // writerCoverage says whether the writer observed the whole requested window,
 // and why not when it did not.
 //
@@ -944,7 +1209,9 @@ func evaluationTruncationNote(window ShadowReportWindow) string {
 // process wrote and nothing before it. A window that opens before the writer
 // started holds evaluations this process never saw, and their counters cannot
 // speak about them — so the evidence of such a window is not certified
-// complete.
+// complete. A window that ends after the report was produced asks about
+// evaluations that have not happened yet, and the counters cannot speak about
+// them either.
 func writerCoverage(report *ShadowReport) (bool, string) {
 	writer := report.Writer
 	switch {
@@ -955,6 +1222,8 @@ func writerCoverage(report *ShadowReport) (bool, string) {
 	case report.Window.Since.Before(writer.StartedAt):
 		gap := writer.StartedAt.Sub(report.Window.Since).Truncate(time.Second)
 		return false, fmt.Sprintf(", the window opened %s before the writer started: the counters cannot speak about those evaluations", gap)
+	case report.Window.Until.After(report.GeneratedAt):
+		return false, ", the window ends after the report was produced: the counters cannot speak about evaluations that have not happened yet"
 	default:
 		return true, fmt.Sprintf(", the writer covered the window (its counters run since %s)", writer.StartedAt.Format(time.RFC3339))
 	}
@@ -1055,15 +1324,122 @@ func routeName(alias, provider string) string {
 
 // shadowPayload reads the persisted evaluation. A payload that cannot be read
 // is treated as absent: the report says what it knows and nothing more.
+//
+// A payload that cannot be decoded is not readable, and neither is a payload
+// that decodes into nothing: "null" and "{}" are valid JSON that says nothing
+// about what the policy evaluated. Such a record cannot be read, so it is
+// excluded from the evidence instead of counting as one.
+//
+// The identity of a decision does not make it one: a payload that names a
+// policy version and an id, but holds no result, says nothing about what the
+// policy decided and cannot stand in for evidence. A decision that selected a
+// route names it, and a decision that selected none leaves behind the reasons
+// it eliminated the candidates — that is a decision, and it is read as one.
+//
+// The payload and the record have to agree about the selection: the
+// suggestion the record carries is the one the payload holds. A record that
+// contradicts itself cannot be read either.
 func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
+	decision, reason := shadowPayloadReason(rec)
+	return decision, reason == ""
+}
+
+// shadowPayloadReason reads the persisted evaluation and names the reason why
+// it cannot be read. The reason is empty when the payload is readable.
+//
+// The reasons are the ones an operator can act on, so a report says why an
+// evaluation is not evidence instead of only that it is not.
+func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, string) {
 	if rec.Payload == "" {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableMissingPayload
 	}
 	var decision routing.Decision
 	if err := json.Unmarshal([]byte(rec.Payload), &decision); err != nil {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableMalformedPayload
 	}
-	return decision, true
+	// The payload has to carry the identity of the decision it holds: a
+	// payload without a policy version and without an id is not a decision,
+	// whatever it decoded into.
+	if decision.PolicyVersion == "" || decision.DecisionID == "" {
+		return routing.Decision{}, UnreadableNoIdentity
+	}
+	// The result of a decision is one of two: the route it selected, or the
+	// condition that left the request without one. A payload that names both
+	// does not say what the policy did, so it cannot stand in for evidence.
+	if decision.ContradictsResult() {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	if !decisionCarriesResult(decision) {
+		return routing.Decision{}, UnreadableNoResult
+	}
+	if decision.SelectedAlias != rec.SuggestedAlias || decision.SelectedProvider != rec.SuggestedProvider {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	// The record and the payload are two copies of the same evaluation, so
+	// they have to agree about the policy that made it and about the reason
+	// it gave. A payload that contradicts the record is not a decision the
+	// policy made, and it cannot stand in for evidence.
+	if decision.PolicyVersion != rec.PolicyVersion {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	// The shadow id is a third copy of the identity of the evaluation: it is
+	// built from the live decision id, so it is the decision id behind the
+	// fixed "shadow-" prefix. A record whose shadow id is not exactly that
+	// id is a record whose copies were changed together, and the agreement of
+	// the other two copies says nothing about it. The id has to be the whole
+	// shadow id, not a tail of it: a shadow id that merely ends with the
+	// decision id carries an id of its own in front of it, so it is the id of
+	// another evaluation. A record without a decision id has no live
+	// decision to carry, so there is nothing to check.
+	if rec.DecisionID != "" && rec.ShadowID != "shadow-"+rec.DecisionID {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	// The reason codes of an override are read from every source a record
+	// has: a record that says in one of them that the request named its own
+	// route is excluded from the evidence either way, so the record and the
+	// payload may disagree about them on purpose. A disagreement about any
+	// other reason is a damaged record.
+	//
+	// The reason of the record is the reason of the policy result: the
+	// reason of the selected route, or the reason no route was found. The
+	// payload carries both, so it is read the same way. A record that lost
+	// the reason of a no-route decision contradicts the payload.
+	payloadCode, payloadReason := decision.ResultReason()
+	if !routing.ReasonCode(rec.ReasonCode).NamesOverride() && !payloadCode.NamesOverride() {
+		if string(payloadCode) != rec.ReasonCode || payloadReason != rec.Reason {
+			return routing.Decision{}, UnreadableIdentityMismatch
+		}
+	}
+	// The id in the payload is the id of the decision the payload holds, and
+	// the record names the live decision the evaluation belongs to. The two
+	// are the same id only when the branch reproduced the live decision: a
+	// branch that suggested another route has an id of its own, and that is
+	// not a contradiction. When the branch did reproduce the live decision,
+	// the ids have to be the same.
+	if rec.DecisionID != "" && rec.SuggestedAlias == rec.LiveAlias && rec.SuggestedProvider == rec.LiveProvider && decision.DecisionID != rec.DecisionID {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	return decision, ""
+}
+
+// decisionCarriesResult says whether the decision holds the outcome of an
+// evaluation and not only the identity of one.
+//
+// A decision that selected a route names it, and a decision that selected none
+// names the condition that left it without one. The candidates the policy
+// looked at and the stages it ran are the detail of the evaluation: they are
+// there for a decision the policy really made, and they are not an outcome by
+// themselves.
+//
+// An evaluation of a request that was refused before the policy ran holds no
+// outcome at all. It stays in the record as the audit trail of the refusal,
+// and it is not evidence about the policy: there was no policy result to
+// observe.
+func decisionCarriesResult(d routing.Decision) bool {
+	if d.SelectedAlias != "" || d.SelectedProvider != "" || d.SelectedReasonCode != "" || d.SelectedReason != "" {
+		return true
+	}
+	return d.NoRouteReasonCode != "" || d.NoRouteReason != ""
 }
 
 // confidence says how much a sample count supports a conclusion.

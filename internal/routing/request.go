@@ -85,7 +85,16 @@ type RoutePreference struct {
 // auditable. Hard constraints still apply: the target must be configured,
 // enabled, and capability-compatible. An override cannot bypass capability
 // constraints, quota/health policy, or select an unconfigured model.
+//
+// The override is what manual mode routes on: in that mode a request without an
+// override is answered with the explicit no-route result, never with an
+// automatic selection.
 type ManualOverride struct {
+	// Provider names the provider the alias must belong to. It is optional: the
+	// catalogue maps an alias to exactly one provider, so the alias alone names
+	// the route. When it is set, the pair is validated — an alias that belongs
+	// to another provider is rejected instead of being reinterpreted.
+	Provider string `json:"provider,omitempty"`
 	// ModelAlias names the configured routing alias to select explicitly.
 	ModelAlias string `json:"model_alias"`
 }
@@ -122,8 +131,15 @@ func (r RouteRequest) Validate() error {
 	}
 
 	if r.Preference != nil && r.Override != nil {
-		if p := strings.TrimSpace(r.Preference.ModelAlias); p != "" && p != strings.TrimSpace(r.Override.ModelAlias) {
+		p := strings.TrimSpace(r.Preference.ModelAlias)
+		o := strings.TrimSpace(r.Override.ModelAlias)
+		if p != "" && p != o {
 			errs = append(errs, fmt.Errorf("preference.model_alias %q contradicts override.model_alias %q", r.Preference.ModelAlias, r.Override.ModelAlias))
+		}
+		pp := strings.TrimSpace(r.Preference.Provider)
+		op := strings.TrimSpace(r.Override.Provider)
+		if pp != "" && op != "" && pp != op {
+			errs = append(errs, fmt.Errorf("preference.provider %q contradicts override.provider %q", r.Preference.Provider, r.Override.Provider))
 		}
 	}
 
@@ -147,10 +163,14 @@ func (p RoutePreference) validate() error {
 }
 
 func (o ManualOverride) validate() error {
+	var errs []error
 	if strings.TrimSpace(o.ModelAlias) == "" {
-		return errors.New("override.model_alias must not be empty")
+		errs = append(errs, errors.New("override.model_alias must not be empty"))
 	}
-	return nil
+	if o.Provider != "" && strings.TrimSpace(o.Provider) == "" {
+		errs = append(errs, errors.New("override.provider must not be blank"))
+	}
+	return errors.Join(errs...)
 }
 
 func knownTaskClasses() []string {

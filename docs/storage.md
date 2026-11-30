@@ -59,7 +59,7 @@ dynamic queries stay handwritten.
 | `controller_state` | key/value controller state, upserted |
 | `routing_decisions` | one row per routing decision: decision id, policy version, session, selected alias/provider, the task class it was made for and whether it was an explicit manual override, the requested alias/provider, the selected candidate's stable reason code and prose, the session pin's expiry, the decision payload and its creation time |
 | `routing_decision_candidates` | one row per evaluated candidate of a decision: evaluation order (1-based), alias, provider, whether it was selected, whether it was eligible, the stage that eliminated it, the stable reason code and its prose, and the quota/health values the hard checks read. Foreign key to its decision with `ON DELETE CASCADE`, so pruning a decision prunes its candidates ([docs/routing-decision-history.md](./routing-decision-history.md)) |
-| `shadow_decisions` | one row per shadow evaluation (issue #28): the shadow decision id, the correlated live decision id, the session, the policy version and configuration fingerprint, the requested task class, the suggested alias/provider (NULL when the policy found no candidate), the live alias/provider, the stable reason code and prose, the evaluation status (`ok` or `unavailable`) with its reason, the state snapshot instant and the evaluation payload. Stored apart from the live decisions, because a counterfactual result must never be read as a decision ([docs/shadow-routing.md](./shadow-routing.md)) |
+| `shadow_decisions` | one row per shadow evaluation (issue #28): the shadow decision id, the correlated live decision id, the session, the policy version and configuration fingerprint, the requested task class, whether the request carried an explicit override of its own (`override_requested` — it says the request carried one, not that the override was applied), the suggested alias/provider (NULL when the policy found no candidate), the live alias/provider, the stable reason code and prose, the evaluation status (`ok` or `unavailable`) with its reason, the state snapshot instant and the evaluation payload. Stored apart from the live decisions, because a counterfactual result must never be read as a decision ([docs/shadow-routing.md](./shadow-routing.md)). The override marker is what keeps an evaluation of an overridden request out of the readiness evidence: it is an audit record, not a question the policy answered |
 | `session_affinity` | one row per session: the route it is pinned to and its `created_at` / `updated_at` / `expires_at`. Rows past `expires_at` are deleted by every retention run regardless of the configured ages, because the TTL is what says they stopped being routing state ([docs/session-affinity.md](./session-affinity.md)) |
 | `performance_sessions` | one row per session: the route the performance preference currently prefers, when it last switched because of performance and until when the cooldown blocks another switch. It holds no measurement — the summary is derived from the events on every decision — and the rows are removed after 7 days. Releasing a session deletes its row together with its route pin ([docs/performance-analysis.md](./performance-analysis.md)) |
 
@@ -321,9 +321,93 @@ docker compose start quota-controller
 ```
 
 **Live backup, no downtime:** `VACUUM INTO` takes a consistent snapshot while the
-controller runs. It needs a `sqlite3` CLI, which the controller image does not
-ship (it is not there to be an attack surface), so run it from the host against
-a file you can reach, or call `Store.Backup` from Go:
+controller runs. The controller ships the procedure, so no `sqlite3` CLI is
+needed — the image does not carry one (it is not there to be an attack
+surface):
+
+```sh
+cd deploy
+sh ./backup.sh                        # snapshot into ./backups, then verified
+```
+
+**Free space.** A backup is a second copy of the database, and it is written
+twice: `VACUUM INTO` writes the snapshot inside the `controller-db` volume, and
+the copy is then written to the destination directory. So the volume needs
+free space for one full copy of the database, and the destination filesystem
+needs free space for the same amount again — a 2 GiB database needs roughly
+2 GiB free in the volume and 2 GiB free on the destination. Check both before
+starting: a snapshot that runs out of space fails with `SQLITE_FULL`, and
+nothing is published.
+
+The volume needs more than that over time. A snapshot leaves the volume only
+after the backup has been published, so a run that fails earlier leaves its
+snapshot behind on purpose: the volume copy and the host copy are the two
+copies of the backup, and one of them must survive every failure. Every such
+run therefore leaves **a full copy of the database** in the volume. The free
+space the volume needs is the space those snapshots take **plus** one more
+full copy for the next run: with one abandoned snapshot of a 2 GiB database
+the volume needs about 4 GiB free, not 2 GiB. A volume that is filled with
+snapshots fails the next snapshot with `SQLITE_FULL`, and the run that fails
+then leaves its own snapshot behind as well.
+
+**The snapshots a failed run leaves behind.** They are the
+`quota-router-<YYYYMMDD-HHMMSS>-<pid>.db` files in `/var/lib/quota-router`
+of the `controller-db` volume. The live database is `quota-router.db` and the
+files next to it are `quota-router.db-wal` and `quota-router.db-shm`; none of
+them matches that pattern. Look before removing anything:
+
+```sh
+docker compose exec -T quota-controller ls -l /var/lib/quota-router/
+```
+
+The name carries the process id of the `backup.sh` that took the snapshot. A
+snapshot whose process is still running belongs to a backup that is in flight,
+and removing it would take the copy away from that run — check it on the host
+before every removal:
+
+```sh
+ps -o pid,etime,cmd -p <pid>          # for every snapshot that is listed
+```
+
+Remove only the snapshots whose run is over, and remove them one at a time,
+looking again after each one: a backup that starts meanwhile must never be
+touched, and its own snapshot is still a copy that has to survive. The name
+is the whole path, so there is nothing to delete by accident:
+
+```sh
+docker compose exec -T quota-controller rm -f \
+  /var/lib/quota-router/quota-router-<YYYYMMDD-HHMMSS>-<pid>.db
+```
+
+`backup.sh` takes the snapshot with the controller's own `backup` subcommand
+(`VACUUM INTO` through `Store.Backup`), copies it out of the `controller-db`
+volume and verifies the copy. It names the file
+`quota-router-<YYYYMMDD-HHMMSS>-<pid>.db`, so the file it wrote is the file
+`restore.sh` is given, and two runs never share a name — not in the
+destination and not in the volume the snapshot is taken in. The copy is
+verified **before** it is published: the temporary copy is checked, and only a
+copy that passed the check is given the backup's own name — a file that failed
+the check is removed and never published. An existing backup is never
+replaced: the verified copy is published with a hard link, which fails when
+the name is taken. The destination filesystem therefore has to support hard
+links — a local directory does. Where it does not, nothing is published and
+the script says so; the verified copy is kept under its temporary name, so the
+operator can move it into place by hand. The snapshot leaves the volume **last**,
+after the backup has been published: a run that fails before that leaves the
+snapshot in the volume, so a failed run never leaves the backup without a copy
+at all. The same command
+works outside Compose:
+
+```sh
+quota-controller backup --path /var/lib/quota-router/quota-router.db   /backup/quota-router-$(date +%F).db
+quota-controller verify-backup /backup/quota-router-$(date +%F).db
+```
+
+`verify-backup` opens the file read-only, runs SQLite's integrity check and
+reads the schema version, so a backup is checked before it is relied on — and
+checking it never modifies it.
+
+With a `sqlite3` CLI on the host the same snapshot is one command:
 
 ```sh
 sqlite3 quota-router.db "VACUUM INTO '/backup/quota-router-$(date +%F).db'"
@@ -337,26 +421,84 @@ failed run removes only its own temporary file.
 Either way the result is a single file. Do **not** back up with a plain `cp`
 while the controller runs: rows still in `-wal` are missed.
 
-Restore. **`docker compose cp` writes the file owned by root, and the controller
-runs as uid 65532**, so the ownership fix is not optional: without it the
-controller fails startup with `sqlite: database is read-only` and restart-loops.
+Restore. **`deploy/restore.sh` does the whole sequence** — verify, stop, stage,
+verify the staged copy, fix the ownership, remove the stale sidecars, replace
+in one atomic move, start:
 
 ```sh
 cd deploy
+sh ./restore.sh ./backups/quota-router-20261126-143012-4821.db
+```
+
+The live database is replaced only after the staged copy has been verified
+inside the volume, and the replacement is a rename within the volume, so it is
+atomic: the live database is either the old one or the restored one, never a
+half-written mixture. A copy that fails or does not verify leaves the live
+database untouched, and the controller is started again on it.
+
+The rename is the commit of the restore: the ownership is fixed and the stale
+sidecars are removed **before** it, so nothing that can fail happens after the
+database was replaced. The rename carries the ownership of the staged copy over
+to the live file.
+
+The steps it performs are the ones below. **`docker compose cp` writes the file
+owned by root, and the controller runs as uid 65532**, so the ownership fix is
+not optional: without it the controller fails startup with
+`sqlite: database is read-only` and restart-loops. The backup is staged inside
+the volume under a temporary name, verified there, and moved over the live
+database in one rename: the live database is either the old one or the
+restored one, never a half-written mixture.
+
+The stage needs room for one more full copy of the database: the copy is
+written next to the live file before the rename, so a volume that is nearly
+full fails the restore instead of restoring it. Check the free space of the
+controller-db volume before a restore, not while it runs.
+
+```sh
+cd deploy
+# The backup is the file the restore reads. It is mounted under a fixed name,
+# so the path inside the container is the same in every step: the file may sit
+# in ./backups/ on the host, and the commands below do not have to know.
+backup=./backups/quota-router-20261126-143012-4821.db
+
+# The backup is verified before anything is touched.
+docker compose run --rm --user 0 -v "$backup:/backup/restore.db:ro" \
+  --entrypoint quota-controller quota-controller verify-backup /backup/restore.db
 docker compose stop quota-controller
-docker compose cp ./quota-router-2026-11-26.db \
-  quota-controller:/var/lib/quota-router/quota-router.db
-# Stale sidecars from the replaced file would otherwise be replayed over it.
-# `rm -f` succeeds whether or not they exist: a clean shutdown leaves none.
-docker compose run --rm --entrypoint sh quota-controller -c \
-  'rm -f /var/lib/quota-router/quota-router.db-wal /var/lib/quota-router/quota-router.db-shm'
-# cp runs as root; hand the file back to the container user. `chown` itself needs
-# -u 0: as the unprivileged container user it fails and the controller then
-# restart-loops on "database is read-only".
-docker compose run --rm -u 0 --entrypoint chown quota-controller 65532:65532 \
-  /var/lib/quota-router/quota-router.db
+# Staged inside the volume, verified there, and moved into place in one step.
+# `chown` itself needs --user 0: as the unprivileged container user it fails
+# and the controller then restart-loops on "database is read-only".
+docker compose run --rm --user 0 -v "$backup:/backup/restore.db:ro" --entrypoint sh quota-controller -c '
+  set -e
+  live=/var/lib/quota-router/quota-router.db
+  staged=/var/lib/quota-router/quota-router.db.restore
+  cp /backup/restore.db "$staged"
+  chown 65532:65532 "$staged"
+  chmod 600 "$staged"
+  quota-controller verify-backup "$staged"
+  # Stale sidecars from the replaced file would otherwise be replayed over it.
+  # `rm -f` succeeds whether or not they exist: a clean shutdown leaves none.
+  # They go before the rename: the rename is the commit of the restore, and
+  # nothing that can fail may follow it.
+  rm -f "$live-wal" "$live-shm"
+  mv -f "$staged" "$live"
+'
 docker compose start quota-controller
 ```
+
+Done by hand, keep the property the script keeps: never copy over the live
+database. Stage the copy in the volume, verify that copy, and move it into
+place in one step. A copy that fails half-way over the live database leaves a
+truncated database that the controller will refuse to open; a staged copy that
+fails or does not verify is never moved over it, and the live database is left
+untouched.
+
+When a step of the procedure fails, the live database was not touched: the
+copy is staged under a temporary name, and only the rename replaces the
+database. Start the controller again on the database it still has — the script
+does exactly that — and run the restore again once the cause is found. A
+failure of the verification means the backup itself is not usable: take
+another backup rather than this one.
 
 Outside Compose, the same steps: stop the controller, replace the database
 file, delete `-wal`/`-shm`, make sure the file is writable by the controller's
@@ -376,6 +518,17 @@ A backup is only useful if it opens and answers:
 sqlite3 /backup/quota-router-2026-11-26.db \
   'SELECT provider, state, observed_at FROM quota_snapshots ORDER BY observed_at DESC LIMIT 5'
 ```
+
+Or, without a `sqlite3` CLI:
+
+```sh
+quota-controller verify-backup /backup/quota-router-2026-11-26.db
+# backup /backup/quota-router-2026-11-26.db: 180224 bytes, schema version 12, integrity ok
+```
+
+The reported schema version is the highest applied migration. Compare it with
+the running controller before a restore: a backup from a newer build is not
+readable by an older binary.
 
 `TestBackupIsConsistentUnderWAL` asserts the same in CI: the backup has no
 sidecars and returns rows that were still in the WAL.

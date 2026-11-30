@@ -18,6 +18,7 @@ import (
 	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -267,6 +268,9 @@ func testRoutingConfig() config.Config {
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
 		"minimax":     {Priority: 2, Models: map[string]int{"mm-fast": 1}},
 	}
+	// The safe default is manual; these tests exercise the policy route, so
+	// they ask for it explicitly.
+	cfg.Routing.Mode = settings.RoutingModeActive
 	return cfg
 }
 
@@ -1119,9 +1123,10 @@ func TestSelectExpiredPinReevaluatesAndRepins(t *testing.T) {
 	assert.True(t, st.affinity["sess-1"].ExpiresAt.After(now), "re-pin did not renew the expiry")
 }
 
-// A manual override is the caller asking for another route, so it must re-pin
-// instead of being refused by the pin it is replacing.
-func TestSelectOverrideRepinsSession(t *testing.T) {
+// A manual override that names another route than the session's viable lease
+// is refused: switching mid-turn would rebuild the conversation's context.
+// The pin stays where it was.
+func TestSelectOverrideRefusesToMoveAViablePin(t *testing.T) {
 	now := time.Now().UTC()
 	st := &fakeStore{
 		snaps:    []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
@@ -1133,6 +1138,36 @@ func TestSelectOverrideRepinsSession(t *testing.T) {
 		},
 	}
 	srv := affinityServer(t, st)
+
+	w := postSelect(t, srv, testRoutingToken, `{"version":1,"session_id":"sess-1","capabilities":{},"override":{"model_alias":"mm-fast"}}`)
+	assert.Equal(t, http.StatusConflict, w.Code, "override body=%s", w.Body.String())
+	var resp struct {
+		Decision routing.Decision `json:"decision"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.True(t, resp.Decision.OverrideRejected)
+	assert.Equal(t, routing.ReasonOverrideAffinityConflict, resp.Decision.OverrideReasonCode)
+	assert.Empty(t, resp.Decision.SelectedAlias, "the refusal selected a route")
+	assert.Equal(t, "cc-coding", st.affinity["sess-1"].Alias, "the refused override moved the pin")
+}
+
+// After an explicit release the same override applies and re-pins the session:
+// releasing at a safe turn boundary is the documented way to migrate a session.
+func TestSelectOverrideRepinsAfterExplicitRelease(t *testing.T) {
+	now := time.Now().UTC()
+	st := &fakeStore{
+		snaps:    []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},
+		health:   []store.HealthRecord{healthRec("commandcode", store.Healthy), healthRec("minimax", store.Healthy)},
+		affinity: map[string]store.SessionAffinity{"sess-1": pin("sess-1", "cc-coding", now)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+			"minimax":     time.Now().UTC(),
+		},
+	}
+	srv := affinityServer(t, st)
+
+	rel := postRelease(t, srv, testRoutingToken, "sess-1")
+	require.Equal(t, http.StatusOK, rel.Code, "release body=%s", rel.Body.String())
 
 	w := postSelect(t, srv, testRoutingToken, `{"version":1,"session_id":"sess-1","capabilities":{},"override":{"model_alias":"mm-fast"}}`)
 	assert.Equal(t, http.StatusOK, w.Code, "override body=%s", w.Body.String())

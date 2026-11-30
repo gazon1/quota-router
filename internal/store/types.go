@@ -714,6 +714,11 @@ type ShadowDecisionRecord struct {
 	// RequestedAlias and RequestedProvider are what the request asked for.
 	RequestedAlias    string
 	RequestedProvider string
+	// OverrideRequested says that the request named its own route with an
+	// explicit override. It is a column of its own and not a fact read out of
+	// the payload, so the classification of the evaluation survives a payload
+	// that cannot be decoded.
+	OverrideRequested bool
 	// SuggestedAlias and SuggestedProvider are what the policy would have
 	// selected. Both are empty when no candidate was eligible.
 	SuggestedAlias    string
@@ -722,8 +727,9 @@ type ShadowDecisionRecord struct {
 	// agent. They are the actual outcome of the request, not a hypothesis.
 	LiveAlias    string
 	LiveProvider string
-	// ReasonCode is the stable code of the policy result behind the suggestion.
-	// Empty when the evaluation produced no suggestion.
+	// ReasonCode is the stable code of the policy result behind the suggestion:
+	// the reason of the route that was selected, or the reason no route was
+	// found. Empty when the evaluation produced no result at all.
 	ReasonCode string
 	// Reason is the prose beside the code.
 	Reason string

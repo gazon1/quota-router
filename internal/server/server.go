@@ -371,13 +371,22 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "status state unavailable", true)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, statusResponse{Providers: s.statusProviders(cycles)})
+	s.writeJSON(w, http.StatusOK, statusResponse{
+		RoutingMode: string(s.cfg.Routing.Mode.OrDefault()),
+		Providers:   s.statusProviders(cycles),
+	})
 }
 
-// statusResponse is the GET /v1/status payload: one entry per provider the
-// controller knows about, with the quota and health state a consumer may act on.
+// statusResponse is the GET /v1/status payload: the effective routing mode and
+// one entry per provider the controller knows about, with the quota and health
+// state a consumer may act on.
 type statusResponse struct {
-	Providers []statusProvider `json:"providers"`
+	// RoutingMode is the effective routing mode of the controller. It is the
+	// mode the configuration says, resolved to the safe default when the
+	// setting is absent, so a consumer never has to guess whether automatic
+	// routing is on.
+	RoutingMode string           `json:"routing_mode"`
+	Providers   []statusProvider `json:"providers"`
 }
 
 // statusProvider is the status of one provider: its subscription quota and its

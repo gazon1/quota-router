@@ -6,9 +6,18 @@ import "github.com/gazon1/quota-router/internal/settings"
 // policy. The runtime shape lives in internal/settings, stripped of koanf tags
 // and validation rules; Catalogue converts one to the other.
 
-// Routing configures routing thresholds and the static provider/model
-// preference order.
+// Routing configures routing thresholds, the routing mode and the static
+// provider/model preference order.
 type Routing struct {
+	// Mode is the routing mode the controller runs in. It is one setting, not a
+	// set of booleans: manual (the default) makes no policy-driven automatic
+	// selection, shadow keeps the live route and evaluates the policy on a
+	// branch, active makes the policy decision the route.
+	//
+	// The default is manual on purpose: a fresh installation and an upgraded
+	// one stay non-active until an operator names a mode. An unknown mode is a
+	// startup error, never a silent fallback.
+	Mode settings.RoutingMode `koanf:"mode" validate:"oneof=manual shadow active"`
 	// LowQuotaThreshold is the remaining-quota fraction at or below which a
 	// provider counts as scarce and loses to a healthier candidate.
 	LowQuotaThreshold float64 `koanf:"low_quota_threshold" validate:"gt=0,lte=1"`

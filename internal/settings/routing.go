@@ -1,5 +1,54 @@
 package settings
 
+// RoutingMode is the effective routing mode of the controller. It is one
+// setting, not a set of booleans: the mode says what the controller is allowed
+// to decide, and every other behaviour follows from it.
+//
+// The vocabulary is closed. An unknown mode is a configuration error, never a
+// silent fallback to a mode nobody asked for.
+type RoutingMode string
+
+const (
+	// RoutingModeManual is the safe default: the controller makes no
+	// policy-driven automatic selection. A route comes only from an explicit
+	// request override; without one the request is answered with the explicit
+	// no-route result.
+	RoutingModeManual RoutingMode = "manual"
+	// RoutingModeShadow keeps the live route the policy decision and evaluates
+	// the policy on a branch of its own, recording the hypothetical selection
+	// beside it. The evaluation never changes the live alias.
+	//
+	// This is the behaviour the controller had before the mode existed: it
+	// answered every request with the policy decision and recorded a second
+	// evaluation of the same policy beside it. The mode keeps that behaviour and
+	// replaces the old shadow.enabled switch with the mode itself.
+	RoutingModeShadow RoutingMode = "shadow"
+	// RoutingModeActive makes the policy decision the route the agent is told
+	// to use.
+	RoutingModeActive RoutingMode = "active"
+)
+
+// Known reports whether the mode is one of the documented modes. It is the one
+// place that decides what a mode is, so the configuration validation and the
+// runtime cannot drift into two vocabularies.
+func (m RoutingMode) Known() bool {
+	switch m {
+	case RoutingModeManual, RoutingModeShadow, RoutingModeActive:
+		return true
+	}
+	return false
+}
+
+// OrDefault returns the mode, treating an unset value as manual. A
+// configuration that never named a mode must never route automatically, so an
+// empty mode fails to the safe one instead of to the last one used.
+func (m RoutingMode) OrDefault() RoutingMode {
+	if m == "" {
+		return RoutingModeManual
+	}
+	return m
+}
+
 // Routing configures routing thresholds and the static provider/model
 // preference order. Preference is consulted only after hard constraints and
 // viable session affinity.

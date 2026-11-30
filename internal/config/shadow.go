@@ -2,18 +2,19 @@ package config
 
 import "time"
 
-// Shadow configures the shadow evaluation of the routing policy (issue #28).
+// Shadow configures the thresholds of the shadow evaluation of the routing
+// policy (issue #28).
 //
 // Shadow evaluation re-evaluates the policy on a separate branch and persists
 // the hypothetical result next to the live decision. It never changes the
 // alias the agent receives, never calls a provider, and never touches live
 // state.
 //
-// The switch is explicit and off by default: a deployment that never mentions
-// shadow behaves exactly as it did before.
+// Whether the evaluation runs is the routing mode (routing.mode): shadow mode
+// runs it, manual and active mode do not. There is no second switch: a
+// deployment that names manual or active behaves as if this section did not
+// exist.
 type Shadow struct {
-	// Enabled turns the shadow evaluation on.
-	Enabled bool `koanf:"enabled"`
 	// MinObservationDuration is how long the observations must span before the
 	// report may call the evidence sufficient. A shorter window is reported as
 	// INSUFFICIENT_DATA, never as a pass.

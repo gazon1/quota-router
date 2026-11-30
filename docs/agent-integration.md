@@ -157,7 +157,7 @@ The manual route is set by the operator in the agent's configuration, never
 invented by the agent at call time:
 
 ```go
-client.Manual = agent.ManualRoute{Alias: "cc-coding", Provider: "commandcode"}
+client.Manual = agent.ManualRoute{Alias: "free-coding", Provider: "commandcode"}
 ```
 
 When it applies, `Routed.Manual` is true and `Routed.DecisionID` is empty. The
@@ -168,6 +168,19 @@ trail: a `manual: true` route is a request the router did not choose. An empty
 Why `409` is not an outage: the controller answered. It said no model is eligible
 right now. Falling back there would make the agent overrule the policy that
 existed to stop exactly that.
+
+### Three different "manual"s
+
+They are easy to confuse and they are not the same thing:
+
+| | Where it lives | What it means |
+|---|---|---|
+| **Controller manual mode** | `routing.mode: manual` in the controller's configuration | The controller selects nothing on its own. Every route has to be named by a request. |
+| **Per-request override** | `override` in the route request | The request names the route it wants. It is validated and audited by the controller and it works in every mode. A refused override refuses the request — it is never answered with another route. |
+| **Agent manual route** | `agent.ManualRoute` in the agent's configuration | The agent's own fallback, used when the controller cannot be reached at all. It is not a controller decision and it is not recorded as one. |
+
+See [routing-modes.md](./routing-modes.md) for the mode contract, the override
+rules and the refusal codes.
 
 ## End-to-end example
 
@@ -371,9 +384,11 @@ Two measured behaviours worth knowing:
 ## What is deliberately not here
 
 - **Session affinity and lease lifecycle** — [#19](https://github.com/gazon1/quota-router/issues/19).
-  The route request carries a session id, but the HTTP endpoint does not yet apply
-  affinity. A released session (`POST /v1/sessions/{id}/release`) is honoured, and
-  releasing is a request the agent sends itself.
+  The route request carries a session id, and the HTTP endpoint applies affinity:
+  the first decision pins the session and later requests reuse the pin while it
+  is still viable. A released session (`POST /v1/sessions/{id}/release`) is
+  honoured, and releasing is a request the agent sends itself. See
+  [session-affinity.md](./session-affinity.md).
 - **Turn-boundary migration** — [#21](https://github.com/gazon1/quota-router/issues/21).
   Switching models mid-turn is a context rebuild from a checkpoint, not a retry,
   and it is the agent's decision.
@@ -382,5 +397,7 @@ Two measured behaviours worth knowing:
   per request through the request metadata. This document covers the agent
   report channel, and the agent sends no metadata, so the two never overlap.
 - **Prometheus metrics and telemetry** — [#23](https://github.com/gazon1/quota-router/issues/23),
-  [#26](https://github.com/gazon1/quota-router/issues/26). The usage rows are
-  accounting, not a metrics source.
+  [#26](https://github.com/gazon1/quota-router/issues/26). The controller's own
+  Prometheus endpoint is a separate surface
+  ([docs/metrics.md](./metrics.md)); the usage rows are accounting, not a metrics
+  source.

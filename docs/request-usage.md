@@ -65,8 +65,8 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
 | `route_source` | no | `controller` (the controller selected the route) or `manual` (the agent used its manual fallback). |
 | `input_tokens` | no | Prompt tokens, only if supplied. Absent stays unknown, never `0`. |
 | `output_tokens` | no | Completion tokens, only if supplied. Absent stays unknown, never `0`. |
-| `input_provenance` | no | Channel that produced `input_tokens`: `provider_reported`, `proxy_reported`, `agent_reported` or `estimated`. |
-| `output_provenance` | no | Channel that produced `output_tokens`. The two counts may come from different channels. |
+| `input_provenance` | no | Channel that produced `input_tokens`: `provider_reported`, `proxy_reported`, `agent_reported` or `estimated`. `reported` is accepted for rows written before the per-count fields existed. |
+| `output_provenance` | no | Channel that produced `output_tokens`. The two counts may come from different channels. `reported` is accepted for rows written before the per-count fields existed. |
 | `provenance` | no | Row-level fallback (`reported`/`estimated`) for reporters that do not name a channel per count. The per-count fields win. |
 | `source` | yes | Channel that reported the row, for example `litellm.callback` or `agent.usage_report`. |
 | `outcome` | no | `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`, `CANCELLED`, `AMBIGUOUS`, or `UNKNOWN` when absent. |
@@ -133,9 +133,15 @@ The correlation is deliberately one-directional and soft:
 
 **The reporter is not part of this route.** Issue #14 owns the ingestion side —
 identity, provenance, outcomes and idempotency, which is what this endpoint is.
-Turning a channel into actual reports is a deployment integration, and the
-LiteLLM callback shim is deliberately a **follow-up**
-([#69](https://github.com/gazon1/quota-router/issues/69), see below).
+Turning a channel into actual reports is a deployment integration, and there
+are two of them: the proxy's own callback shim, which the deployment already
+carries ([deploy/custom_callbacks.py](../deploy/custom_callbacks.py), see
+below), and the agent report channel, whose contract belongs to
+[#20](https://github.com/gazon1/quota-router/issues/20). The callback channel
+([#69](https://github.com/gazon1/quota-router/issues/69)) is deployed and
+active: the shim reports every terminal event whose request carries the
+metadata it reads. A request without a `request_id` in the metadata reports
+nothing through that channel and has to be reported by the agent.
 
 What any reporter must do:
 

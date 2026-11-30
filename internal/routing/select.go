@@ -69,9 +69,89 @@ type Decision struct {
 	OverrideRequested bool `json:"override_requested"`
 	// OverrideApplied reports whether the manual override selected the target.
 	OverrideApplied bool `json:"override_applied"`
+	// OverrideRejected reports that the request carried a manual override that
+	// was refused. A refused override refuses the request: it is never
+	// reinterpreted as a request for automatic routing.
+	OverrideRejected bool `json:"override_rejected"`
+	// OverrideReasonCode is the stable code of the override's outcome:
+	// selected_by_override when the target was selected, the refusal's cause
+	// when it was not.
+	OverrideReasonCode ReasonCode `json:"override_reason_code,omitempty"`
+	// OverrideReason explains the override's outcome in prose.
+	OverrideReason string `json:"override_reason,omitempty"`
+	// NoRouteReasonCode is the stable code of the condition that left the
+	// request without a route. It is empty when a route was selected.
+	NoRouteReasonCode ReasonCode `json:"no_route_reason_code,omitempty"`
+	// NoRouteReason explains that condition in prose.
+	NoRouteReason string `json:"no_route_reason,omitempty"`
+	// RoutingMode is the effective routing mode the decision was made under.
+	// It is the mode the controller was configured with, not a per-request
+	// choice, and it is recorded with every decision.
+	RoutingMode string `json:"routing_mode"`
 	// ConfiguredPriority identifies the configured provider/model priority that
 	// influenced selection, when applicable.
 	ConfiguredPriority *ConfiguredPriority `json:"configured_priority,omitempty"`
+}
+
+// ResultReason returns the reason the decision gives: the reason of the route
+// it selected, or the reason it found none.
+//
+// A decision carries one of the two, never both, so this is the single answer
+// to "why did the policy end up here". It is what the shadow record persists
+// and what the report compares against the payload, so both sides read the
+// reason of a decision the same way.
+//
+// The shape of the result is checked before a reason is returned: a decision
+// that names a selected route and says at the same time that it found none
+// does not have a single answer, so it has no reason to give.
+func (d Decision) ResultReason() (ReasonCode, string) {
+	if d.ContradictsResult() {
+		return "", ""
+	}
+	if d.NoRouteReasonCode != "" || d.NoRouteReason != "" {
+		return d.NoRouteReasonCode, d.NoRouteReason
+	}
+	return d.SelectedReasonCode, d.SelectedReason
+}
+
+// ContradictsResult reports whether the decision names a selected route and a
+// no-route condition at the same time.
+//
+// The result of a decision is one of two: the route it selected, or the
+// condition that left the request without one. A decision that carries both
+// says that a route was chosen and that none was found, so it does not say
+// what the policy did and cannot be read as a result.
+func (d Decision) ContradictsResult() bool {
+	selected := d.SelectedAlias != "" || d.SelectedProvider != "" || d.SelectedReasonCode != "" || d.SelectedReason != ""
+	noRoute := d.NoRouteReasonCode != "" || d.NoRouteReason != ""
+	return selected && noRoute
+}
+
+// setSelected records the route the policy selected and the reason it was
+// chosen.
+//
+// The result of a decision is written in one of two ways, and each of them
+// clears the other: a decision carries one result, never both.
+func (d *Decision) setSelected(alias, provider string, code ReasonCode, reason string) {
+	d.SelectedAlias = alias
+	d.SelectedProvider = provider
+	d.SelectedReasonCode = code
+	d.SelectedReason = reason
+	d.NoRouteReasonCode = ""
+	d.NoRouteReason = ""
+}
+
+// setNoRoute records the condition that left the request without a route.
+//
+// It clears the selected result for the same reason setSelected clears the
+// no-route one: a decision carries one result, never both.
+func (d *Decision) setNoRoute(code ReasonCode, reason string) {
+	d.NoRouteReasonCode = code
+	d.NoRouteReason = reason
+	d.SelectedAlias = ""
+	d.SelectedProvider = ""
+	d.SelectedReasonCode = ""
+	d.SelectedReason = ""
 }
 
 // RejectedCandidate records why a candidate was eliminated. Transient marks an
@@ -168,7 +248,18 @@ type PerformanceRecord struct {
 // Selector evaluates routing requests against configuration and runtime state.
 type Selector struct {
 	Catalogue settings.Catalogue
+	// Mode is the routing mode the controller runs in. It decides what the
+	// selector is allowed to do: in manual mode it makes no policy-driven
+	// selection at all, and in shadow and active mode it selects the route the
+	// policy names.
+	//
+	// The zero value is manual. A selector that was never told a mode must not
+	// route automatically, so an unset mode fails to the safe one.
+	Mode settings.RoutingMode
 }
+
+// mode returns the effective mode, treating an unset mode as manual.
+func (s Selector) mode() settings.RoutingMode { return s.Mode.OrDefault() }
 
 // Select chooses a viable model alias for req. The decision is deterministic
 // for identical inputs, state, and policy version.
@@ -185,15 +276,35 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 	if state.HealthMaxAge <= 0 {
 		state.HealthMaxAge = state.QuotaMaxAge
 	}
+	mode := s.mode()
 	if err := req.Validate(); err != nil {
 		// An invalid request is refused before any candidate is looked at, so
-		// the decision carries no candidate set: nothing was considered.
+		// the decision carries no candidate set: nothing was considered. It
+		// carries no result either: the policy never ran, so there is no
+		// outcome to report about it.
 		d := Decision{
 			Request:           req,
 			PolicyVersion:     PolicyVersion,
+			RoutingMode:       string(mode),
 			OverrideRequested: req.Override != nil,
 			Reasons:           []string{fmt.Sprintf("request invalid: %v", err)},
 		}
+		d.DecisionID = decisionID(req, state, d, s.Catalogue)
+		return d
+	}
+	// Manual mode makes no policy-driven selection. The route comes from the
+	// explicit override the request carries, and a request without one is
+	// answered with the explicit no-route result — never with an automatic
+	// selection the caller did not ask for.
+	if mode == settings.RoutingModeManual && req.Override == nil {
+		d := Decision{
+			Request:           req,
+			PolicyVersion:     PolicyVersion,
+			RoutingMode:       string(mode),
+			OverrideRequested: false,
+			Reasons:           []string{"routing mode is manual: an explicit route is required"},
+		}
+		d.setNoRoute(ReasonManualModeNoRoute, "routing mode is manual: an explicit route is required")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
 		return d
 	}
@@ -209,6 +320,7 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	d := Decision{
 		Request:           req,
 		PolicyVersion:     PolicyVersion,
+		RoutingMode:       string(s.mode()),
 		OverrideRequested: req.Override != nil,
 	}
 
@@ -248,28 +360,54 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 
 	// Manual override is explicit and auditable, but bounded by hard
 	// constraints. Evaluate after hard constraints so it cannot bypass them.
+	//
+	// An override that cannot be honoured refuses the request. It is never
+	// reinterpreted as a request for automatic routing: a caller that asked
+	// for one specific route must not silently be given another one.
 	if req.Override != nil {
 		target := strings.TrimSpace(req.Override.ModelAlias)
-		if containsAlias(candidates, target) {
-			selected := candidateByAlias(candidates, target)
-			d.SelectedAlias = selected.Alias
-			d.SelectedProvider = selected.Provider
-			d.OverrideApplied = true
-			d.SelectedReasonCode = ReasonSelectedByOverride
-			d.SelectedReason = fmt.Sprintf("manual override selected %q", target)
-			d.Reasons = append(d.Reasons, d.SelectedReason)
-			if cp, ok := s.configuredPriority(selected.Alias); ok {
-				d.ConfiguredPriority = &cp
-			}
-			overrideRejected := overrideEliminations(candidates, target)
-			d.recordStage("manual_override", []candidate{selected}, overrideRejected, "manual override applied after hard constraints")
-			d.Rejected = append(d.Rejected, overrideRejected...)
-			d.Performance = s.notConsulted(req, "the manual override selected the route")
+		provider := strings.TrimSpace(req.Override.Provider)
+		targetProvider := ""
+		if model, known := s.Catalogue.ModelAliases[target]; known {
+			targetProvider = model.Provider()
+		}
+		if code, reason, ok := s.overrideIdentity(target, provider); !ok {
+			d.rejectOverride(code, reason, target, targetProvider)
+			d.recordStage("manual_override", candidates, nil, "manual override rejected: "+reason)
 			d.DecisionID = decisionID(req, state, d, s.Catalogue)
 			return d
 		}
-		d.Reasons = append(d.Reasons, fmt.Sprintf("manual override %q rejected: target is not eligible after hard constraints", target))
-		d.recordStage("manual_override", candidates, nil, "override target ineligible; continuing with normal selection")
+		if !containsAlias(candidates, target) {
+			// The target exists but did not survive the hard constraints. The
+			// stage that eliminated it names the cause.
+			code, reason := eliminationOf(d.Rejected, target)
+			d.rejectOverride(code, reason, target, targetProvider)
+			d.recordStage("manual_override", candidates, nil, "manual override rejected: "+reason)
+			d.DecisionID = decisionID(req, state, d, s.Catalogue)
+			return d
+		}
+		if code, reason, ok := overrideAffinityConflict(affinityCandidate, affinityApplies, target, candidates, d.Rejected); !ok {
+			d.rejectOverride(code, reason, target, targetProvider)
+			d.recordStage("manual_override", candidates, nil, "manual override rejected: "+reason)
+			d.DecisionID = decisionID(req, state, d, s.Catalogue)
+			return d
+		}
+		selected := candidateByAlias(candidates, target)
+		d.setSelected(selected.Alias, selected.Provider, ReasonSelectedByOverride,
+			fmt.Sprintf("manual override selected %q", target))
+		d.OverrideApplied = true
+		d.OverrideReasonCode = ReasonSelectedByOverride
+		d.OverrideReason = d.SelectedReason
+		d.Reasons = append(d.Reasons, d.SelectedReason)
+		if cp, ok := s.configuredPriority(selected.Alias); ok {
+			d.ConfiguredPriority = &cp
+		}
+		overrideRejected := overrideEliminations(candidates, target)
+		d.recordStage("manual_override", []candidate{selected}, overrideRejected, "manual override applied after hard constraints")
+		d.Rejected = append(d.Rejected, overrideRejected...)
+		d.Performance = s.notConsulted(req, "the manual override selected the route")
+		d.DecisionID = decisionID(req, state, d, s.Catalogue)
+		return d
 	}
 
 	if affinityApplies {
@@ -282,8 +420,6 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			held, why = heldThroughTransient(d.Rejected, affinityCandidate.Alias)
 		}
 		if containsAlias(candidates, affinityCandidate.Alias) || held {
-			d.SelectedAlias = affinityCandidate.Alias
-			d.SelectedProvider = affinityCandidate.Provider
 			d.AffinityInfluenced = true
 			note := "affinity retained"
 			if held {
@@ -293,11 +429,12 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 				// expiry bounds how long that patience lasts; a durable exclusion
 				// ends it immediately.
 				note = "affinity held through transient exclusions"
-				d.SelectedReason = fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why)
+				d.setSelected(affinityCandidate.Alias, affinityCandidate.Provider, ReasonSelectedByAffinity,
+					fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why))
 			} else {
-				d.SelectedReason = fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias)
+				d.setSelected(affinityCandidate.Alias, affinityCandidate.Provider, ReasonSelectedByAffinity,
+					fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias))
 			}
-			d.SelectedReasonCode = ReasonSelectedByAffinity
 			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(affinityCandidate.Alias); ok {
 				d.ConfiguredPriority = &cp
@@ -318,15 +455,13 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	rank := s.rankCandidates(candidates, req, state)
 	if len(rank.ordered) == 0 {
 		d.Reasons = append(d.Reasons, "no eligible candidate after all decision stages")
+		d.setNoRoute(ReasonNoEligibleCandidate, "no eligible candidate after all decision stages")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
 		return d
 	}
 
 	selected := rank.ordered[0]
-	d.SelectedAlias = selected.Alias
-	d.SelectedProvider = selected.Provider
-	d.SelectedReasonCode = ReasonSelectedByPreference
-	d.SelectedReason = rank.selection
+	d.setSelected(selected.Alias, selected.Provider, ReasonSelectedByPreference, rank.selection)
 	d.ConfiguredPreferenceInfluenced = rank.prefInfluenced
 	d.PerformanceInfluenced = rank.perfInfluenced
 	d.Performance = rank.performance

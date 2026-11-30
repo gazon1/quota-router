@@ -89,6 +89,9 @@ func formatValidationError(fe validator.FieldError) error {
 		}
 		return fmt.Errorf("%s must be <= %s, got %v", path, fe.Param(), fe.Value())
 	case "oneof":
+		if path == "routing.mode" {
+			return fmt.Errorf("routing.mode must be manual, shadow or active, got %q", fe.Value())
+		}
 		if strings.HasPrefix(path, "observability.level") {
 			return fmt.Errorf("%s must be debug, info, warn or error, got %q", path, fe.Value())
 		}

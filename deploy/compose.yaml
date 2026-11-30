@@ -13,7 +13,8 @@ services:
     read_only: true
     # Measurement target from issue #6: measured VmHWM 14 MiB at 5.5k req/s of
     # /health. With SQLite (issue #12) idle VmHWM is 10.2 MiB, so 128 MiB keeps
-    # ~12x headroom; re-measure once quota polling lands (issue #13).
+    # ~12x headroom; that was measured without quota polling enabled — re-measure
+    # with polling on before relying on the number.
     mem_limit: 128m
     cpus: 0.5
     healthcheck:
@@ -38,6 +39,15 @@ services:
       - controller-db:/var/lib/quota-router
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # The routing mode is the explicit switch between "no automatic
+      # selection" (manual), "policy selection plus shadow evaluation"
+      # (shadow) and "policy selection only" (active). It is named here so
+      # the mode of this deployment is visible in the deployment file and not
+      # only in the controller's defaults. Manual is the safe mode: the
+      # controller routes only what a request names explicitly. The rollout
+      # to shadow and then to active is an operator action, documented in
+      # docs/routing-modes.md.
+      QUOTA_ROUTER_ROUTING__MODE: manual
       # The bearer token of the API, and with it of the usage reports. The
       # proxy reports its attempts under the same token (issue #69), so both
       # services read it from the same .env file.

@@ -39,7 +39,7 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0009_poll_cycle.sql", readMigration(t, "0009_poll_cycle.sql"))
 	apply(t, mig, "0010_shadow_decisions.sql", readMigration(t, "0010_shadow_decisions.sql"))
 	apply(t, mig, "0011_performance_sessions.sql", readMigration(t, "0011_performance_sessions.sql"))
-	apply(t, mig, "0012_broken.sql", `
+	apply(t, mig, "0013_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -58,14 +58,14 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 12 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 13 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(11), v, "version after a failed migration")
+	assert.Equal(t, int64(12), v, "version after a failed migration")
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
 		"the database is not usable after a rolled-back migration")
 }
@@ -197,6 +197,124 @@ func TestMigration0009LeavesLegacyPollCyclesUnanchored(t *testing.T) {
 	if _, ok := cycles["vertex"]; ok {
 		t.Fatalf("PollCycles = %v, want no cycle for a provider that has not polled since the upgrade", cycles)
 	}
+}
+
+// TestMigration0012BackfillsTheOverrideMarkerFromLegacyPayloads asserts that
+// the records written before the marker column existed are classified from
+// their payload: a legacy record that carried an override is not counted as
+// policy evidence after the upgrade.
+func TestMigration0012BackfillsTheOverrideMarkerFromLegacyPayloads(t *testing.T) {
+	ctx := context.Background()
+	mig := t.TempDir()
+	for _, m := range []string{
+		"0001_persistence.sql", "0002_poll_state.sql", "0003_usage_attempts.sql",
+		"0004_routing_decisions.sql", "0005_provider_cooldown.sql", "0006_session_affinity.sql",
+		"0007_request_events.sql", "0008_routing_decision_candidates.sql", "0009_poll_cycle.sql",
+		"0010_shadow_decisions.sql", "0011_performance_sessions.sql",
+	} {
+		apply(t, mig, m, readMigration(t, m))
+	}
+	s, err := Open(Config{Path: filepath.Join(t.TempDir(), "legacy.db"), BusyTimeout: 5e9}, testLog())
+	require.NoError(t, err, "Open")
+	defer s.Close()
+	provider, err := goose.NewProvider(goose.DialectSQLite3, s.db, os.DirFS(mig),
+		goose.WithDisableGlobalRegistry(true))
+	require.NoError(t, err, "NewProvider")
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "migrate to version 11")
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	rows := []struct {
+		shadowID string
+		payload  string
+	}{
+		{"shadow-override", `{"request":{"override":{"model_alias":"mm-fast"}},"override_requested":true}`},
+		{"shadow-policy", `{"request":{},"override_requested":false}`},
+		{"shadow-damaged", `{"request":{"override":`},
+	}
+	for _, row := range rows {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO shadow_decisions (shadow_id, session_id, policy_version, config_fingerprint,
+				status, payload, created_at)
+			 VALUES (?, 's1', 'v1', 'fp', 'ok', ?, ?)`,
+			row.shadowID, row.payload, ts(now))
+		require.NoError(t, err, "insert %s", row.shadowID)
+	}
+
+	require.NoError(t, s.Migrate(ctx), "migrate to version 12")
+
+	marker := func(shadowID string) int {
+		var v int
+		require.NoError(t, s.db.QueryRow(
+			`SELECT override_requested FROM shadow_decisions WHERE shadow_id = ?`, shadowID).Scan(&v),
+			"read the marker of %s", shadowID)
+		return v
+	}
+	assert.Equal(t, 1, marker("shadow-override"), "a legacy override was not classified")
+	assert.Equal(t, 0, marker("shadow-policy"), "a legacy policy evaluation was classified as an override")
+	assert.Equal(t, 0, marker("shadow-damaged"), "a damaged payload was classified")
+}
+
+// TestMigration0012RollsBackAndKeepsTheRecords asserts the rollback path of
+// the override marker: the column goes away with the migration, the records
+// stay, and the schema comes back whole when the migration is applied again.
+func TestMigration0012RollsBackAndKeepsTheRecords(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO shadow_decisions (shadow_id, session_id, policy_version, config_fingerprint,
+			status, payload, created_at)
+		 VALUES ('shadow-1', 's1', 'v1', 'fp', 'ok', '{"request":{}}', ?)`,
+		ts(now))
+	require.NoError(t, err, "insert the shadow record")
+
+	// The rollback drops the marker column and nothing else.
+	result, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 12, result.Source.Version, "the rollback did not undo migration 12")
+
+	columns := func() []string {
+		rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('shadow_decisions')`)
+		require.NoError(t, err, "read the columns")
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name), "scan the column")
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err(), "iterate the columns")
+		return names
+	}
+	assert.NotContains(t, columns(), "override_requested", "the marker column survived the rollback")
+	assert.Contains(t, columns(), "payload", "the rollback took a column of the table with it")
+
+	// The record is still there and still readable, with the payload it was
+	// stored with: a rollback that keeps the row but loses the payload would
+	// leave an evaluation nothing can read.
+	var (
+		shadowID string
+		payload  string
+	)
+	require.NoError(t, s.db.QueryRowContext(ctx,
+		`SELECT shadow_id, payload FROM shadow_decisions WHERE shadow_id = 'shadow-1'`).Scan(&shadowID, &payload),
+		"read the record")
+	assert.Equal(t, "shadow-1", shadowID)
+	assert.Equal(t, `{"request":{}}`, payload, "the rollback changed the payload of the record")
+
+	// And the schema comes back whole.
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "apply the migration again")
+	assert.Contains(t, columns(), "override_requested", "the marker column did not come back")
+
+	// The record is readable through the store the application uses.
+	records, err := s.ShadowDecisions(ctx, time.Time{}, time.Time{}, 10)
+	require.NoError(t, err, "read the records through the store")
+	require.Len(t, records, 1, "the record did not survive the rollback")
+	assert.Equal(t, `{"request":{}}`, records[0].Payload, "the payload did not survive the rollback")
 }
 
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a

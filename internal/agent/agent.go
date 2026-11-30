@@ -287,7 +287,10 @@ func (c *Client) Route(ctx context.Context, req routing.RouteRequest) (Routed, e
 			TaskClass:  string(req.TaskClass),
 		}, nil
 	case resp.StatusCode == http.StatusConflict:
-		return Routed{}, fmt.Errorf("%w: %s", ErrNoRoute, errorDetail(payload))
+		// The controller answers a no-route with the decision body, so the
+		// reason is in there: the refusal says which condition left the
+		// request without a route.
+		return Routed{}, fmt.Errorf("%w: %s", ErrNoRoute, noRouteDetail(payload))
 	case resp.StatusCode >= 500:
 		return c.unavailable(id, string(req.TaskClass), fmt.Errorf("status %d: %s", resp.StatusCode, errorDetail(payload)))
 	default:
@@ -716,6 +719,28 @@ func errorDetail(payload []byte) string {
 		return env.Error.Code
 	}
 	return env.Error.Code + ": " + env.Error.Message
+}
+
+// noRouteDetail renders the reason of a no-route answer.
+//
+// The controller answers a no-route with the decision body, which names the
+// condition that left the request without a route. A body that is not a
+// decision falls back to the error envelope, and a body that is neither is
+// described, never echoed.
+func noRouteDetail(payload []byte) string {
+	var out struct {
+		Decision routing.Decision `json:"decision"`
+	}
+	if err := json.Unmarshal(payload, &out); err == nil {
+		d := out.Decision
+		if d.NoRouteReason != "" {
+			return d.NoRouteReason
+		}
+		if len(d.Reasons) > 0 {
+			return strings.Join(d.Reasons, "; ")
+		}
+	}
+	return errorDetail(payload)
 }
 
 // errBodyTooLarge means a response exceeded the body cap. It is its own error

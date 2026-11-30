@@ -100,6 +100,16 @@ polling:
   request_timeout: 10s
 
 routing:
+  # The routing mode is one setting, not a set of booleans (#29):
+  #   manual - the controller makes no policy-driven automatic selection. A
+  #            route comes only from an explicit per-request override.
+  #   shadow - the policy decision is the live route, and the policy is
+  #            evaluated on a read-only branch that records the hypothetical
+  #            selection beside it (#28).
+  #   active - the policy decision is the route the agent is told to use.
+  # The default is manual: a fresh or upgraded installation stays non-active
+  # until an operator names a mode. An unknown mode is a startup error.
+  mode: manual
   # Remaining-quota fraction at or below which a provider counts as scarce.
   low_quota_threshold: 0.1
   # Remaining-quota fraction reserved for reasoning/coding workloads (#17).
@@ -122,10 +132,9 @@ routing:
         fast: 1
 
 shadow:
-  # Shadow routing evaluates the routing policy on a read-only branch and
-  # persists the hypothetical result beside the live decision (#28). It never
-  # changes the alias the agent receives. Off until an operator asks for it.
-  enabled: false
+  # The shadow evaluation runs in shadow mode (routing.mode: shadow) and
+  # nowhere else. There is no second switch: the routing mode decides. The
+  # evaluation never changes the alias the agent receives.
   # Evidence thresholds. The report is INSUFFICIENT_DATA until both are met;
   # both must be greater than zero.
   min_observation_duration: 24h
@@ -172,6 +181,7 @@ sqlite:
     quota_snapshots: 720h   # 30 days
     provider_health: 720h   # 30 days
     usage_records: 2160h    # 90 days
+    routing_decisions: 720h # 30 days; it also bounds the shadow evaluations
 
 auth:
   # Bearer token for the controller's own HTTP API: POST /v1/usage requires it,

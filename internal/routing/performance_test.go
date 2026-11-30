@@ -41,7 +41,7 @@ func perfState() SelectState {
 }
 
 func perfSelector(policy settings.Performance) Selector {
-	return Selector{Catalogue: settings.Catalogue{
+	return Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{
 		ModelAliases: perfCatalogue().ModelAliases,
 		Routing:      perfCatalogue().Routing,
 		Performance:  policy,
@@ -122,7 +122,7 @@ func TestPerformanceNeverRetainsAHardIneligibleRoute(t *testing.T) {
 	// Two providers at the same priority: the performance route may be one of
 	// them, so the hysteresis really has something to retain.
 	cfg.Routing.Providers["minimax"] = settings.ProviderRouting{Priority: 1, Models: map[string]int{"mm-general": 1}}
-	sel := Selector{Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Performance: perfPolicy()}}
 	state := perfState()
 	state.Performance[PerformanceKey("mm-general", "")] = perfRecord("mm-general", 5)
 	state.PerformanceHysteresis = PerformanceHysteresis{Route: "mm-general"}

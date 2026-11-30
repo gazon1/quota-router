@@ -56,12 +56,11 @@ One stable error envelope is returned by every error response:
 | Trailing content after the JSON object | 400 | `invalid_request` | no |
 | Body over the bound (64 KiB on usage and route) | 413 | `payload_too_large` | no |
 | Missing / invalid bearer token | 401 | `unauthorized` | no |
-| Valid request, no eligible candidate | 409 | `conflict` | no |
+| Valid request, no eligible candidate | 409 | decision body (see below) | no |
 | Conflicting usage event-id reuse | 409 | `conflict` | no |
 | Known path with wrong method | 405 | `method_not_allowed` | no |
 | State or persistence temporarily unavailable | 503 | `unavailable` | yes |
 | Internal failure | 500 | `internal_error` | no |
-| Rate-limited condition | 429 | `rate_limited` | yes |
 
 Mapping notes:
 
@@ -73,6 +72,52 @@ Mapping notes:
   comparison is constant time.
 - No prompt/context fields are accepted or persisted: request bodies use closed
   field sets with unknown-field rejection.
+
+### The 409 no-route answer is a decision, not an error envelope
+
+A route request that cannot be answered with a route answers `409` with the
+**decision body** — the same shape a `200` carries — so the caller can read
+*why* there is no route:
+
+```json
+{
+  "decision": {
+    "request": { "version": 1, "session_id": "sess-1" },
+    "selected_alias": "",
+    "decision_id": "…",
+    "policy_version": "routing.v1",
+    "routing_mode": "manual",
+    "override_requested": false,
+    "override_applied": false,
+    "override_rejected": false,
+    "no_route_reason_code": "manual_mode_no_route",
+    "no_route_reason": "routing mode is manual: an explicit route is required",
+    "reasons": ["routing mode is manual: an explicit route is required"]
+  }
+}
+```
+
+The `{"error":{…}}` envelope is used for the other failures — a malformed body,
+a failed validation, a missing token, an unavailable store. A no-route is a
+decision about the request, not a failure of the API, so it carries the
+decision and its stable reason codes:
+
+- `no_route_reason_code` — why there is no route:
+  `manual_mode_no_route` (the controller runs in the manual mode and the
+  request named no route), `no_eligible_candidate` (every candidate was
+  eliminated) or the elimination code of a refused override.
+- `override_requested` / `override_applied` / `override_rejected` — what
+  happened to the request's manual override. A refused override refuses the
+  request; it is never answered with a different, automatically selected route.
+- `override_reason_code` — the stable code of the override's outcome:
+  `selected_by_override`, `override_target_unknown`,
+  `override_provider_mismatch`, `override_affinity_conflict`, or the
+  elimination code of the target (`quota_exhausted`, `model_disabled`,
+  `capability_mismatch`, `model_unavailable_window`, `provider_unavailable`, …).
+- `routing_mode` — the mode the decision was made under.
+
+See [routing-modes.md](./routing-modes.md) for the mode contract and the
+override rules.
 
 ## Endpoints in detail
 
@@ -88,18 +133,26 @@ provider, applies the same freshness bound the selector uses, and returns:
 
 ```json
 {
+  "routing_mode": "manual",
   "providers": [
     {
       "provider": "minimax",
-      "quota": { "state": "AVAILABLE", "source": "…", "observed_at": "…", "windows": [ … ] },
-      "health": { "state": "HEALTHY", "reason": null, "observed_at": "…" }
+      "quota": { "state": "AVAILABLE", "source": "…", "observed_at": "…", "confidence": "…", "windows": [ … ] },
+      "health": { "state": "HEALTHY", "observed_at": "…" }
     }
   ]
 }
 ```
 
+`routing_mode` is the effective routing mode of the controller (`manual`,
+`shadow` or `active`), resolved to the safe default when the setting is
+absent, so a consumer never has to guess whether automatic routing is on. See
+[routing-modes.md](./routing-modes.md).
+
 Quota entries are omitted per provider until an observation exists; `quota.state`
-is the actionable state and `unknown_reason` explains `UNKNOWN`.
+is the actionable state and `unknown_reason` explains `UNKNOWN`. `health.reason`
+appears only when there is a reason to report — an omitted key means there is
+none, not that the state is unknown.
 
 ### `POST /v1/route` / `POST /v1/routing/select`
 
@@ -108,6 +161,9 @@ capabilities, optional task class / preference / override). Bounded to 64 KiB.
 `400` invalid, `409` no eligible candidate, `503` state or audit persistence
 unavailable, `200` with the decision otherwise. Decision audit persistence is
 mandatory.
+
+The `409` answer carries the decision body, not the error envelope — see
+[The 409 no-route answer](#the-409-no-route-answer-is-a-decision-not-an-error-envelope).
 
 ### `GET /v1/routing/decisions`
 
@@ -127,25 +183,47 @@ provider's current status. See
 Auth required. Returns the bounded shadow comparison report: the observation
 window (`?since=<RFC3339>&until=<RFC3339>`, both optional and both UTC) and the
 span the evaluations in it actually cover, the policy version and configuration
-fingerprint the evidence belongs to, the configured thresholds, the evaluation
+fingerprint the evidence belongs to together with the fingerprint of the
+configuration the controller runs now (`current_config_fingerprint`), the
+configured thresholds, the evaluation
 totals, the recommendation distribution including the no-route bucket,
 match/mismatch against the route actually used (an alias and the provider behind
 it), outcome summaries grouped only
 by the route that was actually used, the quota/health freshness and unknown
 coverage at decision time, the mismatches, what the shadow writer wrote, failed
-or dropped (process-local counters that reset on a restart, with the scope and
-the time the writer started), and a readiness status of `PASS`,
+or dropped and how many evaluations are still waiting to be written
+(process-local counters that reset on a restart, with the scope and
+the time the writer started, and the timestamps of the oldest and the newest
+evaluation that
+are still waiting to be written), and a readiness status of `PASS`,
 `INSUFFICIENT_DATA` or `FAIL` with
 the exact gates behind it. The `window` section says when a read was cut short
 (`usage_truncated`, `evaluations_truncated`), and the readiness is
 `INSUFFICIENT_DATA` whenever the evidence has a hole in it — a dropped or failed
-write, a truncated read, an evaluation left unread, or a window that opens
-before the writer started.
+write, an evaluation of the window that has not been written yet, a truncated
+read, an evaluation left unread, or a window that opens
+before the writer started or that ends after the report was produced. The
+dropped and the failed writes are counted since the writer started and not
+only inside the window: the writer keeps a process-local count and does not
+remember when a loss happened, so one drop in the life of the process keeps
+the readiness at `INSUFFICIENT_DATA` until the controller restarts.
 
 `400 invalid_request` for an unreadable window bound, `503 unavailable` when
 the store cannot read the shadow evaluations, `200` otherwise. The report is
 read-only: it writes nothing and never computes a winner. A suggestion is
-counterfactual metadata — the suggested route was never called. See
+counterfactual metadata — the suggested route was never called. The `totals`
+section separates the evaluations that are evidence of the policy's own
+selection (`policy_evidence`) from the ones whose request named its route with
+an explicit override (`override_backed`) and the ones whose payload could not
+be read (`unreadable`): the latter two are kept as audit records and excluded
+from the readiness evidence. The two reasons overlap — an evaluation that
+named its route and whose payload cannot be read is counted in both — so the
+number of the excluded evaluations is `completed - policy_evidence`, not the
+sum of the two totals. A payload is unreadable when it is missing, when it is
+not valid JSON, when it names neither a policy version nor a decision id, when
+it holds no result of an evaluation, and when it contradicts the persisted
+record it is stored with; the `unreadable_reasons` section of the totals counts
+the unreadable evaluations by that reason, so a reader knows what to fix. See
 [docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`
@@ -172,6 +250,13 @@ Session affinity is applied by `POST /v1/route`: the first decision pins the
 session, and later decisions keep that route while it is still viable, so a
 released session is the only way to get an unconditional re-selection. See
 [docs/session-affinity.md](./session-affinity.md).
+
+## See also
+
+- [routing-modes.md](./routing-modes.md) — the routing mode contract, the
+  per-request override and the rollback
+- [shadow-routing.md](./shadow-routing.md) — the shadow evaluation report
+- [agent-integration.md](./agent-integration.md) — how an agent calls this API
 
 ## Out of scope
 
