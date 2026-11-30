@@ -1428,15 +1428,18 @@ func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, stri
 // A decision that selected a route names it, and a decision that selected none
 // names the condition that left it without one. The candidates the policy
 // looked at and the stages it ran are the detail of the evaluation: they are
-// there for a decision the policy really made.
+// there for a decision the policy really made, and they are not an outcome by
+// themselves.
+//
+// An evaluation of a request that was refused before the policy ran holds no
+// outcome at all. It stays in the record as the audit trail of the refusal,
+// and it is not evidence about the policy: there was no policy result to
+// observe.
 func decisionCarriesResult(d routing.Decision) bool {
 	if d.SelectedAlias != "" || d.SelectedProvider != "" || d.SelectedReasonCode != "" || d.SelectedReason != "" {
 		return true
 	}
-	if d.NoRouteReasonCode != "" || d.NoRouteReason != "" {
-		return true
-	}
-	return len(d.Reasons) > 0 || len(d.Stages) > 0 || len(d.Rejected) > 0 || len(d.Candidates) > 0
+	return d.NoRouteReasonCode != "" || d.NoRouteReason != ""
 }
 
 // confidence says how much a sample count supports a conclusion.

@@ -1286,6 +1286,31 @@ func TestShadowReportDoesNotCountARecordWhosePayloadCarriesBothResultsAsEvidence
 		"a record whose payload carries both results was counted as policy evidence")
 }
 
+// An evaluation of a request that was refused before the policy ran holds no
+// outcome: the decision names the refusal and nothing else. Such an
+// evaluation stays in the record as the audit trail of the refusal, and it is
+// not evidence about the policy: there was no policy result to observe.
+func TestShadowReportDoesNotCountAnEvaluationWithoutAResultAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	decision := routing.Decision{
+		PolicyVersion: routing.PolicyVersion,
+		DecisionID:    "d1",
+		Reasons:       []string{"request invalid: version must be 1, got 0"},
+	}
+	rec := shadowFixtureFromDecision(t, decision, "", "", at)
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"an evaluation without a result was counted as readable")
+	assert.Equal(t, map[string]int{UnreadableNoResult: 1}, report.Totals.UnreadableReasons,
+		"the report does not say that the evaluation holds no result")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"an evaluation without a result was counted as policy evidence")
+}
+
 // The report either sees an evaluation of its window as outstanding, or the
 // evaluation is outside the window: an evaluation that belongs to the window
 // and is in neither the store nor the outstanding list is a hole in the

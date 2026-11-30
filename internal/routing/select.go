@@ -279,7 +279,9 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 	mode := s.mode()
 	if err := req.Validate(); err != nil {
 		// An invalid request is refused before any candidate is looked at, so
-		// the decision carries no candidate set: nothing was considered.
+		// the decision carries no candidate set: nothing was considered. It
+		// carries no result either: the policy never ran, so there is no
+		// outcome to report about it.
 		d := Decision{
 			Request:           req,
 			PolicyVersion:     PolicyVersion,
