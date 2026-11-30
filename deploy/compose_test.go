@@ -291,12 +291,14 @@ func TestBackupScriptGivesEveryRunItsOwnTemporaryCopy(t *testing.T) {
 	// The exit code is the one of a run that could not publish its backup.
 	// A run that waited at the barrier alone would leave with its own code,
 	// so this also says that the two runs really overlapped.
+	require.NotEqual(t, 42, firstCode, "the first run waited at the barrier alone")
+	require.NotEqual(t, 42, secondCode, "the second run waited at the barrier alone")
 	assert.Equal(t, 1, firstCode, "the first run did not fail as it should have")
 	assert.Equal(t, 1, secondCode, "the second run did not fail as it should have")
 
-	arrivals, err := os.ReadFile(barrier)
+	arrivals, err := os.ReadDir(barrier)
 	require.NoError(t, err, "the runs did not reach the barrier")
-	assert.Len(t, strings.Fields(string(arrivals)), 2,
+	assert.Len(t, arrivals, 2,
 		"the two runs did not copy the backup at the same time")
 
 	firstPart := stub.partOf(t, firstPID)
@@ -374,17 +376,20 @@ cp)
 	printf 'backup bytes\n' >"$last"
 	printf '%s\n' "$last" >>"$STUB_LOG"
 	# The barrier holds the copy until the other run has arrived, so two
-	# runs really do overlap. A run that waits alone gives up with its own
-	# exit code: it did not overlap with anything.
+	# runs really do overlap. Every run leaves a marker of its own, so the
+	# wait does not depend on how two writes to one file interleave. The
+	# deadline is a wall-clock one: a loaded machine delays the processes,
+	# and the wait must survive that. A run that waits alone gives up with
+	# its own exit code: it did not overlap with anything.
 	if [ -n "${STUB_BARRIER:-}" ]; then
-		printf 'arrived\n' >>"$STUB_BARRIER"
-		waited=0
-		while [ "$(wc -l <"$STUB_BARRIER")" -lt 2 ]; do
-			if [ "$waited" -ge 200 ]; then
+		mkdir -p "$STUB_BARRIER"
+		printf 'arrived\n' >"$STUB_BARRIER/$$"
+		deadline=$(( $(date +%s) + ${STUB_BARRIER_TIMEOUT:-60} ))
+		while [ "$(ls -1 "$STUB_BARRIER" | wc -l)" -lt 2 ]; do
+			if [ "$(date +%s)" -ge "$deadline" ]; then
 				exit 42
 			fi
-			sleep 0.05 2>/dev/null || sleep 1
-			waited=$((waited+1))
+			sleep 0.1 2>/dev/null || sleep 1
 		done
 	fi
 	exit 0
