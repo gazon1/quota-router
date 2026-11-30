@@ -69,10 +69,13 @@ Because the branch is read-only with respect to live routing:
   write — are written by a goroutine of their own, never by the request and
   never by the writer that drains the queue. A logger that blocks holds neither
   the live route nor the drain;
-- every message about a lost evaluation is handed over under the lock the
+- the loss of an evaluation and its message are coordinated under the lock the
   shutdown takes: a full queue, and an evaluation that arrives after the
   shutdown began. A shutdown therefore cannot slip in between the counter that
-  records the loss and the warning that names it;
+  records the loss and the attempt to warn about it. Delivery is still best
+  effort — a full message queue or a reporting goroutine that has already
+  stopped prevents the warning from being queued, and the counter is what
+  remains;
 - those messages are best effort and are not durable. They wait in a small
   bounded queue: a message that does not fit is left out, the shutdown does not
   wait for the goroutine that writes them, a message still buffered when the
