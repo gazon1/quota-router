@@ -451,28 +451,32 @@ restored one, never a half-written mixture.
 
 ```sh
 cd deploy
+# The backup is the file the restore reads. It is mounted under a fixed name,
+# so the path inside the container is the same in every step: the file may sit
+# in ./backups/ on the host, and the commands below do not have to know.
+backup=./backups/quota-router-20261126-143012-4821.db
+
 # The backup is verified before anything is touched.
-docker compose run --rm --user 0 -v "$PWD:/backup:ro" \
-  --entrypoint quota-controller quota-controller verify-backup \
-  /backup/quota-router-2026-11-26.db
+docker compose run --rm --user 0 -v "$backup:/backup/restore.db:ro" \
+  --entrypoint quota-controller quota-controller verify-backup /backup/restore.db
 docker compose stop quota-controller
 # Staged inside the volume, verified there, and moved into place in one step.
 # `chown` itself needs --user 0: as the unprivileged container user it fails
 # and the controller then restart-loops on "database is read-only".
-docker compose run --rm --user 0 -v "$PWD:/backup:ro" --entrypoint sh quota-controller -c '
+docker compose run --rm --user 0 -v "$backup:/backup/restore.db:ro" --entrypoint sh quota-controller -c '
   set -e
   live=/var/lib/quota-router/quota-router.db
   staged=/var/lib/quota-router/quota-router.db.restore
-  cp /backup/quota-router-2026-11-26.db "$staged"
+  cp /backup/restore.db "$staged"
   chown 65532:65532 "$staged"
   chmod 600 "$staged"
   quota-controller verify-backup "$staged"
-  mv -f "$staged" "$live"
-  chown 65532:65532 "$live"
-  chmod 600 "$live"
   # Stale sidecars from the replaced file would otherwise be replayed over it.
   # `rm -f` succeeds whether or not they exist: a clean shutdown leaves none.
+  # They go before the rename: the rename is the commit of the restore, and
+  # nothing that can fail may follow it.
   rm -f "$live-wal" "$live-shm"
+  mv -f "$staged" "$live"
 '
 docker compose start quota-controller
 ```
