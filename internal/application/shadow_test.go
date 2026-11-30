@@ -1000,6 +1000,60 @@ func TestShadowReportNamesTheReasonAnEvaluationCannotBeRead(t *testing.T) {
 		"the gate does not name the reasons the evaluations could not be read")
 }
 
+// The report either sees an evaluation of its window as outstanding, or the
+// evaluation is outside the window: an evaluation that belongs to the window
+// and is in neither the store nor the outstanding list is a hole in the
+// evidence.
+//
+// The writer stamps an evaluation when it registers it, so an evaluation the
+// report missed cannot belong to the window the report closed before it read
+// the state. The test decides the race instead of waiting for it: the
+// evaluation is accepted while the report reads the store, that is, after the
+// report read the writer state.
+func TestShadowReportEitherSeesTheEvaluationAsOutstandingOrSeesItOutsideTheWindow(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 4)
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		releaseWrite()
+		w.close()
+	})
+
+	accepted := make(chan struct{})
+	reader := &racingStore{
+		fakeShadowStore: &fakeShadowStore{},
+		accept: func() {
+			w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+			close(accepted)
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), reader, reader).WithWriterStats(writerStats{w})
+
+	// The window opens when the writer started, so the evaluation the reader
+	// accepts belongs to it if its stamp says so.
+	report, err := svc.Report(context.Background(), ShadowReportRequest{Since: w.started})
+	require.NoError(t, err)
+	<-accepted
+
+	assert.Equal(t, int64(0), report.Writer.Pending,
+		"the report saw an evaluation it had read the state before")
+	assert.Equal(t, 0, report.Window.EvaluationsRead,
+		"the report read an evaluation it had accepted after the read")
+
+	// The evaluation was written after the report read the store, so the
+	// window the report certified does not hold it: its stamp lies after the
+	// window the report closed.
+	releaseWrite()
+	require.Eventually(t, func() bool { return len(dec.shadow()) == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was not written")
+	records := dec.shadow()
+	require.Len(t, records, 1)
+	assert.False(t, records[0].CreatedAt.Before(report.Window.Until),
+		"an evaluation the report missed belongs to the window it certified")
+}
+
 // The evidence must describe the configuration that is deployed: a window
 // collected under a configuration that has changed since describes a policy
 // that is no longer running, and it cannot be read as evidence about it.
@@ -1483,6 +1537,43 @@ func TestShadowWriterStampsTheEvaluationItAccepts(t *testing.T) {
 	assert.False(t, records[0].CreatedAt.IsZero(), "the evaluation was not timestamped")
 	assert.False(t, records[0].CreatedAt.Before(before),
 		"the evaluation was timestamped before the writer accepted it")
+}
+
+// The timestamp of an evaluation and its registration are one step.
+//
+// The report closes its window before it reads anything, and the writer stamps
+// an evaluation when it accepts it. An evaluation that is stamped inside the
+// window but registered after the report read the writer state would belong to
+// the window and would be in neither the store nor the outstanding list, so the
+// report would certify a window with a hole in it. The stamp is taken under the
+// lock the registration takes, so the two cannot come apart.
+//
+// The test holds the lock and lets the writer wait for it: the stamp the
+// evaluation carries has to be taken after the lock was released, or the
+// evaluation was stamped outside the registration.
+func TestShadowWriterStampsTheEvaluationWhenItRegistersIt(t *testing.T) {
+	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+	rec := store.ShadowDecisionRecord{ShadowID: "shadow-1"}
+
+	started := make(chan struct{})
+	stamped := make(chan time.Time, 1)
+	w.pendMu.Lock()
+	go func() {
+		close(started)
+		w.markPending(&rec)
+		stamped <- rec.CreatedAt
+	}()
+	<-started
+	// The writer waits for the lock. The wait gives it the time to reach the
+	// lock; it cannot stamp the evaluation before it is taken.
+	time.Sleep(50 * time.Millisecond)
+	released := time.Now().UTC()
+	w.pendMu.Unlock()
+	at := <-stamped
+
+	assert.False(t, at.Before(released),
+		"the evaluation was stamped outside the registration step")
+	assert.Len(t, w.pendingTimes, 1, "the evaluation was not registered")
 }
 
 // The writer counts the evaluations it has not written yet, so the report can
