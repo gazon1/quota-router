@@ -133,9 +133,15 @@ The correlation is deliberately one-directional and soft:
 
 **The reporter is not part of this route.** Issue #14 owns the ingestion side —
 identity, provenance, outcomes and idempotency, which is what this endpoint is.
-Turning a channel into actual reports is a deployment integration, and the
-LiteLLM callback shim is deliberately a **follow-up**
-([#69](https://github.com/gazon1/quota-router/issues/69), see below).
+Turning a channel into actual reports is a deployment integration, and there
+are two of them: the proxy's own callback shim, which the deployment already
+carries ([deploy/custom_callbacks.py](../deploy/custom_callbacks.py), see
+below), and the agent report channel, whose contract belongs to
+[#20](https://github.com/gazon1/quota-router/issues/20). The callback channel
+([#69](https://github.com/gazon1/quota-router/issues/69)) is deployed and
+active: the shim reports every terminal event whose request carries the
+metadata it reads. A request without a `request_id` in the metadata reports
+nothing through that channel and has to be reported by the agent.
 
 What any reporter must do:
 
