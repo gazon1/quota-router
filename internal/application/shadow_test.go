@@ -543,8 +543,8 @@ func TestShadowReportExcludesAnEvaluationThatAnySourceCallsOverrideBacked(t *tes
 	assert.Equal(t, 0, report.Totals.PolicyEvidence, "an override-backed evaluation was counted as policy evidence")
 	assert.Equal(t, 0, report.Totals.Correlated, "an override-backed evaluation was counted as a correlated observation")
 	assert.Empty(t, report.Recommendations, "an override-backed evaluation reached the recommendation distribution")
-	assert.Equal(t, 0, report.Totals.Unreadable,
-		"the evaluation the reason code names an override was counted as unreadable")
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"the evaluation whose payload cannot be read was not counted as unreadable")
 }
 
 // The gate on the configuration that is running is three separate demands, and
@@ -686,6 +686,55 @@ func TestShadowReportDoesNotCountAnUnreadableOverrideAsEvidence(t *testing.T) {
 	assert.Equal(t, 0, report.Totals.PolicyEvidence, "an override-backed evaluation was counted as policy evidence")
 	assert.Equal(t, 0, report.Totals.Correlated, "an override-backed evaluation was counted as a correlated observation")
 	assert.Empty(t, report.Recommendations, "an override-backed evaluation reached the recommendation distribution")
+}
+
+// A window whose evidence is otherwise sufficient still cannot be certified
+// while one of its evaluations cannot be read — not even when that evaluation
+// is also override-backed. The two questions are independent: naming the route
+// does not make the record readable.
+func TestShadowReportCountsAnUnreadableOverrideAsUnreadable(t *testing.T) {
+	first := time.Now().UTC().Add(-3 * time.Hour)
+	second := first.Add(2 * time.Hour)
+	broken := shadowOverrideFixture(t, "d3", "mm-fast", "minimax", second)
+	// The payload is damaged: the record has to carry the marker alone.
+	broken.Payload = `{"decision_id": "d3`
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{
+			shadowFixture(t, "d1", "cc-coding", "cc-coding", first),
+			shadowFixture(t, "d2", "cc-coding", "cc-coding", second),
+			broken,
+		},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: first},
+			{RequestID: "r2", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d2", ObservedAt: second},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake).
+		WithWriterStats(fakeWriterState{started: first.Add(-2 * time.Hour)})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: first.Add(-time.Hour),
+		Until: second.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, ShadowReadinessPASS, report.Readiness.Status,
+		"a window with an unreadable evaluation produced a passing report: reasons=%v", report.Readiness.Reasons)
+	assert.Equal(t, 3, report.Totals.Completed)
+	assert.Equal(t, 1, report.Totals.OverrideBacked)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"an unreadable override-backed evaluation was not counted as unreadable")
+	assert.Equal(t, 2, report.Totals.PolicyEvidence)
+
+	var completeness *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "evidence_completeness" {
+			completeness = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, completeness, "the report has no evidence completeness gate")
+	assert.False(t, completeness.Met, "the report does not report the evaluation it could not read")
+	assert.Contains(t, completeness.Observed, "1 evaluations could not be read",
+		"the gate does not report the evaluations it could not read")
 }
 
 // An evaluation whose payload cannot be read says nothing about the policy:

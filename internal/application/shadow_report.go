@@ -674,6 +674,15 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			continue
 		}
 		a.totals.Completed++
+		if !payloadOK {
+			// The evaluation cannot be read: the report does not know what it
+			// observed, so it says nothing about the policy. It is no
+			// evidence, and the report says that it is there. Whether the
+			// request named its route is a separate question, and it does not
+			// make the record readable: an override-backed evaluation whose
+			// payload is damaged is both override-backed and unreadable.
+			a.totals.Unreadable++
+		}
 		if override {
 			// The request named its own route, so the route was not the
 			// policy's choice. The evaluation is kept as the audit record of
@@ -683,10 +692,6 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			continue
 		}
 		if !payloadOK {
-			// The evaluation cannot be read: the report does not know what it
-			// observed, so it says nothing about the policy. It is no
-			// evidence, and the report says that it is there.
-			a.totals.Unreadable++
 			continue
 		}
 		// The span of the evidence is the span of the evaluations that count

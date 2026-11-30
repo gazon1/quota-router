@@ -222,6 +222,11 @@ how the decision ended. Such an evaluation is counted in
 is excluded from the evidence exactly like an override-backed one — it is no
 correlated observation, no policy reproduction and no recommendation.
 
+The two questions are independent: an evaluation that is override-backed *and*
+unreadable is counted in `totals.unreadable` as well as in
+`totals.override_backed`. Naming the route does not make the record readable,
+and a record that cannot be read is a hole in the window whatever else it says.
+
 The `evidence_completeness` gate is not met while a single evaluation is
 unread, and it says how many there were. A window with a hole in it cannot
 certify the policy.
