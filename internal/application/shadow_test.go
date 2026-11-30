@@ -1070,6 +1070,36 @@ func TestShadowReportReadsABranchThatSuggestedAnotherRoute(t *testing.T) {
 		"a branch that suggested another route was not counted as policy evidence")
 }
 
+// The record and the payload are two copies of the same evaluation, and both
+// of them can be changed together. The shadow id is the third copy: it is
+// built from the live decision id, so it carries that id. A record whose
+// decision id was changed together with its payload is caught by the shadow
+// id, and it is not evidence about the policy.
+func TestShadowReportDoesNotCountARecordWhoseShadowIDDoesNotCarryItsDecisionIDAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	// The decision id of the record and the decision id of the payload are
+	// changed together: the two copies agree with each other.
+	var decision routing.Decision
+	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &decision))
+	decision.DecisionID = "d2"
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	rec.Payload = string(payload)
+	rec.DecisionID = "d2"
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a record whose shadow id does not carry its decision id was counted as readable")
+	assert.Equal(t, map[string]int{UnreadableIdentityMismatch: 1}, report.Totals.UnreadableReasons,
+		"the report does not say that the record contradicts itself about its identity")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a record whose shadow id does not carry its decision id was counted as policy evidence")
+}
+
 // The report either sees an evaluation of its window as outstanding, or the
 // evaluation is outside the window: an evaluation that belongs to the window
 // and is in neither the store nor the outstanding list is a hole in the

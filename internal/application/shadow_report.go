@@ -1376,6 +1376,15 @@ func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, stri
 	if decision.PolicyVersion != rec.PolicyVersion {
 		return routing.Decision{}, UnreadableIdentityMismatch
 	}
+	// The shadow id is a third copy of the identity of the evaluation: it is
+	// built from the live decision id, so it ends with that id. A record whose
+	// shadow id does not carry the decision id it names is a record whose
+	// copies were changed together, and the agreement of the other two copies
+	// says nothing about it. A record without a decision id has no live
+	// decision to carry, so there is nothing to check.
+	if rec.DecisionID != "" && !strings.HasSuffix(rec.ShadowID, rec.DecisionID) {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
 	// The reason codes of an override are read from every source a record
 	// has: a record that says in one of them that the request named its own
 	// route is excluded from the evidence either way, so the record and the
