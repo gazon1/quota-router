@@ -400,10 +400,36 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 	// it names the condition that left it without a route instead. The record
 	// and the payload have to agree about it, and a record that names a
 	// reason the payload does not contradicts the payload.
+	//
+	// The candidates of such a decision are the ones the policy eliminated:
+	// a decision that found no route carries no candidate with no name and no
+	// provider, because the selector never produced one.
+	suggestedProvider := "commandcode"
+	liveProvider := "commandcode"
 	if suggested == "" {
+		decision.SelectedAlias = ""
+		decision.SelectedProvider = ""
 		decision.SelectedReasonCode = ""
 		decision.NoRouteReasonCode = routing.ReasonNoEligibleCandidate
-		decision.NoRouteReason = "no candidate was eligible"
+		decision.NoRouteReason = "no eligible candidate after all decision stages"
+		suggestedProvider = ""
+		decision.Candidates = nil
+		for _, rej := range decision.Rejected {
+			decision.Candidates = append(decision.Candidates, routing.CandidateEvaluation{
+				Alias:            rej.Alias,
+				Provider:         rej.Provider,
+				EliminatedStage:  rej.Stage,
+				ReasonCode:       rej.Code,
+				Reason:           rej.Reason,
+				QuotaState:       "AVAILABLE",
+				QuotaObservedAt:  &at,
+				HealthState:      "HEALTHY",
+				HealthObservedAt: &at,
+			})
+		}
+	}
+	if live == "" {
+		liveProvider = ""
 	}
 	reasonCode, reason := decision.ResultReason()
 	payload, err := json.Marshal(decision)
@@ -416,9 +442,9 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		PolicyVersion:     routing.PolicyVersion,
 		ConfigFingerprint: shadowFingerprint(),
 		SuggestedAlias:    suggested,
-		SuggestedProvider: "commandcode",
+		SuggestedProvider: suggestedProvider,
 		LiveAlias:         live,
-		LiveProvider:      "commandcode",
+		LiveProvider:      liveProvider,
 		ReasonCode:        string(reasonCode),
 		Reason:            reason,
 		Status:            store.ShadowStatusOK,
@@ -426,6 +452,56 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		Payload:           string(payload),
 		CreatedAt:         at,
 	}
+}
+
+// shadowFixtureFromDecision builds the record of an evaluation from the
+// decision the policy really made. The record and the payload are two copies
+// of one evaluation, so the record is built from the decision itself: what
+// the selector produced, and not a shape the test made up.
+func shadowFixtureFromDecision(t *testing.T, decision routing.Decision, liveAlias, liveProvider string, at time.Time) store.ShadowDecisionRecord {
+	t.Helper()
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	reasonCode, reason := decision.ResultReason()
+	snapshot := at
+	return store.ShadowDecisionRecord{
+		ShadowID:          "shadow-" + decision.DecisionID,
+		DecisionID:        decision.DecisionID,
+		SessionID:         "s1",
+		PolicyVersion:     routing.PolicyVersion,
+		ConfigFingerprint: shadowFingerprint(),
+		SuggestedAlias:    decision.SelectedAlias,
+		SuggestedProvider: decision.SelectedProvider,
+		LiveAlias:         liveAlias,
+		LiveProvider:      liveProvider,
+		ReasonCode:        string(reasonCode),
+		Reason:            reason,
+		Status:            store.ShadowStatusOK,
+		SnapshotAt:        &snapshot,
+		Payload:           string(payload),
+		CreatedAt:         at,
+	}
+}
+
+// noRouteDecision is what the selector makes when no candidate survives the
+// hard constraints: it names the candidates it eliminated and the condition
+// that left the request without a route.
+func noRouteDecision(t *testing.T) routing.Decision {
+	t.Helper()
+	cfg := config.Default()
+	off := false
+	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+		"cc-coding": {Model: "commandcode/glyph:free", Enabled: &off},
+	}
+	cfg.Routing.Providers = map[string]config.ProviderRouting{
+		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
+	}
+	cfg.Routing.Mode = settings.RoutingModeActive
+	selector := routing.Selector{Catalogue: cfg.Catalogue(), Mode: settings.RoutingModeActive}
+	return selector.Select(
+		routing.RouteRequest{Version: 1, SessionID: "s1", Capabilities: &routing.RequiredCapabilities{}},
+		routing.SelectState{},
+	)
 }
 
 // shadowOverrideFixture builds one persisted evaluation of a request that
@@ -897,17 +973,7 @@ func TestShadowReportDoesNotCountAnIdentityOnlyPayloadAsEvidence(t *testing.T) {
 // and the no-route recommendation it stands for is preserved.
 func TestShadowReportReadsANoRouteDecisionAsEvidence(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
-	decision := routing.Decision{
-		PolicyVersion:     routing.PolicyVersion,
-		DecisionID:        "d1",
-		NoRouteReasonCode: routing.ReasonNoEligibleCandidate,
-		NoRouteReason:     "no candidate was eligible",
-	}
-	payload, err := json.Marshal(decision)
-	require.NoError(t, err)
 	rec := shadowFixture(t, "d1", "", "", at)
-	rec.SuggestedProvider = ""
-	rec.Payload = string(payload)
 	fake := &fakeShadowStore{
 		records: []store.ShadowDecisionRecord{rec},
 		usage: []store.UsageRecord{
@@ -927,6 +993,33 @@ func TestShadowReportReadsANoRouteDecisionAsEvidence(t *testing.T) {
 	assert.True(t, report.Recommendations[0].NoRoute,
 		"the no-route recommendation was not preserved")
 	assert.Equal(t, 1, report.Recommendations[0].Count)
+}
+
+// The record of an evaluation is built from the decision the policy made, and
+// the report reads such a record as evidence: a decision that found no
+// eligible candidate names the candidates it eliminated and the condition
+// that left the request without a route, and the record carries the same
+// thing.
+func TestShadowReportReadsANoRouteEvaluationTheSelectorMade(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	decision := noRouteDecision(t)
+	require.Equal(t, routing.ReasonNoEligibleCandidate, decision.NoRouteReasonCode,
+		"the selector did not name the condition that left the request without a route")
+	require.NotEmpty(t, decision.Candidates,
+		"the selector did not name the candidates it eliminated")
+	rec := shadowFixtureFromDecision(t, decision, "cc-coding", "commandcode", at)
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, report.Totals.Unreadable,
+		"the record of a decision the selector made was counted as unreadable: %v", report.Totals.UnreadableReasons)
+	assert.Equal(t, 1, report.Totals.PolicyEvidence,
+		"the record of a decision the selector made was not counted as policy evidence")
+	require.Len(t, report.Recommendations, 1)
+	assert.True(t, report.Recommendations[0].NoRoute,
+		"the no-route recommendation of the selector was not preserved")
 }
 
 // The reason of a no-route decision is part of the evaluation: the record
