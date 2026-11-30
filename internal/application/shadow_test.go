@@ -374,6 +374,14 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 			Reason:   "quota exhausted",
 		}}
 	}
+	// A decision that selected nothing has no reason code of a selection:
+	// the record and the payload have to agree about it, and a record that
+	// names a reason the payload does not contradicts the payload.
+	reasonCode := string(routing.ReasonSelectedByPreference)
+	if suggested == "" {
+		decision.SelectedReasonCode = ""
+		reasonCode = ""
+	}
 	payload, err := json.Marshal(decision)
 	require.NoError(t, err)
 	snapshot := at
@@ -387,7 +395,7 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		SuggestedProvider: "commandcode",
 		LiveAlias:         live,
 		LiveProvider:      "commandcode",
-		ReasonCode:        string(routing.ReasonSelectedByPreference),
+		ReasonCode:        reasonCode,
 		Status:            store.ShadowStatusOK,
 		SnapshotAt:        &snapshot,
 		Payload:           string(payload),
@@ -1000,6 +1008,60 @@ func TestShadowReportNamesTheReasonAnEvaluationCannotBeRead(t *testing.T) {
 		"the gate does not name the reasons the evaluations could not be read")
 }
 
+// The payload and the record are two copies of the same evaluation, so they
+// have to agree about it. A record whose columns contradict its payload cannot
+// be read: the report does not know what the policy decided, so the evaluation
+// is no evidence about the policy.
+func TestShadowReportDoesNotCountARecordThatContradictsItsPayloadAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	for name, corrupt := range map[string]func(rec *store.ShadowDecisionRecord){
+		"policy version": func(rec *store.ShadowDecisionRecord) { rec.PolicyVersion = "routing.v0" },
+		"decision id":    func(rec *store.ShadowDecisionRecord) { rec.DecisionID = "another-decision" },
+		"reason code":    func(rec *store.ShadowDecisionRecord) { rec.ReasonCode = "another_reason" },
+		"reason":         func(rec *store.ShadowDecisionRecord) { rec.Reason = "another prose" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+			corrupt(&rec)
+			fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+			svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+			report, err := svc.Report(context.Background(), ShadowReportRequest{})
+			require.NoError(t, err)
+			assert.Equal(t, 1, report.Totals.Unreadable,
+				"a record that contradicts its payload was counted as readable")
+			assert.Equal(t, map[string]int{UnreadableIdentityMismatch: 1}, report.Totals.UnreadableReasons,
+				"the report does not say that the payload contradicts the record")
+			assert.Equal(t, 0, report.Totals.PolicyEvidence,
+				"a record that contradicts its payload was counted as policy evidence")
+		})
+	}
+}
+
+// A branch that suggested another route has an id of its own: the payload
+// names the decision the branch made, and the record names the live decision
+// the evaluation belongs to. The two ids differ and the record is not
+// contradicting itself, so the evaluation stays evidence.
+func TestShadowReportReadsABranchThatSuggestedAnotherRoute(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "mm-fast", "cc-coding", at)
+	var decision routing.Decision
+	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &decision))
+	decision.DecisionID = "branch-decision"
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	rec.Payload = string(payload)
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, report.Totals.Unreadable,
+		"a branch that suggested another route was counted as unreadable")
+	assert.Equal(t, 1, report.Totals.PolicyEvidence,
+		"a branch that suggested another route was not counted as policy evidence")
+}
+
 // The report either sees an evaluation of its window as outstanding, or the
 // evaluation is outside the window: an evaluation that belongs to the window
 // and is in neither the store nor the outstanding list is a hole in the
@@ -1177,8 +1239,9 @@ func TestShadowReportCountsUnknownObservations(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
 	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
 	decision := routing.Decision{
-		PolicyVersion: routing.PolicyVersion,
-		DecisionID:    "d1",
+		PolicyVersion:      routing.PolicyVersion,
+		DecisionID:         "d1",
+		SelectedReasonCode: routing.ReasonSelectedByPreference,
 		// The payload is the suggestion the record carries, so it names the
 		// route the record says was suggested.
 		SelectedAlias:    "cc-coding",

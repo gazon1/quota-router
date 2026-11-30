@@ -217,8 +217,8 @@ named its route and whose payload cannot be read is counted in both — so the
 number of the excluded evaluations is `completed - policy_evidence`, not the
 sum of the two totals. A payload is unreadable when it is missing, when it is
 not valid JSON, when it names neither a policy version nor a decision id, when
-it holds no result of an evaluation, and when it selects a route the persisted
-record disagrees with; the `unreadable_reasons` section of the totals counts
+it holds no result of an evaluation, and when it contradicts the persisted
+record it is stored with; the `unreadable_reasons` section of the totals counts
 the unreadable evaluations by that reason, so a reader knows what to fix. See
 [docs/shadow-routing.md](./shadow-routing.md).
 

@@ -78,6 +78,23 @@ const (
 	ReasonNoEligibleCandidate ReasonCode = "no_eligible_candidate"
 )
 
+// NamesOverride says whether the code says that a manual override was
+// involved in the decision.
+//
+// The codes of an override are read from every source a record has: a record
+// that says in one of them that the request named its own route is excluded
+// from the policy evidence, so the sources may disagree about them without the
+// record being damaged.
+func (c ReasonCode) NamesOverride() bool {
+	switch c {
+	case ReasonSelectedByOverride, ReasonNotSelectedByOverride,
+		ReasonOverrideTargetUnknown, ReasonOverrideProviderMismatch,
+		ReasonOverrideAffinityConflict:
+		return true
+	}
+	return false
+}
+
 // Known reports whether the code is one of the documented reason codes.
 //
 // It is the single place that decides what a code is: the store validates a

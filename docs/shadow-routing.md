@@ -263,7 +263,7 @@ which of them to fix:
 | `malformed_payload` | the payload is not valid JSON |
 | `no_identity` | the payload names neither a policy version nor a decision id |
 | `no_result` | the payload holds no outcome of an evaluation |
-| `identity_mismatch` | the payload selects a route the record does not |
+| `identity_mismatch` | the payload contradicts the record it is stored with: the policy version, the selected route, the reason or the decision id |
 
 Such an evaluation is counted in
 `totals.evaluations` and `totals.completed` and in `totals.unreadable`, and it

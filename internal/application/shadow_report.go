@@ -1369,6 +1369,32 @@ func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, stri
 	if decision.SelectedAlias != rec.SuggestedAlias || decision.SelectedProvider != rec.SuggestedProvider {
 		return routing.Decision{}, UnreadableIdentityMismatch
 	}
+	// The record and the payload are two copies of the same evaluation, so
+	// they have to agree about the policy that made it and about the reason
+	// it gave. A payload that contradicts the record is not a decision the
+	// policy made, and it cannot stand in for evidence.
+	if decision.PolicyVersion != rec.PolicyVersion {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
+	// The reason codes of an override are read from every source a record
+	// has: a record that says in one of them that the request named its own
+	// route is excluded from the evidence either way, so the record and the
+	// payload may disagree about them on purpose. A disagreement about any
+	// other reason is a damaged record.
+	if !routing.ReasonCode(rec.ReasonCode).NamesOverride() && !decision.SelectedReasonCode.NamesOverride() {
+		if string(decision.SelectedReasonCode) != rec.ReasonCode || decision.SelectedReason != rec.Reason {
+			return routing.Decision{}, UnreadableIdentityMismatch
+		}
+	}
+	// The id in the payload is the id of the decision the payload holds, and
+	// the record names the live decision the evaluation belongs to. The two
+	// are the same id only when the branch reproduced the live decision: a
+	// branch that suggested another route has an id of its own, and that is
+	// not a contradiction. When the branch did reproduce the live decision,
+	// the ids have to be the same.
+	if rec.DecisionID != "" && rec.SuggestedAlias == rec.LiveAlias && rec.SuggestedProvider == rec.LiveProvider && decision.DecisionID != rec.DecisionID {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
 	return decision, ""
 }
 
