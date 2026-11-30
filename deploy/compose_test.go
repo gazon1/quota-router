@@ -1,7 +1,10 @@
 package deploy
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -207,6 +210,226 @@ func TestRestoreScriptStagesAndVerifiesBeforeItReplaces(t *testing.T) {
 		"restore.sh must not copy the backup straight over the live database")
 	assert.Contains(t, body, "mv -f",
 		"restore.sh must replace the live database in one atomic move")
+}
+
+// The cleanup of the temporary copy is behaviour, not text: the test runs the
+// script with a stand-in for docker and looks at what is left on disk. A
+// script that keeps the fragments but does not remove the file fails here.
+func TestBackupScriptRemovesItsTemporaryCopyWhenItPublishes(t *testing.T) {
+	stub := newBackupStubs(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	code, out, part := stub.run(t, dest, nil)
+
+	require.Equal(t, 0, code, "backup.sh failed: %s", out)
+	require.NotEmpty(t, part, "backup.sh did not copy the backup to a temporary name")
+	assert.True(t, strings.HasSuffix(part, ".part"),
+		"the temporary copy does not carry a temporary name: %s", part)
+	assert.NoFileExists(t, part, "backup.sh left its temporary copy behind")
+	assert.NotEmpty(t, stub.published(t, dest), "backup.sh published no backup")
+}
+
+// A copy that failed the verification is not a recovery point: it must not
+// survive under any name.
+func TestBackupScriptRemovesItsTemporaryCopyWhenTheVerificationFails(t *testing.T) {
+	stub := newBackupStubs(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	code, out, part := stub.run(t, dest, []string{"STUB_VERIFY_RC=1"})
+
+	assert.Equal(t, 1, code, "backup.sh published a copy that did not verify: %s", out)
+	assert.NoFileExists(t, part, "backup.sh kept a copy that did not verify")
+	assert.Empty(t, stub.published(t, dest), "backup.sh published a copy that did not verify")
+}
+
+// A copy that could not be published is kept: the operator moves it into
+// place by hand. It must not be silently dropped.
+func TestBackupScriptKeepsTheVerifiedCopyItCouldNotPublish(t *testing.T) {
+	stub := newBackupStubs(t)
+	stub.failingLink(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	code, out, part := stub.run(t, dest, nil)
+
+	assert.Equal(t, 1, code, "backup.sh reported success without publishing: %s", out)
+	assert.Contains(t, out, "could not be published",
+		"backup.sh did not tell the operator that the backup was not published")
+	assert.FileExists(t, part, "backup.sh dropped the verified copy it could not publish")
+	assert.Empty(t, stub.published(t, dest), "backup.sh published a backup without a hard link")
+}
+
+// Two runs must not share the name of their temporary copy: the second one
+// would otherwise work on the file of the first.
+func TestBackupScriptGivesEveryRunItsOwnTemporaryCopy(t *testing.T) {
+	stub := newBackupStubs(t)
+	// Neither run publishes, so neither takes the backup's own name and both
+	// go on to their temporary copy.
+	stub.failingLink(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	first, firstPID := stub.start(t, dest, nil)
+	second, secondPID := stub.start(t, dest, nil)
+	_ = first.Wait()
+	_ = second.Wait()
+
+	firstPart := stub.partOf(t, firstPID)
+	secondPart := stub.partOf(t, secondPID)
+	require.NotEmpty(t, firstPart, "the first run did not copy the backup to a temporary name")
+	require.NotEmpty(t, secondPart, "the second run did not copy the backup to a temporary name")
+	assert.NotEqual(t, firstPart, secondPart, "two runs shared the name of their temporary copy")
+	assert.Len(t, stub.kept(t, dest), 2, "the runs did not leave a temporary copy each")
+}
+
+// backupStubs is a directory with a stand-in for docker in it, so the backup
+// script can be run without a container.
+type backupStubs struct {
+	dir  string
+	log  string
+	runs int
+}
+
+func newBackupStubs(t *testing.T) *backupStubs {
+	t.Helper()
+	dir := t.TempDir()
+	stub := &backupStubs{
+		dir: dir,
+		log: filepath.Join(dir, "cp.log"),
+	}
+	script := `#!/bin/sh
+# A stand-in for docker: the controller is running, the copy lands where the
+# script asks for it, and the verification is decided by the test.
+case "$2" in
+ps)
+	echo quota-controller
+	exit 0
+	;;
+cp)
+	for last do :; done
+	printf 'backup bytes\n' >"$last"
+	printf '%s\n' "$last" >>"$STUB_LOG"
+	exit 0
+	;;
+run)
+	exit "${STUB_VERIFY_RC:-0}"
+	;;
+exec)
+	exit 0
+	;;
+esac
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755))
+	return stub
+}
+
+// failingLink replaces the hard link with a command that fails, the way a
+// filesystem without hard links behaves.
+func (b *backupStubs) failingLink(t *testing.T) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(b.dir, "ln"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
+}
+
+func (b *backupStubs) env(extra []string) []string {
+	// The path holds the stand-ins and the ordinary system commands, and
+	// nothing else: the test must run the script, not the tooling of the
+	// machine it runs on.
+	env := append([]string{}, os.Environ()...)
+	env = append(env,
+		"PATH="+b.dir+":/usr/bin:/bin:/usr/local/bin",
+		"STUB_LOG="+b.log,
+	)
+	return append(env, extra...)
+}
+
+// run executes the backup script and reports its exit code, its output and the
+// name of the temporary copy it used.
+func (b *backupStubs) run(t *testing.T, dest string, extra []string) (int, string, string) {
+	t.Helper()
+	cmd, _ := b.command(t, dest, extra)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if exit, ok := err.(*exec.ExitError); ok {
+		code = exit.ExitCode()
+	} else {
+		require.NoError(t, err)
+	}
+	return code, string(out), b.lastPart(t)
+}
+
+// start runs the backup script in the background, for the test that needs two
+// runs at the same time. It reports the file the run recorded its process id
+// in.
+func (b *backupStubs) start(t *testing.T, dest string, extra []string) (*exec.Cmd, string) {
+	t.Helper()
+	cmd, pidLog := b.command(t, dest, extra)
+	require.NoError(t, cmd.Start())
+	return cmd, pidLog
+}
+
+func (b *backupStubs) command(t *testing.T, dest string, extra []string) (*exec.Cmd, string) {
+	t.Helper()
+	// The script records its own process id before it starts, so the test can
+	// tell whether the temporary copy carries it.
+	b.runs++
+	pidLog := filepath.Join(b.dir, fmt.Sprintf("pid-%d.log", b.runs))
+	cmd := exec.Command("sh", "-c", `printf '%s\n' "$$" >"$STUB_PIDLOG"; exec ./backup.sh "$1"`, "backup.sh", dest)
+	cmd.Env = append(b.env(extra), "STUB_PIDLOG="+pidLog)
+	return cmd, pidLog
+}
+
+// lastPart is the temporary copy of the last run that got that far.
+func (b *backupStubs) lastPart(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(b.log)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// partOf is the temporary copy of the run that recorded the process id in the
+// given file.
+func (b *backupStubs) partOf(t *testing.T, pidLog string) string {
+	t.Helper()
+	raw, err := os.ReadFile(b.log)
+	if err != nil {
+		return ""
+	}
+	pid, err := os.ReadFile(pidLog)
+	require.NoError(t, err, "the run did not record its process id")
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.Contains(line, strings.TrimSpace(string(pid))) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// published lists the backups that carry the backup's own name.
+func (b *backupStubs) published(t *testing.T, dest string) []string {
+	t.Helper()
+	var names []string
+	for _, name := range b.kept(t, dest) {
+		if strings.HasPrefix(name, "quota-router-") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// kept lists the files the destination directory holds.
+func (b *backupStubs) kept(t *testing.T, dest string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }
 
 // stripComments drops inline comments so a comment that mentions a value cannot
