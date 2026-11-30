@@ -1498,6 +1498,27 @@ func TestShadowWriterRegistersTheEvaluationWithItsTimestamp(t *testing.T) {
 	assert.True(t, w.state().OldestPendingAt.IsZero(), "nothing is outstanding, and the state says so")
 }
 
+// The bounds of the outstanding evaluations are the real bounds of their
+// stamps, not the order the stamps were taken in: the wall clock can go
+// backwards, so the head of the outstanding list is not necessarily the
+// oldest evaluation and its tail is not necessarily the newest one.
+func TestShadowWriterReportsTheRealBoundsOfTheOutstandingEvaluations(t *testing.T) {
+	w := newShadowWriter(&fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}, 4)
+	oldest := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	newest := oldest.Add(2 * time.Minute)
+	// The middle stamp is the one the clock went backwards for: it was taken
+	// after the newer one.
+	middle := newest.Add(-time.Minute)
+
+	w.pendMu.Lock()
+	w.pendingTimes = []time.Time{newest, middle, oldest}
+	w.pendMu.Unlock()
+
+	state := w.state()
+	assert.Equal(t, oldest, state.OldestPendingAt, "the writer reported a stamp that is not the oldest one")
+	assert.Equal(t, newest, state.NewestPendingAt, "the writer reported a stamp that is not the newest one")
+}
+
 // A snapshot of the writer must account for every evaluation it accepted: an
 // evaluation that is neither outstanding nor counted was lost, and a report
 // that read such a snapshot would certify a window with a hole in it.

@@ -269,10 +269,18 @@ func (w *shadowWriter) state() ShadowWriterState {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
 	pending := int64(len(w.pendingTimes))
+	// The bounds are the real bounds of the stamps, not the order they were
+	// taken in: the wall clock can go backwards, so the head of the list is
+	// not necessarily the oldest stamp and the tail is not necessarily the
+	// newest one.
 	var oldest, newest time.Time
-	if len(w.pendingTimes) > 0 {
-		oldest = w.pendingTimes[0]
-		newest = w.pendingTimes[len(w.pendingTimes)-1]
+	for i, at := range w.pendingTimes {
+		if i == 0 || at.Before(oldest) {
+			oldest = at
+		}
+		if i == 0 || at.After(newest) {
+			newest = at
+		}
 	}
 	return ShadowWriterState{
 		QueueCapacity:   cap(w.queue),
