@@ -821,6 +821,43 @@ func TestShadowReportDoesNotCountAnIdentityOnlyPayloadAsEvidence(t *testing.T) {
 		"a window with an identity-only payload produced a passing report: reasons=%v", report.Readiness.Reasons)
 }
 
+// A decision that found no eligible candidate is a decision: it names the
+// condition that left the request without a route. It is read, it is evidence,
+// and the no-route recommendation it stands for is preserved.
+func TestShadowReportReadsANoRouteDecisionAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	decision := routing.Decision{
+		PolicyVersion:     routing.PolicyVersion,
+		DecisionID:        "d1",
+		NoRouteReasonCode: routing.ReasonNoEligibleCandidate,
+		NoRouteReason:     "no candidate was eligible",
+	}
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	rec := shadowFixture(t, "d1", "", "", at)
+	rec.SuggestedProvider = ""
+	rec.Payload = string(payload)
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{rec},
+		usage: []store.UsageRecord{
+			{RequestID: "r1", Attempt: 1, Provider: "commandcode", Model: "cc-coding", Outcome: store.OutcomeSuccess, DecisionID: "d1", ObservedAt: at},
+		},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Completed)
+	assert.Equal(t, 0, report.Totals.Unreadable,
+		"a decision that found no route was counted as unreadable")
+	assert.Equal(t, 1, report.Totals.PolicyEvidence,
+		"a decision that found no route was not counted as policy evidence")
+	require.Len(t, report.Recommendations, 1)
+	assert.True(t, report.Recommendations[0].NoRoute,
+		"the no-route recommendation was not preserved")
+	assert.Equal(t, 1, report.Recommendations[0].Count)
+}
+
 // A payload that contradicts the record it was stored with cannot be read:
 // the suggestion the record carries and the one the payload holds have to be
 // the same selection.
