@@ -488,6 +488,13 @@ truncated database that the controller will refuse to open; a staged copy that
 fails or does not verify is never moved over it, and the live database is left
 untouched.
 
+When a step of the procedure fails, the live database was not touched: the
+copy is staged under a temporary name, and only the rename replaces the
+database. Start the controller again on the database it still has — the script
+does exactly that — and run the restore again once the cause is found. A
+failure of the verification means the backup itself is not usable: take
+another backup rather than this one.
+
 Outside Compose, the same steps: stop the controller, replace the database
 file, delete `-wal`/`-shm`, make sure the file is writable by the controller's
 uid, start. Migrations re-run on start, so restoring an older backup upgrades it
