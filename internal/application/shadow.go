@@ -123,17 +123,11 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 		w.wg.Add(1)
 		go w.run()
 	})
-	// The counter goes up before the evaluation is handed over, because the
-	// worker may take it from the queue the moment it is sent; a counter that
-	// went up afterwards could drop below zero.
-	//
-	// The evaluation is timestamped here, after it was registered: the report
-	// certifies a window, and an evaluation that belongs to the window has to
-	// be countable either in the store or in the pending counter. A timestamp
-	// taken before the registration could fall into a window the report
-	// already closed.
-	rec.CreatedAt = time.Now().UTC()
-	w.markPending(rec.CreatedAt)
+	// The evaluation is stamped and registered in one step, and the counter
+	// goes up before the evaluation is handed over, because the worker may
+	// take it from the queue the moment it is sent; a counter that went up
+	// afterwards could drop below zero.
+	w.markPending(&rec)
 	select {
 	case w.queue <- rec:
 	default:
@@ -143,16 +137,24 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	}
 }
 
-// markPending records an accepted evaluation that is not written yet.
+// markPending registers an accepted evaluation that is not written yet, and
+// stamps it.
 //
-// The counter and the list are changed together: a report must never see an
-// outstanding evaluation without its timestamp, nor a timestamp without the
-// evaluation.
-func (w *shadowWriter) markPending(at time.Time) {
+// The stamp and the registration happen together, under the lock the report
+// reads the writer state under. The report certifies a window, and an
+// evaluation that belongs to the window has to be countable either in the
+// store or in the outstanding evaluations: an evaluation stamped after the
+// report read the state lies outside the window the report certifies, and an
+// evaluation stamped before it is visible to the report as an outstanding
+// one. A stamp taken before the registration could fall into a window the
+// report already closed, and an evaluation that was registered after the
+// report read the state would be missing from both.
+func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
+	rec.CreatedAt = time.Now().UTC()
 	w.pending.Add(1)
-	w.pendingTimes = append(w.pendingTimes, at)
+	w.pendingTimes = append(w.pendingTimes, rec.CreatedAt)
 }
 
 // settlePending records that the oldest outstanding evaluation was written.

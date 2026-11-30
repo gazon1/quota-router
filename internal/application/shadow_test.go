@@ -1324,6 +1324,39 @@ func TestShadowWriterCountsTheEvaluationsThatAreNotWrittenYet(t *testing.T) {
 	w.close()
 }
 
+// The timestamp of an evaluation and its registration are one step: a report
+// that reads the writer state sees the evaluation with the timestamp it
+// carries, or does not see it at all. A timestamp taken before the
+// registration could fall into a window the report already closed.
+func TestShadowWriterRegistersTheEvaluationWithItsTimestamp(t *testing.T) {
+	release := make(chan struct{})
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, release: release}
+	w := newShadowWriter(dec, 4)
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		releaseWrite()
+		w.close()
+	})
+
+	before := time.Now().UTC()
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+	state := w.state()
+	require.Equal(t, int64(1), state.Pending)
+	require.False(t, state.OldestPendingAt.IsZero(), "the outstanding evaluation has no timestamp")
+	assert.False(t, state.OldestPendingAt.Before(before),
+		"the outstanding evaluation was stamped before the writer accepted it")
+
+	releaseWrite()
+	require.Eventually(t, func() bool { return w.state().Pending == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the evaluation was still outstanding after the write")
+	records := dec.shadow()
+	require.Len(t, records, 1)
+	assert.Equal(t, state.OldestPendingAt, records[0].CreatedAt,
+		"the report saw another timestamp than the one the evaluation carries")
+	assert.True(t, w.state().OldestPendingAt.IsZero(), "nothing is outstanding, and the state says so")
+}
+
 // writerStats reports the state of a writer the test drives by hand.
 type writerStats struct {
 	w *shadowWriter
