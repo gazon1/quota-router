@@ -383,13 +383,15 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		}}
 	}
 	// A decision that selected nothing has no reason code of a selection:
-	// the record and the payload have to agree about it, and a record that
-	// names a reason the payload does not contradicts the payload.
-	reasonCode := string(routing.ReasonSelectedByPreference)
+	// it names the condition that left it without a route instead. The record
+	// and the payload have to agree about it, and a record that names a
+	// reason the payload does not contradicts the payload.
 	if suggested == "" {
 		decision.SelectedReasonCode = ""
-		reasonCode = ""
+		decision.NoRouteReasonCode = routing.ReasonNoEligibleCandidate
+		decision.NoRouteReason = "no candidate was eligible"
 	}
+	reasonCode, reason := decision.ResultReason()
 	payload, err := json.Marshal(decision)
 	require.NoError(t, err)
 	snapshot := at
@@ -403,7 +405,8 @@ func shadowFixture(t *testing.T, id, suggested, live string, at time.Time) store
 		SuggestedProvider: "commandcode",
 		LiveAlias:         live,
 		LiveProvider:      "commandcode",
-		ReasonCode:        reasonCode,
+		ReasonCode:        string(reasonCode),
+		Reason:            reason,
 		Status:            store.ShadowStatusOK,
 		SnapshotAt:        &snapshot,
 		Payload:           string(payload),
@@ -910,6 +913,29 @@ func TestShadowReportReadsANoRouteDecisionAsEvidence(t *testing.T) {
 	assert.True(t, report.Recommendations[0].NoRoute,
 		"the no-route recommendation was not preserved")
 	assert.Equal(t, 1, report.Recommendations[0].Count)
+}
+
+// The reason of a no-route decision is part of the evaluation: the record
+// says why the policy found no route, and the payload says it too. A record
+// that lost the reason contradicts the payload, and it cannot be read.
+func TestShadowReportDoesNotCountARecordThatLostItsNoRouteReasonAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "", "", at)
+	// The reason of the no-route decision is gone from the record, and the
+	// payload still carries it.
+	rec.ReasonCode = ""
+	rec.Reason = ""
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a record that lost the reason of its no-route decision was counted as readable")
+	assert.Equal(t, map[string]int{UnreadableIdentityMismatch: 1}, report.Totals.UnreadableReasons,
+		"the report does not say that the record contradicts its payload about the reason")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a record that lost the reason of its no-route decision was counted as policy evidence")
 }
 
 // A payload that contradicts the record it was stored with cannot be read:

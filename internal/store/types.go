@@ -727,8 +727,9 @@ type ShadowDecisionRecord struct {
 	// agent. They are the actual outcome of the request, not a hypothesis.
 	LiveAlias    string
 	LiveProvider string
-	// ReasonCode is the stable code of the policy result behind the suggestion.
-	// Empty when the evaluation produced no suggestion.
+	// ReasonCode is the stable code of the policy result behind the suggestion:
+	// the reason of the route that was selected, or the reason no route was
+	// found. Empty when the evaluation produced no result at all.
 	ReasonCode string
 	// Reason is the prose beside the code.
 	Reason string

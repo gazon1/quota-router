@@ -120,6 +120,37 @@ func TestShadowModeRoutesAndRecordsTheEvaluation(t *testing.T) {
 	assert.Equal(t, got.DecisionID, records[0].DecisionID)
 }
 
+// The record of an evaluation that found no route keeps the reason of the
+// no-route decision. The reason is persisted beside the payload, so the
+// report can tell a record that says why it found no route from a record
+// that lost the reason.
+func TestShadowModeRecordsTheReasonOfANoRouteEvaluation(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.Mode = settings.RoutingModeShadow
+	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	t.Cleanup(svc.Close)
+	svc.shadowSelect = func(routing.RouteRequest, routing.SelectState) routing.Decision {
+		return routing.Decision{
+			DecisionID:        "shadow-only-decision",
+			PolicyVersion:     routing.PolicyVersion,
+			NoRouteReasonCode: routing.ReasonNoEligibleCandidate,
+			NoRouteReason:     "no candidate was eligible",
+		}
+	}
+
+	_, err := svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	svc.Close()
+	records := dec.shadow()
+	require.Len(t, records, 1)
+	assert.Equal(t, string(routing.ReasonNoEligibleCandidate), records[0].ReasonCode,
+		"the record does not carry the reason of the no-route evaluation")
+	assert.Equal(t, "no candidate was eligible", records[0].Reason,
+		"the record does not carry the prose of the no-route evaluation")
+}
+
 // Active mode routes the policy decision and records no evaluation.
 func TestActiveModeRoutesWithoutAnEvaluation(t *testing.T) {
 	cfg := testConfig()

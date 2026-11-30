@@ -93,6 +93,20 @@ type Decision struct {
 	ConfiguredPriority *ConfiguredPriority `json:"configured_priority,omitempty"`
 }
 
+// ResultReason returns the reason the decision gives: the reason of the route
+// it selected, or the reason it found none.
+//
+// A decision carries one of the two, never both, so this is the single answer
+// to "why did the policy end up here". It is what the shadow record persists
+// and what the report compares against the payload, so both sides read the
+// reason of a decision the same way.
+func (d Decision) ResultReason() (ReasonCode, string) {
+	if d.NoRouteReasonCode != "" || d.NoRouteReason != "" {
+		return d.NoRouteReasonCode, d.NoRouteReason
+	}
+	return d.SelectedReasonCode, d.SelectedReason
+}
+
 // RejectedCandidate records why a candidate was eliminated. Transient marks an
 // elimination that carries no information about the route itself: an observation
 // that is missing or stale, so the route's availability is unknown. A pinned

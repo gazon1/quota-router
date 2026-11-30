@@ -79,7 +79,8 @@ Each row carries the shadow decision id, the correlated live decision id, the
 session, the timestamp, the policy version and configuration fingerprint, the
 requested task class and capabilities, the suggested provider/model/alias (or
 none, when the policy found no eligible candidate), the machine-readable reason
-code beside its prose, the rejected candidates with their reasons, and the
+code beside its prose — the reason of the selected route, or the reason no
+route was found — the rejected candidates with their reasons, and the
 state snapshot the evaluation was made from.
 
 When no consistent snapshot can be obtained — the same failure that makes the

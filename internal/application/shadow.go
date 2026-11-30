@@ -374,6 +374,12 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 		return
 	}
 	snapshotAt := state.Now
+	// The record carries the reason of the policy result: the reason of the
+	// route it selected, or the reason it found none. A decision that found
+	// no route has a reason as well, and it is persisted beside the payload
+	// so that the report can tell a no-route apart from a record that lost
+	// its reason.
+	reasonCode, reason := suggestion.ResultReason()
 	s.shadow.enqueue(store.ShadowDecisionRecord{
 		ShadowID:          shadowID(live.DecisionID),
 		DecisionID:        live.DecisionID,
@@ -391,8 +397,8 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 		SuggestedProvider: suggestion.SelectedProvider,
 		LiveAlias:         live.SelectedAlias,
 		LiveProvider:      live.SelectedProvider,
-		ReasonCode:        string(suggestion.SelectedReasonCode),
-		Reason:            suggestion.SelectedReason,
+		ReasonCode:        string(reasonCode),
+		Reason:            reason,
 		Status:            store.ShadowStatusOK,
 		SnapshotAt:        &snapshotAt,
 		Payload:           string(payload),

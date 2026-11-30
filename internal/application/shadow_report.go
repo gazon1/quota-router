@@ -1390,8 +1390,14 @@ func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, stri
 	// route is excluded from the evidence either way, so the record and the
 	// payload may disagree about them on purpose. A disagreement about any
 	// other reason is a damaged record.
-	if !routing.ReasonCode(rec.ReasonCode).NamesOverride() && !decision.SelectedReasonCode.NamesOverride() {
-		if string(decision.SelectedReasonCode) != rec.ReasonCode || decision.SelectedReason != rec.Reason {
+	//
+	// The reason of the record is the reason of the policy result: the
+	// reason of the selected route, or the reason no route was found. The
+	// payload carries both, so it is read the same way. A record that lost
+	// the reason of a no-route decision contradicts the payload.
+	payloadCode, payloadReason := decision.ResultReason()
+	if !routing.ReasonCode(rec.ReasonCode).NamesOverride() && !payloadCode.NamesOverride() {
+		if string(payloadCode) != rec.ReasonCode || payloadReason != rec.Reason {
 			return routing.Decision{}, UnreadableIdentityMismatch
 		}
 	}
