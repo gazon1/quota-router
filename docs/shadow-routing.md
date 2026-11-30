@@ -158,10 +158,12 @@ The report knows *which* window an outstanding evaluation belongs to. It closes
 the window before it takes the writer state and before it reads the
 evaluations, so an evaluation the writer accepts after that carries a later
 timestamp and lies outside the window. The writer reports the timestamp of the
-oldest outstanding evaluation (`oldest_pending_at`), and the completeness gate
-holds a window back only while an evaluation **of that window** is still being
-written: an evaluation that was accepted after the window closed belongs to a
-later window and says nothing about this one.
+oldest outstanding evaluation (`oldest_pending_at`) and of the newest one
+(`newest_pending_at`), and the completeness gate holds a window back only
+while an evaluation **of that window** is still being written: an evaluation
+that was accepted after the window closed belongs to a later window, and one
+that was accepted before the window opened belongs to an earlier one. Neither
+says anything about this window.
 
 ### Readiness gates
 

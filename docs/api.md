@@ -193,8 +193,9 @@ by the route that was actually used, the quota/health freshness and unknown
 coverage at decision time, the mismatches, what the shadow writer wrote, failed
 or dropped and how many evaluations are still waiting to be written
 (process-local counters that reset on a restart, with the scope and
-the time the writer started, and the timestamp of the oldest evaluation that
-is still waiting to be written), and a readiness status of `PASS`,
+the time the writer started, and the timestamps of the oldest and the newest
+evaluation that
+are still waiting to be written), and a readiness status of `PASS`,
 `INSUFFICIENT_DATA` or `FAIL` with
 the exact gates behind it. The `window` section says when a read was cut short
 (`usage_truncated`, `evaluations_truncated`), and the readiness is

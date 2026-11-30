@@ -1101,15 +1101,37 @@ func evaluationTruncationNote(window ShadowReportWindow) string {
 // written belongs to the window.
 //
 // The writer stamps an evaluation when it accepts it, and the report closes
-// its window before it reads anything, so the oldest outstanding evaluation
-// tells whether the window is missing evidence. An evaluation that was
-// accepted after the window closed belongs to a later window and says
-// nothing about this one.
+// its window before it reads anything, so the outstanding evaluations tell
+// whether the window is missing evidence. An evaluation that was accepted
+// after the window closed belongs to a later window, and one that was
+// accepted before the window opened belongs to an earlier one: neither says
+// anything about this window.
+//
+// The oldest and the newest outstanding evaluations bound the rest: when they
+// lie on one side of the window, every outstanding evaluation lies there too.
+// When they straddle the window, one of them may belong to it, and the report
+// says so.
 func (r *ShadowReport) outstandingInWindow() bool {
 	if r.Writer.Pending == 0 {
 		return false
 	}
-	return !r.Writer.OldestPendingAt.After(r.Window.Until)
+	oldest := r.Writer.OldestPendingAt
+	if oldest.IsZero() {
+		// The writer says that something is outstanding but not when it was
+		// accepted: the report cannot tell whether it belongs to the window,
+		// so it takes the safe side and says that it does.
+		return true
+	}
+	if oldest.After(r.Window.Until) {
+		// Everything outstanding was accepted after the window closed.
+		return false
+	}
+	newest := r.Writer.NewestPendingAt
+	if !newest.IsZero() && newest.Before(r.Window.Since) {
+		// Everything outstanding was accepted before the window opened.
+		return false
+	}
+	return true
 }
 
 // outstandingNote says what is still on its way to the store, and whether it
@@ -1120,6 +1142,9 @@ func outstandingNote(r *ShadowReport) string {
 	}
 	if r.outstandingInWindow() {
 		return fmt.Sprintf("%d evaluations are still waiting to be written, and one of them belongs to the window", r.Writer.Pending)
+	}
+	if !r.Writer.NewestPendingAt.IsZero() && r.Writer.NewestPendingAt.Before(r.Window.Since) {
+		return fmt.Sprintf("%d evaluations are still waiting to be written, and all of them were accepted before the window opened", r.Writer.Pending)
 	}
 	return fmt.Sprintf("%d evaluations are still waiting to be written, and all of them were accepted after the window closed", r.Writer.Pending)
 }

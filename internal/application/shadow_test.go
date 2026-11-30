@@ -1320,6 +1320,9 @@ type fakeWriterState struct {
 	failed  int64
 	// pending is how many evaluations are accepted but not written yet.
 	pending int64
+	// oldest and newest are when the outstanding evaluations were accepted.
+	oldest time.Time
+	newest time.Time
 	// started is when the writer began counting. The zero time means the
 	// writer covered everything: it never says when it started.
 	started time.Time
@@ -1327,12 +1330,14 @@ type fakeWriterState struct {
 
 func (f fakeWriterState) ShadowWriterState() ShadowWriterState {
 	return ShadowWriterState{
-		QueueCapacity: shadowQueueCapacity,
-		Dropped:       f.dropped,
-		Failed:        f.failed,
-		Pending:       f.pending,
-		Scope:         "process",
-		StartedAt:     f.started,
+		QueueCapacity:   shadowQueueCapacity,
+		Dropped:         f.dropped,
+		Failed:          f.failed,
+		Pending:         f.pending,
+		OldestPendingAt: f.oldest,
+		NewestPendingAt: f.newest,
+		Scope:           "process",
+		StartedAt:       f.started,
 	}
 }
 
@@ -1583,6 +1588,31 @@ func TestShadowReportIgnoresAnEvaluationAcceptedWhileItReadsTheStore(t *testing.
 	assert.True(t, completeness.Met, "an evaluation of a later window kept the window from being certified: %s", completeness.Observed)
 	assert.Contains(t, completeness.Observed, "no evaluation is waiting to be written",
 		"the gate does not report that nothing was outstanding when the window closed")
+}
+
+// An evaluation that is still on its way to the store but was accepted before
+// the window opened belongs to an earlier window: it neither is evidence of
+// this one nor keeps it from being certified.
+func TestShadowReportIgnoresAnEvaluationAcceptedBeforeTheWindowOpened(t *testing.T) {
+	accepted := time.Now().UTC().Add(-3 * time.Hour)
+	reader := &fakeShadowStore{}
+	svc := NewShadowReportService(shadowConfig(), reader, reader).WithWriterStats(fakeWriterState{
+		pending: 1,
+		oldest:  accepted,
+		newest:  accepted,
+		started: accepted.Add(-time.Hour),
+	})
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{
+		Since: accepted.Add(time.Hour),
+		Until: accepted.Add(2 * time.Hour),
+	})
+	require.NoError(t, err)
+	completeness := gateByName(t, report, "evidence_completeness")
+	assert.True(t, completeness.Met,
+		"an evaluation of an earlier window kept the window from being certified: %s", completeness.Observed)
+	assert.Contains(t, completeness.Observed, "accepted before the window opened",
+		"the gate does not say that the outstanding evaluation belongs to an earlier window")
 }
 
 // gateByName returns the gate the report shows under the given name.

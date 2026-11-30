@@ -58,6 +58,13 @@ type ShadowWriterState struct {
 	// later window and says nothing about this one. The zero time means
 	// nothing is outstanding.
 	OldestPendingAt time.Time `json:"oldest_pending_at,omitempty"`
+	// NewestPendingAt is when the newest outstanding evaluation was
+	// accepted. Together with the oldest one it tells a report whether
+	// every outstanding evaluation lies outside its window: an evaluation
+	// that was accepted before the window opened belongs to an earlier
+	// window and says nothing about this one either. The zero time means
+	// nothing is outstanding.
+	NewestPendingAt time.Time `json:"newest_pending_at,omitempty"`
 	// Scope says what the counters cover: they are process-local, so a
 	// restart resets them. They say nothing about a window that predates
 	// this process.
@@ -228,9 +235,10 @@ func (w *shadowWriter) state() ShadowWriterState {
 	// evaluation it is missing belongs to the window it certifies.
 	w.pendMu.Lock()
 	pending := w.pending.Load()
-	var oldest time.Time
+	var oldest, newest time.Time
 	if len(w.pendingTimes) > 0 {
 		oldest = w.pendingTimes[0]
+		newest = w.pendingTimes[len(w.pendingTimes)-1]
 	}
 	w.pendMu.Unlock()
 	return ShadowWriterState{
@@ -240,6 +248,7 @@ func (w *shadowWriter) state() ShadowWriterState {
 		Dropped:         w.dropped.Load(),
 		Pending:         pending,
 		OldestPendingAt: oldest,
+		NewestPendingAt: newest,
 		Scope:           "process",
 		StartedAt:       w.started,
 	}
