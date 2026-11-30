@@ -1255,6 +1255,37 @@ func TestShadowReportDoesNotCountARecordWhoseShadowIDOnlyEndsWithItsDecisionIDAs
 		"a record whose shadow id is more than its decision id was counted as policy evidence")
 }
 
+// The result of a decision is one of two: the route it selected, or the
+// condition that left the request without one. A record whose payload names
+// both says that a route was chosen and that none was found, so it does not
+// say what the policy did and it is not evidence about it.
+func TestShadowReportDoesNotCountARecordWhosePayloadCarriesBothResultsAsEvidence(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	rec := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	var decision routing.Decision
+	require.NoError(t, json.Unmarshal([]byte(rec.Payload), &decision))
+	decision.NoRouteReasonCode = routing.ReasonNoEligibleCandidate
+	decision.NoRouteReason = "no eligible candidate after all decision stages"
+	payload, err := json.Marshal(decision)
+	require.NoError(t, err)
+	rec.Payload = string(payload)
+	// The record carries the same contradictory result, so the two copies
+	// agree with each other: only the shape of the result tells them apart.
+	rec.ReasonCode = string(routing.ReasonNoEligibleCandidate)
+	rec.Reason = "no eligible candidate after all decision stages"
+	fake := &fakeShadowStore{records: []store.ShadowDecisionRecord{rec}}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Totals.Unreadable,
+		"a record whose payload carries both results was counted as readable")
+	assert.Equal(t, map[string]int{UnreadableIdentityMismatch: 1}, report.Totals.UnreadableReasons,
+		"the report does not say that the record contradicts itself about its result")
+	assert.Equal(t, 0, report.Totals.PolicyEvidence,
+		"a record whose payload carries both results was counted as policy evidence")
+}
+
 // The report either sees an evaluation of its window as outstanding, or the
 // evaluation is outside the window: an evaluation that belongs to the window
 // and is in neither the store nor the outstanding list is a hole in the

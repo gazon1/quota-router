@@ -1363,6 +1363,12 @@ func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, stri
 	if decision.PolicyVersion == "" || decision.DecisionID == "" {
 		return routing.Decision{}, UnreadableNoIdentity
 	}
+	// The result of a decision is one of two: the route it selected, or the
+	// condition that left the request without one. A payload that names both
+	// does not say what the policy did, so it cannot stand in for evidence.
+	if decision.ContradictsResult() {
+		return routing.Decision{}, UnreadableIdentityMismatch
+	}
 	if !decisionCarriesResult(decision) {
 		return routing.Decision{}, UnreadableNoResult
 	}

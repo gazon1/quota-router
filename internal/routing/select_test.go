@@ -1076,3 +1076,66 @@ func TestSelectAffinityNoteNamesEarlyExclusion(t *testing.T) {
 	assert.Contains(t, note, "configuration", "want it to name the configuration exclusion")
 	assert.Contains(t, note, "disabled", "want it to name the configuration exclusion")
 }
+
+// The result of a decision is one of two: the route it selected, or the
+// condition that left the request without one. A decision that carries both
+// says that a route was chosen and that none was found, so it does not have a
+// single reason to give.
+func TestDecisionWithBothResultsHasNoReason(t *testing.T) {
+	d := Decision{
+		SelectedAlias:      "cc-coding",
+		SelectedProvider:   "commandcode",
+		SelectedReasonCode: ReasonSelectedByPreference,
+		NoRouteReasonCode:  ReasonNoEligibleCandidate,
+		NoRouteReason:      "no eligible candidate after all decision stages",
+	}
+	assert.True(t, d.ContradictsResult(), "a decision with both results does not report the contradiction")
+	code, reason := d.ResultReason()
+	assert.Empty(t, code, "a contradictory decision gave a reason code")
+	assert.Empty(t, reason, "a contradictory decision gave a reason")
+}
+
+// Every decision the selector makes names one result and never both: the
+// result is written in one of two ways, and each of them clears the other.
+func TestSelectNeverReturnsADecisionWithBothResults(t *testing.T) {
+	cfg := testConfig()
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}
+	state := SelectState{
+		Now:         selNow,
+		Quota:       availableQuota(selNow, "commandcode", "minimax"),
+		Health:      healthyProviders(selNow, "commandcode", "minimax"),
+		QuotaMaxAge: time.Hour,
+	}
+
+	selected := sel.Select(baseRequest(), state)
+	require.Equal(t, "cc-coding", selected.SelectedAlias)
+
+	// An override that names a route the catalogue does not have is refused:
+	// the decision names the condition and no route.
+	refused := baseRequest()
+	refused.Override = &ManualOverride{ModelAlias: "missing"}
+	rejected := sel.Select(refused, state)
+	require.Equal(t, ReasonOverrideTargetUnknown, rejected.NoRouteReasonCode)
+
+	// Manual mode without an override leaves the request without a route.
+	manual := Selector{Mode: settings.RoutingModeManual, Catalogue: settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing}}.Select(baseRequest(), state)
+	require.Equal(t, ReasonManualModeNoRoute, manual.NoRouteReasonCode)
+
+	// A catalogue without an enabled model leaves the request without a route.
+	none := testConfig()
+	for alias, model := range none.ModelAliases {
+		model.Enabled = boolPtr(false)
+		none.ModelAliases[alias] = model
+	}
+	noRoute := Selector{Mode: settings.RoutingModeActive, Catalogue: settings.Catalogue{ModelAliases: none.ModelAliases, Routing: none.Routing}}.Select(baseRequest(), state)
+	require.Equal(t, ReasonNoEligibleCandidate, noRoute.NoRouteReasonCode)
+
+	for name, d := range map[string]Decision{
+		"selected":         selected,
+		"override refused": rejected,
+		"manual mode":      manual,
+		"no route":         noRoute,
+	} {
+		assert.False(t, d.ContradictsResult(), "%s: the decision carries both results", name)
+	}
+}

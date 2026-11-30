@@ -81,8 +81,7 @@ func (d *Decision) rejectOverride(code ReasonCode, reason, target, provider stri
 	d.OverrideRejected = true
 	d.OverrideReasonCode = code
 	d.OverrideReason = reason
-	d.NoRouteReasonCode = code
-	d.NoRouteReason = reason
+	d.setNoRoute(code, reason)
 	d.Reasons = append(d.Reasons, reason)
 	if target != "" {
 		d.Rejected = append(d.Rejected, RejectedCandidate{

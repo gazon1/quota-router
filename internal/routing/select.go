@@ -100,11 +100,58 @@ type Decision struct {
 // to "why did the policy end up here". It is what the shadow record persists
 // and what the report compares against the payload, so both sides read the
 // reason of a decision the same way.
+//
+// The shape of the result is checked before a reason is returned: a decision
+// that names a selected route and says at the same time that it found none
+// does not have a single answer, so it has no reason to give.
 func (d Decision) ResultReason() (ReasonCode, string) {
+	if d.ContradictsResult() {
+		return "", ""
+	}
 	if d.NoRouteReasonCode != "" || d.NoRouteReason != "" {
 		return d.NoRouteReasonCode, d.NoRouteReason
 	}
 	return d.SelectedReasonCode, d.SelectedReason
+}
+
+// ContradictsResult reports whether the decision names a selected route and a
+// no-route condition at the same time.
+//
+// The result of a decision is one of two: the route it selected, or the
+// condition that left the request without one. A decision that carries both
+// says that a route was chosen and that none was found, so it does not say
+// what the policy did and cannot be read as a result.
+func (d Decision) ContradictsResult() bool {
+	selected := d.SelectedAlias != "" || d.SelectedProvider != "" || d.SelectedReasonCode != "" || d.SelectedReason != ""
+	noRoute := d.NoRouteReasonCode != "" || d.NoRouteReason != ""
+	return selected && noRoute
+}
+
+// setSelected records the route the policy selected and the reason it was
+// chosen.
+//
+// The result of a decision is written in one of two ways, and each of them
+// clears the other: a decision carries one result, never both.
+func (d *Decision) setSelected(alias, provider string, code ReasonCode, reason string) {
+	d.SelectedAlias = alias
+	d.SelectedProvider = provider
+	d.SelectedReasonCode = code
+	d.SelectedReason = reason
+	d.NoRouteReasonCode = ""
+	d.NoRouteReason = ""
+}
+
+// setNoRoute records the condition that left the request without a route.
+//
+// It clears the selected result for the same reason setSelected clears the
+// no-route one: a decision carries one result, never both.
+func (d *Decision) setNoRoute(code ReasonCode, reason string) {
+	d.NoRouteReasonCode = code
+	d.NoRouteReason = reason
+	d.SelectedAlias = ""
+	d.SelectedProvider = ""
+	d.SelectedReasonCode = ""
+	d.SelectedReason = ""
 }
 
 // RejectedCandidate records why a candidate was eliminated. Transient marks an
@@ -254,9 +301,8 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 			RoutingMode:       string(mode),
 			OverrideRequested: false,
 			Reasons:           []string{"routing mode is manual: an explicit route is required"},
-			NoRouteReasonCode: ReasonManualModeNoRoute,
-			NoRouteReason:     "routing mode is manual: an explicit route is required",
 		}
+		d.setNoRoute(ReasonManualModeNoRoute, "routing mode is manual: an explicit route is required")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
 		return d
 	}
@@ -345,11 +391,9 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			return d
 		}
 		selected := candidateByAlias(candidates, target)
-		d.SelectedAlias = selected.Alias
-		d.SelectedProvider = selected.Provider
+		d.setSelected(selected.Alias, selected.Provider, ReasonSelectedByOverride,
+			fmt.Sprintf("manual override selected %q", target))
 		d.OverrideApplied = true
-		d.SelectedReasonCode = ReasonSelectedByOverride
-		d.SelectedReason = fmt.Sprintf("manual override selected %q", target)
 		d.OverrideReasonCode = ReasonSelectedByOverride
 		d.OverrideReason = d.SelectedReason
 		d.Reasons = append(d.Reasons, d.SelectedReason)
@@ -374,8 +418,6 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 			held, why = heldThroughTransient(d.Rejected, affinityCandidate.Alias)
 		}
 		if containsAlias(candidates, affinityCandidate.Alias) || held {
-			d.SelectedAlias = affinityCandidate.Alias
-			d.SelectedProvider = affinityCandidate.Provider
 			d.AffinityInfluenced = true
 			note := "affinity retained"
 			if held {
@@ -385,11 +427,12 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 				// expiry bounds how long that patience lasts; a durable exclusion
 				// ends it immediately.
 				note = "affinity held through transient exclusions"
-				d.SelectedReason = fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why)
+				d.setSelected(affinityCandidate.Alias, affinityCandidate.Provider, ReasonSelectedByAffinity,
+					fmt.Sprintf("session affinity retained route %q held through transient exclusions: %s", affinityCandidate.Alias, why))
 			} else {
-				d.SelectedReason = fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias)
+				d.setSelected(affinityCandidate.Alias, affinityCandidate.Provider, ReasonSelectedByAffinity,
+					fmt.Sprintf("session affinity retained viable route %q", affinityCandidate.Alias))
 			}
-			d.SelectedReasonCode = ReasonSelectedByAffinity
 			d.Reasons = append(d.Reasons, d.SelectedReason)
 			if cp, ok := s.configuredPriority(affinityCandidate.Alias); ok {
 				d.ConfiguredPriority = &cp
@@ -410,17 +453,13 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	rank := s.rankCandidates(candidates, req, state)
 	if len(rank.ordered) == 0 {
 		d.Reasons = append(d.Reasons, "no eligible candidate after all decision stages")
-		d.NoRouteReasonCode = ReasonNoEligibleCandidate
-		d.NoRouteReason = "no eligible candidate after all decision stages"
+		d.setNoRoute(ReasonNoEligibleCandidate, "no eligible candidate after all decision stages")
 		d.DecisionID = decisionID(req, state, d, s.Catalogue)
 		return d
 	}
 
 	selected := rank.ordered[0]
-	d.SelectedAlias = selected.Alias
-	d.SelectedProvider = selected.Provider
-	d.SelectedReasonCode = ReasonSelectedByPreference
-	d.SelectedReason = rank.selection
+	d.setSelected(selected.Alias, selected.Provider, ReasonSelectedByPreference, rank.selection)
 	d.ConfiguredPreferenceInfluenced = rank.prefInfluenced
 	d.PerformanceInfluenced = rank.perfInfluenced
 	d.Performance = rank.performance
