@@ -280,6 +280,33 @@ func TestBackupScriptGivesEveryRunItsOwnTemporaryCopy(t *testing.T) {
 	assert.Len(t, stub.kept(t, dest), 2, "the runs did not leave a temporary copy each")
 }
 
+// The two copies of a backup are the snapshot in the volume and the copy on
+// the host. The snapshot must not be removed before the copy has been
+// verified: a run that fails in between would leave no copy of the backup at
+// all.
+func TestBackupScriptKeepsTheSnapshotUntilTheCopyIsPublished(t *testing.T) {
+	stub := newBackupStubs(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	code, out, _ := stub.run(t, dest, nil)
+
+	require.Equal(t, 0, code, "backup.sh failed: %s", out)
+	assert.Empty(t, stub.snapshots(t), "the published backup left its snapshot in the volume")
+}
+
+// A copy that failed the verification must not take the snapshot with it: the
+// snapshot in the volume is then the only copy the operator has left.
+func TestBackupScriptKeepsTheSnapshotWhenTheVerificationFails(t *testing.T) {
+	stub := newBackupStubs(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+
+	code, out, _ := stub.run(t, dest, []string{"STUB_VERIFY_RC=1"})
+
+	assert.Equal(t, 1, code, "backup.sh published a copy that did not verify: %s", out)
+	assert.Len(t, stub.snapshots(t), 1,
+		"the failed verification took the snapshot with it: the backup has no copy left")
+}
+
 // backupStubs is a directory with a stand-in for docker in it, so the backup
 // script can be run without a container.
 type backupStubs struct {
@@ -295,6 +322,7 @@ func newBackupStubs(t *testing.T) *backupStubs {
 		dir: dir,
 		log: filepath.Join(dir, "cp.log"),
 	}
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "volume"), 0o700))
 	script := `#!/bin/sh
 # A stand-in for docker: the controller is running, the copy lands where the
 # script asks for it, and the verification is decided by the test.
@@ -313,6 +341,27 @@ run)
 	exit "${STUB_VERIFY_RC:-0}"
 	;;
 exec)
+	# The snapshot is taken in the volume and removed from it again. The
+	# stand-in keeps the state of the volume, so the test can see whether the
+	# snapshot was removed before the copy had been verified.
+	verb=""
+	for arg in "$@"; do
+		case "$arg" in
+		backup|rm) verb="$arg" ;;
+		esac
+	done
+	path=""
+	for arg in "$@"; do
+		path="$arg"
+	done
+	case "$verb" in
+	backup)
+		printf 'snapshot bytes\n' >"$STUB_VOLUME/$(basename "$path")"
+		;;
+	rm)
+		rm -f "$STUB_VOLUME/$(basename "$path")"
+		;;
+	esac
 	exit 0
 	;;
 esac
@@ -320,6 +369,21 @@ exit 0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755))
 	return stub
+}
+
+// snapshots lists the files the stand-in's volume holds: the snapshots that
+// were taken and not removed again.
+func (b *backupStubs) snapshots(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(b.dir, "volume"))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }
 
 // failingLink replaces the hard link with a command that fails, the way a
@@ -337,6 +401,7 @@ func (b *backupStubs) env(extra []string) []string {
 	env = append(env,
 		"PATH="+b.dir+":/usr/bin:/bin:/usr/local/bin",
 		"STUB_LOG="+b.log,
+		"STUB_VOLUME="+filepath.Join(b.dir, "volume"),
 	)
 	return append(env, extra...)
 }

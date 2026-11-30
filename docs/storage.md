@@ -352,7 +352,10 @@ replaced: the verified copy is published with a hard link, which fails when
 the name is taken. The destination filesystem therefore has to support hard
 links — a local directory does. Where it does not, nothing is published and
 the script says so; the verified copy is kept under its temporary name, so the
-operator can move it into place by hand. The same command
+operator can move it into place by hand. The snapshot leaves the volume **last**,
+after the backup has been published: a run that fails before that leaves the
+snapshot in the volume, so a failed run never leaves the backup without a copy
+at all. The same command
 works outside Compose:
 
 ```sh

@@ -500,7 +500,9 @@ sh ./restore.sh ./backups/quota-router-<YYYYMMDD-HHMMSS>-<pid>.db
 `backup.sh` takes the snapshot with `VACUUM INTO` while the controller keeps
 serving, copies it out of the volume and verifies the copy (integrity check and
 schema version). It never overwrites an existing backup: the copy is published
-with a hard link, which fails if the name is taken.
+with a hard link, which fails if the name is taken. The snapshot is removed from
+the volume only after the backup has been published, so a failed run leaves the
+snapshot in the volume instead of leaving no copy of the backup at all.
 
 `restore.sh` verifies the file, stops the controller, stages the backup inside
 the volume, verifies the staged copy there and only then replaces the database

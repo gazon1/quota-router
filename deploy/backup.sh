@@ -64,10 +64,7 @@ cleanup() {
 trap cleanup EXIT
 docker compose cp "quota-controller:$container_path" "$part"
 
-# 3. The snapshot leaves the volume: the volume holds the live database only.
-docker compose exec -T quota-controller rm -f "$container_path"
-
-# 4. The host copy is verified before it is published. A backup that does not
+# 3. The host copy is verified before it is published. A backup that does not
 #    verify is never published under the name an operator would restore from,
 #    and the temporary copy is removed: a file that failed the check is not a
 #    recovery point.
@@ -77,7 +74,7 @@ if ! docker compose run --rm --user 0 -v "$dest:/backup" \
 	exit 1
 fi
 
-# 5. The publication, without overwriting. The hard link is the atomic
+# 4. The publication, without overwriting. The hard link is the atomic
 #    publication: the name appears only once the copy is complete and
 #    verified, and it fails when the name is taken — a link never replaces an
 #    existing file. A filesystem without hard links cannot publish that way,
@@ -96,5 +93,12 @@ if ! ln "$part" "$dest/$name" 2>/dev/null; then
 	exit 1
 fi
 rm -f "$part"
+
+# 5. The snapshot leaves the volume: the volume holds the live database only.
+#    It is removed last, so a run that fails before this point leaves the
+#    snapshot in the volume instead of leaving no copy at all: the volume copy
+#    and the host copy are the two copies of the backup, and one of them must
+#    survive every failure.
+docker compose exec -T quota-controller rm -f "$container_path"
 
 echo "backup: $dest/$name"
