@@ -174,8 +174,15 @@ says anything about this window.
 | `observation_duration` | The evaluations in the window span at least the configured minimum duration | `INSUFFICIENT_DATA` |
 | `correlated_observations` | At least the configured minimum number of evaluations are correlated to an observed request | `INSUFFICIENT_DATA` |
 | `evaluation_failures` | No evaluation failed for want of a consistent snapshot | `INSUFFICIENT_DATA` |
-| `evidence_completeness` | No evaluation was dropped or failed, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
+| `evidence_completeness` | No evaluation was dropped or failed since the writer started, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window | `INSUFFICIENT_DATA` |
 | `policy_reproduction` | Every evaluation of policy evidence suggests the same route (alias and provider) its live decision returned | `FAIL` |
+
+The dropped and the failed evaluations are counted since the writer started and
+not only inside the window. The writer keeps a process-local count and does not
+remember when a loss happened, so one drop in the life of the process keeps the
+`evidence_completeness` gate from being met until the controller restarts. The
+`writer` section says how much of the life of the process the counts cover: the
+scope (`process`) and the time the writer started (`started_at`).
 
 ### The gates that state an invariant
 

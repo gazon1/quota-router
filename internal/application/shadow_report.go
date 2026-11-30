@@ -1056,14 +1056,14 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		},
 		{
 			Name:     "evidence_completeness",
-			Required: "no evaluation was dropped or failed, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %s, %d observed event reads truncated, %d evaluations could not be read%s%s%s",
+			Required: "no evaluation was dropped or failed since the writer started, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
+			Observed: fmt.Sprintf("%d evaluations dropped and %d evaluations failed since the writer started, %s, %d observed event reads truncated, %d evaluations could not be read%s%s%s",
 				report.Writer.Dropped, report.Writer.Failed, outstandingNote(report), report.Window.UsageTruncatedDecisions,
 				a.totals.Unreadable, unreadableReasonNote(a.totals.UnreadableReasons), evaluationTruncationNote(report.Window), coverage),
 			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.outstandingInWindow() &&
 				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
-			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet: an evaluation that belongs to the window keeps the window from being certified, and one that was accepted after the window closed belongs to a later window",
+			Detail: "a hole in the evidence is a hole in the conclusion, and an evaluation that is still on its way to the store is not in the evidence yet: an evaluation that belongs to the window keeps the window from being certified, and one that was accepted after the window closed belongs to a later window. The dropped and the failed evaluations are counted since the writer started and not only inside the window: the writer does not remember when they happened, so one drop in the life of the process keeps the gate from being met until the process restarts",
 		},
 		{
 			Name:     "policy_reproduction",

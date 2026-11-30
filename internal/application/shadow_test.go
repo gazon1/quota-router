@@ -1555,6 +1555,10 @@ func TestShadowReportFailsCompletenessOnFailedWrites(t *testing.T) {
 	require.NotNil(t, completeness, "the report has no evidence completeness gate")
 	assert.False(t, completeness.Met)
 	assert.Contains(t, completeness.Observed, "1 evaluations failed", "the gate does not report the failed writes")
+	// The counters of the writer are process-local: the gate has to say so,
+	// or a reader takes the count for the count of the window.
+	assert.Contains(t, completeness.Observed, "since the writer started",
+		"the gate does not say that the counters cover the whole process")
 }
 
 // An evaluation that is accepted but not written yet is not in the evidence:
