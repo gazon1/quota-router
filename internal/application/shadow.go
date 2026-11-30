@@ -197,7 +197,8 @@ func (w *shadowWriter) notifyLocked(n shadowNotice) {
 // closes them. It runs on a goroutine of its own and is deliberately not part
 // of the wait group: a logger that blocks must hold nothing that a request or
 // the queue waits for, and the shutdown must not wait for a message that is
-// never written.
+// never written. The shutdown therefore does not wait for this goroutine, and
+// it can leave it behind when the logger never returns; see close.
 func (w *shadowWriter) report() {
 	for n := range w.notices {
 		if n.err != nil {
@@ -362,9 +363,15 @@ func (w *shadowWriter) run() {
 //
 // The queue is closed under the lock that enqueue takes, so a late evaluation
 // can neither be sent to a closed queue nor start a worker after the wait.
-// The messages of the operational goroutine are closed after the drain, so the
-// messages about the writes of the drain are still written, and that goroutine
-// stops once it has written what it holds.
+//
+// The wait covers the worker alone, not the goroutine of the messages. That
+// goroutine is told to stop after the drain, so it takes the messages the
+// drain produced and leaves once the logger has written what it holds — but
+// close() does not wait for it, because a logger that never returns would hold
+// the shutdown forever. Two consequences follow, and they are the contract:
+// a message still buffered when the process exits is lost, and a logger that
+// blocks for good leaves that one goroutine behind. The messages are a
+// best-effort diagnostic; the counters are the fact.
 func (w *shadowWriter) close() {
 	w.mu.Lock()
 	if w.closed {
