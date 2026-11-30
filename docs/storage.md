@@ -439,29 +439,45 @@ database untouched, and the controller is started again on it.
 The steps it performs are the ones below. **`docker compose cp` writes the file
 owned by root, and the controller runs as uid 65532**, so the ownership fix is
 not optional: without it the controller fails startup with
-`sqlite: database is read-only` and restart-loops.
+`sqlite: database is read-only` and restart-loops. The backup is staged inside
+the volume under a temporary name, verified there, and moved over the live
+database in one rename: the live database is either the old one or the
+restored one, never a half-written mixture.
 
 ```sh
 cd deploy
+# The backup is verified before anything is touched.
+docker compose run --rm --user 0 -v "$PWD:/backup:ro" \
+  --entrypoint quota-controller quota-controller verify-backup \
+  /backup/quota-router-2026-11-26.db
 docker compose stop quota-controller
-docker compose cp ./quota-router-2026-11-26.db \
-  quota-controller:/var/lib/quota-router/quota-router.db
-# Stale sidecars from the replaced file would otherwise be replayed over it.
-# `rm -f` succeeds whether or not they exist: a clean shutdown leaves none.
-docker compose run --rm --entrypoint sh quota-controller -c \
-  'rm -f /var/lib/quota-router/quota-router.db-wal /var/lib/quota-router/quota-router.db-shm'
-# cp runs as root; hand the file back to the container user. `chown` itself needs
-# -u 0: as the unprivileged container user it fails and the controller then
-# restart-loops on "database is read-only".
-docker compose run --rm -u 0 --entrypoint chown quota-controller 65532:65532 \
-  /var/lib/quota-router/quota-router.db
+# Staged inside the volume, verified there, and moved into place in one step.
+# `chown` itself needs --user 0: as the unprivileged container user it fails
+# and the controller then restart-loops on "database is read-only".
+docker compose run --rm --user 0 -v "$PWD:/backup:ro" --entrypoint sh quota-controller -c '
+  set -e
+  live=/var/lib/quota-router/quota-router.db
+  staged=/var/lib/quota-router/quota-router.db.restore
+  cp /backup/quota-router-2026-11-26.db "$staged"
+  chown 65532:65532 "$staged"
+  chmod 600 "$staged"
+  quota-controller verify-backup "$staged"
+  mv -f "$staged" "$live"
+  chown 65532:65532 "$live"
+  chmod 600 "$live"
+  # Stale sidecars from the replaced file would otherwise be replayed over it.
+  # `rm -f` succeeds whether or not they exist: a clean shutdown leaves none.
+  rm -f "$live-wal" "$live-shm"
+'
 docker compose start quota-controller
 ```
 
-Done by hand, keep the property the script keeps: copy to a temporary name in
-the volume, verify that copy, and move it into place in one step. A copy that
-fails half-way over the live database leaves a truncated database that the
-controller will refuse to open.
+Done by hand, keep the property the script keeps: never copy over the live
+database. Stage the copy in the volume, verify that copy, and move it into
+place in one step. A copy that fails half-way over the live database leaves a
+truncated database that the controller will refuse to open; a staged copy that
+fails or does not verify is never moved over it, and the live database is left
+untouched.
 
 Outside Compose, the same steps: stop the controller, replace the database
 file, delete `-wal`/`-shm`, make sure the file is writable by the controller's
