@@ -215,7 +215,9 @@ be read (`unreadable`): the latter two are kept as audit records and excluded
 from the readiness evidence. The two reasons overlap — an evaluation that
 named its route and whose payload cannot be read is counted in both — so the
 number of the excluded evaluations is `completed - policy_evidence`, not the
-sum of the two totals. See
+sum of the two totals. The `unreadable_reasons` section of the totals counts
+the unreadable evaluations by the reason they cannot be read, so a reader
+knows what to fix. See
 [docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`

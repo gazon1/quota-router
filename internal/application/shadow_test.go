@@ -958,6 +958,48 @@ func TestShadowReportDoesNotCountAnUnreadableEvaluationAsEvidence(t *testing.T) 
 		"the gate does not report the evaluations it could not read")
 }
 
+// An evaluation that cannot be read says why: the report names the reason it
+// is not evidence, so an operator knows what to fix.
+func TestShadowReportNamesTheReasonAnEvaluationCannotBeRead(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+
+	missing := shadowFixture(t, "d1", "cc-coding", "cc-coding", at)
+	missing.Payload = ""
+
+	malformed := shadowFixture(t, "d2", "cc-coding", "cc-coding", at)
+	malformed.Payload = `{"decision_id": "d2"`
+
+	noIdentity := shadowFixture(t, "d3", "cc-coding", "cc-coding", at)
+	noIdentity.Payload = `{"selected_alias": "cc-coding"}`
+
+	noResult := shadowFixture(t, "d4", "cc-coding", "cc-coding", at)
+	noResult.Payload = `{"policy_version": "v1", "decision_id": "d4"}`
+
+	mismatch := shadowFixture(t, "d5", "cc-coding", "cc-coding", at)
+	mismatch.SuggestedAlias = "another-coding"
+
+	fake := &fakeShadowStore{
+		records: []store.ShadowDecisionRecord{missing, malformed, noIdentity, noResult, mismatch},
+	}
+	svc := NewShadowReportService(shadowConfig(), fake, fake)
+
+	report, err := svc.Report(context.Background(), ShadowReportRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 5, report.Totals.Unreadable)
+	assert.Equal(t, map[string]int{
+		UnreadableMissingPayload:   1,
+		UnreadableMalformedPayload: 1,
+		UnreadableNoIdentity:       1,
+		UnreadableNoResult:         1,
+		UnreadableIdentityMismatch: 1,
+	}, report.Totals.UnreadableReasons,
+		"the report does not say why the evaluations could not be read")
+
+	completeness := gateByName(t, report, "evidence_completeness")
+	assert.Contains(t, completeness.Observed, "1 missing_payload",
+		"the gate does not name the reasons the evaluations could not be read")
+}
+
 // The evidence must describe the configuration that is deployed: a window
 // collected under a configuration that has changed since describes a policy
 // that is no longer running, and it cannot be read as evidence about it.

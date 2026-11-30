@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/config"
@@ -89,6 +90,24 @@ const (
 	// MismatchOtherCandidate means the policy chose a different eligible
 	// candidate.
 	MismatchOtherCandidate = "different_candidate"
+)
+
+// Reasons why a persisted evaluation cannot be read. They say what an
+// operator has to fix to make the evaluation evidence.
+const (
+	// UnreadableMissingPayload means the record carries no payload at all.
+	UnreadableMissingPayload = "missing_payload"
+	// UnreadableMalformedPayload means the payload is not valid JSON.
+	UnreadableMalformedPayload = "malformed_payload"
+	// UnreadableNoIdentity means the payload decodes but names neither a
+	// policy version nor a decision id.
+	UnreadableNoIdentity = "no_identity"
+	// UnreadableNoResult means the payload decodes but holds no outcome of an
+	// evaluation.
+	UnreadableNoResult = "no_result"
+	// UnreadableIdentityMismatch means the payload contradicts the record it
+	// is stored with about the selected route.
+	UnreadableIdentityMismatch = "identity_mismatch"
 )
 
 // ShadowReportRequest asks for a report over an observation window.
@@ -224,6 +243,11 @@ type ShadowReportTotals struct {
 	// that is also override-backed is counted in this total as well as in
 	// OverrideBacked.
 	Unreadable int `json:"unreadable"`
+	// UnreadableReasons counts the unreadable evaluations by the reason they
+	// cannot be read: a missing payload, a malformed one, one that names no
+	// identity, one that holds no result, and one that contradicts its record.
+	// The reasons are a fixed set, so the map is bounded.
+	UnreadableReasons map[string]int `json:"unreadable_reasons,omitempty"`
 	// PolicyEvidence is the completed evaluations that are evidence of the
 	// policy's own selection: the completed ones that were neither override
 	// backed nor unreadable. Every count the readiness is read from — the
@@ -676,7 +700,8 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 		a.totals.Evaluations++
 		a.policyVersions = appendUnique(a.policyVersions, rec.PolicyVersion)
 		a.fingerprints = appendUnique(a.fingerprints, rec.ConfigFingerprint)
-		decision, payloadOK := shadowPayload(rec)
+		decision, unreadableReason := shadowPayloadReason(rec)
+		payloadOK := unreadableReason == ""
 		override := overrideBacked(rec, decision, payloadOK)
 		if rec.Status != store.ShadowStatusOK {
 			// An evaluation that could not run against a consistent snapshot
@@ -694,6 +719,10 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 			// make the record readable: an override-backed evaluation whose
 			// payload is damaged is both override-backed and unreadable.
 			a.totals.Unreadable++
+			if a.totals.UnreadableReasons == nil {
+				a.totals.UnreadableReasons = map[string]int{}
+			}
+			a.totals.UnreadableReasons[unreadableReason]++
 		}
 		if override {
 			// The request named its own route, so the route was not the
@@ -1028,9 +1057,9 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		{
 			Name:     "evidence_completeness",
 			Required: "no evaluation was dropped or failed, no evaluation of the window is still waiting to be written, no observed event was truncated, no evaluation was left unread, and the writer covered the whole window",
-			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %s, %d observed event reads truncated, %d evaluations could not be read%s%s",
+			Observed: fmt.Sprintf("%d evaluations dropped, %d evaluations failed, %s, %d observed event reads truncated, %d evaluations could not be read%s%s%s",
 				report.Writer.Dropped, report.Writer.Failed, outstandingNote(report), report.Window.UsageTruncatedDecisions,
-				a.totals.Unreadable, evaluationTruncationNote(report.Window), coverage),
+				a.totals.Unreadable, unreadableReasonNote(a.totals.UnreadableReasons), evaluationTruncationNote(report.Window), coverage),
 			Met: report.Writer.Dropped == 0 && report.Writer.Failed == 0 && !report.outstandingInWindow() &&
 				a.totals.Unreadable == 0 &&
 				!report.Window.UsageTruncated && !report.Window.EvaluationsTruncated && covered,
@@ -1086,6 +1115,30 @@ func (a *shadowAggregation) configConsistent() bool {
 		return true
 	}
 	return len(a.fingerprints) == 1 && a.fingerprints[0] == a.currentFingerprint
+}
+
+// unreadableReasonNote names the reasons the unreadable evaluations could not
+// be read, so a reader of the report knows what to fix.
+func unreadableReasonNote(reasons map[string]int) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(reasons))
+	for _, reason := range []string{
+		UnreadableMissingPayload,
+		UnreadableMalformedPayload,
+		UnreadableNoIdentity,
+		UnreadableNoResult,
+		UnreadableIdentityMismatch,
+	} {
+		if count, ok := reasons[reason]; ok {
+			names = append(names, fmt.Sprintf("%d %s", count, reason))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(names, ", ") + ")"
 }
 
 // evaluationTruncationNote says that the window holds evaluations the report
@@ -1287,26 +1340,36 @@ func routeName(alias, provider string) string {
 // suggestion the record carries is the one the payload holds. A record that
 // contradicts itself cannot be read either.
 func shadowPayload(rec store.ShadowDecisionRecord) (routing.Decision, bool) {
+	decision, reason := shadowPayloadReason(rec)
+	return decision, reason == ""
+}
+
+// shadowPayloadReason reads the persisted evaluation and names the reason why
+// it cannot be read. The reason is empty when the payload is readable.
+//
+// The reasons are the ones an operator can act on, so a report says why an
+// evaluation is not evidence instead of only that it is not.
+func shadowPayloadReason(rec store.ShadowDecisionRecord) (routing.Decision, string) {
 	if rec.Payload == "" {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableMissingPayload
 	}
 	var decision routing.Decision
 	if err := json.Unmarshal([]byte(rec.Payload), &decision); err != nil {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableMalformedPayload
 	}
 	// The payload has to carry the identity of the decision it holds: a
 	// payload without a policy version and without an id is not a decision,
 	// whatever it decoded into.
 	if decision.PolicyVersion == "" || decision.DecisionID == "" {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableNoIdentity
 	}
 	if !decisionCarriesResult(decision) {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableNoResult
 	}
 	if decision.SelectedAlias != rec.SuggestedAlias || decision.SelectedProvider != rec.SuggestedProvider {
-		return routing.Decision{}, false
+		return routing.Decision{}, UnreadableIdentityMismatch
 	}
-	return decision, true
+	return decision, ""
 }
 
 // decisionCarriesResult says whether the decision holds the outcome of an
