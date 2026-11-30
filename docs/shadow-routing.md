@@ -232,11 +232,27 @@ unread, and it says how many there were. A window with a hole in it cannot
 certify the policy.
 
 `totals.policy_evidence` is what is left of the completed evaluations once
-the override-backed ones are removed, and it is the number every count above
-is computed on. A deployment whose traffic is entirely made of overridden
-requests therefore reports `policy_evidence: 0`, the `policy_evidence` gate is
-not met, and the report cannot read `PASS` — however consistently the
-overrides matched the routes that were used.
+the override-backed ones and the unreadable ones are removed, and it is the
+number every count above is computed on. A deployment whose traffic is
+entirely made of overridden requests therefore reports `policy_evidence: 0`,
+the `policy_evidence` gate is not met, and the report cannot read `PASS` —
+however consistently the overrides matched the routes that were used.
+
+The totals of the window relate to each other like this:
+
+- `evaluations = completed + unavailable`;
+- `completed = policy_evidence + excluded`, where the excluded evaluations are
+  the completed ones that are no policy evidence; their number is
+  `completed - policy_evidence`;
+- `correlated + uncorrelated + ambiguous = policy_evidence`;
+- the recommendation distribution sums to `policy_evidence`, and every share
+  is a fraction of it.
+
+`override_backed` and `unreadable` are the two reasons a completed evaluation
+is excluded, and they may overlap: an evaluation that named its route *and*
+whose payload cannot be read is counted in both. The two totals together are
+therefore not the number of excluded evaluations, and the excluded number is
+the one the report states in the gate.
 
 The duration gate is measured on the **evaluations**, not on the requested
 window: a day-long window that holds ten minutes of evaluations is ten

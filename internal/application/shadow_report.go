@@ -214,18 +214,23 @@ type ShadowReportTotals struct {
 	// route with an explicit override. Such a request answers no policy
 	// question: the route came from the caller, not from the policy. The
 	// evaluations are kept — they are the audit record of what the caller
-	// asked for — but they are no evidence of the policy's own selection.
+	// asked for — but they are no evidence of the policy's own selection. An
+	// evaluation that is also unreadable is counted in this total as well as
+	// in Unreadable: the two reasons are independent.
 	OverrideBacked int `json:"override_backed"`
 	// Unreadable is the completed evaluations whose payload could not be
 	// decoded. The report cannot say what they observed, so they are no
-	// evidence either, and the report says that they are there.
+	// evidence either, and the report says that they are there. An evaluation
+	// that is also override-backed is counted in this total as well as in
+	// OverrideBacked.
 	Unreadable int `json:"unreadable"`
 	// PolicyEvidence is the completed evaluations that are evidence of the
-	// policy's own selection: the completed ones that were not override
-	// backed. Every count the readiness is read from — the recommendation
-	// distribution, the comparison against the route actually used, the
-	// correlated observations and the span of the evidence — is computed on
-	// these and on nothing else.
+	// policy's own selection: the completed ones that were neither override
+	// backed nor unreadable. Every count the readiness is read from — the
+	// recommendation distribution, the comparison against the route actually
+	// used, the correlated observations and the span of the evidence — is
+	// computed on these and on nothing else. The number of the excluded
+	// completed evaluations is Completed - PolicyEvidence.
 	PolicyEvidence int `json:"policy_evidence"`
 	// Uncorrelated is the completed evaluations no observed request could be
 	// tied to. They are excluded from the matched comparison.
@@ -251,7 +256,7 @@ type ShadowRecommendation struct {
 	NoRoute bool `json:"no_route,omitempty"`
 	// Count is how many evaluations suggested this route.
 	Count int `json:"count"`
-	// Share is the fraction of the completed evaluations, 0 to 1.
+	// Share is the fraction of the policy evidence, 0 to 1.
 	Share float64 `json:"share"`
 }
 
@@ -764,6 +769,14 @@ func (a *shadowAggregation) add(records []store.ShadowDecisionRecord, events []s
 	}
 }
 
+// excluded is the number of the completed evaluations that are no policy
+// evidence: the ones whose request named its route, the ones that cannot be
+// read, and the ones that are both. The two reasons overlap, so the excluded
+// number is not the sum of the two totals.
+func (a *shadowAggregation) excluded() int {
+	return a.totals.Completed - a.totals.PolicyEvidence
+}
+
 // overrideBacked says whether the evaluation belongs to a request that named
 // its route with an explicit override.
 //
@@ -970,10 +983,10 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		{
 			Name:     "policy_evidence",
 			Required: "the evidence comes from requests the policy routed on its own: a request that named its route answers no policy question",
-			Observed: fmt.Sprintf("%d evaluations are evidence of the policy's own selection, %d were excluded because the request named its route",
-				a.totals.PolicyEvidence, a.totals.OverrideBacked),
+			Observed: fmt.Sprintf("%d evaluations are evidence of the policy's own selection, %d were excluded",
+				a.totals.PolicyEvidence, a.excluded()),
 			Met:    a.totals.PolicyEvidence > 0,
-			Detail: "an evaluation of a request that carried an explicit override says what the caller asked for, not what the policy would have chosen, so it is kept as an audit record and excluded from the evidence",
+			Detail: "an evaluation of a request that carried an explicit override says what the caller asked for, not what the policy would have chosen, and an evaluation that cannot be read says nothing at all: both are kept as audit records and excluded from the evidence",
 		},
 		{
 			Name:     "observation_duration",
@@ -985,8 +998,8 @@ func (a *shadowAggregation) readiness(report *ShadowReport) ShadowReadiness {
 		{
 			Name:     "correlated_observations",
 			Required: fmt.Sprintf("at least %d evaluations are correlated to an observed request", a.thresholds.MinCorrelatedObservations),
-			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous, %d excluded as override backed",
-				a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous, a.totals.OverrideBacked),
+			Observed: fmt.Sprintf("%d correlated, %d uncorrelated, %d ambiguous, %d excluded",
+				a.totals.Correlated, a.totals.Uncorrelated, a.totals.Ambiguous, a.excluded()),
 			Met:    a.totals.Correlated >= a.thresholds.MinCorrelatedObservations,
 			Detail: "the configured minimum number of correlated observations",
 		},

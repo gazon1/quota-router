@@ -208,7 +208,10 @@ section separates the evaluations that are evidence of the policy's own
 selection (`policy_evidence`) from the ones whose request named its route with
 an explicit override (`override_backed`) and the ones whose payload could not
 be read (`unreadable`): the latter two are kept as audit records and excluded
-from the readiness evidence. See
+from the readiness evidence. The two reasons overlap — an evaluation that
+named its route and whose payload cannot be read is counted in both — so the
+number of the excluded evaluations is `completed - policy_evidence`, not the
+sum of the two totals. See
 [docs/shadow-routing.md](./shadow-routing.md).
 
 ### `POST /v1/usage`

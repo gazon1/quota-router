@@ -740,6 +740,18 @@ func TestShadowReportCountsAnUnreadableOverrideAsUnreadable(t *testing.T) {
 	assert.False(t, completeness.Met, "the report does not report the evaluation it could not read")
 	assert.Contains(t, completeness.Observed, "1 evaluations could not be read",
 		"the gate does not report the evaluations it could not read")
+
+	// The evaluation is one excluded evaluation under two reasons, so the
+	// number of the excluded evaluations is not the sum of the two totals.
+	var evidence *ShadowGate
+	for i := range report.Readiness.Gates {
+		if report.Readiness.Gates[i].Name == "policy_evidence" {
+			evidence = &report.Readiness.Gates[i]
+		}
+	}
+	require.NotNil(t, evidence, "the report has no policy evidence gate")
+	assert.Contains(t, evidence.Observed, "1 were excluded",
+		"the gate does not report the excluded evaluations")
 }
 
 // An evaluation whose payload cannot be read says nothing about the policy:
