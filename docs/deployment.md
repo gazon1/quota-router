@@ -290,11 +290,13 @@ transport. The same applies to the proxy's port: `127.0.0.1` keeps it off the
 LAN, and `"4000:4000"` serves the LAN, so a TLS terminator and a firewall rule
 come with it.
 
-Logs and diagnostic output carry operational metadata only — provider names,
-reason codes, error text — never prompts, conversation history, model
-responses, tool arguments, authorization headers or raw provider payloads.
-Credentials print as `[REDACTED]`. A diagnostic bundle is still worth reading
-before it is attached to a bug report.
+The controller's own logs and diagnostic output carry operational metadata
+only — provider names, reason codes, error text — never prompts, conversation
+history, model responses, tool arguments, authorization headers or raw
+provider payloads. Credentials print as `[REDACTED]`. LiteLLM writes its own
+proxy log, and that log is not covered by these guarantees: it has its own
+redaction behaviour, so read it before you share it — and read a diagnostic
+bundle, which carries it, before you attach the bundle to a bug report.
 
 The Prometheus endpoint is a second listener, on `observability.metrics_addr`
 (`127.0.0.1:9100` by default). It serves only `GET /metrics`, needs no bearer
