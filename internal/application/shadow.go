@@ -112,6 +112,12 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	// worker may take it from the queue the moment it is sent; a counter that
 	// went up afterwards could drop below zero.
 	w.pending.Add(1)
+	// The evaluation is timestamped here, after it was registered: the report
+	// certifies a window, and an evaluation that belongs to the window has to
+	// be countable either in the store or in the pending counter. A timestamp
+	// taken before the registration could fall into a window the report
+	// already closed.
+	rec.CreatedAt = time.Now().UTC()
 	select {
 	case w.queue <- rec:
 	default:
@@ -259,7 +265,9 @@ func (s *RouteService) evaluateShadow(req routing.RouteRequest, live routing.Dec
 		Status:            store.ShadowStatusOK,
 		SnapshotAt:        &snapshotAt,
 		Payload:           string(payload),
-		CreatedAt:         time.Now().UTC(),
+		// The timestamp is the writer's: it is taken when the writer accepts
+		// the evaluation, so that the evaluation and the pending counter
+		// cannot come apart.
 	}, s.log)
 }
 
@@ -287,7 +295,6 @@ func (s *RouteService) recordShadowUnavailable(req routing.RouteRequest, reason 
 		Status:            store.ShadowStatusUnavailable,
 		StatusReason:      reason,
 		Payload:           string(payload),
-		CreatedAt:         time.Now().UTC(),
 	}, s.log)
 }
 

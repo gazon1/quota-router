@@ -1288,6 +1288,23 @@ func TestShadowReportFailsCompletenessWhileAnEvaluationIsNotWrittenYet(t *testin
 	assert.Contains(t, completeness.Observed, "1 evaluations still waiting", "the gate does not report the evaluations that are not written yet")
 }
 
+// The evaluation is timestamped by the writer, after it was registered: the
+// report certifies a window, and an evaluation that belongs to the window has
+// to be countable either in the store or in the pending counter.
+func TestShadowWriterStampsTheEvaluationItAccepts(t *testing.T) {
+	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
+	w := newShadowWriter(dec, 4)
+	before := time.Now().UTC().Truncate(time.Second)
+	w.enqueue(store.ShadowDecisionRecord{ShadowID: "shadow-1"}, nil)
+	w.close()
+
+	records := dec.shadow()
+	require.Len(t, records, 1, "the evaluation was not written")
+	assert.False(t, records[0].CreatedAt.IsZero(), "the evaluation was not timestamped")
+	assert.False(t, records[0].CreatedAt.Before(before),
+		"the evaluation was timestamped before the writer accepted it")
+}
+
 // The writer counts the evaluations it has not written yet, so the report can
 // refuse to certify a window that one of them belongs to.
 func TestShadowWriterCountsTheEvaluationsThatAreNotWrittenYet(t *testing.T) {

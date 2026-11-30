@@ -148,6 +148,9 @@ An evaluation that the writer has accepted but not written yet is counted as
 `pending`. It is not a hole — it is on its way to the store — but it is not
 evidence either, so the completeness gate holds the report to it as well: a
 window that still has an evaluation on its way cannot be certified complete.
+The writer timestamps an evaluation when it accepts it, so an evaluation that
+belongs to the window is either in the store or counted as pending: the two
+cannot come apart.
 
 ### Readiness gates
 
