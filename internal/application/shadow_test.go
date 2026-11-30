@@ -1498,6 +1498,88 @@ func TestShadowWriterRegistersTheEvaluationWithItsTimestamp(t *testing.T) {
 	assert.True(t, w.state().OldestPendingAt.IsZero(), "nothing is outstanding, and the state says so")
 }
 
+// A snapshot of the writer must account for every evaluation it accepted: an
+// evaluation that is neither outstanding nor counted was lost, and a report
+// that read such a snapshot would certify a window with a hole in it.
+//
+// The transition out of the outstanding list and the counter that accounts for
+// it happen in one step, and the snapshot is taken under the same lock, so the
+// count holds for every snapshot the reader takes, including the ones taken
+// while the writer is settling an evaluation.
+func TestShadowWriterStateAccountsForEveryEvaluation(t *testing.T) {
+	const evaluations = 1000
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "written"},
+		{name: "failed", err: errors.New("boom")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}, shadowErr: tc.err, release: release}
+			w := newShadowWriter(dec, evaluations)
+			for i := range evaluations {
+				w.enqueue(store.ShadowDecisionRecord{ShadowID: fmt.Sprintf("shadow-%d", i)}, nil)
+			}
+			// Every evaluation is outstanding until the store lets it through.
+			require.Equal(t, int64(evaluations), w.state().Pending, "an evaluation was not outstanding")
+
+			// The reader takes snapshots while the writer settles the
+			// evaluations. It waits for the lock the transition takes, so it
+			// reads the state right after a transition began: a transition
+			// that is not one step shows up here as a lost evaluation.
+			var (
+				mu        sync.Mutex
+				lost      int64
+				stop      = make(chan struct{})
+				stopped   = make(chan struct{})
+				completed = make(chan struct{})
+			)
+			go func() {
+				defer close(stopped)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					state := w.state()
+					accounted := state.Pending + state.Stored + state.Failed + state.Dropped
+					if accounted != int64(evaluations) {
+						mu.Lock()
+						lost++
+						mu.Unlock()
+					}
+				}
+			}()
+			go func() {
+				defer close(completed)
+				close(release)
+				w.close()
+			}()
+
+			select {
+			case <-completed:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the writer did not drain the queue")
+			}
+			close(stop)
+			<-stopped
+
+			mu.Lock()
+			got := lost
+			mu.Unlock()
+			assert.Zero(t, got, "a snapshot of the writer lost an evaluation")
+			state := w.state()
+			assert.Equal(t, int64(0), state.Pending, "an evaluation stayed outstanding")
+			assert.Equal(t, int64(evaluations), state.Stored+state.Failed+state.Dropped,
+				"an evaluation was neither written, failed nor dropped")
+		})
+	}
+}
+
 // writerStats reports the state of a writer the test drives by hand.
 type writerStats struct {
 	w *shadowWriter

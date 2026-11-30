@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/routing"
@@ -92,20 +91,25 @@ type shadowWriter struct {
 	closed bool
 	wg     sync.WaitGroup
 
-	// pendMu guards the outstanding evaluations. The list holds the
-	// timestamps of the evaluations that are accepted but not written yet,
-	// oldest first: the writer writes them in the order they were accepted,
-	// so the head of the list is the oldest one. The list is the only
-	// account of them: its length is how many are outstanding, so the count
-	// and the timestamps cannot come apart.
+	// pendMu guards the outstanding evaluations and the outcome counters.
+	// The list holds the timestamps of the evaluations that are accepted but
+	// not written yet, in the order they were accepted: the writer writes
+	// them in that order, so the head of the list is the one it writes next.
+	// The list is the only account of them: its length is how many are
+	// outstanding, so the count and the timestamps cannot come apart.
+	//
+	// The counters live under the same lock, and every transition moves the
+	// list and its counter in one step. A report reads the whole state under
+	// this lock, so it can never see an evaluation that is neither
+	// outstanding nor counted: the counters and the list are one snapshot.
 	pendMu       sync.Mutex
 	pendingTimes []time.Time
+	stored       int64
+	failed       int64
+	dropped      int64
 
 	log     *slog.Logger
 	started time.Time
-	stored  atomic.Int64
-	failed  atomic.Int64
-	dropped atomic.Int64
 }
 
 // newShadowWriter creates a writer with a bounded queue.
@@ -121,7 +125,7 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	// A closed writer starts nothing: the worker would outlive the shutdown
 	// and its wait group would be raised after the wait had begun.
 	if w.closed {
-		w.dropped.Add(1)
+		w.countDropped()
 		return
 	}
 	// The worker starts under the lock that close() takes, so the wait group
@@ -140,7 +144,6 @@ func (w *shadowWriter) enqueue(rec store.ShadowDecisionRecord, log *slog.Logger)
 	case w.queue <- rec:
 	default:
 		w.dropPending()
-		w.dropped.Add(1)
 		w.logWarn("the write queue is full")
 	}
 }
@@ -164,24 +167,50 @@ func (w *shadowWriter) markPending(rec *store.ShadowDecisionRecord) {
 	w.pendingTimes = append(w.pendingTimes, rec.CreatedAt)
 }
 
-// settlePending records that the oldest outstanding evaluation was written.
-func (w *shadowWriter) settlePending() {
+// settleStored records that the oldest outstanding evaluation was written.
+//
+// The evaluation leaves the outstanding list and the counter goes up in the
+// same step, under the lock the report reads the writer state under: a report
+// can never see an evaluation that is neither outstanding nor counted.
+func (w *shadowWriter) settleStored() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
 	if len(w.pendingTimes) > 0 {
 		w.pendingTimes = w.pendingTimes[1:]
 	}
+	w.stored++
+}
+
+// settleFailed records that the oldest outstanding evaluation could not be
+// written. It moves the list and the counter in one step, like settleStored.
+func (w *shadowWriter) settleFailed() {
+	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
+	if len(w.pendingTimes) > 0 {
+		w.pendingTimes = w.pendingTimes[1:]
+	}
+	w.failed++
 }
 
 // dropPending records that the newest outstanding evaluation was dropped
 // instead of being written: it never reached the queue, so it is the last one
-// on the list.
+// on the list. The list and the counter move in one step, under the lock the
+// report reads the writer state under.
 func (w *shadowWriter) dropPending() {
 	w.pendMu.Lock()
 	defer w.pendMu.Unlock()
 	if n := len(w.pendingTimes); n > 0 {
 		w.pendingTimes = w.pendingTimes[:n-1]
 	}
+	w.dropped++
+}
+
+// countDropped records an evaluation that was dropped before it was ever
+// outstanding: a writer that is already closed accepts nothing.
+func (w *shadowWriter) countDropped() {
+	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
+	w.dropped++
 }
 
 // run writes the queued evaluations one at a time.
@@ -195,13 +224,14 @@ func (w *shadowWriter) run() {
 		err := w.rec.SaveShadowDecision(ctx, rec)
 		cancel()
 		// The evaluation is no longer outstanding, whatever the write did.
-		w.settlePending()
+		// The list and the counter move in one step, under the lock the
+		// report reads the writer state under.
 		if err != nil {
-			w.failed.Add(1)
+			w.settleFailed()
 			w.logError("store shadow evaluation", err)
 			continue
 		}
-		w.stored.Add(1)
+		w.settleStored()
 	}
 }
 
@@ -224,26 +254,31 @@ func (w *shadowWriter) close() {
 
 // state reports what the writer has done. The counters are process-local: they
 // cover the writes of this process and say nothing about an earlier one.
+//
+// The whole state is read under one lock, so the outstanding evaluations and
+// the counters that account for the ones that are not outstanding are one
+// snapshot: a report can never see an evaluation that is neither outstanding
+// nor counted.
 func (w *shadowWriter) state() ShadowWriterState {
 	if w == nil {
 		return ShadowWriterState{}
 	}
-	// The counter and the oldest outstanding timestamp are read together:
-	// a report that saw one without the other could not tell whether the
-	// evaluation it is missing belongs to the window it certifies.
+	// The outstanding evaluations and their timestamps are read together with
+	// the counters: a report that saw one without the others could not tell
+	// whether the evaluation it is missing belongs to the window it certifies.
 	w.pendMu.Lock()
+	defer w.pendMu.Unlock()
 	pending := int64(len(w.pendingTimes))
 	var oldest, newest time.Time
 	if len(w.pendingTimes) > 0 {
 		oldest = w.pendingTimes[0]
 		newest = w.pendingTimes[len(w.pendingTimes)-1]
 	}
-	w.pendMu.Unlock()
 	return ShadowWriterState{
 		QueueCapacity:   cap(w.queue),
-		Stored:          w.stored.Load(),
-		Failed:          w.failed.Load(),
-		Dropped:         w.dropped.Load(),
+		Stored:          w.stored,
+		Failed:          w.failed,
+		Dropped:         w.dropped,
 		Pending:         pending,
 		OldestPendingAt: oldest,
 		NewestPendingAt: newest,
