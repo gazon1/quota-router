@@ -17,10 +17,16 @@
 #   LITELLM_BASE_URL=http://127.0.0.1:14011 \
 #   LITELLM_MASTER_KEY=... \
 #   deploy/mcode/run-mcode-route.sh [--alias <alias>] [--task-class <class>] \
-#       [--capabilities streaming,tool_calling] [--session <id>] \
+#       [--capabilities streaming,tool_calling] [--session <mcode-session-id>] \
 #       <mcode exec arguments...>
 #
 #   deploy/mcode/run-mcode-route.sh --config-only <alias>
+#
+# --session names the MCode session the run belongs to. It is one identity for
+# both sides: the controller keys its session affinity by it, and MCode resumes
+# the session it names. Without it the run is invocation-scoped - the
+# controller gets a fresh id and MCode starts a session of its own - so the
+# launcher does not claim an affinity across a resume in that case.
 #
 # --config-only writes the MCode config for one alias to stdout and exits. It
 # touches no controller: the acceptance matrix uses it for the legs that run
@@ -159,8 +165,36 @@ need LITELLM_BASE_URL
 need LITELLM_MASTER_KEY
 command -v "$MCODE_BIN" >/dev/null 2>&1 || die "the MCode binary '$MCODE_BIN' is not on PATH"
 
+# The caller may hand MCode its own --session among the MCode arguments. It
+# names the same session, so the launcher adopts it as the run's identity
+# instead of running with two identities that only share a name. Two different
+# ids are a contradiction the launcher refuses, not a choice it makes.
+SESSION_FROM_ARGS=""
+previous=""
+for argument in "$@"; do
+	if [ "$previous" = "--session" ]; then
+		if [ -n "$SESSION_ID" ] && [ "$SESSION_ID" != "$argument" ]; then
+			die "two different sessions were named ($SESSION_ID and $argument)"
+		fi
+		SESSION_ID=$argument
+		SESSION_FROM_ARGS=1
+		break
+	fi
+	previous=$argument
+done
+
 if [ -z "$SESSION_ID" ]; then
+	# No session was named, so the run is invocation-scoped: the controller
+	# gets an id of its own and MCode starts a session of its own. Nothing
+	# ties the two together, so nothing may claim an affinity across a
+	# resume.
 	SESSION_ID="mcode-$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s)-$$"
+	SESSION_SCOPE="invocation"
+else
+	# The named session is the run's identity on both sides. MCode resumes it
+	# and the controller pins the route to it, so the next run that names the
+	# same session keeps the same route.
+	SESSION_SCOPE="affinity"
 fi
 
 WORKDIR=$(mktemp -d)
@@ -277,7 +311,15 @@ export QUOTA_ROUTER_DECISION_ID
 write_config "$DECISION" "$WORKDIR/config.yaml" "$DECISION_ID"
 chmod 600 "$WORKDIR/config.yaml"
 
-echo "$PROG: route=$DECISION decision_id=${DECISION_ID:-none} session=$SESSION_ID"
+echo "$PROG: route=$DECISION decision_id=${DECISION_ID:-none} session=$SESSION_ID scope=$SESSION_SCOPE"
+
+# The session argument goes to MCode as well: the id the controller keys its
+# affinity by has to be the session MCode actually resumes, or the two are two
+# different things that only share a name. A --session the caller already
+# passed to MCode is left where it is.
+if [ "$SESSION_SCOPE" = "affinity" ] && [ -z "$SESSION_FROM_ARGS" ]; then
+	set -- --session "$SESSION_ID" "$@"
+fi
 
 "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
 	--model "custom_provider:litellm/$DECISION" "$@"

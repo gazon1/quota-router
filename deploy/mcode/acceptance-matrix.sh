@@ -29,6 +29,10 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 LAUNCHER="$REPO/deploy/mcode/run-mcode-route.sh"
+CONTAINER_HELPER="$REPO/deploy/mcode/acceptance-container.py"
+# The controller binary inside the container. It takes the database snapshot
+# the matrix reads (see sync_db).
+CONTROLLER_BIN=${CONTROLLER_BIN:-/usr/local/bin/quota-controller}
 MCODE_BIN=${MCODE_BIN:-mcode}
 RESULT_DIR=${RESULT_DIR:-$REPO/build/diagnostics/mcode-acceptance}
 RESULT_FILE="$RESULT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-matrix.jsonl"
@@ -60,20 +64,13 @@ chmod 700 "$WORK"
 CONTROLLER_STOPPED=""
 restore_controller() {
 	[ -n "$CONTROLLER_STOPPED" ] || return 0
-	# The stop may still be in flight when a signal arrives, so the start is
-	# retried until the container is up: a start that races the stop would
-	# leave it stopped.
-	attempt=1
-	while [ "$attempt" -le 3 ]; do
-		docker start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
-		sleep 1
-		if [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" = "true" ]; then
-			echo "the controller container $QUOTA_ROUTER_CONTAINER runs again"
-			CONTROLLER_STOPPED=""
-			return 0
-		fi
-		attempt=$((attempt + 1))
-	done
+	# The start is retried by the helper: a start that races a stop that is
+	# still running would leave the container stopped.
+	if python3 "$CONTAINER_HELPER" start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1; then
+		echo "the controller container $QUOTA_ROUTER_CONTAINER runs again"
+		CONTROLLER_STOPPED=""
+		return 0
+	fi
 	echo "the controller container $QUOTA_ROUTER_CONTAINER could not be started again" >&2
 	return 1
 }
@@ -124,20 +121,48 @@ mcode_run() {
 error_class() {
 	sed -e 's/sk-[A-Za-z0-9_-]*/<redacted>/g' \
 		-e 's/user_[A-Za-z0-9]*/<redacted>/g' \
-		"$WORK/run.err" 2>/dev/null | head -1 | cut -c1-160
+		"${1:-$WORK/run.err}" 2>/dev/null | head -1 | cut -c1-160
 }
 
-# A copy of the controller's database, so the rows can be read while the
-# controller keeps writing.
+# A consistent snapshot of the controller's database.
+#
+# The database is SQLite in WAL mode and the controller keeps writing while the
+# matrix reads, so the files cannot be copied one by one: a copy of the main
+# file and a copy of the WAL taken at different moments are not one database,
+# and a torn copy reads as a database that lost rows. The controller takes the
+# snapshot itself, with VACUUM INTO, and verifies the file before it returns.
+#
+# The snapshot is a single self-contained file, so a read needs no -wal or
+# -shm beside it, and a snapshot that could not be taken is a failed read -
+# never an empty database.
+SNAPSHOT="$WORK/db/snapshot.db"
 sync_db() {
 	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
 	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	rm -rf "$WORK/db"
 	mkdir -p "$WORK/db"
-	base=$(basename "$db")
-	for suffix in "" "-wal" "-shm"; do
-		docker cp "$QUOTA_ROUTER_CONTAINER:$db$suffix" "$WORK/db/" >/dev/null 2>&1 || true
-	done
+	rm -f "$SNAPSHOT"
+	target="/var/lib/quota-router/acceptance-snapshot.db"
+	if ! docker exec "$QUOTA_ROUTER_CONTAINER" "$CONTROLLER_BIN" backup \
+		--path "$db" "$target" >/dev/null 2>&1; then
+		return 1
+	fi
+	if ! docker cp "$QUOTA_ROUTER_CONTAINER:$target" "$SNAPSHOT" >/dev/null 2>&1; then
+		return 1
+	fi
+	docker exec "$QUOTA_ROUTER_CONTAINER" rm -f "$target" >/dev/null 2>&1 || true
+	# The copy on the host is checked again: a snapshot that did not survive
+	# the copy is not a snapshot.
+	python3 - "$SNAPSHOT" <<'PY' >/dev/null 2>&1 || {
+import sqlite3, sys
+
+connection = sqlite3.connect(sys.argv[1])
+if connection.execute("pragma integrity_check").fetchone()[0] != "ok":
+    raise SystemExit(1)
+connection.execute("select count(*) from usage_records").fetchone()
+PY
+		rm -f "$SNAPSHOT"
+		return 1
+	}
 	return 0
 }
 
@@ -148,9 +173,7 @@ usage_rows() {
 		echo -1
 		return
 	}
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	base=$(basename "$db")
-	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo -1
+	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo -1
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 print(connection.execute("select count(*) from usage_records").fetchone()[0])
@@ -163,9 +186,7 @@ usage_rows_of_decision() {
 		echo -1
 		return
 	}
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	base=$(basename "$db")
-	python3 - "$WORK/db/$base" "$1" <<'PY' 2>/dev/null || echo -1
+	python3 - "$SNAPSHOT" "$1" <<'PY' 2>/dev/null || echo -1
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 print(connection.execute(
@@ -181,9 +202,7 @@ usage_max_id() {
 		echo -1
 		return
 	}
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	base=$(basename "$db")
-	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo -1
+	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo -1
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 row = connection.execute("select max(id) from usage_records").fetchone()[0]
@@ -198,9 +217,7 @@ usage_success_after() {
 		echo -1
 		return
 	}
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	base=$(basename "$db")
-	python3 - "$WORK/db/$base" "$1" <<'PY' 2>/dev/null || echo -1
+	python3 - "$SNAPSHOT" "$1" <<'PY' 2>/dev/null || echo -1
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 print(connection.execute(
@@ -215,9 +232,11 @@ usage_tail() {
 		echo "no controller container"
 		return
 	}
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
-	base=$(basename "$db")
-	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo "no rows"
+	sync_db || {
+		echo "no rows"
+		return
+	}
+	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo "no rows"
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 rows = connection.execute(
@@ -354,6 +373,53 @@ else
 	result "correlation-decision-id" FAIL "exit $code, decision '$decision', $rows rows"
 fi
 
+# The session identity: one id for both sides.
+#
+# The first run creates the MCode session; the launcher is invocation-scoped
+# there, because no session was named yet. The next two name it: the launcher
+# hands the id to MCode, which resumes that session, and to the controller,
+# which pins the route to it. So both runs use one controller session id and
+# one model - and the model is the one the controller chose, not one the
+# caller named.
+set +e
+"$LAUNCHER" --cwd "$WORK" --max-steps 1 --timeout 120s \
+	--output-format json "Reply with exactly: PONG" >"$WORK/session1.out" 2>"$WORK/session1.err"
+first_code=$?
+set -e
+session=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session1.out" | head -1)
+first_scope=$(sed -n 's/.*scope=\([^ ]*\).*/\1/p' "$WORK/session1.out" | head -1)
+if [ "$first_code" -ne 0 ] || [ -z "$session" ]; then
+	result "session-resume" FAIL "the first run named no MCode session (exit $first_code): $(error_class "$WORK/session1.err")"
+else
+	set +e
+	"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG2" >"$WORK/session2.out" 2>"$WORK/session2.err"
+	second_code=$?
+	"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG3" >"$WORK/session3.out" 2>"$WORK/session3.err"
+	third_code=$?
+	set -e
+	second_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
+	second_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
+	third_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
+	third_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
+	second_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session2.out" | head -1)
+	third_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session3.out" | head -1)
+	if [ "$second_code" -ne 0 ] || [ "$third_code" -ne 0 ]; then
+		result "session-resume" FAIL "a resumed run failed (exit $second_code, exit $third_code): $(error_class "$WORK/session2.err")"
+	elif [ "$first_scope" != "invocation" ]; then
+		result "session-resume" FAIL "a run without a named session claimed the scope '$first_scope'"
+	elif [ "$second_session" != "$session" ] || [ "$third_session" != "$session" ]; then
+		result "session-resume" FAIL "the controller session id was not the MCode session id ($second_session, $third_session, expected $session)"
+	elif [ "$second_mcode" != "$session" ] || [ "$third_mcode" != "$session" ]; then
+		result "session-resume" FAIL "MCode did not resume the session ($second_mcode, $third_mcode, expected $session)"
+	elif [ -z "$second_route" ] || [ "$second_route" != "$third_route" ]; then
+		result "session-resume" FAIL "the resumed runs chose different models ($second_route, $third_route)"
+	else
+		result "session-resume" PASS "both resumed runs used the controller session $session and the model $second_route"
+	fi
+fi
+
 # The controller is unreachable: the launcher must refuse to run.
 set +e
 QUOTA_ROUTER_BASE_URL="http://127.0.0.1:1" "$LAUNCHER" --alias fast --cwd "$WORK" \
@@ -463,7 +529,22 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	# Recovery: with the controller down the proxy still serves the model, and
 	# the usage report is refused instead of lost silently. With the
 	# controller up again the next request is on record.
-	if [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" != "true" ]; then
+	#
+	# The container is only stopped when it is the acceptance controller: its
+	# name comes from the environment, and a wrong name must not be able to
+	# stop the operator's deployment (issue #124).
+	#
+	# The helper answers 0 for the acceptance controller and refuses every
+	# other container, so a non-zero answer is a refusal with its reason.
+	ownership=""
+	if ! python3 "$CONTAINER_HELPER" check "$QUOTA_ROUTER_CONTAINER" >"$WORK/ownership.txt" 2>&1; then
+		ownership=$(head -1 "$WORK/ownership.txt")
+		[ -n "$ownership" ] || ownership="the container $QUOTA_ROUTER_CONTAINER is not the acceptance controller"
+	fi
+	if [ -n "$ownership" ]; then
+		result "controller-down-inference" SKIPPED "$ownership"
+		result "recovery" SKIPPED "$ownership"
+	elif [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" != "true" ]; then
 		result "controller-down-inference" SKIPPED "the controller container is not running"
 		result "recovery" SKIPPED "the controller container is not running"
 	else

@@ -23,7 +23,7 @@ database and its own LiteLLM proxy.
 | MCode | 0.8.0 (`mcode --version`) |
 | MCode request protocol | `openai-completions` through a `custom_provider` — MCode's OpenAI-shaped path, not the operator's own `anthropic-messages` provider |
 | Proxy | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
-| Controller | built from this worktree, routing mode `manual`, configuration [deploy/mcode/acceptance-controller-config.yaml](../deploy/mcode/acceptance-controller-config.yaml) |
+| Controller | built from this worktree, routing mode `active` in the acceptance stack, configuration [deploy/mcode/acceptance-controller-config.yaml](../deploy/mcode/acceptance-controller-config.yaml) |
 | Aliases | `fast` → `minimax/MiniMax-M2.7`, `free-coding` → `commandcode/stealth/glyph-cluster:free` |
 | Credentials | the MiniMax Token Plan key and the Command Code key, read by the proxy from the environment; only the proxy's master key ever reached MCode |
 
@@ -64,11 +64,14 @@ no context limit is claimed for a model whose proxy entry reports none, and
 
 - The operator's deployment: its configuration, its routing mode and its
   database were not read or written by the acceptance run.
-- The routing mode. The acceptance stack runs in the shipped safe default
-  (`manual`); no `active` or `shadow` mode was enabled in it. The repository's
-  own smoke deployment (`deploy/e2e`) does run in `active` mode by design — it
-  has to exercise the policy selection path — and that deployment is separate
-  from the operator's.
+- The operator's routing mode. The acceptance stack — a test fixture on its own
+  ports, with its own database — runs the controller in `active` mode, because
+  the launcher and the session affinity can only be measured where the
+  controller really chooses the route. The operator's own deployment stays in
+  the shipped safe default (`manual`): no `active` or `shadow` mode was
+  enabled in it. The repository's own smoke deployment (`deploy/e2e`) also
+  runs in `active` mode by design — it has to exercise the policy selection
+  path — and that deployment is separate from the operator's.
 - The providers' keys stay in the proxy's secret mechanism. MCode received the
   proxy's master key and nothing else.
 
@@ -119,6 +122,37 @@ deploy/mcode/run-mcode-route.sh --alias fast --cwd . "Fix the failing test"
 The route is chosen once, before the run. MCode is given the model for that
 run only (`--model` is a per-run override) and is never asked again, so a run
 cannot switch routes in the middle.
+
+### One session id for both sides
+
+The controller keys its session affinity by a session id, so the id the
+controller sees and the session MCode resumes have to be **one** id. Two ids
+that only share a name give the illusion of an affinity: the route is pinned to
+a session the run never resumes.
+
+```sh
+deploy/mcode/run-mcode-route.sh --session mvs_… --cwd . "Continue the work"
+```
+
+- `--session <id>` is that id. The launcher sends it to the controller as the
+  request's `session_id` **and** passes it to MCode, which resumes it. The next
+  run that names the same id keeps the route the controller pinned to it.
+- A `--session` the caller hands to MCode among the MCode arguments is adopted
+  as the run's identity, so the launcher never runs with two identities. Two
+  different ids are a contradiction the launcher refuses (exit 2).
+- Without `--session` the run is **invocation-scoped**: the controller gets an
+  id of its own and MCode starts a session of its own, so nothing ties the two
+  together and nothing may claim an affinity across a resume. The launcher
+  says so on its own line:
+
+  ```
+  run-mcode-route.sh: route=fast decision_id=… session=mcode-… scope=invocation
+  ```
+
+  `scope=affinity` is printed when a session was named.
+
+The launcher prints the route, the decision id, the session id and the scope, so
+a log of a run says which identity it ran under.
 
 ### It fails closed
 
@@ -195,18 +229,58 @@ Two things this does **not** give:
 
 [deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh)
 drives the legs and writes a JSONL result file. The results of the run on
-2026-12-01 (`20261201T183047Z-matrix.jsonl`) are in the table below; the raw
+2026-12-01 (`20261201T190554Z-matrix.jsonl`) are in the table below; the raw
 file is under `build/diagnostics/mcode-acceptance/` and is not committed.
 
 ### Verdict: PARTIAL
 
-15 legs passed, one is a gap and one is an observation. Every leg that could be
+16 legs passed, one is a gap and one is an observation. Every leg that could be
 measured passed, and the gap is named rather than counted as a pass.
 
 The controller container is the operator's, so the matrix starts it again on
 every way out of the script — including a signal. That was measured, not
 assumed: a `SIGTERM` sent while the container was down left it running again
 (the script ended with exit 143).
+
+The session resume leg is the launcher leg with an identity: the first run
+creates the MCode session and is invocation-scoped, the next two name that
+session and have to show the same controller session id, the same MCode session
+and the same model. It is the leg that proves the affinity of the controller
+and the session of MCode are one thing.
+
+### The container it stops
+
+The container's name arrives from the environment (`QUOTA_ROUTER_CONTAINER`), so
+a name alone is not ownership: a typo could name the operator's production
+controller. The matrix therefore checks the container's compose labels before
+it stops anything —
+[deploy/mcode/acceptance-container.py](../deploy/mcode/acceptance-container.py):
+
+| Label | Expected | Default |
+|---|---|---|
+| `com.docker.compose.project` | `quota-router-acceptance` | `QUOTA_ROUTER_ACCEPTANCE_PROJECT` |
+| `com.docker.compose.service` | `quota-controller` | `QUOTA_ROUTER_ACCEPTANCE_SERVICE` |
+
+A container of another project (the operator's own deployment), of another
+service, without compose labels, or one that cannot be examined at all, is
+refused. The legs that need the controller down are then reported as
+`SKIPPED` with the reason — never as a pass, and never by stopping the
+container. The same helper starts the container again, with retries, so a
+container stopped by this matrix always comes back.
+
+### How the rows are read
+
+The controller's database is SQLite in WAL mode and the controller keeps
+writing while the matrix reads it, so the files cannot be copied one by one: a
+copy of the main file and a copy of the `-wal` taken at different moments are
+not one database, and the mismatch reads as rows that were lost.
+
+The controller therefore takes the snapshot itself, with `VACUUM INTO`, and
+verifies the file before it returns it
+(`quota-controller backup --path … <target>`). The matrix copies that single
+self-contained file out of the container and checks it again on the host
+(`pragma integrity_check`). A snapshot that could not be taken or verified is a
+**failed read**, never an empty database: the legs report `-1` and say so.
 
 | Leg | Result | What it shows |
 |---|---|---|
@@ -217,6 +291,7 @@ assumed: a `SIGTERM` sent while the container was down left it running again
 | controller route (`fast`) | PASS | the controller's alias ran on MCode through the proxy |
 | controller route (`free-coding`) | GAP | the controller has no route for it — see below |
 | correlation | PASS | the usage row names the decision that routed the run |
+| session resume | PASS | two runs that named the same MCode session used the same controller session id and the same model |
 | controller outage | PASS | the launcher refused to run |
 | malformed decision | PASS | the launcher refused a decision that is not one |
 | accounting | PASS | one request produced exactly one usage row |
@@ -285,6 +360,14 @@ proxy on `127.0.0.1:14011`, and reads every key from the environment — no
 secret is written into a file. The proxy-origin channel of the usage callback
 is opened with `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`.
 
+The acceptance stack runs the controller in `active` mode: the launcher and the
+session affinity can only be measured where the controller really chooses the
+route. `deploy/compose.yaml` sets `QUOTA_ROUTER_ROUTING__MODE: manual` in the
+controller's environment, so the override has to set
+`QUOTA_ROUTER_ROUTING__MODE: active` — the environment wins over the mounted
+configuration file. This is a test fixture; the operator's own deployment
+stays in `manual`.
+
 Then the matrix:
 
 ```sh
@@ -296,7 +379,10 @@ deploy/mcode/acceptance-matrix.sh
 ```
 
 Without `QUOTA_ROUTER_CONTAINER` the accounting, cancellation and recovery
-legs are reported as `SKIPPED` instead of being guessed.
+legs are reported as `SKIPPED` instead of being guessed. With it, the container
+is stopped only when its compose labels name the acceptance project; the
+operator's own deployment is refused, and the legs that need the controller
+down are `SKIPPED`.
 
 ## What is not verified
 
@@ -309,6 +395,8 @@ legs are reported as `SKIPPED` instead of being guessed.
   also speaks `anthropic-messages` and `openai-responses`; those paths were
   not measured against the proxy.
 - **A long-running session.** The session leg is a second turn, not a long
-  conversation with compaction.
+  conversation with compaction. The resume leg proves that the controller's
+  affinity and MCode's session are the same id over consecutive runs, not that
+  a long conversation survives compaction.
 - **The operator's own deployment** was not exercised at all: the acceptance
   run is a separate stack.

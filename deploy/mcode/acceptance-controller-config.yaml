@@ -36,8 +36,11 @@ providers:
   # Command Code has no quota adapter: its subscription quota stays UNKNOWN
   # (issue #4), so there is nothing to poll and no provider entry here.
 routing:
-  # The shipped safe default: no automatic selection.
-  mode: manual
+  # The acceptance stack selects by itself, so the launcher can be measured
+  # the way it is used: one request, one route the controller chose. This is a
+  # test deployment of its own - the operator's deployment keeps the shipped
+  # safe default (no automatic selection).
+  mode: active
   providers:
     commandcode:
       priority: 1
