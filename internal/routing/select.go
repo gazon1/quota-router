@@ -91,6 +91,14 @@ type Decision struct {
 	// ConfiguredPriority identifies the configured provider/model priority that
 	// influenced selection, when applicable.
 	ConfiguredPriority *ConfiguredPriority `json:"configured_priority,omitempty"`
+	// UnknownQuotaOptInCode is the stable code of the operator's explicit
+	// unknown-quota opt-in, present when the selected route's eligibility rests
+	// on it. It is a caveat on the decision, not a result: the route's quota
+	// state stays UNKNOWN, and the candidate evaluation reports it as such.
+	UnknownQuotaOptInCode ReasonCode `json:"unknown_quota_opt_in_code,omitempty"`
+	// UnknownQuotaOptInReason explains the opt-in in prose and names the
+	// provider or model the operator accepted.
+	UnknownQuotaOptInReason string `json:"unknown_quota_opt_in_reason,omitempty"`
 }
 
 // ResultReason returns the reason the decision gives: the reason of the route
@@ -309,8 +317,34 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 		return d
 	}
 	d := s.selectRoute(req, state)
+	d.noteUnknownQuotaOptIn(s.Catalogue, state)
 	d.Candidates = s.evaluateCandidates(d, state)
 	return d
+}
+
+// noteUnknownQuotaOptIn records the operator's explicit unknown-quota opt-in on
+// the decision when the selected route rests on it.
+//
+// The opt-in relaxes the quota stage only: the route's quota state stays
+// UNKNOWN, the candidate evaluation reports it as such, and the note names what
+// the operator accepted.
+func (d *Decision) noteUnknownQuotaOptIn(cfg settings.Catalogue, state SelectState) {
+	if d.SelectedAlias == "" {
+		return
+	}
+	m, ok := cfg.ModelAliases[d.SelectedAlias]
+	if !ok {
+		return
+	}
+	if !cfg.Routing.AllowsUnknownQuota(m.Provider(), m.Model) {
+		return
+	}
+	if !quotaUnknown(candidate{Alias: d.SelectedAlias, Provider: m.Provider(), Model: m}, state) {
+		return
+	}
+	d.UnknownQuotaOptInCode = ReasonQuotaUnknownOptIn
+	d.UnknownQuotaOptInReason = fmt.Sprintf("unknown subscription quota accepted by explicit opt-in for %q (provider %q): the remaining quota is not known", m.Model, m.Provider())
+	d.Reasons = append(d.Reasons, d.UnknownQuotaOptInReason)
 }
 
 // selectRoute runs the decision stages. Select wraps it, because the evaluated

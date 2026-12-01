@@ -37,6 +37,23 @@ The report leaves the request path: it is posted by a background task, so a
 controller that is down, slow or busy delays nothing and breaks nothing. A
 report the controller refuses is logged - the status only, never the report
 itself and never the token.
+
+One rule is an opt-in of its own (issue #123). A client that names its own
+request id in the request metadata is reported by the agent channel, so the
+shim stays silent for it. A client that names nothing - MCode, for one - would
+be missing from the accounting altogether, so a deployment can open a second
+channel: the **proxy-origin** channel. It is closed by default and opened by
+naming the aliases the proxy serves and the provider each one belongs to
+(``QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax``). A request that arrives without
+metadata is then reported under an identity derived from the proxy's own call
+id, with attempt 1 and no decision id: the proxy cannot know which decision
+routed the request, and it never says that it does.
+
+A client that does know - a launcher that asked the controller for a route -
+may say so in a request header (``x-quota-router-decision-id``). The shim
+relays that claim and does not check it, and never invents one: the proxy
+origin row keeps its own identity and one row per request either way (issue
+#122).
 """
 import asyncio
 import json
@@ -57,6 +74,16 @@ USAGE_URL = os.environ.get("QUOTA_ROUTER_USAGE_URL", "http://quota-controller:80
 TOKEN = os.environ.get("QUOTA_ROUTER_AUTH__TOKEN", "")
 # The channel this reporter reports under (docs/request-usage.md).
 SOURCE = "litellm.callback"
+# The channel of a request the proxy served without metadata of its own
+# (issue #123). A separate channel, so a deployment can tell the rows the
+# proxy reported from the rows an agent reported.
+SOURCE_PROXY = "litellm.proxy"
+# The opt-in of the proxy-origin channel. It is closed while this is empty.
+# A deployment opens it by naming the aliases its proxy serves and the
+# provider each one belongs to, as "alias=provider" pairs. The names are the
+# catalogue's own, so a proxy-origin row says the provider a routed row of
+# the same model would say.
+PROXY_ORIGIN = os.environ.get("QUOTA_ROUTER_PROXY_ORIGIN", "")
 # A report must not hold a request hostage: the controller is local, and a
 # slow one must not turn into a slow proxy.
 TIMEOUT_SECONDS = 5.0
@@ -251,6 +278,112 @@ def _model(payload):
     return _text(payload.get("model"))
 
 
+def _proxy_origin_aliases():
+    """The alias -> provider pairs the deployment opted in with.
+
+    The value is read on every call, so a deployment that changes it needs
+    no restart of the proxy to be seen by the next request.
+    """
+    pairs = {}
+    for entry in PROXY_ORIGIN.split(","):
+        alias, _, provider = entry.partition("=")
+        alias = alias.strip()
+        provider = provider.strip()
+        if alias and provider:
+            pairs[alias] = provider
+    return pairs
+
+
+def _header(headers, name):
+    """The value of a header, whatever its spelling.
+
+    Header names are case-insensitive, and the client spells them as it
+    likes, so the lookup is too.
+    """
+    if not isinstance(headers, dict):
+        return ""
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == name and isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def _client_request_id(payload, requester):
+    """The request id the client put in its own headers, if any.
+
+    A client that names its request reports the attempt itself, so the proxy
+    must not add a row of its own for it: the attempt would be on record
+    twice. The header is the marker, because the request metadata of such a
+    client carries no request id - that is the whole reason the proxy-origin
+    channel exists.
+    """
+    metadata = payload.get("metadata")
+    for headers in (requester.get("headers"), metadata.get("headers") if isinstance(metadata, dict) else None):
+        value = _header(headers, "x-request-id")
+        if value:
+            return value
+    return ""
+
+
+def _client_decision_id(payload, requester):
+    """The decision id the client put in its own headers, if any.
+
+    A client that knows which decision routed its request can say so in a
+    header, the way the agent channel says it in the request metadata. The
+    proxy relays the claim and does not check it: it is the client's own
+    statement, and the controller stores it as one. A proxy-origin row is
+    uncorrelated otherwise, so this is the only way a request that carries no
+    metadata can be tied to the decision that routed it (issue #122).
+    """
+    metadata = payload.get("metadata")
+    for headers in (requester.get("headers"), metadata.get("headers") if isinstance(metadata, dict) else None):
+        value = _header(headers, "x-quota-router-decision-id")
+        if value:
+            return value
+    return ""
+
+
+def _proxy_identity(payload, requester, call_id):
+    """The identity of a request the proxy served without metadata, or None.
+
+    The identity is the proxy's own call id, which is stable for the call
+    and unique across calls, so a repeated callback for the same call is the
+    same report and the store absorbs it. The request id is prefixed, so a
+    proxy-origin row can never be mistaken for a row an agent reported.
+
+    None means the request is not the proxy's to report: the channel is
+    closed, the client named its own request, or the payload carries no call
+    id to name the request by.
+    """
+    if not PROXY_ORIGIN.strip():
+        return None
+    if _client_request_id(payload, requester):
+        return None
+    call_id = _text(call_id)
+    if not call_id:
+        return None
+    return "proxy-" + call_id
+
+
+def _proxy_provider(payload):
+    """The provider of a proxy-origin request, or None when it is unknown.
+
+    A bare alias ("fast") names no provider, so the deployment has to name
+    it. A model id that carries one ("minimax/MiniMax-M2.7") names its own.
+    Nothing is guessed: a request whose provider cannot be named is not
+    reported at all.
+    """
+    alias = _text(payload.get("model_group"))
+    if not alias:
+        return None
+    mapped = _proxy_origin_aliases().get(alias)
+    if mapped:
+        return mapped
+    if "/" in alias:
+        return alias.split("/", 1)[0]
+    return None
+
+
 def _counts(payload):
     """The counts of the response's usage object, or None when there is none.
 
@@ -318,17 +451,40 @@ def _milliseconds(start, end):
     return milliseconds
 
 
-def build_report(payload, stream, failed):
+def build_report(payload, stream, failed, call_id=""):
     """The report for one terminal event, or None when there is nothing to report.
 
     The caller opts in with a request id in the request metadata: without one
     the shim stays silent, because a report of its own would be a second row
-    for an attempt the caller may have reported already.
+    for an attempt the caller may have reported already. A deployment that
+    opened the proxy-origin channel (issue #123) hears about the requests
+    that named nothing at all.
     """
     requester = _requester_metadata(payload)
     request_id = _text(requester.get("request_id"))
+    proxy_origin = False
+    provider = None
     if not request_id:
-        return None
+        # No metadata: the request is either the proxy's to report (the
+        # proxy-origin channel) or nobody's.
+        request_id = _proxy_identity(
+            payload,
+            requester,
+            call_id or _text(payload.get("litellm_call_id")),
+        )
+        if not request_id:
+            return None
+        proxy_origin = True
+        provider = _proxy_provider(payload)
+        if provider is None:
+            # The alias names no provider and the deployment named none
+            # either: the row would be about a provider nobody can name,
+            # so it is left out rather than guessed.
+            log.warning(
+                "the request for %s names no provider, so its usage is not reported",
+                _safe(_text(payload.get("model_group"))),
+            )
+            return None
     if not _fits_key(request_id):
         # The controller refuses a report whose identity it cannot store, so
         # nothing of it would be kept: the report is dropped and the mistake
@@ -339,7 +495,7 @@ def build_report(payload, stream, failed):
         )
         return None
 
-    attempt = _attempt(requester)
+    attempt = 1 if proxy_origin else _attempt(requester)
     if attempt is None:
         # The identity is incomplete: an attempt number that is not positive
         # is refused by the controller, so the report is dropped and the
@@ -359,34 +515,52 @@ def build_report(payload, stream, failed):
     report = {
         "request_id": request_id,
         "attempt": attempt,
-        "provider": _provider(payload, requester),
+        "provider": provider or _provider(payload, requester),
         "model": _model(payload),
-        "source": SOURCE,
+        "source": SOURCE_PROXY if proxy_origin else SOURCE,
     }
 
-    decision_id = _text(requester.get("decision_id"))
-    if decision_id:
-        if _fits_key(decision_id):
-            report["decision_id"] = decision_id
-        else:
-            # The controller refuses the whole report for an identifier it
-            # cannot store, so the decision is left out: the usage of the
-            # attempt matters more than the decision that routed it.
-            log.warning(
-                "the decision id of %s is too long, so it is not reported",
-                _safe(request_id),
-            )
-    task_class = _text(requester.get("task_class"))
-    if task_class:
-        if task_class in TASK_CLASSES:
-            report["task_class"] = task_class
-        else:
-            # A task class outside the vocabulary is refused whole, so an
-            # unknown one is left out rather than taking the report with it.
-            log.warning(
-                "the task class of %s is not a known one, so it is not reported",
-                _safe(request_id),
-            )
+    if not proxy_origin:
+        # The proxy-origin channel is uncorrelated by design: the proxy never
+        # saw the routing decision, so the row says nothing about one rather
+        # than naming a decision it cannot know.
+        decision_id = _text(requester.get("decision_id"))
+        if decision_id:
+            if _fits_key(decision_id):
+                report["decision_id"] = decision_id
+            else:
+                # The controller refuses the whole report for an identifier it
+                # cannot store, so the decision is left out: the usage of the
+                # attempt matters more than the decision that routed it.
+                log.warning(
+                    "the decision id of %s is too long, so it is not reported",
+                    _safe(request_id),
+                )
+        task_class = _text(requester.get("task_class"))
+        if task_class:
+            if task_class in TASK_CLASSES:
+                report["task_class"] = task_class
+            else:
+                # A task class outside the vocabulary is refused whole, so an
+                # unknown one is left out rather than taking the report with it.
+                log.warning(
+                    "the task class of %s is not a known one, so it is not reported",
+                    _safe(request_id),
+                )
+    else:
+        # The proxy never saw the routing decision, so it names none. A client
+        # that knows the decision can say so in a header, and that claim is
+        # relayed: a request without metadata is still attributable to the
+        # decision that routed it (issue #122).
+        decision_id = _client_decision_id(payload, requester)
+        if decision_id:
+            if _fits_key(decision_id):
+                report["decision_id"] = decision_id
+            else:
+                log.warning(
+                    "the decision id of %s is too long, so it is not reported",
+                    _safe(request_id),
+                )
 
     if cancelled:
         # The caller stopped the attempt, so no failure class applies: the
@@ -544,7 +718,12 @@ class QuotaRouterUsageLogger(CustomLogger):
         payload = kwargs.get("standard_logging_object")
         if not isinstance(payload, dict):
             return
-        report = build_report(payload, bool(kwargs.get("stream")), failed)
+        report = build_report(
+            payload,
+            bool(kwargs.get("stream")),
+            failed,
+            _text(kwargs.get("litellm_call_id")),
+        )
         if report is None:
             return
         _schedule(report)

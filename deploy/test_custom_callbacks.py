@@ -503,8 +503,188 @@ class ReportTest(unittest.TestCase):
             self.assertNotIn(secret, body)
 
 
+def proxy_payload(**overrides):
+    """One measured payload of a request that carried no metadata of its own.
+
+    This is what MCode sends: no request id, no decision id, no task class -
+    only the headers of the client, which the proxy keeps for the guardrails
+    and the audit trail.
+    """
+    base = payload(**overrides)
+    base["model"] = "openai/MiniMax-M2.7"
+    base["model_group"] = "fast"
+    base["metadata"] = {"requester_metadata": {"headers": {}}}
+    base["litellm_call_id"] = "1f594cb8-e91b-4012-85b6-4fabc2792477"
+    return base
+
+
+class ProxyOriginTest(unittest.TestCase):
+    """The proxy-origin channel (issue #123).
+
+    A client that names nothing - MCode, for one - is missing from the
+    accounting unless a deployment opens the channel. The channel names the
+    aliases it serves and the provider each one belongs to.
+    """
+
+    def setUp(self):
+        self.origin = shim.PROXY_ORIGIN
+        shim.PROXY_ORIGIN = "fast=minimax"
+
+    def tearDown(self):
+        shim.PROXY_ORIGIN = self.origin
+
+    def test_the_channel_is_closed_by_default(self):
+        # Nothing is reported for a request that named nothing, unless a
+        # deployment opened the channel.
+        shim.PROXY_ORIGIN = ""
+        self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_a_request_without_metadata_is_reported_once(self):
+        report = shim.build_report(proxy_payload(), False, False)
+        self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
+        self.assertEqual(report["attempt"], 1)
+        self.assertEqual(report["provider"], "minimax")
+        self.assertEqual(report["model"], "fast")
+        self.assertEqual(report["source"], "litellm.proxy")
+        self.assertEqual(report["outcome"], "SUCCESS")
+
+    def test_the_row_is_visibly_uncorrelated(self):
+        # The proxy never saw the routing decision, so the row names none:
+        # a decision id is never invented.
+        report = shim.build_report(proxy_payload(), False, False)
+        self.assertNotIn("decision_id", report)
+
+    def test_a_client_that_names_the_decision_is_relayed(self):
+        # A client that knows which decision routed its request says so in a
+        # header, and the claim is relayed: the row is then attributable to
+        # that decision (issue #122).
+        claimed = proxy_payload()
+        claimed["metadata"]["requester_metadata"]["headers"] = {
+            "X-Quota-Router-Decision-Id": "dec-7"
+        }
+        report = shim.build_report(claimed, False, False)
+        self.assertEqual(report["decision_id"], "dec-7")
+        self.assertEqual(report["source"], "litellm.proxy")
+
+    def test_a_decision_id_too_long_for_the_column_is_left_out(self):
+        claimed = proxy_payload()
+        claimed["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-decision-id": "d" * 257
+        }
+        report = shim.build_report(claimed, False, False)
+        self.assertNotIn("decision_id", report)
+        self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
+
+    def test_two_callbacks_for_one_call_produce_the_same_report(self):
+        # A repeated callback for the same call is the same report, so the
+        # store absorbs it instead of reading a disagreement.
+        first = shim.build_report(proxy_payload(), False, False)
+        second = shim.build_report(proxy_payload(), False, False)
+        self.assertEqual(first, second)
+        self.assertNotIn("observed_at", first)
+
+    def test_a_client_that_named_its_request_is_not_reported_again(self):
+        # The client reports the attempt itself, so a row of the proxy's own
+        # would put the same attempt on record twice.
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {"X-Request-Id": "req-abc"}
+        self.assertIsNone(shim.build_report(named, False, False))
+
+    def test_the_header_is_read_whatever_its_spelling(self):
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {"x-request-id": "req-abc"}
+        self.assertIsNone(shim.build_report(named, False, False))
+
+    def test_the_agent_channel_is_untouched(self):
+        # A request that names its own request id is still reported by the
+        # agent channel, with the identity the caller chose.
+        report = shim.build_report(payload(), False, False)
+        self.assertEqual(report["source"], "litellm.callback")
+        self.assertEqual(report["request_id"], "req-abc")
+        self.assertEqual(report["decision_id"], "dec-7")
+
+    def test_an_alias_nobody_named_a_provider_for_is_not_reported(self):
+        # A row about a provider nobody can name would be a guess, so the
+        # request is left out instead.
+        shim.PROXY_ORIGIN = "free-coding=commandcode"
+        self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_a_model_id_names_its_own_provider(self):
+        named = proxy_payload()
+        named["model_group"] = "minimax/MiniMax-M2.7"
+        self.assertEqual(shim.build_report(named, False, False)["provider"], "minimax")
+
+    def test_a_payload_without_a_call_id_is_not_reported(self):
+        # There is no identity to name the request by, so nothing is sent.
+        anonymous = proxy_payload()
+        del anonymous["litellm_call_id"]
+        self.assertIsNone(shim.build_report(anonymous, False, False))
+
+    def test_the_call_id_of_the_callback_arguments_is_used(self):
+        # The call id is in the callback arguments as well as in the payload.
+        anonymous = proxy_payload()
+        del anonymous["litellm_call_id"]
+        report = shim.build_report(anonymous, False, False, "call-2")
+        self.assertEqual(report["request_id"], "proxy-call-2")
+
+    def test_a_provider_failure_carries_its_class_and_no_counts(self):
+        failed = proxy_payload(
+            status="failure",
+            prompt_tokens=0,
+            completion_tokens=0,
+            error_str="litellm.RateLimitError",
+            error_information={
+                "error_code": "429",
+                "error_class": "RateLimitError",
+                "error_message": "too many requests",
+            },
+        )
+        report = shim.build_report(failed, False, True)
+        self.assertEqual(report["outcome"], "FAILED_BEFORE_FIRST_TOKEN")
+        self.assertEqual(report["error_class"], "rate_limited")
+        self.assertNotIn("input_tokens", report)
+        self.assertNotIn("output_tokens", report)
+
+    def test_a_cancelled_stream_carries_no_counts(self):
+        cancelled = proxy_payload(
+            status="success",
+            prompt_tokens=0,
+            completion_tokens=0,
+            error_information={
+                "error_code": "499",
+                "error_class": "ClientDisconnected",
+                "error_message": "",
+            },
+        )
+        report = shim.build_report(cancelled, True, False)
+        self.assertEqual(report["outcome"], "CANCELLED")
+        self.assertEqual(report["stream_state"], "interrupted")
+        self.assertNotIn("input_tokens", report)
+
+    def test_a_stream_carries_the_proxy_provenance(self):
+        # A streamed response's counts are the proxy's own accounting, so the
+        # row says so instead of claiming them as reported.
+        streamed = proxy_payload(
+            startTime=1795983274.165963,
+            endTime=1795983275.082102,
+            completionStartTime=1795983275.005902,
+        )
+        report = shim.build_report(streamed, True, False)
+        self.assertEqual(report["outcome"], "SUCCESS")
+        self.assertEqual(report["provenance"], "estimated")
+        self.assertEqual(report["output_provenance"], "proxy_reported")
+        self.assertEqual(report["ttft_ms"], 839)
+
+    def test_the_report_carries_no_content(self):
+        report = shim.build_report(proxy_payload(), False, False)
+        body = json.dumps(report)
+        for secret in ("messages", "content", "prompt", "x-request-id", "authorization"):
+            self.assertNotIn(secret, body)
+
+
 class IdentityTest(unittest.TestCase):
     def test_two_callbacks_for_one_attempt_produce_the_same_report(self):
+
         # The store absorbs a repeated report of the same attempt, so the
         # repeat has to be the same report: no arrival time of its own.
         first = shim.build_report(payload(), False, False)

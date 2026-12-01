@@ -131,6 +131,12 @@ func filterHealth(cs []candidate, state SelectState) ([]candidate, []RejectedCan
 func filterQuota(cs []candidate, cfg settings.Catalogue, req RouteRequest, state SelectState) ([]candidate, []RejectedCandidate) {
 	var elim []RejectedCandidate
 	for _, c := range cs {
+		// The operator's explicit opt-in accepts a provider whose subscription
+		// quota cannot be established. It relaxes this stage only: the quota
+		// state stays UNKNOWN, and every other hard constraint still applies.
+		if quotaUnknown(c, state) && cfg.Routing.AllowsUnknownQuota(c.Provider, c.Model.Model) {
+			continue
+		}
 		snap, ok := state.Quota[c.Provider]
 		if !ok {
 			elim = append(elim, RejectedCandidate{Alias: c.Alias, Provider: c.Provider, Stage: "subscription_quota", Code: ReasonQuotaNotObserved, Reason: "quota unknown: not observed", Transient: true})
@@ -161,6 +167,19 @@ func quotaFreshness(state SelectState) time.Duration {
 	// Zero fails closed via quota.StateAt: an unset freshness bound must not
 	// accept stale quota as available.
 	return state.QuotaMaxAge
+}
+
+// quotaUnknown reports whether the candidate's provider has an unknown
+// subscription quota as the selector acts on it: no observation at all, or an
+// observation that does not establish a quota. An exhausted or available quota
+// is known and is never unknown.
+func quotaUnknown(c candidate, state SelectState) bool {
+	snap, ok := state.Quota[c.Provider]
+	if !ok {
+		return true
+	}
+	st, _ := snap.StateAt(state.Now, quotaFreshness(state))
+	return st == quota.QuotaUnknown
 }
 
 func reserveApplies(req RouteRequest, cfg settings.Catalogue) bool {

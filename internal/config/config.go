@@ -344,6 +344,15 @@ func load(src []string, path string) (Config, error) {
 		}
 		cfg.LiteLLM.ModelAliases[alias] = m
 	}
+	// The unknown-quota opt-in is a list too: accept "commandcode,other/model"
+	// as several entries, the way the task classes accept a comma-separated
+	// value.
+	if len(cfg.Routing.UnknownQuotaOptIn) == 1 {
+		cfg.Routing.UnknownQuotaOptIn = strings.Split(cfg.Routing.UnknownQuotaOptIn[0], ",")
+	}
+	for i := range cfg.Routing.UnknownQuotaOptIn {
+		cfg.Routing.UnknownQuotaOptIn[i] = strings.TrimSpace(cfg.Routing.UnknownQuotaOptIn[i])
+	}
 	if err := cfg.validate(); err != nil {
 		errs = append(errs, err)
 	}

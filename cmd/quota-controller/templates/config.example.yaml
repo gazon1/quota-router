@@ -42,11 +42,20 @@ litellm:
   # are what docs/litellm-provider-compatibility.md actually measured, not what a
   # provider documents: claim no more than that.
   model_aliases:
-    # Short form: the model id and nothing verified about it. Inference on this
-    # account was blocked by plan exhaustion (429/2056), so no capability and no
-    # context limit was measured for M2.7; it is therefore unusable for any
-    # request with capability requirements, and usable only as a fallback.
-    fast: minimax/MiniMax-M2.7
+    # Full form: measured through LiteLLM with MiniMax Code (MCode) as the
+    # client and the Token Plan key, on 2026-12-01 (issue #121). A streaming
+    # agent turn and a tool call (a file write) both returned a finished
+    # answer; structured output was never verified, so it is unsupported
+    # rather than assumed. The proxy reports no max_input_tokens for this
+    # model, so no context limit is claimed. See
+    # docs/mcode-byok-verification.md.
+    fast:
+      model: minimax/MiniMax-M2.7
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
     # Full form: measured through LiteLLM. Chat completions, SSE streaming and
     # tool calls returned 200; structured output was never verified, so it is
     # unsupported rather than assumed. 256000 is the max_input_tokens value
@@ -130,6 +139,21 @@ routing:
       priority: 2
       models:
         fast: 1
+  # Explicit opt-in for a provider whose subscription quota is genuinely
+  # UNKNOWN (#125). By default an unknown quota is ineligible: the selector
+  # excludes the candidate and says why. An entry here names a provider
+  # ("commandcode") or one model id ("commandcode/stealth/glyph-cluster:free")
+  # and makes it eligible when every other hard constraint passes.
+  #
+  # The opt-in is a decision, not a measurement: the quota state stays UNKNOWN
+  # in every snapshot, decision and status, and the decision carries the reason
+  # "quota_unknown_opt_in" so a consumer can see that the route rests on the
+  # operator's acceptance. Command Code's subscription quota has no documented,
+  # permitted quota API, so it stays UNKNOWN/UNVERIFIED either way: opting in
+  # means accepting unknown subscription limits and provider-side 429s.
+  # See docs/unknown-quota-opt-in.md.
+  unknown_quota_opt_in: []
+  #  - commandcode
 
 shadow:
   # The shadow evaluation runs in shadow mode (routing.mode: shadow) and

@@ -373,7 +373,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.writeJSON(w, http.StatusOK, statusResponse{
 		RoutingMode: string(s.cfg.Routing.Mode.OrDefault()),
-		Providers:   s.statusProviders(cycles),
+		// The opt-in list is part of the status: an operator has to be able to
+		// see that a provider is routed with an unknown subscription quota
+		// because they said so, and not because the controller decided to.
+		UnknownQuotaOptIn: s.cfg.Routing.UnknownQuotaOptIn,
+		Providers:         s.statusProviders(cycles),
 	})
 }
 
@@ -385,8 +389,12 @@ type statusResponse struct {
 	// mode the configuration says, resolved to the safe default when the
 	// setting is absent, so a consumer never has to guess whether automatic
 	// routing is on.
-	RoutingMode string           `json:"routing_mode"`
-	Providers   []statusProvider `json:"providers"`
+	RoutingMode string `json:"routing_mode"`
+	// UnknownQuotaOptIn lists the providers and models the operator opted in to
+	// routing with an unknown subscription quota. It is empty unless the
+	// operator configured it, and it never means those providers have quota.
+	UnknownQuotaOptIn []string         `json:"unknown_quota_opt_in,omitempty"`
+	Providers         []statusProvider `json:"providers"`
 }
 
 // statusProvider is the status of one provider: its subscription quota and its

@@ -192,6 +192,14 @@ func phaseCallbackChannel(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Run("a caller that walks away is reported as a cancellation", func(t *testing.T) {
 		scenarioCallbackCancellation(t, ctx, run)
 	})
+
+	t.Run("a request without metadata is reported by the proxy-origin channel", func(t *testing.T) {
+		scenarioProxyOriginRequest(t, ctx, run)
+	})
+
+	t.Run("a client that names its decision gets it into the row", func(t *testing.T) {
+		scenarioProxyOriginDecisionID(t, ctx, run)
+	})
 }
 
 // phaseCallLogSafety proves that the provider double writes down no field of

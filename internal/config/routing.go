@@ -26,6 +26,22 @@ type Routing struct {
 	ReserveFraction float64 `koanf:"reserve_fraction" validate:"gte=0,lte=1"`
 	// Providers is the static preference order, keyed by provider name.
 	Providers map[string]ProviderRouting `koanf:"providers" validate:"dive,keys,required,endkeys,required"`
+	// UnknownQuotaOptIn names the providers, or the single provider/model ids,
+	// whose subscription quota is genuinely unknown and that the operator
+	// accepts anyway.
+	//
+	// An entry is a provider name ("commandcode") or one model id
+	// ("commandcode/stealth/glyph-cluster:free"). The list is empty by default:
+	// an unknown quota is then ineligible, which is the conservative policy.
+	// An opt-in never turns an unknown quota into an available one — the quota
+	// state stays UNKNOWN in every snapshot, decision and status — and it
+	// relaxes the quota stage only: disabled models, missing capabilities,
+	// unhealthy providers, cooldowns and unavailable windows still exclude a
+	// candidate.
+	//
+	// File-configured (a comma-separated environment value names one entry per
+	// comma); the operator accepts unknown subscription limits when they set it.
+	UnknownQuotaOptIn []string `koanf:"unknown_quota_opt_in" validate:"dive,required"`
 }
 
 // ProviderRouting orders one provider and the model aliases served by it.
@@ -42,6 +58,7 @@ func (r Routing) runtime() settings.Routing {
 		LowQuotaThreshold: r.LowQuotaThreshold,
 		ReserveFraction:   r.ReserveFraction,
 		Providers:         make(map[string]settings.ProviderRouting, len(r.Providers)),
+		UnknownQuotaOptIn: append([]string(nil), r.UnknownQuotaOptIn...),
 	}
 	for name, p := range r.Providers {
 		out.Providers[name] = settings.ProviderRouting{Priority: p.Priority, Models: p.Models}

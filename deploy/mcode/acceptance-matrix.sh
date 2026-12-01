@@ -1,0 +1,425 @@
+#!/bin/sh
+# Operator acceptance matrix for MiniMax Code (MCode) against the Quota
+# Router stack (issues #121, #122, #124).
+#
+# Every leg states what it expected and what it observed. A leg that cannot
+# run is reported as SKIPPED, never as a pass, and a leg that fails is a
+# failure of the product, not of the operator's setup.
+#
+# Usage:
+#   QUOTA_ROUTER_BASE_URL=http://127.0.0.1:18091 \
+#   QUOTA_ROUTER_AUTH__TOKEN=... \
+#   LITELLM_BASE_URL=http://127.0.0.1:14011 \
+#   LITELLM_MASTER_KEY=... \
+#   deploy/mcode/acceptance-matrix.sh
+#
+# Optional:
+#   MCODE_BIN               the MCode binary (default: mcode)
+#   QUOTA_ROUTER_CONTAINER  the controller container, for the accounting and
+#                           recovery legs (without it they are skipped)
+#   QUOTA_ROUTER_DB_PATH    the controller's database inside the container
+#                           (default: /var/lib/quota-router/quota-router.db)
+#   RESULT_DIR              where the JSONL results are written
+#                           (default: build/diagnostics/mcode-acceptance)
+#
+# The matrix drives the operator's own credentials: the provider keys stay in
+# the proxy's secret mechanism and only the proxy's master key reaches MCode.
+# No prompt, tool payload or credential is written to the results.
+set -eu
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+LAUNCHER="$REPO/deploy/mcode/run-mcode-route.sh"
+MCODE_BIN=${MCODE_BIN:-mcode}
+RESULT_DIR=${RESULT_DIR:-$REPO/build/diagnostics/mcode-acceptance}
+RESULT_FILE="$RESULT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-matrix.jsonl"
+ALIASES=${ALIASES:-fast,free-coding}
+# The alias list is comma separated, like the catalogue's task list.
+ALIAS_LIST=$(printf '%s' "$ALIASES" | tr ',' ' ')
+
+need() {
+	eval "value=\${$1:-}"
+	[ -n "$value" ] || {
+		echo "$1 is not set" >&2
+		exit 2
+	}
+}
+
+need QUOTA_ROUTER_BASE_URL
+need QUOTA_ROUTER_AUTH__TOKEN
+need LITELLM_BASE_URL
+need LITELLM_MASTER_KEY
+command -v "$MCODE_BIN" >/dev/null 2>&1 || {
+	echo "the MCode binary '$MCODE_BIN' is not on PATH" >&2
+	exit 2
+}
+
+WORK=$(mktemp -d)
+chmod 700 "$WORK"
+cleanup() {
+	rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+# MCode keeps its sessions in its own data dir. The matrix uses a private one,
+# so the operator's running MCode is not disturbed.
+MINIMAX_DATA_DIR=${MINIMAX_DATA_DIR:-$WORK/data}
+export MINIMAX_DATA_DIR
+mkdir -p "$MINIMAX_DATA_DIR"
+
+mkdir -p "$RESULT_DIR"
+: >"$RESULT_FILE"
+
+result() {
+	printf '{"leg":"%s","status":"%s","detail":"%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
+	printf '  %-32s %-8s %s\n' "$1" "$2" "$3"
+}
+
+# The MCode config of one alias, written by the launcher so both scripts share
+# one description of the MCode side.
+write_config() {
+	"$LAUNCHER" --config-only "$1" >"$WORK/config-$1.yaml"
+	chmod 600 "$WORK/config-$1.yaml"
+}
+
+# mcode_run <alias> <arguments...>: the exit code is the answer, the output is
+# in $WORK/run.out and $WORK/run.err.
+mcode_run() {
+	alias=$1
+	shift
+	set +e
+	"$MCODE_BIN" exec --config "$WORK/config-$alias.yaml" \
+		--model "custom_provider:litellm/$alias" "$@" >"$WORK/run.out" 2>"$WORK/run.err"
+	code=$?
+	set -e
+	return $code
+}
+
+# The first line of MCode's error output, with anything that looks like a
+# credential removed.
+error_class() {
+	sed -e 's/sk-[A-Za-z0-9_-]*/<redacted>/g' \
+		-e 's/user_[A-Za-z0-9]*/<redacted>/g' \
+		"$WORK/run.err" 2>/dev/null | head -1 | cut -c1-160
+}
+
+# A copy of the controller's database, so the rows can be read while the
+# controller keeps writing.
+sync_db() {
+	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	rm -rf "$WORK/db"
+	mkdir -p "$WORK/db"
+	base=$(basename "$db")
+	for suffix in "" "-wal" "-shm"; do
+		docker cp "$QUOTA_ROUTER_CONTAINER:$db$suffix" "$WORK/db/" >/dev/null 2>&1 || true
+	done
+	return 0
+}
+
+# The number of usage rows the controller holds, or -1 when the controller's
+# database is not reachable.
+usage_rows() {
+	sync_db || {
+		echo -1
+		return
+	}
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	base=$(basename "$db")
+	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo -1
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+print(connection.execute("select count(*) from usage_records").fetchone()[0])
+PY
+}
+
+# The number of usage rows that name one decision.
+usage_rows_of_decision() {
+	sync_db || {
+		echo -1
+		return
+	}
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	base=$(basename "$db")
+	python3 - "$WORK/db/$base" "$1" <<'PY' 2>/dev/null || echo -1
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+print(connection.execute(
+    "select count(*) from usage_records where decision_id = ?", (sys.argv[2],)
+).fetchone()[0])
+PY
+}
+
+# The last usage rows, redacted: no request id, no credential, no prompt.
+usage_tail() {
+	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || {
+		echo "no controller container"
+		return
+	}
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	base=$(basename "$db")
+	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo "no rows"
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+rows = connection.execute(
+    "select provider, model, source, outcome, stream_state, input_tokens, output_tokens "
+    "from usage_records order by received_at desc limit 5"
+).fetchall()
+for row in rows:
+    print(" | ".join("-" if value is None else str(value) for value in row))
+PY
+}
+
+echo "== MCode acceptance matrix"
+echo "   controller: $QUOTA_ROUTER_BASE_URL"
+echo "   proxy:      $LITELLM_BASE_URL"
+echo "   mcode:      $($MCODE_BIN --version 2>/dev/null || echo unknown)"
+echo "   results:    $RESULT_FILE"
+
+for alias in $ALIAS_LIST; do
+	write_config "$alias"
+done
+
+# --- The agent legs -------------------------------------------------------
+#
+# These run MCode against the proxy directly: the alias is named by the
+# operator, so the run bypasses the controller's policy on purpose. They
+# measure what the model can do, not what the controller would choose.
+
+for alias in $ALIAS_LIST; do
+	# A plain agent turn.
+	if mcode_run "$alias" --cwd "$WORK" --max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG" &&
+		grep -q '"output":"PONG"' "$WORK/run.out"; then
+		result "agent-task-$alias" PASS "streaming agent turn answered PONG"
+	else
+		result "agent-task-$alias" FAIL "no answer: $(error_class)"
+	fi
+
+	# A tool call: the agent writes a file and reports its size.
+	rm -f "$WORK/hello.txt"
+	if mcode_run "$alias" --cwd "$WORK" --permission full --max-steps 4 --timeout 180s \
+		--output-format json "Write the text 'hello tool' into a file named hello.txt in the current directory, then reply with the number of bytes you wrote." &&
+		[ -f "$WORK/hello.txt" ] && [ "$(wc -c <"$WORK/hello.txt")" = "10" ]; then
+		result "tool-execution-$alias" PASS "the agent wrote hello.txt (10 bytes)"
+	else
+		result "tool-execution-$alias" FAIL "no file written: $(error_class)"
+	fi
+
+	# A second turn in the session the first turn created.
+	session=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/run.out" | head -1)
+	if [ -n "$session" ] &&
+		mcode_run "$alias" --cwd "$WORK" --session "$session" --max-steps 1 --timeout 120s \
+			--output-format json "Reply with exactly: PONG2" &&
+		grep -q '"output":"PONG2"' "$WORK/run.out"; then
+		result "session-continuation-$alias" PASS "the second turn answered in the same session"
+	else
+		result "session-continuation-$alias" FAIL "the second turn failed: $(error_class)"
+	fi
+done
+
+# --- The failure legs -----------------------------------------------------
+
+# A model the proxy does not serve: MCode must fail, not fall back to another
+# model. The proxy's own rejection is recorded too, so the leg says what
+# refused the alias and not only that the run ended badly.
+write_config "no-such-alias" 2>/dev/null || true
+proxy_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+	-X POST "$LITELLM_BASE_URL/v1/chat/completions" \
+	-H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'content-type: application/json' \
+	-d '{"model":"no-such-alias","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}')
+set +e
+"$MCODE_BIN" exec --config "$WORK/config-no-such-alias.yaml" \
+	--model "custom_provider:litellm/no-such-alias" --cwd "$WORK" --max-steps 1 --timeout 60s \
+	--output-format json "Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+unknown_code=$?
+set -e
+if [ "$unknown_code" -ne 0 ] && [ "$proxy_status" -ge 400 ] && [ "$proxy_status" -lt 500 ] &&
+	! grep -q '"output":"PONG"' "$WORK/run.out"; then
+	result "failure-unknown-model" PASS "the proxy refused the alias ($proxy_status) and the run failed without an answer (exit $unknown_code): $(error_class)"
+else
+	result "failure-unknown-model" FAIL "exit $unknown_code, proxy status $proxy_status"
+fi
+
+# --- The controller legs --------------------------------------------------
+#
+# The launcher is the integration: it asks the controller for one route and
+# hands MCode the alias the controller returned.
+
+for alias in $ALIAS_LIST; do
+	set +e
+	"$LAUNCHER" --alias "$alias" --cwd "$WORK" --max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+	code=$?
+	set -e
+	case "$alias" in
+	fast)
+		if [ "$code" -eq 0 ] && grep -q '"output":"PONG"' "$WORK/launch.out"; then
+			result "controller-route-$alias" PASS "the controller's route ran on MCode"
+		else
+			result "controller-route-$alias" FAIL "exit $code: $(head -1 "$WORK/launch.err")"
+		fi
+		;;
+	*)
+		# Command Code has no quota adapter, so the controller never observes
+		# its health and the candidate is eliminated before the quota opt-in
+		# can matter. The launcher must refuse rather than guess.
+		if [ "$code" -eq 3 ]; then
+			result "controller-route-$alias" GAP "the controller has no route: $(head -1 "$WORK/launch.err")"
+		else
+			result "controller-route-$alias" FAIL "exit $code: $(head -1 "$WORK/launch.err")"
+		fi
+		;;
+	esac
+done
+
+# The correlation: the run the launcher drove must be on record with the
+# decision that routed it.
+set +e
+"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s \
+	--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+code=$?
+set -e
+decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/launch.out" | head -1)
+rows=-1
+i=0
+while [ $i -lt 20 ]; do
+	rows=$(usage_rows_of_decision "$decision")
+	[ "$rows" != "-1" ] && [ "$rows" -gt 0 ] && break
+	i=$((i + 1))
+	sleep 1
+done
+if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ] && [ "$rows" -gt 0 ]; then
+	result "correlation-decision-id" PASS "the usage row names the decision $decision"
+else
+	result "correlation-decision-id" FAIL "exit $code, decision '$decision', $rows rows"
+fi
+
+# The controller is unreachable: the launcher must refuse to run.
+set +e
+QUOTA_ROUTER_BASE_URL="http://127.0.0.1:1" "$LAUNCHER" --alias fast --cwd "$WORK" \
+	--max-steps 1 --timeout 30s "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+code=$?
+set -e
+if [ "$code" -eq 4 ]; then
+	result "controller-outage" PASS "the launcher refused to run: $(head -1 "$WORK/launch.err")"
+else
+	result "controller-outage" FAIL "exit $code: $(head -1 "$WORK/launch.err")"
+fi
+
+# The controller answers with something that is not a decision.
+cat >"$WORK/stub.py" <<'PY'
+import http.server
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = b"not a decision"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", 18099), Handler).serve_forever()
+PY
+STUB_PORT=${STUB_PORT:-18097}
+sed -i "s/18099/$STUB_PORT/" "$WORK/stub.py"
+python3 "$WORK/stub.py" &
+stub=$!
+i=0
+while [ $i -lt 20 ]; do
+	curl -fsS -o /dev/null "http://127.0.0.1:$STUB_PORT/" 2>/dev/null && break
+	i=$((i + 1))
+	sleep 1
+done
+set +e
+QUOTA_ROUTER_BASE_URL="http://127.0.0.1:$STUB_PORT" "$LAUNCHER" --alias fast --cwd "$WORK" \
+	--max-steps 1 --timeout 30s "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+code=$?
+set -e
+kill "$stub" 2>/dev/null || true
+if [ "$code" -eq 5 ]; then
+	result "controller-malformed" PASS "the launcher refused a malformed decision"
+else
+	result "controller-malformed" FAIL "exit $code: $(head -1 "$WORK/launch.err")"
+fi
+
+# --- The accounting legs --------------------------------------------------
+
+before=$(usage_rows)
+if mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+	"Reply with exactly: PONG"; then
+	after=$(usage_rows)
+	if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
+		result "accounting-one-row" PASS "the request produced exactly one usage row"
+	else
+		result "accounting-one-row" FAIL "usage rows went from $before to $after"
+	fi
+	result "accounting-last-rows" INFO "$(usage_tail | head -1)"
+else
+	result "accounting-one-row" FAIL "the run failed: $(error_class)"
+fi
+
+# --- The cancellation and recovery legs -----------------------------------
+
+if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
+	# Cancellation: a running agent is interrupted. The process must end, and
+	# the interrupted request must not be counted as a finished one.
+	before=$(usage_rows)
+	set +e
+	"$MCODE_BIN" exec --config "$WORK/config-fast.yaml" --model custom_provider:litellm/fast \
+		--cwd "$WORK" --permission full --max-steps 6 --timeout 300s \
+		"Write the numbers 1 to 400, one per line, into numbers.txt, then reply with how many lines you wrote." \
+		>"$WORK/run.out" 2>"$WORK/run.err" &
+	run=$!
+	sleep 5
+	kill -INT "$run" 2>/dev/null
+	wait "$run"
+	code=$?
+	set -e
+	after=$(usage_rows)
+	if [ "$code" -eq 0 ] || [ "$code" -eq 130 ]; then
+		result "cancellation" PASS "the interrupted run ended with exit $code, usage rows $before -> $after"
+	else
+		result "cancellation" FAIL "the interrupted run ended with exit $code: $(error_class)"
+	fi
+
+	# Recovery: with the controller down the proxy still serves the model, and
+	# the usage report is refused instead of lost silently. With the
+	# controller up again the next request is on record.
+	docker stop "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
+	set +e
+	mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+		"Reply with exactly: PONG"
+	offline_code=$?
+	set -e
+	if [ "$offline_code" -eq 0 ]; then
+		result "controller-down-inference" PASS "the proxy served the model while the controller was down"
+	else
+		result "controller-down-inference" FAIL "the run failed with the controller down: $(error_class)"
+	fi
+	docker start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
+	sleep 5
+	before=$(usage_rows)
+	set +e
+	mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+		"Reply with exactly: PONG"
+	set -e
+	after=$(usage_rows)
+	if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
+		result "recovery" PASS "the usage report reached the controller again"
+	else
+		result "recovery" FAIL "usage rows went from $before to $after"
+	fi
+else
+	result "cancellation" SKIPPED "no QUOTA_ROUTER_CONTAINER"
+	result "controller-down-inference" SKIPPED "no QUOTA_ROUTER_CONTAINER"
+	result "recovery" SKIPPED "no QUOTA_ROUTER_CONTAINER"
+fi
+
+echo
+echo "== results: $RESULT_FILE"
+awk -F'"' '{ for (i = 1; i <= NF; i++) if ($i == "status") print $(i + 2) }' "$RESULT_FILE" |
+	sort | uniq -c

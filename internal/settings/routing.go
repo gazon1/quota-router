@@ -64,6 +64,30 @@ type Routing struct {
 	// appear in model ids (<provider>/<model>). When empty, no static preference
 	// is configured.
 	Providers map[string]ProviderRouting
+	// UnknownQuotaOptIn names the providers, or the single provider/model ids,
+	// whose subscription quota is genuinely unknown and that the operator
+	// accepts anyway.
+	//
+	// An entry is a provider name ("commandcode") or one model id
+	// ("commandcode/stealth/glyph-cluster:free"). The list is empty by default:
+	// an unknown quota is then ineligible, which is the conservative policy.
+	UnknownQuotaOptIn []string
+}
+
+// AllowsUnknownQuota reports whether the operator explicitly opted this
+// provider or this model in to routing while its subscription quota is unknown.
+//
+// The opt-in relaxes the quota stage only. It never makes a disabled model,
+// a missing capability, an unhealthy provider, a cooldown or an unavailable
+// window eligible, and it never turns an unknown quota into an available one:
+// the quota state stays UNKNOWN and is reported as such.
+func (r Routing) AllowsUnknownQuota(provider, model string) bool {
+	for _, entry := range r.UnknownQuotaOptIn {
+		if entry == provider || entry == model {
+			return true
+		}
+	}
+	return false
 }
 
 // ProviderRouting orders one provider and the model aliases served by it.

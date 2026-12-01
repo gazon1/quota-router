@@ -201,7 +201,8 @@ cancellation. Two things follow from that:
   number and the decision from the request's `metadata` object. Without a
   request id it reports nothing: a report of its own would be a second row for
   an attempt somebody else may have reported already. `x-litellm-call-id` names
-  a *call*, not an attempt, so it is never used as an identity.
+  a *call*, not an attempt, so it is never used as an identity — except in the
+  proxy-origin channel below, where the call *is* the attempt.
 - The **duplicate is absorbed**. `(request_id, attempt)` is unique in the store,
   so a repeated report of the same attempt writes nothing. The report carries no
   `observed_at`, so the repeat is byte-identical to the first one and the store
@@ -227,6 +228,82 @@ curl -fsS -X POST http://127.0.0.1:4000/v1/chat/completions \
   -d '{"model":"fast","messages":[{"role":"user","content":"hi"}],
        "metadata":{"request_id":"req-abc","attempt":1,"decision_id":"dec-7","provider":"minimax"}}'
 ```
+
+### The proxy-origin channel
+
+A client that names nothing in its metadata — MCode, for one — is missing from
+the accounting altogether: the shim stays silent, because it cannot tell a
+request nobody will report from one somebody will. A deployment can open a
+second channel for those requests. It is **closed by default** and opened by
+naming the aliases the proxy serves and the provider each one belongs to:
+
+```sh
+# deploy/.env - the proxy reads it through env_file
+QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode
+```
+
+A request that arrives without metadata is then reported under the
+**proxy-origin** channel:
+
+| Field | Value |
+|---|---|
+| `request_id` | `proxy-<call id>` — the proxy's own call id, prefixed so a proxy-origin row can never be mistaken for a row an agent reported. |
+| `attempt` | `1`. The call is the attempt: the proxy makes one attempt per call, and the number keeps the identity unique in the store. |
+| `provider` | The provider the deployment named for the alias. A request whose provider cannot be named is **not reported** — nothing is guessed. |
+| `model` | The alias the caller asked for. |
+| `source` | `litellm.proxy`, so a deployment can tell the rows the proxy reported from the rows an agent reported. |
+| `decision_id` | **Absent, always.** The proxy never saw the routing decision, so the row says nothing about one. A decision id is never invented. |
+| `route_source` | Absent, for the same reason: the proxy cannot say whether the route came from the controller or was a manual one. |
+
+Two rules keep the channel from double counting:
+
+- A request whose **client headers carry an `X-Request-Id`** is left alone. The
+  Go agent names its request that way and reports the attempt itself, so a row
+  of the proxy's own would put the same attempt on record twice.
+- A request that names its request id in the **metadata** is still reported by
+  the agent channel, exactly as before. The proxy-origin channel is only for the
+  requests that named nothing at all.
+
+The counts, the outcome and the timings of a proxy-origin row are the same ones
+an agent row carries: a count that was never observed stays missing, a stream's
+counts are the proxy's own accounting, and a failure carries a normalized class
+and never the provider's message. The report still leaves the request path, so
+a controller that is down delays nothing and breaks nothing.
+
+The channel is the **deliberate exception** to the rule that a call id is never
+an identity: here the call *is* the attempt, because the proxy made one. It
+is opt-in per deployment, and a request that reaches the proxy without one
+stays unreported rather than being guessed into a row.
+
+#### A client may name the decision that routed it
+
+A proxy-origin row is uncorrelated by construction: the proxy never saw the
+routing decision, so the row says nothing about one. A client that *does* know
+— a launcher that asked the controller for a route — can say so in a request
+header, and the shim relays the claim:
+
+```
+x-quota-router-decision-id: <decision id>
+```
+
+The row then carries that `decision_id`, and the decision can be found from the
+row the same way it is from an agent row.
+
+Two things stay true:
+
+- **The claim is relayed, never checked.** The proxy has no way to know whether
+  the decision id is real, and it never invents one: no header means no
+  `decision_id`, exactly as before. The id is the client's own statement, and
+  the controller stores it as one — the same trust level as the `decision_id` the
+  agent channel takes from the request metadata.
+- **The row's identity does not change.** A proxy-origin row keeps its
+  `proxy-<call id>` request id and stays exactly one row per request. The
+  header adds a correlation, not a second row.
+
+`[deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh)` is the
+launcher that sets this header on every request it makes (issue #122), and
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md) shows the row it
+produces.
 
 ### What the shim reports
 
@@ -322,7 +399,11 @@ the timings too: a whole answer carries no time to the first token, a stream
 carries the measured one, and a broken stream keeps the measurement of the
 token it did deliver. It covers the optional metadata as well: a task class
 outside the controller's vocabulary and a decision id too long for its column
-are left out instead of taking the whole report down. The payloads belong to
+are left out instead of taking the whole report down. The proxy-origin channel
+has tests of its own: the channel closed, a request without metadata reported
+once under the proxy's call id, a client that named its request left alone, an
+alias nobody named a provider for left unreported, and the failure, the
+cancellation and the stream of that channel. The payloads belong to
 one release of the proxy, and a test ties them to the image the deployment
 pins: an upgrade of the image fails the test until the payloads are measured
 again. They are stdlib `unittest` tests and need nothing but Python:
@@ -336,7 +417,12 @@ real and asserts that its row is on record
 ([deploy/e2e/e2e_test.go](../deploy/e2e/e2e_test.go)). It drives the two
 streaming cases for real as well: a provider stream that breaks after a chunk
 has to be on record as a `PARTIAL_STREAM`, and a caller that walks away in the
-middle of a stream has to be on record as a `CANCELLED` with no counts.
+middle of a stream has to be on record as a `CANCELLED` with no counts. The
+proxy-origin channel has a scenario of its own there: a request the proxy
+served without metadata is on record under the proxy's call id, with attempt 1,
+no decision and no route source — and a client that names its decision in the
+`x-quota-router-decision-id` header gets that name into its row, while the row
+stays exactly one per request.
 
 The agent's own channel is a different one, and the two do not overlap: the Go
 agent reports its attempts itself and sends no request metadata, so the shim

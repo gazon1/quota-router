@@ -1,0 +1,53 @@
+# Controller configuration of the MCode acceptance stack (issues #121, #124).
+#
+# It is the shipped example with three changes that the acceptance run needs:
+# the MiniMax alias carries the capabilities that MCode actually uses, the
+# Command Code alias is present for the same reason, and Command Code is
+# opted in for its unknown subscription quota (issue #125).
+#
+# No credential is in this file: the provider keys arrive through the
+# environment (QUOTA_ROUTER_PROVIDERS__<NAME>__API_KEY), the proxy's master
+# key through QUOTA_ROUTER_LITELLM__API_KEY.
+litellm:
+  # The proxy of this compose network, not the host's loopback.
+  base_url: http://litellm:4000
+  model_aliases:
+    # Measured through MiniMax Code on 2026-12-01: a streaming agent turn and
+    # a tool call both worked. See docs/mcode-byok-verification.md.
+    fast:
+      model: minimax/MiniMax-M2.7
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
+    # The Command Code alias of the shipped catalogue.
+    free-coding:
+      model: commandcode/stealth/glyph-cluster:free
+      context_limit: 256000
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
+providers:
+  minimax:
+    base_url: https://www.minimax.io/v1
+  # Command Code has no quota adapter: its subscription quota stays UNKNOWN
+  # (issue #4), so there is nothing to poll and no provider entry here.
+routing:
+  # The shipped safe default: no automatic selection.
+  mode: manual
+  providers:
+    commandcode:
+      priority: 1
+      models:
+        free-coding: 1
+    minimax:
+      priority: 2
+      models:
+        fast: 1
+  # The explicit opt-in of issue #125, used by this acceptance deployment
+  # only: Command Code's subscription quota is UNKNOWN and stays UNKNOWN.
+  unknown_quota_opt_in:
+    - commandcode

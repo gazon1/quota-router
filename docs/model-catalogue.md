@@ -22,7 +22,13 @@ litellm:
         tool_calling: supported
         structured_output: unsupported
       tasks: [coding]
-    fast: minimax/MiniMax-M2.7   # short form: the id and nothing claimed
+    fast:
+      model: minimax/MiniMax-M2.7
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
 ```
 
 | Field | Meaning |
@@ -165,14 +171,17 @@ the pinned proxy, not what a provider's documentation advertises:
   `unsupported` rather than assumed.
 - `context_limit` values come from the `max_input_tokens` that `GET /v1/models`
   reported for the same ids.
-- MiniMax `MiniMax-M2.7` claims nothing: inference on the measured account was
-  blocked by plan exhaustion (`429`/`2056`), so no capability and no context
-  window was verified. The documented 1M window belongs to M3.1-Flash/M3, not to
-  this id.
+- MiniMax `MiniMax-M2.7`: a streaming agent turn and a tool call (a file write)
+  returned a finished answer, both driven by MiniMax Code as the client against
+  the Token Plan key, so `streaming` and `tool_calling` are `supported` and
+  `structured_output` stays `unsupported` — it was never exercised. The proxy
+  reports no `max_input_tokens` for this id, so no `context_limit` is claimed
+  either; the documented 1M window belongs to M3.1-Flash/M3, not to this one.
 
 So the shipped example is honest rather than optimistic, and the conservative rule
 above means an unmeasured model is simply never selected for a job it cannot prove
-it does.
+it does. The MiniMax measurements are reproducible through
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
 
 ## Limitations
 

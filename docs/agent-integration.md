@@ -381,6 +381,49 @@ Two measured behaviours worth knowing:
   real provider's *numbers* are its own; this check says nothing about them.
 
 
+## A client that is not this agent: MiniMax Code
+
+MiniMax Code (MCode) is the client an operator actually runs, and it is not a
+Go program: it cannot speak the controller's route request and it cannot report
+usage. Issue [#122](https://github.com/gazon1/quota-router/issues/122) therefore
+adds a **launcher**, not a client library:
+[deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh).
+
+The launcher is a POSIX shell script that does four things and stops:
+
+1. asks the controller for one route (`POST /v1/route`), with the session id,
+   the capabilities the run needs and the task class;
+2. writes an MCode configuration that points MCode at the **LiteLLM proxy** —
+   not at the controller — with the alias the controller chose as the model;
+3. runs `mcode exec --model custom_provider:litellm/<alias>`, so the model is
+   chosen **once per run** and never re-asked;
+4. exits with its own codes: `0` MCode's own, `2` a usage or environment
+   problem, `3` no route (`409`), `4` the controller unreachable or
+   unexpected, `5` an answer that is not a decision.
+
+It fails closed at every step: an unreachable controller, a `409` no-route and
+a malformed answer each stop the run before MCode starts. No mid-run switch is
+possible, because the model is in the configuration MCode was started with.
+
+**The correlation is possible.** The launcher puts the decision id into the
+MCode configuration's `options.headers`, so every request of the run carries an
+`x-quota-router-decision-id` header. The proxy's callback shim relays that claim
+into the usage row, and the row can be found from the decision
+([docs/request-usage.md](./request-usage.md#a-client-may-name-the-decision-that-routed-it)).
+The claim is relayed, never checked: the proxy cannot know whether the id is
+real, so the trust level is the same as the `decision_id` the Go agent sends in
+its request metadata.
+
+**The accounting is the proxy's.** MCode cannot report usage, so the rows of
+its requests come from the proxy-origin channel — the deployment opts into it
+by naming the aliases the proxy serves
+([docs/request-usage.md](./request-usage.md#the-proxy-origin-channel)).
+
+What the launcher is not: an SDK for MCode's runtime (which is not public), and
+not an ACP client (which would add a daemon and a second protocol for one
+decision per run). The measurements and the gaps are in
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
+
 ## What is deliberately not here
 
 - **Session affinity and lease lifecycle** — [#19](https://github.com/gazon1/quota-router/issues/19).

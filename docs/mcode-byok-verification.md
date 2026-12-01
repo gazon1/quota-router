@@ -1,0 +1,300 @@
+# MiniMax Code (MCode) BYOK verification, route selection and the acceptance matrix
+
+Issues: [#121](https://github.com/gazon1/quota-router/issues/121),
+[#122](https://github.com/gazon1/quota-router/issues/122),
+[#124](https://github.com/gazon1/quota-router/issues/124)
+Code: [deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh),
+[deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh),
+[deploy/mcode/acceptance-controller-config.yaml](../deploy/mcode/acceptance-controller-config.yaml)
+
+This document is the evidence of a live run of MiniMax Code against the
+Quota Router stack with the operator's own credentials, and the runbook that
+reproduces it. Nothing here was taken from a provider's documentation: every
+capability claimed below was measured through the pinned proxy on 2026-12-01.
+
+The operator's running deployment was not touched. The acceptance run used a
+second compose project on its own ports (`14011`/`18091`), its own controller
+database and its own LiteLLM proxy.
+
+## What was measured
+
+| What | Value |
+|---|---|
+| MCode | 0.8.0 (`mcode --version`) |
+| MCode request protocol | `openai-completions` through a `custom_provider` — MCode's OpenAI-shaped path, not the operator's own `anthropic-messages` provider |
+| Proxy | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
+| Controller | built from this worktree, routing mode `manual`, configuration [deploy/mcode/acceptance-controller-config.yaml](../deploy/mcode/acceptance-controller-config.yaml) |
+| Aliases | `fast` → `minimax/MiniMax-M2.7`, `free-coding` → `commandcode/stealth/glyph-cluster:free` |
+| Credentials | the MiniMax Token Plan key and the Command Code key, read by the proxy from the environment; only the proxy's master key ever reached MCode |
+
+Measured separately per provider, as the issue asks:
+
+| Alias | Provider | Streaming | Tool calls | Structured output | Context limit |
+|---|---|---|---|---|---|
+| `fast` | MiniMax Token Plan | **yes** — the proxy recorded a streamed request (`stream_state: complete`) | **yes** — the agent wrote the file the prompt asked for | not verified, so `unsupported` | not claimed: the proxy reports no `max_input_tokens` for this id |
+| `free-coding` | Command Code | **yes** — same observation | **yes** — same observation | not verified, so `unsupported` | 256000, the `max_input_tokens` the proxy reports |
+
+How each claim was measured:
+
+- **Streaming** — the proxy's own record of the request, not MCode's word for
+  it: the callback shim reports `stream_state: complete` for a streamed
+  request and `not_streamed` for a plain one, and the row is in the
+  controller's database. A non-streaming `curl` against the same alias landed
+  as `not_streamed` in the same run, so the two are distinguishable.
+- **Tool calls** — the agent's own tool result: the prompt asked for a file
+  with known content, and the file existed afterwards with exactly that
+  content and size. A tool that did not run cannot produce the file.
+- **Structured output** — never exercised, so it stays `unsupported`. The
+  catalogue rule is that an unmeasured capability is never claimed.
+
+### What changed in the catalogue
+
+`fast` was the short form `minimax/MiniMax-M2.7`: the id and nothing claimed,
+because inference on the measured account used to be blocked by plan
+exhaustion. It is now the full form with the two capabilities this run
+measured. Nothing else was touched: `structured_output` stays `unsupported`,
+no context limit is claimed for a model whose proxy entry reports none, and
+`free-coding` is unchanged.
+
+- [config.example.yaml](../config.example.yaml)
+- [cmd/quota-controller/templates/config.example.yaml](../cmd/quota-controller/templates/config.example.yaml)
+- [docs/model-catalogue.md](./model-catalogue.md)
+
+### What did not change
+
+- The operator's deployment: its configuration, its routing mode and its
+  database were not read or written by the acceptance run.
+- The routing mode. The acceptance stack runs in the shipped safe default
+  (`manual`); no `active` or `shadow` mode was enabled in it. The repository's
+  own smoke deployment (`deploy/e2e`) does run in `active` mode by design — it
+  has to exercise the policy selection path — and that deployment is separate
+  from the operator's.
+- The providers' keys stay in the proxy's secret mechanism. MCode received the
+  proxy's master key and nothing else.
+
+## The route-selection launcher (#122)
+
+[deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh) is a
+POSIX shell script. It asks the controller for exactly one route, hands MCode
+the alias the controller returned, and points MCode at the proxy — never at the
+controller.
+
+```
+QUOTA_ROUTER_BASE_URL=http://127.0.0.1:18091 \
+QUOTA_ROUTER_AUTH__TOKEN=… \
+LITELLM_BASE_URL=http://127.0.0.1:14011 \
+LITELLM_MASTER_KEY=… \
+deploy/mcode/run-mcode-route.sh --alias fast --cwd . "Fix the failing test"
+```
+
+### The verdict: a launcher, not an SDK and not ACP
+
+- **An SDK** would mean embedding MCode's runtime, which is not a public
+  interface. The public, stable way to choose a model for one run is
+  `mcode exec --model`.
+- **ACP** is MCode's agent-server protocol for editors. It would put a daemon
+  on the operator's machine and a second protocol to keep in step with the
+  controller, for the same result.
+- **The launcher** adds no daemon, no gateway and no dependency: one `curl`,
+  one private configuration file, one `exec`. It is the smallest thing that
+  makes the controller's decision reach MCode.
+
+### What it does
+
+1. Builds a versioned route request (`version: 1`, a session id, the
+   capabilities the run needs, the task class, and an optional
+   `override.model_alias`). It never sends a prompt, a tool payload or a
+   source file to the controller.
+2. Reads the decision. `selected_alias` becomes the model id of the run, so
+   MCode asks the proxy for exactly the alias the controller chose.
+3. Writes an MCode configuration (mode `0600`) that points at
+   `LITELLM_BASE_URL/v1` with `apiKey: ${LITELLM_MASTER_KEY}` — an
+   environment reference, so the file holds no credential — and that names the
+   chosen alias as the only model.
+4. Runs `mcode exec --config … --model custom_provider:litellm/<alias>`.
+
+The route is chosen once, before the run. MCode is given the model for that
+run only (`--model` is a per-run override) and is never asked again, so a run
+cannot switch routes in the middle.
+
+### It fails closed
+
+| Condition | Exit | What the operator sees |
+|---|---|---|
+| The controller is unreachable | 4 | `the controller at … is unreachable` |
+| The controller answers an unexpected status | 4 | `the controller answered HTTP …` |
+| The controller answers `409` (no route) | 3 | `the controller has no route for this request (<reason code>)` |
+| The answer is not a usable decision | 5 | `the controller's answer carries no route` |
+| The environment is incomplete | 2 | which variable is missing |
+
+No leg of the matrix produced a route on its own: the launcher never falls
+back to a default model, and MCode never learns a second alias.
+
+### Decision and usage correlation: possible, and how it works
+
+**It is possible, and the acceptance run demonstrated it.** The link is one
+request header:
+
+- The launcher sends the decision id of the route it got as
+  `x-quota-router-decision-id` on every request of the run (MCode's
+  `custom_provider` supports `options.headers`).
+- The proxy's callback shim relays that claim into the usage row
+  (`decision_id`), the same way the agent channel relays the decision id from
+  a request's metadata. The shim never invents one: a row without the header
+  carries none.
+
+So the run is attributable: `GET /v1/routing/decisions` holds the decision,
+and the usage row of the run names it. The row's own identity is still the
+proxy's (`request_id: proxy-<litellm call id>`), which is what makes the row
+exactly one per request.
+
+Two things this does **not** give:
+
+- The proxy does not check the decision id. It is the client's claim, relayed
+  as such — the same trust level the agent channel has always had.
+- MCode cannot report the usage itself. The rows come from the proxy-origin
+  channel ([docs/request-usage.md](./request-usage.md#the-proxy-origin-channel)),
+  which needs the deployment to open it with
+  `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`.
+
+### Findings about MCode's own surface
+
+- **A configuration without a `defaultModel` does not run.** MCode then falls
+  back to the managed-login model source and answers `Sign in to MiniMax to
+  use Agent features`. The launcher therefore always writes a `defaultModel`.
+- **`options.apiKey` accepts `${ENV_VAR}`**, so the configuration can name the
+  proxy key without holding it.
+- **`options.headers` is a map of header name to value, and only there.** A
+  header written as a sibling of `apiKey` (one level too high) parses as valid
+  YAML and is then silently ignored: the request goes out without it. The
+  launcher therefore writes
+
+  ```yaml
+  options:
+    apiKey: ${LITELLM_MASTER_KEY}
+    headers:
+      x-quota-router-decision-id: <decision id>
+  ```
+
+  This was found the hard way: the correlation leg of the first matrix run
+  failed with zero rows while every other leg passed, because the header was
+  one level too high.
+- **The model id is the id the proxy serves.** The alias is the model name in
+  the request, so the proxy resolves it to the provider behind it.
+- **MCode streams every request.** The proxy's own record shows
+  `stream_state: complete` for every MCode run.
+
+## The operator acceptance matrix (#124)
+
+[deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh)
+drives the legs and writes a JSONL result file. The results of the run on
+2026-12-01 (`20261201T172735Z-matrix.jsonl`) are in the table below; the raw
+file is under `build/diagnostics/mcode-acceptance/` and is not committed.
+
+### Verdict: PARTIAL
+
+15 legs passed, one is a gap and one is an observation. Every leg that could be
+measured passed, and the gap is named rather than counted as a pass:
+
+| Leg | Result | What it shows |
+|---|---|---|
+| agent task (`fast`, `free-coding`) | PASS | a streaming agent turn answered both aliases |
+| tool execution (`fast`, `free-coding`) | PASS | the agent wrote the file the prompt asked for |
+| session behaviour (`fast`, `free-coding`) | PASS | a second turn ran in the session the first turn created |
+| failure behaviour | PASS | the proxy refused the alias (`400`) and the run ended without an answer — no fallback to another model |
+| controller route (`fast`) | PASS | the controller's alias ran on MCode through the proxy |
+| controller route (`free-coding`) | GAP | the controller has no route for it — see below |
+| correlation | PASS | the usage row names the decision that routed the run |
+| controller outage | PASS | the launcher refused to run |
+| malformed decision | PASS | the launcher refused a decision that is not one |
+| accounting | PASS | one request produced exactly one usage row |
+| cancellation | PASS | the interrupted run ended (exit 130) and left no row behind |
+| controller down | PASS | the proxy served the model while the controller was down |
+| recovery | PASS | the next request was on record again |
+| last row | INFO | the row of the last request, for the record |
+
+### The gaps
+
+1. **Command Code cannot be routed by the controller at all.** The candidate
+   is eliminated at the `provider_health` stage with `health_not_observed`,
+   because Command Code has no quota adapter: it is never polled, so it has no
+   health row. The unknown-quota opt-in relaxes the *quota* stage only, and
+   it never overrides another hard constraint. A Command Code leg therefore
+   runs as a direct MCode → proxy call with the alias named by hand, which
+   bypasses the controller's policy by construction — the matrix marks it
+   `GAP`, not `PASS`. See
+   [docs/unknown-quota-opt-in.md](./unknown-quota-opt-in.md#the-health-stage-still-refuses-command-code-today).
+2. **The Command Code free tier is not a reliable dependency.** Earlier on
+   the same day the same alias answered `429` (`rate_limited_error`, "Upstream
+   model provider is temporarily unavailable") from this host, and the free
+   tier carries a daily request cap. The requests of this run succeeded; a
+   provider-side 429 is recorded as a provider failure, never as a pass.
+3. **The cancellation leg leaves no usage row.** The interrupted request was
+   never a finished attempt, so the proxy had no terminal event to report.
+   The usage of a cancelled run is therefore missing, not zero — the
+   controller is not told about it.
+4. **An alias the proxy does not serve costs the whole timeout.** The proxy
+   answers `400 Invalid model name` at once, but MCode keeps the turn alive
+   until the run's own timeout expires (60 s in the matrix). The run does
+   fail — it never answers with another model — but it fails late, and the
+   operator waits for the timeout instead of an error.
+
+## The runbook
+
+The acceptance run needs its own compose project so the operator's running
+deployment is untouched.
+
+```sh
+# 1. A private directory outside the repository for the generated secrets.
+umask 077
+mkdir -p ~/.cache/quota-router-tmp/acceptance
+cd ~/.cache/quota-router-tmp/acceptance
+printf 'LITELLM_MASTER_KEY=%s\nQUOTA_ROUTER_AUTH__TOKEN=%s\n' \
+	"$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .secrets.env
+
+# 2. The credentials of the operator, read from the shell's own file.
+set -a; . ~/.bashrc; set +a
+export MINIMAX_TOKEN_PLAN_KEY="$MINIMAX_API_KEY"
+export COMMAND_CODE_API_KEY="$COMMANDCODE_API_KEY"
+. .secrets.env
+export LITELLM_MASTER_KEY QUOTA_ROUTER_AUTH__TOKEN
+
+# 3. The stack, on ports that are not the deployment's own.
+docker compose -p quota-router-acceptance -f deploy/compose.yaml \
+	-f ~/.cache/quota-router-tmp/acceptance/compose.override.yaml up -d --build
+```
+
+The override file mounts
+[deploy/mcode/acceptance-controller-config.yaml](../deploy/mcode/acceptance-controller-config.yaml)
+into the controller, publishes the controller on `127.0.0.1:18091` and the
+proxy on `127.0.0.1:14011`, and reads every key from the environment — no
+secret is written into a file. The proxy-origin channel of the usage callback
+is opened with `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`.
+
+Then the matrix:
+
+```sh
+export QUOTA_ROUTER_BASE_URL=http://127.0.0.1:18091
+export LITELLM_BASE_URL=http://127.0.0.1:14011
+export MCODE_BIN=$(command -v mcode)
+export QUOTA_ROUTER_CONTAINER=quota-router-acceptance-quota-controller-1
+deploy/mcode/acceptance-matrix.sh
+```
+
+Without `QUOTA_ROUTER_CONTAINER` the accounting, cancellation and recovery
+legs are reported as `SKIPPED` instead of being guessed.
+
+## What is not verified
+
+- **Structured output** was never exercised on either alias.
+- **The context window of `fast`** was not measured: the proxy reports no
+  `max_input_tokens` for `minimax/MiniMax-M2.7`, so the catalogue claims none.
+  MCode's own model metadata says 204800, but that is the vendor's number,
+  not a measurement of this deployment.
+- **The MCode-native protocol.** Every run used `openai-completions`. MCode
+  also speaks `anthropic-messages` and `openai-responses`; those paths were
+  not measured against the proxy.
+- **A long-running session.** The session leg is a second turn, not a long
+  conversation with compaction.
+- **The operator's own deployment** was not exercised at all: the acceptance
+  run is a separate stack.
