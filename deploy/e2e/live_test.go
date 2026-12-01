@@ -56,6 +56,12 @@ type liveConfig struct {
 	taskClass     string
 	session       string
 	prompt        string
+	// overrideAlias names the route the run asks for, when the deployment runs
+	// in manual mode and makes no automatic selection. Empty means the run
+	// asks for a policy route, which is what a deployment in shadow or active
+	// mode answers.
+	overrideAlias    string
+	overrideProvider string
 }
 
 // liveConfigFromEnv reads the deployment's endpoints and credentials. The
@@ -77,6 +83,10 @@ func liveConfigFromEnv(t *testing.T) liveConfig {
 		proxyKey:      os.Getenv("QUOTA_ROUTER_LIVE_PROXY_KEY"),
 		taskClass:     envOr("QUOTA_ROUTER_LIVE_TASK_CLASS", string(routing.TaskRoutine)),
 		prompt:        envOr("QUOTA_ROUTER_LIVE_PROMPT", "ping"),
+		overrideAlias: os.Getenv("QUOTA_ROUTER_LIVE_OVERRIDE_ALIAS"),
+		// The provider is optional: the catalogue maps the alias to exactly one
+		// provider, so the alias alone names the route.
+		overrideProvider: os.Getenv("QUOTA_ROUTER_LIVE_OVERRIDE_PROVIDER"),
 		// A session id that is unique per run, so a decision from an earlier
 		// run is never mistaken for this one's and the session of the
 		// operator is never touched.
@@ -182,12 +192,19 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 	// The route is acquired in the test's own scope, not in a subtest: every
 	// later step needs it, and a failed route must stop the run instead of
 	// failing again with an empty alias.
-	routed, err := client.Route(ctx, routing.RouteRequest{
+	request := routing.RouteRequest{
 		Version:      routing.RouteRequestVersionV1,
 		SessionID:    cfg.session,
 		Capabilities: &routing.RequiredCapabilities{},
 		TaskClass:    routing.TaskClass(cfg.taskClass),
-	})
+	}
+	// A deployment in manual mode makes no automatic selection, so the run
+	// names the route it wants. The alias is still the controller's answer:
+	// the run never chooses a model of its own.
+	if cfg.overrideAlias != "" {
+		request.Override = &routing.ManualOverride{Provider: cfg.overrideProvider, ModelAlias: cfg.overrideAlias}
+	}
+	routed, err := client.Route(ctx, request)
 	if err != nil {
 		t.Fatalf("route: %v", err)
 	}
@@ -196,6 +213,14 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		t.Fatalf("the route is incomplete: alias %q, provider %q, decision %q", routed.Alias, routed.Provider, routed.DecisionID)
 	}
 	t.Logf("the controller routed the request to %s/%s", routed.Provider, routed.Alias)
+	// The route must answer what the run asked for: the alias it named and the
+	// provider that serves it. A route that names the underlying model id
+	// instead of the routing alias would be masked by a proxy that serves both,
+	// and a route that answers with the right alias under another provider
+	// sends the traffic to the wrong provider.
+	if msg := routeMismatch(routed.Alias, routed.Provider, cfg.overrideAlias, cfg.overrideProvider); msg != "" {
+		t.Fatal(msg)
+	}
 
 	// The proxy call is made in the test's own scope, like the route: the
 	// report below carries what it answered, so a failed call must stop the
