@@ -439,7 +439,9 @@ into the usage row, and the row can be found from the decision
 ([docs/request-usage.md](./request-usage.md#a-client-may-name-the-decision-that-routed-it)).
 The claim is relayed, never checked: the proxy cannot know whether the id is
 real, so the trust level is the same as the `decision_id` the Go agent sends in
-its request metadata.
+its request metadata. It is a diagnostic correlation, never evidence that this
+decision routed this request, and it feeds no routing or policy judgement
+([docs/request-usage.md](./request-usage.md#the-trust-contract-of-a-proxy-origin-decision_id)).
 
 **The accounting is the proxy's.** MCode cannot report usage, so the rows of
 its requests come from the proxy-origin channel — the deployment opts into it

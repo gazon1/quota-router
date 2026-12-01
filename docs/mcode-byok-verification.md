@@ -139,7 +139,10 @@ deploy/mcode/run-mcode-route.sh --session mvs_… --cwd . "Continue the work"
   run that names the same id keeps the route the controller pinned to it.
 - A `--session` the caller hands to MCode among the MCode arguments is adopted
   as the run's identity, so the launcher never runs with two identities. Two
-  different ids are a contradiction the launcher refuses (exit 2).
+  different ids are a contradiction the launcher refuses (exit 2). Every
+  argument is scanned for the flag, not only the first one: a second
+  `--session` with another id is the same contradiction wherever it stands,
+  and a `--session` with no value at all is refused rather than guessed.
 - Without `--session` the run is **invocation-scoped**: the controller gets an
   id of its own and MCode starts a session of its own, so nothing ties the two
   together and nothing may claim an affinity across a resume. The launcher
@@ -184,6 +187,14 @@ reaches the file.
 | The answer is not a usable decision | 5 | `the controller's answer is not a usable decision` |
 | The alias is not a usable one | 2 | `the alias … is not a usable alias` |
 | The environment is incomplete | 2 | which variable is missing |
+| The run is interrupted (`SIGINT`) | 130 | the child is stopped and the temporary files are removed |
+| The run is terminated (`SIGTERM`) | 143 | the same, with the code of the other signal |
+
+A signal ends the run at once: the route request and MCode itself run as a
+child the launcher waits for, so an interrupt reaches the launcher instead of
+queueing behind a child that is still running. The launcher stops the child,
+removes its temporary files and leaves with the code of the signal, so an
+interrupted run is told apart from a failed one.
 
 The route request is bounded: `QUOTA_ROUTER_CONNECT_TIMEOUT` (default 5 s) and
 `QUOTA_ROUTER_REQUEST_TIMEOUT` (default 30 s) say how long the launcher waits
@@ -211,6 +222,12 @@ So the run is attributable: `GET /v1/routing/decisions` holds the decision,
 and the usage row of the run names it. The row's own identity is still the
 proxy's (`request_id: proxy-<litellm call id>`), which is what makes the row
 exactly one per request.
+
+The correlation is a **diagnostic claim, not a verified link**: the proxy
+cannot know whether the decision id is real, so the row may be joined to the
+decision history but is no evidence that this decision routed this request,
+and it feeds no routing or policy judgement
+([docs/request-usage.md](./request-usage.md#the-trust-contract-of-a-proxy-origin-decision_id)).
 
 Two things this does **not** give:
 

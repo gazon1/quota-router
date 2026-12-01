@@ -350,6 +350,43 @@ launcher that sets this header on every request it makes (issue #122), and
 [docs/mcode-byok-verification.md](./mcode-byok-verification.md) shows the row it
 produces.
 
+#### The trust contract of a proxy-origin `decision_id`
+
+A `decision_id` in a proxy-origin row is **a client's statement, never a verified
+link**. The proxy cannot know whether the id names a decision at all, and much
+less whether that decision chose the alias the row carries: any client that can
+reach the proxy can put an id there — a real one, another request's one, or an
+invented one. The shim relays the value and nothing checks it.
+
+The contract that follows from that is three rules:
+
+- **The row is still a row.** A `decision_id` that names no decision, or a
+  decision that chose another alias, does not invalidate the usage: the counts,
+  the outcome and the timings of the attempt are the proxy's own observation and
+  they stand on their own. The claim is dropped only when it cannot be stored
+  (an id too long for the controller's column), and then only the claim is lost.
+- **The correlation is diagnostic only.** Such a row may be *joined* to the
+  decision history — to look at what the controller decided around that time —
+  but the join is a convenience for a human reading the data. It is **not
+  evidence** that this decision routed this request, and it never proves that a
+  given provider, alias or session was chosen by a given decision.
+- **It is not policy telemetry.** No routing decision and no policy-quality
+  judgement may be derived from a proxy-origin `decision_id`: automatic
+  routing, provider selection, quota attribution and any scoring of a policy
+  read quota, health and the session pin, never a usage row — least of all one
+  whose correlation a client wrote. A row that cannot be trusted as a
+  correlation cannot be trusted as a signal either.
+
+Making the correlation *checkable* would take a token the controller signs
+(a signed payload naming the decision id, the alias and an expiry, for
+example), not a header with an id in it. This build has no such token, so the
+header is a claim and the usage row is the only thing that is certain about
+it.
+
+The same limit applies to the `decision_id` the agent channel takes from the
+request metadata: it is the agent's own statement about its own request, one
+step closer to the truth than a proxy header, and still not a check.
+
 ### What the shim reports
 
 The mapping was measured against the pinned image `v1.110.0`, not copied from

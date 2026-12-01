@@ -164,19 +164,28 @@ command -v "$MCODE_BIN" >/dev/null 2>&1 || die "the MCode binary '$MCODE_BIN' is
 # names the same session, so the launcher adopts it as the run's identity
 # instead of running with two identities that only share a name. Two different
 # ids are a contradiction the launcher refuses, not a choice it makes.
+#
+# Every argument is scanned, not only the first --session: two different ids
+# among the MCode arguments are as much a contradiction as one id on each
+# side, and the run must not start with an identity nobody can name.
 SESSION_FROM_ARGS=""
-previous=""
+waiting_for_session=0
 for argument in "$@"; do
-	if [ "$previous" = "--session" ]; then
+	if [ "$waiting_for_session" = "1" ]; then
+		waiting_for_session=0
+		[ -n "$argument" ] || die "--session needs a value"
 		if [ -n "$SESSION_ID" ] && [ "$SESSION_ID" != "$argument" ]; then
 			die "two different sessions were named ($SESSION_ID and $argument)"
 		fi
 		SESSION_ID=$argument
 		SESSION_FROM_ARGS=1
-		break
+		continue
 	fi
-	previous=$argument
+	if [ "$argument" = "--session" ]; then
+		waiting_for_session=1
+	fi
 done
+[ "$waiting_for_session" = "0" ] || die "--session needs a value"
 
 if [ -z "$SESSION_ID" ]; then
 	# No session was named, so the run is invocation-scoped: the controller
@@ -194,10 +203,36 @@ fi
 
 WORKDIR=$(mktemp -d)
 chmod 700 "$WORKDIR"
+# The child the launcher is waiting for: the route request, or MCode itself.
+# A signal stops it, so an interrupted run leaves nothing running behind it.
+CHILD_PID=""
 cleanup() {
 	rm -rf "$WORKDIR"
 }
-trap cleanup EXIT INT TERM
+stop_child() {
+	[ -n "$CHILD_PID" ] || return 0
+	kill "-$1" "$CHILD_PID" 2>/dev/null || true
+	wait "$CHILD_PID" 2>/dev/null || true
+	CHILD_PID=""
+}
+# A signal ends the run. The EXIT trap alone would clean up and then let the
+# script carry on with files that are already gone, so INT and TERM have their
+# own handlers: they stop the child, remove the temporary files and leave with
+# the code that says which signal it was - 130 for SIGINT, 143 for SIGTERM -
+# so a caller can tell an interrupted run from a failed one.
+on_interrupt() {
+	stop_child INT
+	cleanup
+	exit 130
+}
+on_terminate() {
+	stop_child TERM
+	cleanup
+	exit 143
+}
+trap cleanup EXIT
+trap on_interrupt INT
+trap on_terminate TERM
 
 # The route request. The capabilities are what the run needs, not what MCode
 # might use: the launcher never sends a prompt, a tool payload or a source
@@ -232,19 +267,28 @@ PY
 # answers must not hold the operator's run forever, so the launcher gives up
 # after the connect timeout and after the request timeout, and says which of
 # the two it was.
+#
+# The request runs in the background and the launcher waits for it: a shell
+# that waits for a foreground child cannot run its trap until the child is
+# gone, so an interrupted run would keep waiting for a controller that never
+# answers.
 set +e
-STATUS=$(curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
+curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
 	--connect-timeout "$CONNECT_TIMEOUT" --max-time "$REQUEST_TIMEOUT" \
 	-X POST "${QUOTA_ROUTER_BASE_URL%/}/v1/route" \
 	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
 	-H 'Content-Type: application/json' \
-	--data-binary "@$WORKDIR/request.json" 2>"$WORKDIR/curl.err")
+	--data-binary "@$WORKDIR/request.json" >"$WORKDIR/status" 2>"$WORKDIR/curl.err" &
+CHILD_PID=$!
+wait "$CHILD_PID"
 CURL_CODE=$?
+CHILD_PID=""
 set -e
 if [ "$CURL_CODE" -ne 0 ]; then
 	echo "$PROG: the controller at $QUOTA_ROUTER_BASE_URL did not answer: $(head -1 "$WORKDIR/curl.err")" >&2
 	exit 4
 fi
+STATUS=$(cat "$WORKDIR/status")
 
 case "$STATUS" in
 200) ;;
@@ -301,6 +345,15 @@ if [ "$SESSION_SCOPE" = "affinity" ] && [ -z "$SESSION_FROM_ARGS" ]; then
 	set -- --session "$SESSION_ID" "$@"
 fi
 
+# MCode runs in the background for the same reason the route request does: a
+# signal has to reach the launcher at once, and the launcher stops the child
+# itself. MCode's own exit code is the launcher's exit code.
 "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
-	--model "custom_provider:litellm/$DECISION" "$@"
-exit $?
+	--model "custom_provider:litellm/$DECISION" "$@" &
+CHILD_PID=$!
+set +e
+wait "$CHILD_PID"
+CODE=$?
+set -e
+CHILD_PID=""
+exit "$CODE"

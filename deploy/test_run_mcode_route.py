@@ -8,6 +8,7 @@ a stub controller.
 import http.server
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -251,6 +252,140 @@ class SessionIdentityTest(unittest.TestCase):
             "--", "--session", "mvs_two", "PONG",
         ])
         self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertFalse(os.path.exists(self.config), "MCode was started")
+
+    def test_two_different_sessions_among_the_mcode_arguments_are_refused(self):
+        # Every argument is scanned, not only the first --session: a run must
+        # not start with an identity nobody can name.
+        run = self.run_launcher([
+            "--cwd", self.directory.name,
+            "--", "--session", "mvs_one", "--session", "mvs_two", "PONG",
+        ])
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertFalse(os.path.exists(self.config), "MCode was started")
+
+    def test_the_same_session_twice_is_one_identity(self):
+        run = self.run_launcher([
+            "--cwd", self.directory.name,
+            "--", "--session", "mvs_same", "--session", "mvs_same", "PONG",
+        ])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.controller_session(), "mvs_same")
+        self.assertIn("scope=affinity", run.stdout)
+
+    def test_a_session_without_a_value_is_refused(self):
+        for name, arguments in (
+            ("no value", ["--cwd", self.directory.name, "--", "--session"]),
+            ("empty value", ["--cwd", self.directory.name, "--", "--session", ""]),
+        ):
+            with self.subTest(case=name):
+                run = self.run_launcher(arguments)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertFalse(os.path.exists(self.config), "MCode was started")
+
+
+class SignalTest(unittest.TestCase):
+    """A signal ends the run (review finding 1).
+
+    The launcher's temporary files hold the decision and the configuration, so
+    a run that goes on after the cleanup would work with files that are gone.
+    A signal therefore stops the run, and the exit code says which signal it
+    was: 130 for SIGINT, 143 for SIGTERM.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        # The temporary files of the launcher live here, so the test can see
+        # that a signal leaves none of them behind.
+        self.temporary = os.path.join(self.directory.name, "tmp")
+        os.mkdir(self.temporary)
+        self.config = os.path.join(self.directory.name, "config.yaml")
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do\n"
+                "\tcase \"$1\" in\n"
+                "\t--config) cp \"$2\" \"$FAKE_MCODE_CONFIG\"; shift 2 ;;\n"
+                "\t*) shift ;;\n"
+                "\tesac\n"
+                "done\n"
+                "echo PONG\n"
+            )
+        os.chmod(self.mcode, 0o755)
+        # A controller that accepts the connection and never answers, so the
+        # launcher is waiting for the route request when the signal comes.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        self.address = "http://127.0.0.1:%d" % listener.getsockname()[1]
+
+        def accept_and_wait():
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                time.sleep(30)
+
+        thread = threading.Thread(target=accept_and_wait, daemon=True)
+        thread.start()
+
+    def run_launcher(self):
+        environment = dict(os.environ)
+        environment.update({
+            "TMPDIR": self.temporary,
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "FAKE_MCODE_CONFIG": self.config,
+            # Long enough that the launcher is still waiting when the signal
+            # arrives: the test measures the signal, not the timeout.
+            "QUOTA_ROUTER_CONNECT_TIMEOUT": "5",
+            "QUOTA_ROUTER_REQUEST_TIMEOUT": "60",
+        })
+        return subprocess.Popen(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def signal_the_launcher(self, number, name):
+        process = self.run_launcher()
+        # The launcher has to be in its route request before the signal
+        # arrives, or the test would measure something else.
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if os.listdir(self.temporary):
+                break
+            time.sleep(0.05)
+        # The signal goes to the launcher alone: a child that also got it
+        # would hide a launcher that waits for its child.
+        process.send_signal(number)
+        try:
+            process.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail("the launcher did not stop after %s" % name)
+        return process
+
+    def test_an_interrupt_ends_the_run_with_130(self):
+        process = self.signal_the_launcher(signal.SIGINT, "SIGINT")
+        self.assertEqual(process.returncode, 130)
+        self.assertEqual(os.listdir(self.temporary), [], "the temporary files are left behind")
+        self.assertFalse(os.path.exists(self.config), "MCode was started")
+
+    def test_a_termination_ends_the_run_with_143(self):
+        process = self.signal_the_launcher(signal.SIGTERM, "SIGTERM")
+        self.assertEqual(process.returncode, 143)
+        self.assertEqual(os.listdir(self.temporary), [], "the temporary files are left behind")
         self.assertFalse(os.path.exists(self.config), "MCode was started")
 
 

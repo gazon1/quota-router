@@ -11,6 +11,7 @@ Run: python3 -m unittest discover -s deploy
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 import sys
 import types
@@ -577,6 +578,50 @@ class ProxyOriginTest(unittest.TestCase):
         report = shim.build_report(claimed, False, False)
         self.assertNotIn("decision_id", report)
         self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
+
+    def test_a_decision_id_that_names_no_known_decision_is_relayed_as_a_claim(self):
+        # The proxy cannot know whether the id is real, so it relays what the
+        # client said. The row stands on its own: the usage of the attempt
+        # matters more than the decision that routed it, real or not.
+        claimed = proxy_payload()
+        claimed["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-decision-id": "dec-that-names-no-decision"
+        }
+        report = shim.build_report(claimed, False, False)
+        self.assertEqual(report["decision_id"], "dec-that-names-no-decision")
+        self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
+        self.assertEqual(report["source"], "litellm.proxy")
+
+    def test_the_secret_lands_in_no_report_and_no_log(self):
+        # The credential is a header value the shim compares. It is never a
+        # field of a report and never a line of a log.
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-self-reported": "e2e-self-reported-secret",
+            "x-quota-router-decision-id": "dec-7",
+        }
+        messages = []
+        handler = logging.Handler()
+        handler.emit = lambda record: messages.append(record.getMessage())
+        shim.log.addHandler(handler)
+        self.addCleanup(shim.log.removeHandler, handler)
+
+        report = shim.build_report(named, False, False)
+        self.assertIsNone(report, "the request is trusted, so the proxy stays silent")
+
+        forged = proxy_payload()
+        forged["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-self-reported": "not-the-secret",
+            "x-quota-router-decision-id": "dec-7",
+        }
+        report = shim.build_report(forged, False, False)
+        self.assertIsNotNone(report, "a forged header is not trusted, so the row stands")
+        self.assertNotIn("e2e-self-reported-secret", json.dumps(report))
+        self.assertNotIn("not-the-secret", json.dumps(report))
+        self.assertFalse(
+            any("e2e-self-reported-secret" in message for message in messages),
+            messages,
+        )
 
     def test_two_callbacks_for_one_call_produce_the_same_report(self):
         # A repeated callback for the same call is the same report, so the
