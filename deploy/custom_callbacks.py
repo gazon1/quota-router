@@ -48,7 +48,10 @@ naming the aliases the proxy serves and the provider each one belongs to
 (``QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax``). A request that arrives without
 metadata is then reported under an identity derived from the proxy's own call
 id, with attempt 1 and no decision id: the proxy cannot know which decision
-routed the request, and it never says that it does.
+routed the request, and it never says that it does. The opt-in is either
+wholly valid or refused: a repeated alias or a malformed entry leaves the
+channel attributing no provider at all, because a row about a provider nobody
+can name would be a guess.
 
 A client that does know - a launcher that asked the controller for a route -
 may say so in a request header (``x-quota-router-decision-id``). The shim
@@ -60,6 +63,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 
@@ -283,20 +287,63 @@ def _model(payload):
     return _text(payload.get("model"))
 
 
+# The name of an alias or a provider: the catalogue's own characters, so a
+# name in the opt-in is a name and nothing else.
+PROXY_ORIGIN_NAME = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+
+# The parsed opt-in, cached by the value it was parsed from: the value is read
+# from the environment when the module is loaded, so a deployment that changes
+# it needs a restart of the proxy to be seen by the next request.
+_PROXY_ORIGIN_CACHE = (None, None)
+
+
+def _parse_proxy_origin(value):
+    """The alias -> provider pairs of the opt-in, or an error.
+
+    The mapping is either wholly valid or refused. A repeated alias, an empty
+    alias or provider and an entry that is not an alias=provider pair all make
+    the whole opt-in unusable: keeping the first provider of a repeated alias
+    would report the usage of one provider under the name of another, and
+    skipping a malformed entry would read as an alias nobody named.
+    """
+    pairs = {}
+    if not value.strip():
+        return pairs, None
+    for entry in value.split(","):
+        entry = entry.strip()
+        if not entry:
+            return {}, "an entry is empty"
+        alias, separator, provider = entry.partition("=")
+        if not separator:
+            return {}, "the entry %r is not an alias=provider pair" % (entry,)
+        alias = alias.strip()
+        provider = provider.strip()
+        if not alias or not provider:
+            return {}, "the entry %r names no alias or no provider" % (entry,)
+        if not PROXY_ORIGIN_NAME.match(alias) or not PROXY_ORIGIN_NAME.match(provider):
+            return {}, "the entry %r holds a name that is not an alias or a provider" % (entry,)
+        if alias in pairs:
+            return {}, "the alias %s is named twice" % (alias,)
+        pairs[alias] = provider
+    return pairs, None
+
+
 def _proxy_origin_aliases():
     """The alias -> provider pairs the deployment opted in with.
 
-    The value is read when the module is loaded, so a deployment that changes
-    it needs a restart of the proxy to be seen by the next request: the
-    environment of a running process does not change under it.
+    A refused opt-in leaves the mapping empty, so no row is attributed to a
+    provider: a row about a provider nobody can name would be a guess, and a
+    guess about the provider is worse than no row at all.
     """
-    pairs = {}
-    for entry in PROXY_ORIGIN.split(","):
-        alias, _, provider = entry.partition("=")
-        alias = alias.strip()
-        provider = provider.strip()
-        if alias and provider:
-            pairs[alias] = provider
+    global _PROXY_ORIGIN_CACHE
+    value = PROXY_ORIGIN
+    cached_value, cached_pairs = _PROXY_ORIGIN_CACHE
+    if cached_value == value:
+        return cached_pairs
+    pairs, error = _parse_proxy_origin(value)
+    if error:
+        log.error("the proxy-origin opt-in is refused, so no row is attributed: %s", error)
+    _PROXY_ORIGIN_CACHE = (value, pairs)
     return pairs
 
 

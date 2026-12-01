@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""The controller's database, as the acceptance matrix reads it.
+
+The database lives in the controller's volume, so a read takes a snapshot of it
+first: the controller's own backup tool writes a consistent copy (VACUUM INTO)
+inside the container, the copy is brought to the host, and the copy is checked
+there. A snapshot that could not be taken is a failed read - never an empty
+database, which would read as a controller that lost its rows.
+
+The wait for a row is bounded and says what it saw. A usage report leaves the
+request path - it is posted by a background task - so the row of a request can
+arrive after the request itself is over. A reader that looks once would call
+that a failure, so the reader waits, and when it gives up it says how many
+snapshots it took, how many rows the last one held and whether the last
+snapshot failed at all.
+
+Usage:
+    controller-db.py snapshot --container <c> --db <path> --out <file>
+    controller-db.py count --file <file> [--decision <id>] [--model <m>]
+                             [--after-id <n>] [--outcome <o>] [--source <s>]
+    controller-db.py max-id --file <file>
+    controller-db.py tail --file <file> [--limit <n>]
+    controller-db.py await --container <c> --db <path> --out <file>
+                             [--decision <id>] [--model <m>] [--after-id <n>]
+                             [--outcome <o>] [--source <s>]
+                             --timeout <seconds> --interval <seconds>
+
+Exit codes:
+    0  the row is there (or the read succeeded)
+    1  the row did not arrive within the timeout / the snapshot failed
+    2  the helper was used wrongly
+"""
+import argparse
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+# The controller binary inside the container. It takes the snapshot the read
+# works on.
+CONTROLLER_BIN = "/usr/local/bin/quota-controller"
+# Where the snapshot is written inside the container. The container's own
+# volume, not a path of the host.
+TARGET = "/var/lib/quota-router/acceptance-snapshot.db"
+
+
+def run(command):
+    """One command, with its output captured."""
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+def first_line(text):
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def check_snapshot(path):
+    """Whether the copy on the host is a database that can be read."""
+    try:
+        connection = sqlite3.connect(path)
+        if connection.execute("pragma integrity_check").fetchone()[0] != "ok":
+            return False, "the copy on the host is not intact"
+        connection.execute("select count(*) from usage_records").fetchone()
+        connection.close()
+    except Exception as exc:
+        return False, "the copy on the host is not readable: %s" % (exc,)
+    return True, ""
+
+
+def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
+    """A consistent copy of the controller's database on the host.
+
+    Returns (ok, reason). A snapshot that could not be taken is a failed read,
+    never an empty database.
+    """
+    if os.path.exists(out):
+        os.remove(out)
+    result = run([
+        "docker", "exec", container, controller_bin, "backup", "--path", db, TARGET,
+    ])
+    if result.returncode != 0:
+        return False, "the controller's backup failed: %s" % (
+            first_line(result.stderr) or "no reason given"
+        )
+    result = run(["docker", "cp", "%s:%s" % (container, TARGET), out])
+    # The copy in the container is of no use to anybody else.
+    run(["docker", "exec", container, "rm", "-f", TARGET])
+    if result.returncode != 0:
+        return False, "the snapshot did not reach the host: %s" % (
+            first_line(result.stderr) or "no reason given"
+        )
+    ok, reason = check_snapshot(out)
+    if not ok:
+        os.remove(out)
+    return ok, reason
+
+
+def where(filters):
+    """The SQL of the filters a read holds."""
+    clauses = []
+    values = []
+    if filters.get("decision") is not None:
+        clauses.append("decision_id = ?")
+        values.append(filters["decision"])
+    if filters.get("model") is not None:
+        clauses.append("model = ?")
+        values.append(filters["model"])
+    if filters.get("after_id") is not None:
+        clauses.append("id > ?")
+        values.append(int(filters["after_id"]))
+    if filters.get("outcome") is not None:
+        clauses.append("outcome = ?")
+        values.append(filters["outcome"])
+    if filters.get("source") is not None:
+        clauses.append("source = ?")
+        values.append(filters["source"])
+    if not clauses:
+        return "", []
+    return " where " + " and ".join(clauses), values
+
+
+def count_rows(path, filters):
+    """The number of rows that match the filters, or None when unreadable."""
+    clause, values = where(filters)
+    try:
+        connection = sqlite3.connect(path)
+        count = connection.execute(
+            "select count(*) from usage_records" + clause, values
+        ).fetchone()[0]
+        connection.close()
+    except Exception:
+        return None
+    return count
+
+
+def max_id(path):
+    """The highest row id, or -1 when the database holds no row."""
+    try:
+        connection = sqlite3.connect(path)
+        row = connection.execute("select max(id) from usage_records").fetchone()[0]
+        connection.close()
+    except Exception:
+        return -1
+    return -1 if row is None else row
+
+
+def tail(path, limit=5):
+    """The last rows, redacted: no request id, no credential, no prompt."""
+    try:
+        connection = sqlite3.connect(path)
+        rows = connection.execute(
+            "select provider, model, source, outcome, stream_state, input_tokens, "
+            "output_tokens from usage_records order by received_at desc limit ?",
+            (limit,),
+        ).fetchall()
+        connection.close()
+    except Exception:
+        return []
+    return rows
+
+
+def await_row(container, db, out, filters, timeout, interval, controller_bin):
+    """Wait for a row that matches the filters.
+
+    Returns (count, diagnostics). The count is the number of rows the last
+    snapshot held; the diagnostics say what the wait saw when it gave up.
+    """
+    deadline = time.monotonic() + timeout
+    snapshots = 0
+    last_count = 0
+    last_reason = ""
+    while True:
+        snapshots += 1
+        ok, reason = take_snapshot(container, db, out, controller_bin)
+        if ok:
+            count = count_rows(out, filters)
+            if count is None:
+                last_reason = "the snapshot could not be read"
+            else:
+                last_count = count
+                if count > 0:
+                    return count, ""
+        else:
+            last_reason = reason
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(interval)
+    diagnostics = "no matching row after %d snapshot(s) in %.0fs" % (
+        snapshots, timeout,
+    )
+    diagnostics += " (the last snapshot held %d row(s)" % (last_count,)
+    if last_reason:
+        diagnostics += "; the last snapshot failed: %s" % (last_reason,)
+    diagnostics += ")"
+    return 0, diagnostics
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    snapshot = commands.add_parser("snapshot", help="take a consistent copy of the database")
+    snapshot.add_argument("--container", required=True)
+    snapshot.add_argument("--db", required=True)
+    snapshot.add_argument("--out", required=True)
+    snapshot.add_argument("--controller-bin", default=CONTROLLER_BIN)
+
+    def filters_of(command):
+        command.add_argument("--decision")
+        command.add_argument("--model")
+        command.add_argument("--after-id", type=int)
+        command.add_argument("--outcome")
+        command.add_argument("--source")
+
+    count = commands.add_parser("count", help="count the rows that match")
+    count.add_argument("--file", required=True)
+    filters_of(count)
+
+    highest = commands.add_parser("max-id", help="the highest row id")
+    highest.add_argument("--file", required=True)
+
+    rows = commands.add_parser("tail", help="the last rows, redacted")
+    rows.add_argument("--file", required=True)
+    rows.add_argument("--limit", type=int, default=5)
+
+    waiter = commands.add_parser("await", help="wait for a row that matches")
+    waiter.add_argument("--container", required=True)
+    waiter.add_argument("--db", required=True)
+    waiter.add_argument("--out", required=True)
+    waiter.add_argument("--controller-bin", default=CONTROLLER_BIN)
+    waiter.add_argument("--timeout", type=float, required=True)
+    waiter.add_argument("--interval", type=float, default=1.0)
+    filters_of(waiter)
+
+    arguments = parser.parse_args(argv[1:])
+    filters = {
+        "decision": getattr(arguments, "decision", None),
+        "model": getattr(arguments, "model", None),
+        "after_id": getattr(arguments, "after_id", None),
+        "outcome": getattr(arguments, "outcome", None),
+        "source": getattr(arguments, "source", None),
+    }
+
+    if arguments.command == "snapshot":
+        ok, reason = take_snapshot(
+            arguments.container, arguments.db, arguments.out, arguments.controller_bin
+        )
+        if not ok:
+            print(reason, file=sys.stderr)
+            return 1
+        return 0
+
+    if arguments.command == "count":
+        count = count_rows(arguments.file, filters)
+        if count is None:
+            print("the snapshot could not be read", file=sys.stderr)
+            return 1
+        print(count)
+        return 0
+
+    if arguments.command == "max-id":
+        print(max_id(arguments.file))
+        return 0
+
+    if arguments.command == "tail":
+        for row in tail(arguments.file, arguments.limit):
+            print(" | ".join("-" if value is None else str(value) for value in row))
+        return 0
+
+    count, diagnostics = await_row(
+        arguments.container,
+        arguments.db,
+        arguments.out,
+        filters,
+        arguments.timeout,
+        arguments.interval,
+        arguments.controller_bin,
+    )
+    if count > 0:
+        print(count)
+        return 0
+    print(diagnostics, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

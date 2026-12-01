@@ -8,9 +8,11 @@ a stub controller.
 import http.server
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -250,6 +252,121 @@ class SessionIdentityTest(unittest.TestCase):
         ])
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertFalse(os.path.exists(self.config), "MCode was started")
+
+
+class ConfigOnlyTest(unittest.TestCase):
+    """The mode that writes a configuration without asking the controller.
+
+    The alias is checked here exactly as it is in a full run: this mode never
+    sees a decision, so an unchecked alias would be the one way into the file.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def run_launcher(self, alias):
+        environment = dict(os.environ)
+        environment.update({
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+        })
+        return subprocess.run(
+            [LAUNCHER, "--config-only", alias],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_a_usable_alias_is_written(self):
+        run = self.run_launcher("free-coding")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('defaultModel: "custom_provider:litellm/free-coding"', run.stdout)
+
+    def test_an_unusable_alias_is_refused(self):
+        for alias in ("", "two words", 'quo"te', "new\nline", "fast: value"):
+            with self.subTest(alias=alias):
+                run = self.run_launcher(alias)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "", "a configuration was written anyway")
+
+
+class TimeoutTest(unittest.TestCase):
+    """The route request is bounded (review finding 3).
+
+    A controller that accepts the connection and never answers must not hold
+    the operator's run forever, so the launcher gives up and says so.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho PONG\n")
+        os.chmod(self.mcode, 0o755)
+
+    def run_launcher(self, base_url, connect_timeout="2", request_timeout="3"):
+        environment = dict(os.environ)
+        environment.update({
+            "QUOTA_ROUTER_BASE_URL": base_url,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "QUOTA_ROUTER_CONNECT_TIMEOUT": connect_timeout,
+            "QUOTA_ROUTER_REQUEST_TIMEOUT": request_timeout,
+        })
+        started = time.monotonic()
+        run = subprocess.run(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return run, time.monotonic() - started
+
+    def test_a_controller_that_never_answers_is_given_up_on(self):
+        # A server that accepts the connection and says nothing at all.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def accept_and_wait():
+            connection, _ = listener.accept()
+            # The connection is held open and never answered.
+            self.addCleanup(connection.close)
+            time.sleep(30)
+
+        thread = threading.Thread(target=accept_and_wait, daemon=True)
+        thread.start()
+        run, elapsed = self.run_launcher(
+            "http://127.0.0.1:%d" % listener.getsockname()[1]
+        )
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertIn("did not answer", run.stderr)
+        self.assertLess(elapsed, 30, "the launcher waited for the answer")
+
+    def test_a_controller_that_cannot_be_reached_is_given_up_on(self):
+        # Nothing listens on port 1, so the connection is refused at once.
+        run, elapsed = self.run_launcher("http://127.0.0.1:1")
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertLess(elapsed, 30, "the launcher waited for the answer")
+
+    def test_a_controller_that_cannot_be_connected_to_is_given_up_on(self):
+        # 192.0.2.1 is the address of the test net: it is never routed, so
+        # the connection cannot be made. Where the host has no route to it at
+        # all, the refusal comes sooner - the launcher must give up either
+        # way, and give up quickly.
+        run, elapsed = self.run_launcher(
+            "http://192.0.2.1:8080", connect_timeout="1", request_timeout="3"
+        )
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertLess(elapsed, 30, "the launcher waited for the answer")
 
 
 if __name__ == "__main__":

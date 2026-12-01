@@ -620,6 +620,41 @@ class ProxyOriginTest(unittest.TestCase):
         shim.PROXY_ORIGIN = "free-coding=commandcode"
         self.assertIsNone(shim.build_report(proxy_payload(), False, False))
 
+    def test_a_repeated_alias_refuses_the_whole_opt_in(self):
+        # Keeping the first provider of a repeated alias would report the
+        # usage of one provider under the name of another, so the opt-in is
+        # refused whole: no row names a provider at all.
+        shim.PROXY_ORIGIN = "fast=minimax,fast=commandcode"
+        self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_a_malformed_entry_refuses_the_whole_opt_in(self):
+        # An entry that is not an alias=provider pair, an empty name and a
+        # name that is not one make the opt-in unusable. Skipping such an
+        # entry would read as an alias nobody named.
+        for value in (
+            "fast",
+            "fast=",
+            "=minimax",
+            "fast=mini max",
+            "fast=minimax,",
+            "fast=mini=imax",
+            "fast=minimax,free-coding",
+        ):
+            with self.subTest(value=value):
+                shim.PROXY_ORIGIN = value
+                self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_a_refused_opt_in_is_logged_as_an_error(self):
+        # The refusal is logged: a deployment that meant to open the channel
+        # has to learn that it did not open it.
+        shim.PROXY_ORIGIN = "fast=minimax,fast=commandcode"
+        with self.assertLogs("quota_router.usage_callback", level="ERROR") as captured:
+            shim.build_report(proxy_payload(), False, False)
+        self.assertTrue(
+            any("twice" in message for message in captured.output),
+            captured.output,
+        )
+
     def test_a_model_id_names_its_own_provider(self):
         named = proxy_payload()
         named["model_group"] = "minimax/MiniMax-M2.7"

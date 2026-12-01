@@ -134,36 +134,17 @@ error_class() {
 #
 # The snapshot is a single self-contained file, so a read needs no -wal or
 # -shm beside it, and a snapshot that could not be taken is a failed read -
-# never an empty database.
+# never an empty database. The helper owns the whole reading, so the matrix
+# and its tests share one description of it.
+DB_HELPER="$REPO/deploy/mcode/controller-db.py"
+DB_PATH=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
 SNAPSHOT="$WORK/db/snapshot.db"
 sync_db() {
 	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
-	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
 	mkdir -p "$WORK/db"
-	rm -f "$SNAPSHOT"
-	target="/var/lib/quota-router/acceptance-snapshot.db"
-	if ! docker exec "$QUOTA_ROUTER_CONTAINER" "$CONTROLLER_BIN" backup \
-		--path "$db" "$target" >/dev/null 2>&1; then
-		return 1
-	fi
-	if ! docker cp "$QUOTA_ROUTER_CONTAINER:$target" "$SNAPSHOT" >/dev/null 2>&1; then
-		return 1
-	fi
-	docker exec "$QUOTA_ROUTER_CONTAINER" rm -f "$target" >/dev/null 2>&1 || true
-	# The copy on the host is checked again: a snapshot that did not survive
-	# the copy is not a snapshot.
-	python3 - "$SNAPSHOT" <<'PY' >/dev/null 2>&1 || {
-import sqlite3, sys
-
-connection = sqlite3.connect(sys.argv[1])
-if connection.execute("pragma integrity_check").fetchone()[0] != "ok":
-    raise SystemExit(1)
-connection.execute("select count(*) from usage_records").fetchone()
-PY
-		rm -f "$SNAPSHOT"
-		return 1
-	}
-	return 0
+	python3 "$DB_HELPER" snapshot --container "$QUOTA_ROUTER_CONTAINER" \
+		--db "$DB_PATH" --out "$SNAPSHOT" --controller-bin "$CONTROLLER_BIN" \
+		>/dev/null 2>&1
 }
 
 # The number of usage rows the controller holds, or -1 when the controller's
@@ -173,26 +154,7 @@ usage_rows() {
 		echo -1
 		return
 	}
-	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo -1
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1])
-print(connection.execute("select count(*) from usage_records").fetchone()[0])
-PY
-}
-
-# The number of usage rows that name one decision.
-usage_rows_of_decision() {
-	sync_db || {
-		echo -1
-		return
-	}
-	python3 - "$SNAPSHOT" "$1" <<'PY' 2>/dev/null || echo -1
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1])
-print(connection.execute(
-    "select count(*) from usage_records where decision_id = ?", (sys.argv[2],)
-).fetchone()[0])
-PY
+	python3 "$DB_HELPER" count --file "$SNAPSHOT" 2>/dev/null || echo -1
 }
 
 # The highest row id the controller holds, or -1 when the database is not
@@ -202,28 +164,19 @@ usage_max_id() {
 		echo -1
 		return
 	}
-	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo -1
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1])
-row = connection.execute("select max(id) from usage_records").fetchone()[0]
-print(-1 if row is None else row)
-PY
+	python3 "$DB_HELPER" max-id --file "$SNAPSHOT" 2>/dev/null || echo -1
 }
 
-# The number of successful rows that came after a row id, or -1 when the
-# database is not reachable.
-usage_success_after() {
+# The number of finished requests that came after a row id and belong to one
+# model: the rows of the run the matrix made, not of anybody else's. The
+# model is the second argument, the alias the run used.
+usage_success_rows_after_model() {
 	sync_db || {
 		echo -1
 		return
 	}
-	python3 - "$SNAPSHOT" "$1" <<'PY' 2>/dev/null || echo -1
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1])
-print(connection.execute(
-    "select count(*) from usage_records where id > ? and outcome = 'SUCCESS'", (int(sys.argv[2]),)
-).fetchone()[0])
-PY
+	python3 "$DB_HELPER" count --file "$SNAPSHOT" --after-id "$1" --model "$2" \
+		--source litellm.proxy --outcome SUCCESS 2>/dev/null || echo -1
 }
 
 # The last usage rows, redacted: no request id, no credential, no prompt.
@@ -236,16 +189,27 @@ usage_tail() {
 		echo "no rows"
 		return
 	}
-	python3 - "$SNAPSHOT" <<'PY' 2>/dev/null || echo "no rows"
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1])
-rows = connection.execute(
-    "select provider, model, source, outcome, stream_state, input_tokens, output_tokens "
-    "from usage_records order by received_at desc limit 5"
-).fetchall()
-for row in rows:
-    print(" | ".join("-" if value is None else str(value) for value in row))
-PY
+	python3 "$DB_HELPER" tail --file "$SNAPSHOT" 2>/dev/null || echo "no rows"
+}
+
+# Wait for the row of one request, bounded.
+#
+# A usage report leaves the request path - the proxy posts it in the
+# background - so the row of a request can arrive after the request itself is
+# over. A reader that looks once would call that a failure, so the reader
+# waits. When it gives up it says what it saw, and the leg says it too: a
+# failure has to be readable.
+#
+# $1 names the request: a decision id for a run the launcher drove, or the
+# arguments of the helper's filters for a run it did not. The count is printed
+# on stdout; the diagnostics are left in $WORK/await.err.
+USAGE_WAIT_TIMEOUT=${QUOTA_ROUTER_USAGE_WAIT_TIMEOUT:-30}
+usage_await() {
+	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
+	mkdir -p "$WORK/db"
+	python3 "$DB_HELPER" await --container "$QUOTA_ROUTER_CONTAINER" \
+		--db "$DB_PATH" --out "$SNAPSHOT" --timeout "$USAGE_WAIT_TIMEOUT" \
+		--interval 1 --controller-bin "$CONTROLLER_BIN" "$@" 2>"$WORK/await.err"
 }
 
 echo "== MCode acceptance matrix"
@@ -303,6 +267,7 @@ done
 # refused the alias and not only that the run ended badly.
 write_config "no-such-alias" 2>/dev/null || true
 proxy_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+	--connect-timeout 5 --max-time 60 \
 	-X POST "$LITELLM_BASE_URL/v1/chat/completions" \
 	-H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'content-type: application/json' \
 	-d '{"model":"no-such-alias","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}')
@@ -359,18 +324,19 @@ set +e
 code=$?
 set -e
 decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/launch.out" | head -1)
-rows=-1
-i=0
-while [ $i -lt 20 ]; do
-	rows=$(usage_rows_of_decision "$decision")
-	[ "$rows" != "-1" ] && [ "$rows" -gt 0 ] && break
-	i=$((i + 1))
-	sleep 1
-done
+# The row of the run is identified by the decision that routed it: the row of
+# any other request says nothing about this one. The wait is bounded, and a
+# wait that gave up says what it saw.
+rows=0
+diagnostics=""
+if [ -n "$decision" ] && [ "$decision" != "none" ]; then
+	rows=$(usage_await --decision "$decision" || echo 0)
+	[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
+fi
 if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ] && [ "$rows" -gt 0 ]; then
 	result "correlation-decision-id" PASS "the usage row names the decision $decision"
 else
-	result "correlation-decision-id" FAIL "exit $code, decision '$decision', $rows rows"
+	result "correlation-decision-id" FAIL "exit $code, decision '$decision', $rows rows${diagnostics:+: $diagnostics}"
 fi
 
 # The session identity: one id for both sides.
@@ -456,7 +422,8 @@ python3 "$WORK/stub.py" &
 stub=$!
 i=0
 while [ $i -lt 20 ]; do
-	curl -fsS -o /dev/null "http://127.0.0.1:$STUB_PORT/" 2>/dev/null && break
+	curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null \
+		"http://127.0.0.1:$STUB_PORT/" 2>/dev/null && break
 	i=$((i + 1))
 	sleep 1
 done
@@ -474,19 +441,31 @@ fi
 
 # --- The accounting legs --------------------------------------------------
 
-before=$(usage_rows)
-if mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-	"Reply with exactly: PONG"; then
-	after=$(usage_rows)
-	if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
-		result "accounting-one-row" PASS "the request produced exactly one usage row"
-	else
-		result "accounting-one-row" FAIL "usage rows went from $before to $after"
-	fi
-	result "accounting-last-rows" INFO "$(usage_tail | head -1)"
-else
-	result "accounting-one-row" FAIL "the run failed: $(error_class)"
+# One request, one usage row.
+#
+# The run goes through the launcher, so the row is identified by the decision
+# that routed it. A count of the whole database would be a count of everybody's
+# rows, and a request of another client would change it.
+set +e
+"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+	"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+code=$?
+set -e
+decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
+rows=0
+diagnostics=""
+if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
+	rows=$(usage_await --decision "$decision" || echo 0)
+	[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
 fi
+if [ "$code" -ne 0 ]; then
+	result "accounting-one-row" FAIL "the run failed: $(error_class)"
+elif [ "$rows" -ne 1 ]; then
+	result "accounting-one-row" FAIL "the request produced $rows usage row(s) that name the decision $decision${diagnostics:+: $diagnostics}"
+else
+	result "accounting-one-row" PASS "the request produced exactly one usage row (decision $decision)"
+fi
+result "accounting-last-rows" INFO "$(usage_tail | head -1)"
 
 # --- The cancellation and recovery legs -----------------------------------
 
@@ -509,8 +488,17 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	set -e
 	after=$(usage_rows)
 	successes=-1
+	arrived=""
 	if [ "$before_id" -ge 0 ]; then
-		successes=$(usage_success_after "$before_id")
+		# The row of the interrupted request is posted in the background, so
+		# the check waits for it: a row that arrives after the check would
+		# make a request that was never finished read as one that was.
+		if usage_await --after-id "$before_id" --model fast --source litellm.proxy >/dev/null; then
+			arrived="the usage row of the interrupted request arrived"
+		else
+			arrived="no usage row of the interrupted request arrived"
+		fi
+		successes=$(usage_success_rows_after_model "$before_id" fast)
 	fi
 	if [ "$code" -eq 0 ]; then
 		# The run was over before the signal arrived: nothing was cancelled,
@@ -523,7 +511,7 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	elif [ "$successes" -ne 0 ]; then
 		result "cancellation" FAIL "the interrupted request was counted as $successes finished request(s)"
 	else
-		result "cancellation" PASS "the interrupted run ended with exit 130, usage rows $before -> $after, no finished request"
+		result "cancellation" PASS "the interrupted run ended with exit 130, usage rows $before -> $after, no finished request, $arrived"
 	fi
 
 	# Recovery: with the controller down the proxy still serves the model, and
@@ -564,16 +552,25 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 		fi
 		if restore_controller; then
 			sleep 5
-			before=$(usage_rows)
+			# The run goes through the launcher, so the row is identified by
+			# the decision that routed it and not by a count of everybody's
+			# rows.
 			set +e
-			mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-				"Reply with exactly: PONG"
+			"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+				"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+			code=$?
 			set -e
-			after=$(usage_rows)
-			if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
+			decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
+			rows=0
+			diagnostics=""
+			if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
+				rows=$(usage_await --decision "$decision" || echo 0)
+				[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
+			fi
+			if [ "$rows" -eq 1 ]; then
 				result "recovery" PASS "the usage report reached the controller again"
 			else
-				result "recovery" FAIL "usage rows went from $before to $after"
+				result "recovery" FAIL "the request produced $rows usage row(s)${diagnostics:+: $diagnostics}: $(head -1 "$WORK/run.err")"
 			fi
 		else
 			result "recovery" FAIL "the controller container could not be started again"

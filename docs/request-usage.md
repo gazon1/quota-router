@@ -245,6 +245,15 @@ QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode
 The proxy reads the value when it starts, so a change to it needs a restart of
 the proxy: the environment of a running process does not change under it.
 
+The opt-in is either wholly valid or refused. A repeated alias, an empty alias
+or provider, an entry that is not an `alias=provider` pair and a name that is
+not the catalogue's own make the whole opt-in unusable, and the refusal is
+logged as an error. Keeping the first provider of a repeated alias would report
+the usage of one provider under the name of another, and skipping a malformed
+entry would read as an alias nobody named. A refused opt-in attributes no
+provider at all, so no row is written for those requests: a row about a
+provider nobody can name would be a guess.
+
 A request that arrives without metadata is then reported under the
 **proxy-origin** channel:
 

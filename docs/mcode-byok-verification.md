@@ -154,15 +154,42 @@ deploy/mcode/run-mcode-route.sh --session mvs_… --cwd . "Continue the work"
 The launcher prints the route, the decision id, the session id and the scope, so
 a log of a run says which identity it ran under.
 
+### The alias and the configuration file
+
+The rules of the alias and of the configuration file live in one script,
+[deploy/mcode/mcode-config.py](../deploy/mcode/mcode-config.py), so the launcher
+and its `--config-only` mode cannot drift apart and no unchecked alias ever
+reaches the file.
+
+- An alias is a name the proxy serves: letters, digits and the punctuation the
+  catalogue uses (`[A-Za-z0-9._/-]`, up to 128 characters). A space, a quote, a
+  newline, a control character and anything longer are refused — the alias
+  cannot break the configuration file and cannot add a field of its own.
+- Every value that comes from outside is written as a JSON string, which is a
+  double-quoted YAML scalar, so a value that carries a quote or a newline stays
+  one value instead of breaking the file. The proxy key stays an environment
+  reference, so the file holds no credential.
+- `--config-only` writes the same file for one alias, and it checks the alias
+  exactly as a full run does: that mode never sees a decision, so an unchecked
+  alias would be the one way into the file.
+
 ### It fails closed
 
 | Condition | Exit | What the operator sees |
 |---|---|---|
-| The controller is unreachable | 4 | `the controller at … is unreachable` |
+| The controller is unreachable | 4 | `the controller at … did not answer: …` |
+| The controller does not answer within the timeout | 4 | the same line, with curl's reason (`Operation timed out …`) |
 | The controller answers an unexpected status | 4 | `the controller answered HTTP …` |
 | The controller answers `409` (no route) | 3 | `the controller has no route for this request (<reason code>)` |
 | The answer is not a usable decision | 5 | `the controller's answer is not a usable decision` |
+| The alias is not a usable one | 2 | `the alias … is not a usable alias` |
 | The environment is incomplete | 2 | which variable is missing |
+
+The route request is bounded: `QUOTA_ROUTER_CONNECT_TIMEOUT` (default 5 s) and
+`QUOTA_ROUTER_REQUEST_TIMEOUT` (default 30 s) say how long the launcher waits
+for the connection and for the answer. A controller that accepts the connection
+and never answers ends the run with exit 4 instead of holding the operator's
+run forever.
 
 No leg of the matrix produced a route on its own: the launcher never falls
 back to a default model, and MCode never learns a second alias.
@@ -281,6 +308,29 @@ verifies the file before it returns it
 self-contained file out of the container and checks it again on the host
 (`pragma integrity_check`). A snapshot that could not be taken or verified is a
 **failed read**, never an empty database: the legs report `-1` and say so.
+[deploy/mcode/controller-db.py](../deploy/mcode/controller-db.py) owns the whole
+reading — the snapshot, the counts and the wait — so the matrix and its tests
+share one description of it.
+
+### The row of one request, waited for
+
+The proxy posts the usage report in the background, so the row of a request can
+arrive after the request itself is over. A reader that looks once would call
+that a failure, so the matrix waits for the row — bounded, and with a
+diagnostic when it gives up: how many snapshots it took, how many rows the
+last one held and whether the last snapshot failed at all.
+
+The wait is for **this** request, not for the database. The row of a run the
+launcher drove is identified by the decision that routed it
+(`x-quota-router-decision-id`), so a request of another client cannot change
+the count. A count of the whole database would be a count of everybody's rows.
+The cancellation leg has no decision to name — it interrupts a run that never
+reached the controller — so its rows are identified by the row id the run
+started after and by the model it used.
+
+The wait is what the delayed write needs: the test drives the reader against a
+database whose row appears only on the third snapshot, and the reader has to
+find it.
 
 | Leg | Result | What it shows |
 |---|---|---|

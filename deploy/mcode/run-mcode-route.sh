@@ -31,18 +31,35 @@
 # --config-only writes the MCode config for one alias to stdout and exits. It
 # touches no controller: the acceptance matrix uses it for the legs that run
 # MCode against the proxy without the controller's policy (docs/mcode-byok-
-# verification.md).
+# verification.md). The alias is checked here exactly as it is in a full run,
+# so no unchecked alias ever reaches the configuration.
+#
+# The route request is bounded. QUOTA_ROUTER_CONNECT_TIMEOUT (default 5
+# seconds) says how long the launcher waits for the connection and
+# QUOTA_ROUTER_REQUEST_TIMEOUT (default 30 seconds) how long it waits for the
+# answer; a controller that accepts the connection and never answers ends the
+# run with exit 4 instead of holding it forever.
 #
 # Exit codes:
 #   0  the run finished with MCode's own exit code
 #   2  the launcher was used wrongly or an environment variable is missing
 #   3  the controller answered 409: no route (the reason code is printed)
-#   4  the controller is unreachable or answered an unexpected status
+#   4  the controller is unreachable, timed out or answered an unexpected status
 #   5  the controller's answer was not a usable decision
 set -eu
 
 PROG=$(basename "$0")
 MCODE_BIN=${MCODE_BIN:-mcode}
+# The rules of the configuration file and of the decision live in one script,
+# so the launcher and its --config-only mode cannot drift apart.
+CONFIG_HELPER=${CONFIG_HELPER:-$(cd "$(dirname "$0")" && pwd)/mcode-config.py}
+
+# The controller is local, so a route request is short. The launcher waits a
+# bounded time and gives up instead of hanging the operator's run: a
+# controller that accepts the connection and never answers must not hold the
+# run forever.
+CONNECT_TIMEOUT=${QUOTA_ROUTER_CONNECT_TIMEOUT:-5}
+REQUEST_TIMEOUT=${QUOTA_ROUTER_REQUEST_TIMEOUT:-30}
 
 die() {
 	echo "$PROG: $*" >&2
@@ -68,38 +85,13 @@ need() {
 #
 # The decision id travels as a request header, so the usage row of the run can
 # be tied to the decision that routed it (docs/request-usage.md).
+#
+# The helper owns the alias rules and writes the file, so an alias that is not
+# usable never reaches the configuration - in this mode and in --config-only.
 write_config() {
-DECISION_HEADER=""
-if [ -n "${3:-}" ]; then
-	DECISION_HEADER="
-      headers:
-        x-quota-router-decision-id: \"$3\""
-fi
-cat >"$2" <<EOF
-# Written by run-mcode-route.sh. The model below was chosen for this run only;
-# MCode is pointed at the LiteLLM proxy, not at the controller.
-defaultModel: "custom_provider:litellm/$1"
-custom_provider:
-  litellm:
-    name: LiteLLM (quota-router)
-    kind: custom
-    enabled: true
-    api: openai-completions
-    options:
-      baseURL: "${LITELLM_BASE_URL%/}/v1"
-      authMode: api-key
-      apiKey: \${LITELLM_MASTER_KEY}$DECISION_HEADER
-    models:
-      "$1":
-        name: "$1"
-        tool_call: true
-        temperature: true
-        modalities:
-          input:
-            - text
-          output:
-            - text
-EOF
+	python3 "$CONFIG_HELPER" write \
+		--alias "$1" --path "$2" --base-url "${LITELLM_BASE_URL%/}/v1" \
+		${3:+--decision-id "$3"}
 }
 
 ALIAS=""
@@ -151,7 +143,10 @@ if [ -n "$CONFIG_ONLY" ]; then
 	need LITELLM_BASE_URL
 	need LITELLM_MASTER_KEY
 	TMP=$(mktemp)
-	write_config "$CONFIG_ONLY" "$TMP"
+	# The alias is checked here too: this mode writes the configuration
+	# without an answer from the controller, so an unchecked alias would be
+	# the one way into the file.
+	write_config "$CONFIG_ONLY" "$TMP" || exit 2
 	cat "$TMP"
 	rm -f "$TMP"
 	exit 0
@@ -232,14 +227,24 @@ PY
 
 # The decision. A connection failure, a non-200/409 status and a body that is
 # not a decision are three different failures, and all three stop the run.
+#
+# The request is bounded: a controller that accepts the connection and never
+# answers must not hold the operator's run forever, so the launcher gives up
+# after the connect timeout and after the request timeout, and says which of
+# the two it was.
+set +e
 STATUS=$(curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
+	--connect-timeout "$CONNECT_TIMEOUT" --max-time "$REQUEST_TIMEOUT" \
 	-X POST "${QUOTA_ROUTER_BASE_URL%/}/v1/route" \
 	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
 	-H 'Content-Type: application/json' \
-	--data-binary "@$WORKDIR/request.json") || {
-	echo "$PROG: the controller at $QUOTA_ROUTER_BASE_URL is unreachable" >&2
+	--data-binary "@$WORKDIR/request.json" 2>"$WORKDIR/curl.err")
+CURL_CODE=$?
+set -e
+if [ "$CURL_CODE" -ne 0 ]; then
+	echo "$PROG: the controller at $QUOTA_ROUTER_BASE_URL did not answer: $(head -1 "$WORKDIR/curl.err")" >&2
 	exit 4
-}
+fi
 
 case "$STATUS" in
 200) ;;
@@ -264,36 +269,11 @@ PY
 	;;
 esac
 
-# The decision the controller made. The whole contract is checked by one
-# parser, so a half-usable answer never reaches MCode: the alias has to be a
+# The decision the controller made. The whole contract is checked by the
+# helper, so a half-usable answer never reaches MCode: the alias has to be a
 # name the proxy can serve, and the decision id has to be there and look like
-# one. The two values are printed on two lines.
-DECISIONS=$(python3 - "$WORKDIR/decision.json" <<'PY' || exit 5
-import json, re, sys
-
-ALIAS = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-DECISION_ID = re.compile(r"^[0-9a-f]{16,64}$")
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        body = json.load(handle)
-except Exception:
-    sys.exit("the answer is not JSON")
-if not isinstance(body, dict):
-    sys.exit("the answer is not an object")
-decision = body.get("decision")
-if not isinstance(decision, dict):
-    sys.exit("the answer carries no decision")
-alias = decision.get("selected_alias")
-if not isinstance(alias, str) or not ALIAS.match(alias):
-    sys.exit("the decision names no usable alias")
-decision_id = decision.get("decision_id")
-if not isinstance(decision_id, str) or not DECISION_ID.match(decision_id):
-    sys.exit("the decision names no usable decision id")
-print(alias)
-print(decision_id)
-PY
-) || {
+# one. The helper prints the two values on two lines.
+DECISIONS=$(python3 "$CONFIG_HELPER" decision --path "$WORKDIR/decision.json") || {
 	echo "$PROG: the controller's answer is not a usable decision" >&2
 	exit 5
 }
