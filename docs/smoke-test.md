@@ -32,7 +32,7 @@ the last needs a credential or a deployment.
 
 | Gate | Command | Needs | Proves |
 |---|---|---|---|
-| Alias parity | `go test ./deploy/ -run TestCatalogueMatchesLiteLLMConfig` | nothing: two files on disk | Every catalogue alias names a model id the proxy serves, once and with a name; every *enabled* alias is also served as a `model_name` of its own, with the upstream model, `api_base` and credential of that entry |
+| Alias parity | `go test ./deploy/ -run TestCatalogueMatchesLiteLLMConfig` | nothing: two files on disk | Every entry of `deploy/litellm-config.yaml` has a non-empty, unique `model_name`; every catalogue alias names one of those ids; every *enabled* alias is also served under its own alias name, with the upstream model, `api_base` and credential of that entry |
 | Deterministic E2E | `deploy/e2e/run-e2e.sh` | Docker, no provider key | The deployed pieces fit together: route, call, report, accounting, outage and network scenarios, the proxy answering the alias |
 | Real provider | `deploy/e2e/verify-live.sh` | a running configured deployment, plus the operator's credentials | One real call through that deployment, with the exact alias the controller returned |
 
