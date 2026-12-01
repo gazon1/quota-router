@@ -128,6 +128,7 @@ type ShadowDecision struct {
 	SnapshotAt        *string
 	Payload           string
 	CreatedAt         string
+	OverrideRequested int64
 }
 
 type UsageConflict struct {
