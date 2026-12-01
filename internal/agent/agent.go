@@ -95,6 +95,10 @@ const defaultTimeout = 60 * time.Second
 
 const requestIDHeader = "X-Request-Id"
 
+// selfReportedHeader tells the proxy that this client reports the attempt
+// itself, so the proxy-origin channel of the usage shim keeps silent for it.
+const selfReportedHeader = "X-Quota-Router-Self-Reported"
+
 // Client is one agent's routing client. Both hops go over HTTP itself; there is
 // no shared state between an agent process and this struct.
 type Client struct {
@@ -337,6 +341,10 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 	if routed.RequestID != "" {
 		req.Header.Set(requestIDHeader, routed.RequestID)
 	}
+	// The proxy must not add a row of its own for this attempt: the agent
+	// reports it, so a proxy-origin row would be a second row for the same
+	// attempt (docs/request-usage.md).
+	req.Header.Set(selfReportedHeader, "1")
 	c.authorize(req, c.ProxyKey)
 	return req, nil
 }

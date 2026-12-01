@@ -110,7 +110,10 @@ deploy/mcode/run-mcode-route.sh --alias fast --cwd . "Fix the failing test"
 3. Writes an MCode configuration (mode `0600`) that points at
    `LITELLM_BASE_URL/v1` with `apiKey: ${LITELLM_MASTER_KEY}` — an
    environment reference, so the file holds no credential — and that names the
-   chosen alias as the only model.
+   chosen alias as the only model. The configuration declares **no context or
+   output limit**: the launcher has no verified number to declare, and MCode
+   plans its context against what it is told. The catalogue holds the verified
+   limits.
 4. Runs `mcode exec --config … --model custom_provider:litellm/<alias>`.
 
 The route is chosen once, before the run. MCode is given the model for that
@@ -124,7 +127,7 @@ cannot switch routes in the middle.
 | The controller is unreachable | 4 | `the controller at … is unreachable` |
 | The controller answers an unexpected status | 4 | `the controller answered HTTP …` |
 | The controller answers `409` (no route) | 3 | `the controller has no route for this request (<reason code>)` |
-| The answer is not a usable decision | 5 | `the controller's answer carries no route` |
+| The answer is not a usable decision | 5 | `the controller's answer is not a usable decision` |
 | The environment is incomplete | 2 | which variable is missing |
 
 No leg of the matrix produced a route on its own: the launcher never falls
@@ -181,6 +184,10 @@ Two things this does **not** give:
   one level too high.
 - **The model id is the id the proxy serves.** The alias is the model name in
   the request, so the proxy resolves it to the provider behind it.
+- **A model entry needs no `limit`.** MCode runs a model that declares no
+  context or output limit — measured on the `fast` alias: the turn answered in
+  4.3 s. The launcher therefore declares none: a limit nobody measured is
+  worse than none, because MCode plans its context against what it is told.
 - **MCode streams every request.** The proxy's own record shows
   `stream_state: complete` for every MCode run.
 
@@ -188,13 +195,18 @@ Two things this does **not** give:
 
 [deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh)
 drives the legs and writes a JSONL result file. The results of the run on
-2026-12-01 (`20261201T172735Z-matrix.jsonl`) are in the table below; the raw
+2026-12-01 (`20261201T183047Z-matrix.jsonl`) are in the table below; the raw
 file is under `build/diagnostics/mcode-acceptance/` and is not committed.
 
 ### Verdict: PARTIAL
 
 15 legs passed, one is a gap and one is an observation. Every leg that could be
-measured passed, and the gap is named rather than counted as a pass:
+measured passed, and the gap is named rather than counted as a pass.
+
+The controller container is the operator's, so the matrix starts it again on
+every way out of the script — including a signal. That was measured, not
+assumed: a `SIGTERM` sent while the container was down left it running again
+(the script ended with exit 143).
 
 | Leg | Result | What it shows |
 |---|---|---|
@@ -208,7 +220,7 @@ measured passed, and the gap is named rather than counted as a pass:
 | controller outage | PASS | the launcher refused to run |
 | malformed decision | PASS | the launcher refused a decision that is not one |
 | accounting | PASS | one request produced exactly one usage row |
-| cancellation | PASS | the interrupted run ended (exit 130) and left no row behind |
+| cancellation | PASS | the interrupted run ended with exit 130 and left no finished request behind |
 | controller down | PASS | the proxy served the model while the controller was down |
 | recovery | PASS | the next request was on record again |
 | last row | INFO | the row of the last request, for the record |
@@ -229,10 +241,12 @@ measured passed, and the gap is named rather than counted as a pass:
    model provider is temporarily unavailable") from this host, and the free
    tier carries a daily request cap. The requests of this run succeeded; a
    provider-side 429 is recorded as a provider failure, never as a pass.
-3. **The cancellation leg leaves no usage row.** The interrupted request was
-   never a finished attempt, so the proxy had no terminal event to report.
-   The usage of a cancelled run is therefore missing, not zero — the
-   controller is not told about it.
+3. **The cancellation leg counts no finished request, and the cancelled
+   attempt itself is on record.** The interrupted run ended with exit 130, and
+   no usage row of the run was counted as a finished one. The proxy-origin
+   channel did report the attempt: it is on record as `CANCELLED` with the
+   stream state `interrupted` and no token counts, because a cancelled stream
+   yields no usage object. What is missing there is the count, not the attempt.
 4. **An alias the proxy does not serve costs the whole timeout.** The proxy
    answers `400 Invalid model name` at once, but MCode keeps the turn alive
    until the run's own timeout expires (60 s in the matrix). The run does

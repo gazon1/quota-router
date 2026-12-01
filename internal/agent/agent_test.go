@@ -303,6 +303,18 @@ func TestProxyRequestRejectsNonObjectBodies(t *testing.T) {
 	assert.Empty(t, req.Header.Get("X-Request-Id"), "on an unrouted request")
 }
 
+// TestProxyRequestDeclaresThatTheAgentReportsTheAttempt keeps the proxy from
+// adding a row of its own for an attempt the agent reports: the two rows
+// would be one attempt on record twice (docs/request-usage.md).
+func TestProxyRequestDeclaresThatTheAgentReportsTheAttempt(t *testing.T) {
+	h := newHarness(t)
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-1"}
+	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
+	require.NoError(t, err, "the request was refused")
+	assert.Equal(t, "1", req.Header.Get("X-Quota-Router-Self-Reported"),
+		"the proxy is not told that this client reports the attempt itself")
+}
+
 // TestManualFallbackIgnoresCancellation is a regression test: a cancelled or
 // timed-out caller must not be turned into a manual route, because the abandoned
 // request would then continue down another path.

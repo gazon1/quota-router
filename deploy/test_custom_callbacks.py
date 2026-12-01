@@ -583,17 +583,28 @@ class ProxyOriginTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertNotIn("observed_at", first)
 
-    def test_a_client_that_named_its_request_is_not_reported_again(self):
+    def test_a_client_that_reports_the_attempt_itself_is_not_reported_again(self):
         # The client reports the attempt itself, so a row of the proxy's own
         # would put the same attempt on record twice.
         named = proxy_payload()
-        named["metadata"]["requester_metadata"]["headers"] = {"X-Request-Id": "req-abc"}
+        named["metadata"]["requester_metadata"]["headers"] = {"x-quota-router-self-reported": "1"}
         self.assertIsNone(shim.build_report(named, False, False))
 
-    def test_the_header_is_read_whatever_its_spelling(self):
+    def test_the_marker_is_read_whatever_its_spelling(self):
         named = proxy_payload()
-        named["metadata"]["requester_metadata"]["headers"] = {"x-request-id": "req-abc"}
+        named["metadata"]["requester_metadata"]["headers"] = {"X-Quota-Router-Self-Reported": "1"}
         self.assertIsNone(shim.build_report(named, False, False))
+
+    def test_a_client_that_named_its_request_is_still_reported(self):
+        # A request id in a header is no promise to report the attempt, so the
+        # request stays on the proxy's books: it would be missing from the
+        # accounting altogether otherwise.
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {"X-Request-Id": "req-abc"}
+        report = shim.build_report(named, False, False)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["source"], "litellm.proxy")
+        self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
 
     def test_the_agent_channel_is_untouched(self):
         # A request that names its own request id is still reported by the

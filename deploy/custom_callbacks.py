@@ -38,9 +38,10 @@ controller that is down, slow or busy delays nothing and breaks nothing. A
 report the controller refuses is logged - the status only, never the report
 itself and never the token.
 
-One rule is an opt-in of its own (issue #123). A client that names its own
-request id in the request metadata is reported by the agent channel, so the
-shim stays silent for it. A client that names nothing - MCode, for one - would
+One rule is an opt-in of its own (issue #123). A client that reports the
+attempt itself says so in a request header (``x-quota-router-self-reported``),
+and the shim stays silent for it: a row of the proxy's own would put the same
+attempt on record twice. A client that names nothing - MCode, for one - would
 be missing from the accounting altogether, so a deployment can open a second
 channel: the **proxy-origin** channel. It is closed by default and opened by
 naming the aliases the proxy serves and the provider each one belongs to
@@ -84,6 +85,10 @@ SOURCE_PROXY = "litellm.proxy"
 # catalogue's own, so a proxy-origin row says the provider a routed row of
 # the same model would say.
 PROXY_ORIGIN = os.environ.get("QUOTA_ROUTER_PROXY_ORIGIN", "")
+# The header a client sets when it reports the attempt itself. The proxy then
+# keeps silent for that request: the client's row and a proxy-origin row would
+# be two rows for one attempt.
+SELF_REPORTED_HEADER = "x-quota-router-self-reported"
 # A report must not hold a request hostage: the controller is local, and a
 # slow one must not turn into a slow proxy.
 TIMEOUT_SECONDS = 5.0
@@ -281,8 +286,9 @@ def _model(payload):
 def _proxy_origin_aliases():
     """The alias -> provider pairs the deployment opted in with.
 
-    The value is read on every call, so a deployment that changes it needs
-    no restart of the proxy to be seen by the next request.
+    The value is read when the module is loaded, so a deployment that changes
+    it needs a restart of the proxy to be seen by the next request: the
+    environment of a running process does not change under it.
     """
     pairs = {}
     for entry in PROXY_ORIGIN.split(","):
@@ -308,21 +314,23 @@ def _header(headers, name):
     return ""
 
 
-def _client_request_id(payload, requester):
-    """The request id the client put in its own headers, if any.
+def _self_reported(payload, requester):
+    """Whether the caller says it reports the attempt itself.
 
-    A client that names its request reports the attempt itself, so the proxy
-    must not add a row of its own for it: the attempt would be on record
-    twice. The header is the marker, because the request metadata of such a
-    client carries no request id - that is the whole reason the proxy-origin
-    channel exists.
+    A caller that reports its own attempt must say so, or the proxy-origin
+    channel would put the same attempt on record twice: the caller's row and
+    the proxy's row are two rows for one attempt.
+
+    The header is the marker, and it is the only one. A request id the client
+    put in a header is not a promise to report the attempt - a client may name
+    its request and report nothing - so it does not silence the proxy: such a
+    request would be missing from the accounting altogether.
     """
     metadata = payload.get("metadata")
     for headers in (requester.get("headers"), metadata.get("headers") if isinstance(metadata, dict) else None):
-        value = _header(headers, "x-request-id")
-        if value:
-            return value
-    return ""
+        if _header(headers, SELF_REPORTED_HEADER):
+            return True
+    return False
 
 
 def _client_decision_id(payload, requester):
@@ -352,12 +360,12 @@ def _proxy_identity(payload, requester, call_id):
     proxy-origin row can never be mistaken for a row an agent reported.
 
     None means the request is not the proxy's to report: the channel is
-    closed, the client named its own request, or the payload carries no call
-    id to name the request by.
+    closed, the caller reports the attempt itself, or the payload carries no
+    call id to name the request by.
     """
     if not PROXY_ORIGIN.strip():
         return None
-    if _client_request_id(payload, requester):
+    if _self_reported(payload, requester):
         return None
     call_id = _text(call_id)
     if not call_id:

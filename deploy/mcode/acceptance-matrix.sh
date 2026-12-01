@@ -55,10 +55,35 @@ command -v "$MCODE_BIN" >/dev/null 2>&1 || {
 
 WORK=$(mktemp -d)
 chmod 700 "$WORK"
+# The controller container belongs to the operator. If this script stops it,
+# it starts it again - on every way out of the script, including a signal.
+CONTROLLER_STOPPED=""
+restore_controller() {
+	[ -n "$CONTROLLER_STOPPED" ] || return 0
+	# The stop may still be in flight when a signal arrives, so the start is
+	# retried until the container is up: a start that races the stop would
+	# leave it stopped.
+	attempt=1
+	while [ "$attempt" -le 3 ]; do
+		docker start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
+		sleep 1
+		if [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" = "true" ]; then
+			echo "the controller container $QUOTA_ROUTER_CONTAINER runs again"
+			CONTROLLER_STOPPED=""
+			return 0
+		fi
+		attempt=$((attempt + 1))
+	done
+	echo "the controller container $QUOTA_ROUTER_CONTAINER could not be started again" >&2
+	return 1
+}
 cleanup() {
+	restore_controller || true
 	rm -rf "$WORK"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # MCode keeps its sessions in its own data dir. The matrix uses a private one,
 # so the operator's running MCode is not disturbed.
@@ -70,7 +95,7 @@ mkdir -p "$RESULT_DIR"
 : >"$RESULT_FILE"
 
 result() {
-	printf '{"leg":"%s","status":"%s","detail":"%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
+	python3 "$REPO/deploy/mcode/record-result.py" "$RESULT_FILE" "$1" "$2" "$3"
 	printf '  %-32s %-8s %s\n' "$1" "$2" "$3"
 }
 
@@ -145,6 +170,41 @@ import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 print(connection.execute(
     "select count(*) from usage_records where decision_id = ?", (sys.argv[2],)
+).fetchone()[0])
+PY
+}
+
+# The highest row id the controller holds, or -1 when the database is not
+# reachable. Rows are numbered, so an id names the rows that came after it.
+usage_max_id() {
+	sync_db || {
+		echo -1
+		return
+	}
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	base=$(basename "$db")
+	python3 - "$WORK/db/$base" <<'PY' 2>/dev/null || echo -1
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+row = connection.execute("select max(id) from usage_records").fetchone()[0]
+print(-1 if row is None else row)
+PY
+}
+
+# The number of successful rows that came after a row id, or -1 when the
+# database is not reachable.
+usage_success_after() {
+	sync_db || {
+		echo -1
+		return
+	}
+	db=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
+	base=$(basename "$db")
+	python3 - "$WORK/db/$base" "$1" <<'PY' 2>/dev/null || echo -1
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+print(connection.execute(
+    "select count(*) from usage_records where id > ? and outcome = 'SUCCESS'", (int(sys.argv[2]),)
 ).fetchone()[0])
 PY
 }
@@ -365,9 +425,11 @@ fi
 # --- The cancellation and recovery legs -----------------------------------
 
 if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
-	# Cancellation: a running agent is interrupted. The process must end, and
-	# the interrupted request must not be counted as a finished one.
+	# Cancellation: a running agent is interrupted. The process must end
+	# because of the signal, and the interrupted request must not be counted
+	# as a finished one.
 	before=$(usage_rows)
+	before_id=$(usage_max_id)
 	set +e
 	"$MCODE_BIN" exec --config "$WORK/config-fast.yaml" --model custom_provider:litellm/fast \
 		--cwd "$WORK" --permission full --max-steps 6 --timeout 300s \
@@ -380,38 +442,61 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	code=$?
 	set -e
 	after=$(usage_rows)
-	if [ "$code" -eq 0 ] || [ "$code" -eq 130 ]; then
-		result "cancellation" PASS "the interrupted run ended with exit $code, usage rows $before -> $after"
-	else
+	successes=-1
+	if [ "$before_id" -ge 0 ]; then
+		successes=$(usage_success_after "$before_id")
+	fi
+	if [ "$code" -eq 0 ]; then
+		# The run was over before the signal arrived: nothing was cancelled,
+		# so the leg proves nothing.
+		result "cancellation" FAIL "the run finished before the signal (exit 0), usage rows $before -> $after"
+	elif [ "$code" -ne 130 ]; then
 		result "cancellation" FAIL "the interrupted run ended with exit $code: $(error_class)"
+	elif [ "$successes" -lt 0 ]; then
+		result "cancellation" FAIL "the interrupted run ended with exit 130, but the usage rows are not readable"
+	elif [ "$successes" -ne 0 ]; then
+		result "cancellation" FAIL "the interrupted request was counted as $successes finished request(s)"
+	else
+		result "cancellation" PASS "the interrupted run ended with exit 130, usage rows $before -> $after, no finished request"
 	fi
 
 	# Recovery: with the controller down the proxy still serves the model, and
 	# the usage report is refused instead of lost silently. With the
 	# controller up again the next request is on record.
-	docker stop "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
-	set +e
-	mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-		"Reply with exactly: PONG"
-	offline_code=$?
-	set -e
-	if [ "$offline_code" -eq 0 ]; then
-		result "controller-down-inference" PASS "the proxy served the model while the controller was down"
+	if [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" != "true" ]; then
+		result "controller-down-inference" SKIPPED "the controller container is not running"
+		result "recovery" SKIPPED "the controller container is not running"
 	else
-		result "controller-down-inference" FAIL "the run failed with the controller down: $(error_class)"
-	fi
-	docker start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
-	sleep 5
-	before=$(usage_rows)
-	set +e
-	mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-		"Reply with exactly: PONG"
-	set -e
-	after=$(usage_rows)
-	if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
-		result "recovery" PASS "the usage report reached the controller again"
-	else
-		result "recovery" FAIL "usage rows went from $before to $after"
+		# The flag goes up before the stop, so a signal that lands while the
+		# stop is still running still leaves the container to restore.
+		CONTROLLER_STOPPED=1
+		docker stop "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
+		set +e
+		mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+			"Reply with exactly: PONG"
+		offline_code=$?
+		set -e
+		if [ "$offline_code" -eq 0 ]; then
+			result "controller-down-inference" PASS "the proxy served the model while the controller was down"
+		else
+			result "controller-down-inference" FAIL "the run failed with the controller down: $(error_class)"
+		fi
+		if restore_controller; then
+			sleep 5
+			before=$(usage_rows)
+			set +e
+			mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+				"Reply with exactly: PONG"
+			set -e
+			after=$(usage_rows)
+			if [ "$before" -ge 0 ] && [ "$after" -eq $((before + 1)) ]; then
+				result "recovery" PASS "the usage report reached the controller again"
+			else
+				result "recovery" FAIL "usage rows went from $before to $after"
+			fi
+		else
+			result "recovery" FAIL "the controller container could not be started again"
+		fi
 	fi
 else
 	result "cancellation" SKIPPED "no QUOTA_ROUTER_CONTAINER"
@@ -421,5 +506,14 @@ fi
 
 echo
 echo "== results: $RESULT_FILE"
-awk -F'"' '{ for (i = 1; i <= NF; i++) if ($i == "status") print $(i + 2) }' "$RESULT_FILE" |
-	sort | uniq -c
+python3 - "$RESULT_FILE" <<'PY'
+import collections, json, sys
+counts = collections.Counter()
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line:
+            counts[json.loads(line)["status"]] += 1
+for status, count in sorted(counts.items()):
+    print("%6d %s" % (count, status))
+PY

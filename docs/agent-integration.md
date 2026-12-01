@@ -50,6 +50,11 @@ call to a report. Join on `request_id` + `attempt`, which the agent controls on
 both ends, and read `x-litellm-call-id` from the proxy response if a call id is
 needed in the agent's own logs.
 
+The proxy hop also carries `X-Quota-Router-Self-Reported: 1`. It tells the
+usage shim that this client reports the attempt itself, so the proxy-origin
+channel of [docs/request-usage.md](./request-usage.md) keeps silent for it: a
+row of the proxy's own would be a second row for one attempt.
+
 `request_id` is what makes a usage report idempotent: `(request_id, attempt)` is
 unique in the usage store, so a redelivery writes nothing and a retry is a new
 attempt rather than a duplicate. `decision_id` is what joins the attempt to the

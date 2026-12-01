@@ -242,6 +242,9 @@ naming the aliases the proxy serves and the provider each one belongs to:
 QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode
 ```
 
+The proxy reads the value when it starts, so a change to it needs a restart of
+the proxy: the environment of a running process does not change under it.
+
 A request that arrives without metadata is then reported under the
 **proxy-origin** channel:
 
@@ -257,12 +260,18 @@ A request that arrives without metadata is then reported under the
 
 Two rules keep the channel from double counting:
 
-- A request whose **client headers carry an `X-Request-Id`** is left alone. The
-  Go agent names its request that way and reports the attempt itself, so a row
-  of the proxy's own would put the same attempt on record twice.
+- A request whose **client headers carry `X-Quota-Router-Self-Reported`** is
+  left alone. The client says it reports the attempt itself, so a row of the
+  proxy's own would put the same attempt on record twice. The Go agent sets
+  that header on every proxy hop.
 - A request that names its request id in the **metadata** is still reported by
   the agent channel, exactly as before. The proxy-origin channel is only for the
   requests that named nothing at all.
+
+A request id in a header is **not** that promise. `X-Request-Id` names the
+request for the audit trail; it says nothing about who reports the attempt. A
+client that names its request and reports nothing is still on the proxy's
+books, so its usage is not lost.
 
 The counts, the outcome and the timings of a proxy-origin row are the same ones
 an agent row carries: a count that was never observed stays missing, a stream's

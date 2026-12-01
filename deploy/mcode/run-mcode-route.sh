@@ -55,6 +55,11 @@ need() {
 # be empty). The alias is the model id the proxy serves, so the proxy resolves
 # it to the provider behind it.
 #
+# The config declares no context or output limit: the launcher has no verified
+# number to declare. The catalogue holds the verified limits (docs/model-
+# catalogue.md), and a limit nobody measured is worse than none - MCode plans
+# its context against what it is told.
+#
 # The decision id travels as a request header, so the usage row of the run can
 # be tied to the decision that routed it (docs/request-usage.md).
 write_config() {
@@ -88,9 +93,6 @@ custom_provider:
             - text
           output:
             - text
-        limit:
-          context: 256000
-          output: 32768
 EOF
 }
 
@@ -228,41 +230,47 @@ PY
 	;;
 esac
 
-# The alias the controller chose, and the decision id for the audit trail.
-DECISION=$(python3 - "$WORKDIR/decision.json" <<'PY' || exit 5
-import json, sys
+# The decision the controller made. The whole contract is checked by one
+# parser, so a half-usable answer never reaches MCode: the alias has to be a
+# name the proxy can serve, and the decision id has to be there and look like
+# one. The two values are printed on two lines.
+DECISIONS=$(python3 - "$WORKDIR/decision.json" <<'PY' || exit 5
+import json, re, sys
+
+ALIAS = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+DECISION_ID = re.compile(r"^[0-9a-f]{16,64}$")
+
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
         body = json.load(handle)
 except Exception:
-    sys.exit(1)
+    sys.exit("the answer is not JSON")
+if not isinstance(body, dict):
+    sys.exit("the answer is not an object")
 decision = body.get("decision")
 if not isinstance(decision, dict):
-    sys.exit(1)
+    sys.exit("the answer carries no decision")
 alias = decision.get("selected_alias")
-if not isinstance(alias, str) or not alias.strip():
-    sys.exit(1)
-print(alias.strip())
+if not isinstance(alias, str) or not ALIAS.match(alias):
+    sys.exit("the decision names no usable alias")
+decision_id = decision.get("decision_id")
+if not isinstance(decision_id, str) or not DECISION_ID.match(decision_id):
+    sys.exit("the decision names no usable decision id")
+print(alias)
+print(decision_id)
 PY
-)
-[ -n "$DECISION" ] || die "the controller's answer carries no route" 5
+) || {
+	echo "$PROG: the controller's answer is not a usable decision" >&2
+	exit 5
+}
+DECISION=$(printf '%s\n' "$DECISIONS" | head -1)
+DECISION_ID=$(printf '%s\n' "$DECISIONS" | tail -1)
 
-DECISION_ID=$(python3 - "$WORKDIR/decision.json" <<'PY' 2>/dev/null || echo ""
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        body = json.load(handle)
-    print((body.get("decision") or {}).get("decision_id") or "")
-except Exception:
-    print("")
-PY
-)
-
-
-# The decision id is exported so a caller can log it next to the run. The usage
-# row of this request carries no decision id (the proxy-origin channel of
-# docs/request-usage.md names no decision), so the id is an audit reference,
-# not a join key.
+# The decision id is exported so a caller can log it next to the run. It is the
+# join key of the run's usage row: the launcher sends it in a request header
+# and the proxy relays that claim into the row (docs/request-usage.md). The
+# claim is the client's own statement - the proxy relays it and never checks
+# it - so the row is tied to the decision, not confirmed by it.
 QUOTA_ROUTER_DECISION_ID=$DECISION_ID
 export QUOTA_ROUTER_DECISION_ID
 

@@ -128,6 +128,8 @@ that gap:
   points at the proxy with the chosen alias, and runs `mcode exec --model`. It
   fails closed on a controller outage, a `409` and a malformed answer, and the
   model is chosen once per run, so a run cannot switch routes in the middle.
+  The configuration declares no context limit: the launcher has no verified
+  number to declare, and the catalogue holds the verified ones.
 - **The proxy-origin usage channel**, opened by
   `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`: one usage
   row per request MCode makes, with the decision relayed from the
