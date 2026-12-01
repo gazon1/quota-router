@@ -986,8 +986,17 @@ func TestSmokeRunKeepsTheProductionImageTag(t *testing.T) {
 // the proxy config are two files that must name the same models, and nothing else
 // ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
 func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
+	// A name configured twice is ambiguous: which entry the proxy serves is then
+	// an accident of file order, so a duplicate fails here even when one of the
+	// entries happens to be the right one.
 	served := map[string]liteLLMModel{}
 	for _, m := range readLiteLLMConfig(t).models {
+		// An entry with no model_name is not a name the proxy can serve, and an
+		// empty string would otherwise pass for one key.
+		assert.NotEmpty(t, m.name, "litellm-config.yaml: a model_list entry has no model_name")
+		_, dup := served[m.name]
+		assert.False(t, dup,
+			"litellm-config.yaml: model %q is configured more than once, so the entry the proxy serves is ambiguous", m.name)
 		served[m.name] = m
 	}
 
