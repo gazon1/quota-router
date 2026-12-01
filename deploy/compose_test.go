@@ -991,6 +991,9 @@ func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
 	// entries happens to be the right one.
 	served := map[string]liteLLMModel{}
 	for _, m := range readLiteLLMConfig(t).models {
+		// An entry with no model_name is not a name the proxy can serve, and an
+		// empty string would otherwise pass for one key.
+		assert.NotEmpty(t, m.name, "litellm-config.yaml: a model_list entry has no model_name")
 		_, dup := served[m.name]
 		assert.False(t, dup,
 			"litellm-config.yaml: model %q is configured more than once, so the entry the proxy serves is ambiguous", m.name)
