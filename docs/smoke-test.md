@@ -303,6 +303,16 @@ shell cannot turn an ordinary smoke run into a real one.
 | `QUOTA_ROUTER_LIVE_PROXY_URL` | the proxy's base URL | `http://127.0.0.1:4000` |
 | `QUOTA_ROUTER_LIVE_TASK_CLASS` | the task class the routing request names | `routine` |
 | `QUOTA_ROUTER_LIVE_PROMPT` | the prompt the model call carries | `ping` |
+| `QUOTA_ROUTER_LIVE_OVERRIDE_ALIAS` | the routing alias the run asks for, for a deployment in `manual` mode | empty - the run asks for a policy route instead |
+| `QUOTA_ROUTER_LIVE_OVERRIDE_PROVIDER` | the provider that serves that alias | empty - the catalogue maps the alias to exactly one provider |
+
+The two override variables exist because a deployment in the shipped `manual`
+mode makes no automatic selection: a route comes only from an explicit
+per-request override. A deployment in `shadow` or `active` mode needs
+neither - it answers a policy route on its own. The alias the Controller
+returns is used unchanged in either case, and the run fails when the returned
+alias is not the requested one, so a route that names the underlying model id
+cannot pass unnoticed.
 
 The defaults are the ports the production compose file publishes
 ([docs/deployment.md](./deployment.md)), so on the host deployment the script
