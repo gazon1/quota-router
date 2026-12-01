@@ -213,11 +213,13 @@ func TestLiveConfiguredDeployment(t *testing.T) {
 		t.Fatalf("the route is incomplete: alias %q, provider %q, decision %q", routed.Alias, routed.Provider, routed.DecisionID)
 	}
 	t.Logf("the controller routed the request to %s/%s", routed.Provider, routed.Alias)
-	// The alias the run asked for must be the alias the controller returned:
-	// a route that names the underlying model id instead of the routing alias
-	// would be masked by a proxy that serves both.
-	if cfg.overrideAlias != "" && routed.Alias != cfg.overrideAlias {
-		t.Fatalf("the controller returned the alias %q, want the requested alias %q", routed.Alias, cfg.overrideAlias)
+	// The route must answer what the run asked for: the alias it named and the
+	// provider that serves it. A route that names the underlying model id
+	// instead of the routing alias would be masked by a proxy that serves both,
+	// and a route that answers with the right alias under another provider
+	// sends the traffic to the wrong provider.
+	if msg := routeMismatch(routed.Alias, routed.Provider, cfg.overrideAlias, cfg.overrideProvider); msg != "" {
+		t.Fatal(msg)
 	}
 
 	// The proxy call is made in the test's own scope, like the route: the

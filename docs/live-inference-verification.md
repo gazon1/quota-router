@@ -148,4 +148,9 @@ the route it wants with `QUOTA_ROUTER_LIVE_OVERRIDE_ALIAS` (and optionally
 `QUOTA_ROUTER_LIVE_OVERRIDE_PROVIDER`). A deployment in `shadow` or `active`
 mode needs neither: it answers a policy route on its own. The alias the
 Controller returns is used unchanged in either case, and the run fails if the
-returned alias is not the requested one.
+returned route does not answer the request — a different alias, or the right
+alias under another provider.
+
+The check is a pure comparison (`routeMismatch` in `deploy/e2e/live_route.go`),
+so it is covered by a test that needs neither a deployment nor credentials:
+`go test ./deploy/e2e/ -run TestRouteMismatch`.

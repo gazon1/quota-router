@@ -311,8 +311,9 @@ mode makes no automatic selection: a route comes only from an explicit
 per-request override. A deployment in `shadow` or `active` mode needs
 neither - it answers a policy route on its own. The alias the Controller
 returns is used unchanged in either case, and the run fails when the returned
-alias is not the requested one, so a route that names the underlying model id
-cannot pass unnoticed.
+route does not answer the request: a route that names the underlying model id
+instead of the routing alias, or one that answers with the right alias under
+another provider, cannot pass unnoticed.
 
 The defaults are the ports the production compose file publishes
 ([docs/deployment.md](./deployment.md)), so on the host deployment the script
