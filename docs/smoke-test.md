@@ -25,6 +25,28 @@ configured can be verified with the second mode above
 ("Verifying the deployment you configured"), which makes one real call but
 still proves nothing about the provider's own quota semantics.
 
+## Three separate gates
+
+Each proves a different thing, and none of them substitutes for another. Only
+the last needs a credential or a deployment.
+
+| Gate | Command | Needs | Proves |
+|---|---|---|---|
+| Alias parity | `go test ./deploy/ -run TestCatalogueMatchesLiteLLMConfig` | nothing: two files on disk | Every enabled alias of the shipped catalogue is a `model_name` of `deploy/litellm-config.yaml`, configured once, with the upstream model, `api_base` and credential of the entry the catalogue names |
+| Deterministic E2E | `deploy/e2e/run-e2e.sh` | Docker, no provider key | The deployed pieces fit together: route, call, report, accounting, outage and network scenarios, the proxy answering the alias |
+| Real provider | `deploy/e2e/verify-live.sh` | a running configured deployment, plus the operator's credentials | One real call through that deployment, with the exact alias the controller returned |
+
+The first is an ordinary Go test: it runs in CI with `go test ./...`, reads
+only `config.example.yaml` and `deploy/litellm-config.yaml`, and never reaches
+the network. It catches the drift a passing E2E run cannot: the E2E
+deployment has a config of its own (`deploy/e2e/litellm-config.yaml`), so a
+missing alias in the production file would otherwise surface only on the
+host that runs it.
+
+The third is the operator action, and it is off unless `QUOTA_ROUTER_LIVE=1`.
+It never restarts or reconfigures the deployment
+([docs/live-inference-verification.md](./live-inference-verification.md)).
+
 ## What it runs
 
 | Scenario | What it asserts |
