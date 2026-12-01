@@ -273,14 +273,20 @@ Two things this does **not** give:
 
 [deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh)
 drives the legs and writes a JSONL result file. The results of the run on
-2026-12-01 (`20261201T214210Z-matrix.jsonl`) are in the table below; the raw
+2026-12-02 (`20261201T232111Z-matrix.jsonl`) are in the table below; the raw
 file is under `build/diagnostics/mcode-acceptance/` and is not committed.
 
-### Verdict: PARTIAL
+### Verdict: COMPLETE
 
-16 legs passed, one is a gap and one is an observation: **16 PASS, 1 GAP,
-1 INFO, 0 FAIL — verdict PARTIAL**. Every leg that could be
-measured passed, and the gap is named rather than counted as a pass.
+Seventeen legs passed and one is an observation: **17 PASS, 0 GAP, 1 INFO,
+0 FAIL — verdict COMPLETE**. Every leg that could be measured passed.
+
+The run before it (`20261201T214210Z-matrix.jsonl`) was **16 PASS, 1 GAP,
+1 INFO** — the gap was the Command Code leg, which the controller could not
+route at all. The health probe closed it; the Command Code leg is a plain
+`PASS` now, and the matrix still tells a gap from a pass: a leg with no route
+is reported as a `GAP` that names the controller's own state for the provider,
+and only a run that answered is a `PASS`.
 
 The controller container is the operator's, so the matrix starts it again on
 every way out of the script — including a signal. That was measured, not
@@ -357,7 +363,7 @@ find it.
 | session behaviour (`fast`, `free-coding`) | PASS | a second turn ran in the session the first turn created |
 | failure behaviour | PASS | the proxy refused the alias (`400`) and the run ended without an answer — no fallback to another model |
 | controller route (`fast`) | PASS | the controller's alias ran on MCode through the proxy |
-| controller route (`free-coding`) | GAP | the controller has no route for it — see below |
+| controller route (`free-coding`) | PASS | the controller's route ran on MCode — the health probe made the provider routable |
 | correlation | PASS | the usage row names the decision that routed the run |
 | session resume | PASS | two runs that named the same MCode session used the same controller session id and the same model |
 | controller outage | PASS | the launcher refused to run |
@@ -368,21 +374,32 @@ find it.
 | recovery | PASS | the next request was on record again |
 | last row | INFO | the row of the last request, for the record |
 
-### The gaps
+### The gaps, and the one that was closed
 
-1. **Command Code cannot be routed by the controller at all.** The candidate
-   is eliminated at the `provider_health` stage with `health_unknown`: the
-   Command Code adapter is polled like any other provider and records that the
-   provider documents no quota source — which is the observation the
-   unknown-quota opt-in needs — but it reports the health as `UNKNOWN`
-   (`NOT_PROBED`), because nothing probes Command Code. The acceptance
-   configuration lists it under `providers` with no base URL and no credential,
-   so the observation exists at runtime; the opt-in relaxes the
-   *quota* stage only, and it never overrides another hard constraint. A
-   Command Code leg therefore runs as a direct MCode → proxy call with the
-   alias named by hand, which bypasses the controller's policy by construction
-   — the matrix marks it `GAP`, not `PASS`. See
-   [docs/unknown-quota-opt-in.md](./unknown-quota-opt-in.md#the-health-stage-still-refuses-command-code-today).
+1. **Command Code could not be routed by the controller at all — the health
+   stage was the reason.** Closed in this round; the rest are still open. The candidate was eliminated at the
+   `provider_health` stage with `health_unknown`: the Command Code adapter was
+   polled like any other provider and recorded that the provider documents no
+   quota source — which is the observation the unknown-quota opt-in needs — but
+   it reported the health as `UNKNOWN` (`NOT_PROBED`), because nothing probed
+   Command Code. The opt-in relaxes the *quota* stage only, and it never
+   overrides another hard constraint.
+
+   **Fixed in this round.** The health of that provider is now observed
+   separately from its quota, by the documented model listing
+   (`GET https://api.commandcode.ai/provider/v1/models`, the catalogue
+   endpoint: no inference, no balance). The probe is opt-in by configuration —
+   without `QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` nothing is probed and
+   the health stays unknown, so a deployment that never mentions the key keeps
+   exactly the behaviour above. With the key the controller sees `HEALTHY` when
+   the provider answers and `UNAVAILABLE` when it does not, and the quota stays
+   `UNKNOWN` either way: a probe never produces a quota. See
+   [docs/unknown-quota-opt-in.md](./unknown-quota-opt-in.md#the-health-stage-observes-command-code-separately).
+
+   The matrix leg for that alias now tells the three apart: a route that ran is
+   a `PASS`, no route is a `GAP` that names the controller's own state for the
+   provider, and anything else is a `FAIL`. In the run of 2026-12-02 the leg is
+   a `PASS`: the controller routed the Command Code alias and the run answered.
 2. **The Command Code free tier is not a reliable dependency.** Earlier on
    the same day the same alias answered `429` (`rate_limited_error`, "Upstream
    model provider is temporarily unavailable") from this host, and the free

@@ -111,49 +111,48 @@ repository, with or without the opt-in:
   it, and it is selected by the controller only if every other hard constraint
   passes too.
 
-### The health stage still refuses Command Code today
+### The health stage observes Command Code separately
 
-The opt-in relaxes the **quota** stage and nothing else, and one other stage
-refuses Command Code before the opt-in can matter:
+The opt-in relaxes the **quota** stage and nothing else. The health stage is a
+separate observation, and it is no longer empty for Command Code:
 
-| Stage | Command Code, 2026-12-01 |
+| Stage | Command Code |
 |---|---|
 | `quota` | `UNKNOWN` (`UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`) — relaxed by `routing.unknown_quota_opt_in: [commandcode]` |
-| `provider_health` | **`health_unknown`** — the candidate is eliminated |
+| `provider_health` | observed by the documented model listing: `HEALTHY` when the provider answers, `UNAVAILABLE` when it does not |
 
-The Command Code adapter is polled like any other provider: it makes no
-request, needs no credential, and records that the provider documents no quota
-source. That observation is what the opt-in needs, so the quota stage now
-accepts it. But the same adapter reports the provider's health as `UNKNOWN`
-(`NOT_PROBED`): nothing probes Command Code, so the health stage eliminates the
-candidate as transient, and it does so **before** the quota stage runs.
-
-For the observation to exist at all, the deployment must list the provider:
+The probe is `GET https://api.commandcode.ai/provider/v1/models` with the
+Provider API key: the catalogue endpoint, with no inference, no model call and
+no balance read
+([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md#command-code-health-probe)).
+It is **opt-in by configuration**. Without
+`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` nothing is probed, the health
+stays `UNKNOWN` (`NOT_PROBED`) and the candidate is eliminated as before:
 
 ```yaml
 providers:
-  # no base_url, no credential: the adapter calls nothing
+  # no base_url: the quota adapter calls nothing for it
   commandcode: {}
 ```
 
-Without that entry the provider is *not observed* rather than *unsupported*, and
-no opt-in can cover it — the two are different facts, and only the second one is
-a documented absence of a quota source.
+A failed probe is `UNAVAILABLE` — the credential refused, the plan capped, the
+provider failing, the answer lost to a timeout — and the provider is excluded.
+It is never `DEGRADED`: the routing policy allows a degraded provider, and a
+provider that does not answer is not one that answers badly. The observation
+goes stale on its own (three polling intervals), so a provider that stopped
+answering stops being routed to.
 
-The opt-in does not override the health stage, and it should not: a provider
-whose health nobody observed is not one the policy can route to. The reason the
-decision carries is `health_unknown` rather than `health_not_observed`,
-because the provider *is* observed now — it is observed as unknown.
+The health answer never becomes a quota. Command Code's quota stays `UNKNOWN`
+(`UNVERIFIED`) in every snapshot, decision and status, and no probe can turn it
+into a number — the opt-in and the probe are two different facts about two
+different things.
 
-So with the opt-in in place the controller still answers `409` with
-`health_unknown` for a Command Code request, and a Command Code leg runs
-as a **direct MCode → LiteLLM call with the alias named by hand** — outside the
-controller's policy. That is a gap, not a pass, and it is recorded as one in
-[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
+Without the entry under `providers` the provider is *not observed* rather than
+*unsupported*, and no opt-in can cover it — the two are different facts, and
+only the second one is a documented absence of a quota source.
 
-Wiring a Command Code health source (a documented quota API, or a health probe
-that is not a quota reading) is a separate change; the opt-in does not stand in
-for it.
+A provider whose health nobody observed is still not one the policy can route
+to, so the opt-in does not override the health stage, and it should not.
 
 No undocumented endpoint, scraping, billing inference or quota estimation is
 used to obtain a quota reading for Command Code, and none may be added to
@@ -164,8 +163,10 @@ replace this opt-in.
 1. Add the provider or model id to `routing.unknown_quota_opt_in` and restart
    the controller. The startup log names the mode; the status endpoint lists
    the opt-in. A provider that documents no quota API must also be listed under
-   `providers` (with no base URL and no credential), or its quota stays
-   unobserved and the opt-in has nothing to cover.
+   `providers` (with no base URL), or its quota stays unobserved and the opt-in
+   has nothing to cover. Its health is observed separately: a credential
+   (`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY`) enables the probe, and
+   without one the provider is excluded as unobserved.
 2. Watch the decision explanations: a route that rests on the opt-in carries
    `quota_unknown_opt_in` and `quota_state: UNKNOWN`.
 3. Revert the entry to return to the conservative default. The change is a

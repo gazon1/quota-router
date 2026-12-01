@@ -252,6 +252,9 @@ type call struct {
 	Model     string `json:"model"`
 	BodyBytes int    `json:"body_bytes"`
 	Stream    bool   `json:"stream"`
+	// QuotaRouterHeader says whether the request carried a header of the
+	// Quota Router's own naming. No header value is ever recorded.
+	QuotaRouterHeader bool `json:"quota_router_header"`
 }
 
 // callLog reads the double's call log. The log lives in the deployment's own

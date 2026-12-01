@@ -264,14 +264,15 @@ class SessionIdentityTest(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertFalse(os.path.exists(self.config), "MCode was started")
 
-    def test_the_same_session_twice_is_one_identity(self):
+    def test_the_same_session_twice_is_refused(self):
+        # MCode would see the flag twice, and how a CLI reads a repeated flag
+        # is not the launcher's to rely on: one session, one flag.
         run = self.run_launcher([
             "--cwd", self.directory.name,
             "--", "--session", "mvs_same", "--session", "mvs_same", "PONG",
         ])
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(self.controller_session(), "mvs_same")
-        self.assertIn("scope=affinity", run.stdout)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertFalse(os.path.exists(self.config), "MCode was started")
 
     def test_a_session_without_a_value_is_refused(self):
         for name, arguments in (
@@ -502,6 +503,103 @@ class TimeoutTest(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 4, run.stderr)
         self.assertLess(elapsed, 30, "the launcher waited for the answer")
+
+
+class SignalDuringMCodeTest(unittest.TestCase):
+    """A signal while MCode itself is running (review finding: pre-merge check 1).
+
+    The other signal test measures the launcher while it waits for the
+    controller. This one measures the run: MCode is up and working when the
+    signal arrives, so the launcher has to stop MCode, leave nothing of it
+    behind - neither the process nor the tool call it started - remove its
+    temporary files and say which signal it was.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.temporary = os.path.join(self.directory.name, "tmp")
+        os.mkdir(self.temporary)
+        self.config = os.path.join(self.directory.name, "config.yaml")
+        self.pid_file = os.path.join(self.directory.name, "mcode.pid")
+        self.child_pid_file = os.path.join(self.directory.name, "mcode-child.pid")
+        # A fake MCode that works for a long time and starts a child of its
+        # own, the way a tool call does.
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "sleep 120 &\n"
+                "echo $! >\"$FAKE_MCODE_CHILD_PID\"\n"
+                "echo $$ >\"$FAKE_MCODE_PID\"\n"
+                "sleep 120\n"
+            )
+        os.chmod(self.mcode, 0o755)
+        StubController.body = json.dumps(GOOD_DECISION).encode("utf-8")
+        StubController.requests = []
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), StubController)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.address = "http://127.0.0.1:%d" % self.server.server_port
+
+    def wait_for(self, path, timeout=30):
+        """Wait until a file exists and return its content."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    return handle.read().strip()
+            time.sleep(0.05)
+        self.fail("%s never appeared" % path)
+
+    def wait_until_gone(self, pid, timeout=30):
+        """Wait until a process is no longer there."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                return
+            time.sleep(0.05)
+        self.fail("the process %d is still running" % pid)
+
+    def test_a_termination_ends_the_mcode_run_and_leaves_nothing_behind(self):
+        environment = dict(os.environ)
+        environment.update({
+            "TMPDIR": self.temporary,
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "FAKE_MCODE_CONFIG": self.config,
+            "FAKE_MCODE_PID": self.pid_file,
+            "FAKE_MCODE_CHILD_PID": self.child_pid_file,
+        })
+        process = subprocess.Popen(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # The signal may only arrive once MCode is running, or the test would
+        # measure the route request again.
+        mcode_pid = int(self.wait_for(self.pid_file))
+        child_pid = int(self.wait_for(self.child_pid_file))
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail("the launcher did not stop after SIGTERM")
+
+        self.assertEqual(process.returncode, 143)
+        self.assertEqual(os.listdir(self.temporary), [], "the temporary files are left behind")
+        self.wait_until_gone(mcode_pid)
+        self.wait_until_gone(child_pid)
 
 
 if __name__ == "__main__":

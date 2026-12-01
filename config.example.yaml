@@ -107,6 +107,13 @@ providers:
   # without a credential: its adapter calls nothing and records that no quota
   # source exists. Without the entry the provider stays "not observed", and an
   # operator's unknown-quota opt-in cannot cover it.
+  #
+  # A credential is what enables the provider's health probe: with
+  # QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY set, the controller asks the
+  # documented model listing whether the provider answers, and a provider that
+  # does not answer is excluded from routing. Without the credential nothing is
+  # probed, the health stays unknown, and the provider is excluded as well.
+  # The quota verdict is UNKNOWN either way - a probe never produces a quota.
   # commandcode: {}
 
 polling:

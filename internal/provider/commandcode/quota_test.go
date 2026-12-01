@@ -13,7 +13,7 @@ import (
 // documented quota API the result is UNKNOWN with a clear reason and no values.
 // Zero remaining, AVAILABLE and any invented window all fail here.
 func TestFetchReportsUnsupportedNotZero(t *testing.T) {
-	snap, state := Adapter{}.Fetch(context.Background())
+	snap, state := (&Adapter{}).Fetch(context.Background())
 
 	got, reason := snap.State()
 	assert.Equal(t, quota.QuotaUnknown, got)
@@ -35,8 +35,12 @@ func TestFetchReportsUnsupportedNotZero(t *testing.T) {
 	}
 }
 
-// The "do not ship a speculative /alpha client" criterion needs no test of its
-// own: Adapter has no fields, so there is no endpoint to aim and no transport to
-// replace. A request-intercepting test would prove a fact about http.DefaultTransport
-// rather than about this adapter, and would stop catching anything the day a
-// custom transport were introduced.
+// The "do not ship a speculative /alpha client" criterion holds for the health
+// probe as well: the adapter has exactly one endpoint, the documented model
+// listing, and no quota source is ever named. health_test.go checks which route
+// the adapter asks; this checks that the quota source stays empty.
+func TestNoQuotaSourceIsEverNamed(t *testing.T) {
+	snap, _ := (&Adapter{}).Fetch(context.Background())
+	assert.Equal(t, Source, snap.Source)
+	assert.NotContains(t, snap.Source, "http")
+}

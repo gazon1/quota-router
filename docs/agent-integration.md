@@ -144,22 +144,48 @@ a reporter that cannot tell the two apart names one channel and stays simple,
 while one that can — a provider count beside a locally counted one — names
 both.
 
-## The proxy channel is opt-in, and this agent does not use it
+## The two usage channels
 
-The proxy can report attempts itself: `deploy/custom_callbacks.py` is a LiteLLM
-callback that posts one usage row per attempt
-([docs/request-usage.md](./request-usage.md#the-proxy-channel-the-litellm-callback-shim)).
-It is **opt-in**, and the switch is the request's `metadata`: without a
-`request_id` in the metadata the shim reports nothing, because a report of its
-own would be a second row for an attempt somebody else may have reported
-already.
+An attempt reaches the usage store on one of two channels, and a deployment
+that runs both has to decide which one counts.
+
+| Channel | Who writes the row | How it is opened |
+|---|---|---|
+| **agent-origin** | the client itself, with `POST /v1/usage` | always available; the client reports what it did |
+| **proxy-origin** | the proxy's callback shim, `deploy/custom_callbacks.py` | closed by default; opened by naming the served aliases in `QUOTA_ROUTER_PROXY_ORIGIN` |
+
+Both are described in
+[docs/request-usage.md](./request-usage.md#the-proxy-origin-channel). The short
+version: the agent-origin row names the decision that routed the attempt, and
+the proxy-origin row cannot — the proxy never saw the routing decision, so it
+reports the attempt under the proxy's own call id, with attempt 1 and no
+decision.
 
 The Go agent in `internal/agent` sends **no** `metadata` object — `ProxyRequest`
-rewrites the `model` field and sets the `X-Request-Id` header, and nothing
-else — so the shim stays silent for its requests and the two channels never
-write the same attempt twice. A client that wants the proxy channel instead of
-the agent's own report sends the metadata itself and does not report the
-attempt itself.
+rewrites the `model` field, sets the `X-Request-Id` header and nothing else —
+and it reports its own attempts, so it is an agent-origin client. Whether the
+proxy also writes a row for it depends on the proxy-origin channel and on the
+self-reported secret.
+
+### What the agent's attempt is on record as
+
+| Proxy-origin channel | `Client.SelfReportedSecret` | Rows for the agent's attempt |
+|---|---|---|
+| closed | unset | **one** — the agent's own row |
+| closed | set | **one** — the agent's own row; the channel is closed, so the header has nothing to silence |
+| open | unset | **two** — the agent's row and a proxy-origin row; the attempt is on record twice |
+| open | set to the deployment's secret | **one** — the agent's own row; the proxy stays silent for that request |
+| open | set to another value | **two** — a forged header is not a promise, so the proxy counts the request like any other |
+
+The double row is the safe direction to fail in, which is why an empty secret
+is not an error: it costs a duplicate, not a missing attempt. A deployment that
+opens the proxy-origin channel **and** runs the Go agent sets the same secret
+on both sides.
+
+MCode is the other half of this table: it cannot report usage at all, so with
+the proxy-origin channel closed its attempts are missing from the accounting
+altogether. That is the reason the channel exists — the launcher, not the
+proxy, is what accounts for an MCode run.
 
 ## When the controller is unavailable
 
@@ -465,9 +491,10 @@ decision per run). The measurements and the gaps are in
   Switching models mid-turn is a context rebuild from a checkpoint, not a retry,
   and it is the agent's decision.
 - **A LiteLLM callback shim** — [#69](https://github.com/gazon1/quota-router/issues/69).
-  It exists, as a deployment file (`deploy/custom_callbacks.py`), and is opt-in
-  per request through the request metadata. This document covers the agent
-  report channel, and the agent sends no metadata, so the two never overlap.
+  It exists, as a deployment file (`deploy/custom_callbacks.py`), and it is
+  opt-in: per request through the request metadata, and per deployment through
+  the proxy-origin channel. The two channels above describe when it writes a
+  row and when it stays silent.
 - **Prometheus metrics and telemetry** — [#23](https://github.com/gazon1/quota-router/issues/23),
   [#26](https://github.com/gazon1/quota-router/issues/26). The controller's own
   Prometheus endpoint is a separate surface

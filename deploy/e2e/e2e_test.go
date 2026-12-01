@@ -149,6 +149,8 @@ func TestDeploymentSmoke(t *testing.T) {
 	phaseAgentLifecycle(t, ctx, run)
 	// What the proxy's callback channel records about the attempts it served.
 	phaseCallbackChannel(t, ctx, run)
+	// The deployment's own credential stays at the proxy.
+	phaseSecretHeader(t, ctx, run)
 	// The provider double keeps no field of a request it does not expect.
 	phaseCallLogSafety(t, run)
 	// The controller fails closed, the manual route serves the outage and
@@ -203,6 +205,16 @@ func phaseCallbackChannel(t *testing.T, ctx context.Context, run *smokeRun) {
 
 	t.Run("a client that names its decision gets it into the row", func(t *testing.T) {
 		scenarioProxyOriginDecisionID(t, ctx, run)
+	})
+}
+
+// phaseSecretHeader proves that the credential a client uses to report its
+// own attempts stays at the proxy.
+//
+// It needs the deployment that the phases before it left serving.
+func phaseSecretHeader(t *testing.T, ctx context.Context, run *smokeRun) {
+	t.Run("the self-reported secret does not reach the provider", func(t *testing.T) {
+		scenarioSecretHeaderStaysAtTheProxy(t, ctx, run)
 	})
 }
 

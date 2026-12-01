@@ -34,10 +34,15 @@ providers:
   minimax:
     base_url: https://www.minimax.io/v1
   # Command Code documents no quota API, so its quota stays UNKNOWN
-  # (issue #125). The adapter records that fact and calls nothing, so this
-  # entry needs no base_url and no credential. Listing it is what makes the
-  # quota reason observable at all: without the entry the provider would be
-  # "not observed" rather than "unsupported", and no opt-in could cover it.
+  # (issue #125). The adapter records that fact and calls nothing for it, so
+  # this entry needs no base_url. Listing it is what makes the quota reason
+  # observable at all: without the entry the provider would be "not observed"
+  # rather than "unsupported", and no opt-in could cover it.
+  #
+  # The credential (QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY) is what
+  # enables the health probe: the controller asks the documented model listing
+  # whether the provider answers, and a provider nobody probed stays unknown
+  # and is excluded from routing. The quota verdict is unaffected either way.
   commandcode: {}
 routing:
   # The acceptance stack selects by itself, so the launcher can be measured

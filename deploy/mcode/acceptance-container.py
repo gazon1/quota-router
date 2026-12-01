@@ -8,21 +8,33 @@ container has to carry the compose labels of the acceptance project, and
 anything else is refused: a wrong name in the environment must not be able to
 stop a production controller (issue #124).
 
+A name is not an identity either: between the check and the stop the name can
+point at another container. So the check answers with the id of the container
+it accepted, and the stop is done by that id, with the compose labels checked
+again on that very id. A container that took the name in the meantime is
+never stopped, and only the container that was stopped is started again
+(issue #127).
+
 Usage:
     acceptance-container.py check <container> [project]
+    acceptance-container.py stop --id <id> [--project <p>] [--service <s>]
     acceptance-container.py start <container>
+    acceptance-container.py start --id <id>
 
 Exit codes:
     0  the container is the acceptance controller / it runs again
     1  the container is refused / it could not be started
     2  the container could not be examined at all
 
-The expected project defaults to the acceptance project of the runbook
-(QUOTA_ROUTER_ACCEPTANCE_PROJECT), the expected service to
-`quota-controller` (QUOTA_ROUTER_ACCEPTANCE_SERVICE).
+`check` prints the id of the container it accepted on stdout; every refusal is
+printed with its reason on stderr. The expected project defaults to the
+acceptance project of the runbook (QUOTA_ROUTER_ACCEPTANCE_PROJECT), the
+expected service to `quota-controller` (QUOTA_ROUTER_ACCEPTANCE_SERVICE).
 """
+import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,61 +45,154 @@ DEFAULT_SERVICE = "quota-controller"
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 
+# A container id is hex: the full id has 64 characters, the short one 12. A
+# name is not an id, so a name can never be passed where an id is expected.
+ID_PATTERN = re.compile(r"^[0-9a-f]{12,64}$")
 
-def inspect(container, template):
-    """The value of one inspect template for the container, or None on failure."""
+
+def inspect_container(reference):
+    """The whole inspection of a container, or None when it cannot be read.
+
+    One call, so the id and the labels belong to the same container: two calls
+    could read two different containers.
+    """
     result = subprocess.run(
-        ["docker", "inspect", "-f", template, container],
+        ["docker", "inspect", reference],
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         return None
-    return result.stdout.strip()
-
-
-def compose_labels(container):
-    """The compose labels of the container, or None when they cannot be read."""
-    raw = inspect(container, "{{json .Config.Labels}}")
-    if raw is None or raw == "":
-        return None
     try:
-        labels = json.loads(raw)
+        data = json.loads(result.stdout)
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        return None
+    return data[0]
+
+
+def labels_of(entry):
+    """The compose labels of an inspected container."""
+    config = entry.get("Config")
+    labels = config.get("Labels") if isinstance(config, dict) else None
     return labels if isinstance(labels, dict) else {}
 
 
-def check(container, project, service):
-    """Whether the container belongs to the acceptance project."""
-    labels = compose_labels(container)
-    if labels is None:
-        print("the container %s could not be examined, so it is not touched" % container)
-        return 2
+def is_running(entry):
+    """Whether an inspected container runs."""
+    state = entry.get("State")
+    return bool(state.get("Running")) if isinstance(state, dict) else False
+
+
+def check_labels(entry, reference, project, service):
+    """The refusal of a container whose labels are not the acceptance ones."""
+    labels = labels_of(entry)
     actual_project = labels.get(PROJECT_LABEL, "")
     actual_service = labels.get(SERVICE_LABEL, "")
     if not actual_project or not actual_service:
         print(
             "the container %s carries no compose labels, so it is not the acceptance controller"
-            % container
+            % reference,
+            file=sys.stderr,
         )
         return 1
     if actual_project != project:
         print(
             "the container %s belongs to the compose project %s, not %s, so it is not touched"
-            % (container, actual_project, project)
+            % (reference, actual_project, project),
+            file=sys.stderr,
         )
         return 1
     if actual_service != service:
         print(
             "the container %s belongs to the compose service %s, not %s, so it is not touched"
-            % (container, actual_service, service)
+            % (reference, actual_service, service),
+            file=sys.stderr,
         )
         return 1
     return 0
 
 
-def start(container):
+def resolves_to_itself(entry, container_id):
+    """Whether the inspected container is the one the id names."""
+    full_id = entry.get("Id")
+    if not isinstance(full_id, str) or not full_id:
+        return False
+    return full_id.lower().startswith(container_id.lower())
+
+
+def check(container, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+    """Whether the container belongs to the acceptance project.
+
+    Returns (code, container_id). The id is empty when the container is
+    refused.
+    """
+    entry = inspect_container(container)
+    if entry is None:
+        print(
+            "the container %s could not be examined, so it is not touched" % container,
+            file=sys.stderr,
+        )
+        return 2, ""
+    code = check_labels(entry, container, project, service)
+    if code != 0:
+        return code, ""
+    container_id = entry.get("Id")
+    if not isinstance(container_id, str) or not container_id:
+        print("the container %s has no id, so it is not touched" % container, file=sys.stderr)
+        return 2, ""
+    print(container_id)
+    return 0, container_id
+
+
+def stop(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+    """Stop exactly this container, after checking its labels again.
+
+    The stop is done by the id, so a container that took the name in the
+    meantime is not stopped. The labels are read from that same id, so a
+    container of another project is not stopped either.
+    """
+    if not ID_PATTERN.match(container_id):
+        print("%s is not a container id, so nothing is stopped" % container_id, file=sys.stderr)
+        return 2
+    entry = inspect_container(container_id)
+    if entry is None:
+        print(
+            "the container %s could not be examined, so nothing is stopped" % container_id,
+            file=sys.stderr,
+        )
+        return 2
+    if not resolves_to_itself(entry, container_id):
+        print(
+            "the container %s does not resolve to itself, so nothing is stopped" % container_id,
+            file=sys.stderr,
+        )
+        return 2
+    code = check_labels(entry, container_id, project, service)
+    if code != 0:
+        return code
+    result = subprocess.run(
+        ["docker", "stop", container_id],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        reason = ""
+        for line in (result.stderr or "").splitlines():
+            if line.strip():
+                reason = line.strip()
+                break
+        print(
+            "the container %s could not be stopped: %s"
+            % (container_id, reason or "no reason given"),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def start_container(container):
     """Start the container and wait until it runs again.
 
     The start is retried: a start that races the stop that is still running
@@ -97,28 +202,100 @@ def start(container):
     for _ in range(3):
         subprocess.run(["docker", "start", container], capture_output=True, text=True)
         time.sleep(1)
-        if inspect(container, "{{.State.Running}}") == "true":
+        entry = inspect_container(container)
+        if entry is not None and is_running(entry):
             return 0
-    print("the container %s could not be started again" % container)
+    print("the container %s could not be started again" % container, file=sys.stderr)
     return 1
 
 
-def main(argv):
-    if len(argv) < 3:
-        print("usage: acceptance-container.py check <container> [project] | start <container>", file=sys.stderr)
+def start(container, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+    """Start the container by name, after checking that it is ours."""
+    entry = inspect_container(container)
+    if entry is None:
+        print(
+            "the container %s does not exist, so nothing is started" % container,
+            file=sys.stderr,
+        )
         return 2
-    command = argv[1]
-    container = argv[2]
+    code = check_labels(entry, container, project, service)
+    if code != 0:
+        return code
+    return start_container(container)
+
+
+def start_by_id(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+    """Start exactly the container this id names, and nothing else.
+
+    A container that took the name in the meantime is not started: the id
+    vanished with the container it named.
+    """
+    if not ID_PATTERN.match(container_id):
+        print("%s is not a container id, so nothing is started" % container_id, file=sys.stderr)
+        return 2
+    entry = inspect_container(container_id)
+    if entry is None:
+        print(
+            "the container %s does not exist any more, so nothing is started" % container_id,
+            file=sys.stderr,
+        )
+        return 2
+    if not resolves_to_itself(entry, container_id):
+        print(
+            "the container %s does not resolve to itself, so nothing is started" % container_id,
+            file=sys.stderr,
+        )
+        return 2
+    code = check_labels(entry, container_id, project, service)
+    if code != 0:
+        return code
+    return start_container(container_id)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Decide whether the acceptance matrix may stop a container.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    check_command = commands.add_parser("check", help="check the ownership of a container")
+    check_command.add_argument("container", help="the container, by name or by id")
+    check_command.add_argument("project", nargs="?", help="the compose project to expect")
+
+    stop_command = commands.add_parser("stop", help="stop a container by id")
+    stop_command.add_argument("--id", required=True, help="the id of the container to stop")
+    stop_command.add_argument("--project", help="the compose project to expect")
+    stop_command.add_argument("--service", help="the compose service to expect")
+
+    start_command = commands.add_parser("start", help="start a container again")
+    start_command.add_argument("container", nargs="?", help="the container, by name or by id")
+    start_command.add_argument("--id", help="the id of the container to start")
+
+    arguments = parser.parse_args(argv[1:])
     project = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_PROJECT", DEFAULT_PROJECT)
     service = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_SERVICE", DEFAULT_SERVICE)
-    if command == "check":
-        if len(argv) > 3:
-            project = argv[3]
-        return check(container, project, service)
-    if command == "start":
-        return start(container)
-    print("unknown command %s" % command, file=sys.stderr)
-    return 2
+
+    if arguments.command == "check":
+        if arguments.project:
+            project = arguments.project
+        code, _ = check(arguments.container, project, service)
+        return code
+
+    if arguments.command == "stop":
+        if arguments.project:
+            project = arguments.project
+        if arguments.service:
+            service = arguments.service
+        return stop(arguments.id, project, service)
+
+    if arguments.command == "start":
+        if arguments.id:
+            return start_by_id(arguments.id, project, service)
+        if arguments.container:
+            return start(arguments.container, project, service)
+        parser.error("start needs a container or an --id")
+
+    parser.error("unknown command %s" % arguments.command)
 
 
 if __name__ == "__main__":

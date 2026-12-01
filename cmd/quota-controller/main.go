@@ -204,11 +204,19 @@ func pollingTargets(cfg config.Config) ([]poll.Target, error) {
 			}
 			targets = append(targets, poll.Target{Name: name, Source: a})
 		case commandcode.Provider:
-			// The adapter makes no request: it records that the provider
-			// documents no quota source at all. That is the observation the
-			// operator's unknown-quota opt-in needs, and it needs no
-			// credential, so none is required and none is used.
-			targets = append(targets, poll.Target{Name: name, Source: commandcode.Adapter{}})
+			// The adapter records that the provider documents no quota source
+			// at all. That is the observation the operator's unknown-quota
+			// opt-in needs.
+			//
+			// Health is observed separately, by the documented model listing,
+			// and only when a credential is configured: a provider nobody
+			// probed stays unknown and is excluded from routing, so the
+			// opt-in never carries a provider whose availability is unknown.
+			a, err := commandcode.New(p, cfg.Polling.RequestTimeout)
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, poll.Target{Name: name, Source: a})
 		default:
 			return nil, fmt.Errorf("providers.%s: no quota adapter for this provider", name)
 		}

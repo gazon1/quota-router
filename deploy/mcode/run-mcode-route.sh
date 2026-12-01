@@ -168,6 +168,10 @@ command -v "$MCODE_BIN" >/dev/null 2>&1 || die "the MCode binary '$MCODE_BIN' is
 # Every argument is scanned, not only the first --session: two different ids
 # among the MCode arguments are as much a contradiction as one id on each
 # side, and the run must not start with an identity nobody can name.
+#
+# A repeated --session among the MCode arguments is refused too: MCode would
+# see the flag twice, and how a given CLI reads a repeated flag is not the
+# launcher's to rely on. One session, one flag.
 SESSION_FROM_ARGS=""
 waiting_for_session=0
 for argument in "$@"; do
@@ -176,6 +180,12 @@ for argument in "$@"; do
 		[ -n "$argument" ] || die "--session needs a value"
 		if [ -n "$SESSION_ID" ] && [ "$SESSION_ID" != "$argument" ]; then
 			die "two different sessions were named ($SESSION_ID and $argument)"
+		fi
+		if [ "$SESSION_FROM_ARGS" = "1" ]; then
+			# MCode would see the flag twice. How a CLI reads a repeated flag
+			# is the CLI's own business, so the launcher refuses instead of
+			# relying on it: one session, one flag.
+			die "the session was named twice"
 		fi
 		SESSION_ID=$argument
 		SESSION_FROM_ARGS=1
@@ -211,7 +221,10 @@ cleanup() {
 }
 stop_child() {
 	[ -n "$CHILD_PID" ] || return 0
-	kill "-$1" "$CHILD_PID" 2>/dev/null || true
+	# The group goes with the child: a tool call the run had started must not
+	# keep running after the run ended. The group exists only while the child
+	# leads one, so the second attempt stops the child alone.
+	kill "-$1" "-$CHILD_PID" 2>/dev/null || kill "-$1" "$CHILD_PID" 2>/dev/null || true
 	wait "$CHILD_PID" 2>/dev/null || true
 	CHILD_PID=""
 }
@@ -233,6 +246,12 @@ on_terminate() {
 trap cleanup EXIT
 trap on_interrupt INT
 trap on_terminate TERM
+
+# Every background child of this launcher leads its own process group. A signal
+# then reaches the whole group, so a tool call MCode had started stops with the
+# run instead of outliving it. The group kill falls back to the child alone, so
+# a shell without job control still stops MCode itself.
+set -m
 
 # The route request. The capabilities are what the run needs, not what MCode
 # might use: the launcher never sends a prompt, a tool payload or a source

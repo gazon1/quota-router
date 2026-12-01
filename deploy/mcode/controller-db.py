@@ -4,8 +4,10 @@
 The database lives in the controller's volume, so a read takes a snapshot of it
 first: the controller's own backup tool writes a consistent copy (VACUUM INTO)
 inside the container, the copy is brought to the host, and the copy is checked
-there. A snapshot that could not be taken is a failed read - never an empty
-database, which would read as a controller that lost its rows.
+there. Every snapshot has a path of its own inside the container, so two
+acceptance runs that share the container do not overwrite or delete each
+other's copy. A snapshot that could not be taken is a failed read - never an
+empty database, which would read as a controller that lost its rows.
 
 The wait for a row is bounded and says what it saw. A usage report leaves the
 request path - it is posted by a background task - so the row of a request can
@@ -37,13 +39,30 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 
 # The controller binary inside the container. It takes the snapshot the read
 # works on.
 CONTROLLER_BIN = "/usr/local/bin/quota-controller"
 # Where the snapshot is written inside the container. The container's own
 # volume, not a path of the host.
-TARGET = "/var/lib/quota-router/acceptance-snapshot.db"
+TARGET_DIR = "/var/lib/quota-router"
+
+
+def snapshot_target(out):
+    """The path of one snapshot inside the container.
+
+    Every snapshot gets its own path: two acceptance runs that share the
+    container must not overwrite each other's copy, and must not delete it
+    either. The name of the host file is part of it, so a snapshot that is
+    looked at in the container is traceable to the file it came from.
+    """
+    name = os.path.basename(out) or "snapshot"
+    name = "".join(
+        character if character.isalnum() or character in "-_." else "-"
+        for character in name
+    )
+    return "%s/acceptance-snapshot-%s-%s.db" % (TARGET_DIR, name, uuid.uuid4().hex)
 
 
 def run(command):
@@ -76,27 +95,39 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
 
     Returns (ok, reason). A snapshot that could not be taken is a failed read,
     never an empty database.
+
+    The copy inside the container has a path of its own, and it is removed
+    again on every way out - a copy that failed to reach the host leaves
+    nothing behind, and the removal never touches the copy of another run.
     """
     if os.path.exists(out):
         os.remove(out)
-    result = run([
-        "docker", "exec", container, controller_bin, "backup", "--path", db, TARGET,
-    ])
-    if result.returncode != 0:
-        return False, "the controller's backup failed: %s" % (
-            first_line(result.stderr) or "no reason given"
-        )
-    result = run(["docker", "cp", "%s:%s" % (container, TARGET), out])
-    # The copy in the container is of no use to anybody else.
-    run(["docker", "exec", container, "rm", "-f", TARGET])
-    if result.returncode != 0:
-        return False, "the snapshot did not reach the host: %s" % (
-            first_line(result.stderr) or "no reason given"
-        )
-    ok, reason = check_snapshot(out)
-    if not ok:
-        os.remove(out)
-    return ok, reason
+    target = snapshot_target(out)
+    try:
+        result = run([
+            "docker", "exec", container, controller_bin, "backup", "--path", db, target,
+        ])
+        if result.returncode != 0:
+            return False, "the controller's backup failed: %s" % (
+                first_line(result.stderr) or "no reason given"
+            )
+        result = run(["docker", "cp", "%s:%s" % (container, target), out])
+        if result.returncode != 0:
+            # A copy that did not arrive is not a database: it must not be
+            # left behind to be read as one.
+            if os.path.exists(out):
+                os.remove(out)
+            return False, "the snapshot did not reach the host: %s" % (
+                first_line(result.stderr) or "no reason given"
+            )
+        ok, reason = check_snapshot(out)
+        if not ok and os.path.exists(out):
+            os.remove(out)
+        return ok, reason
+    finally:
+        # The copy in the container is of no use to anybody else, and it is
+        # this run's own file.
+        run(["docker", "exec", container, "rm", "-f", target])
 
 
 def where(filters):

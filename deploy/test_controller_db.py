@@ -13,6 +13,7 @@ import os
 import subprocess
 import sqlite3
 import tempfile
+import threading
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +31,12 @@ import sys
 STATE = os.environ["STUB_STATE"]
 DB = os.path.join(STATE, "db.sqlite")
 COUNTER = os.path.join(STATE, "calls")
+LOG = os.environ.get("STUB_LOG")
+
+arguments = sys.argv[1:]
+if LOG:
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write(" ".join(arguments) + "\\n")
 
 
 def count():
@@ -47,7 +54,6 @@ def bump():
         handle.write(str(value))
 
 
-arguments = sys.argv[1:]
 if arguments[0] == "exec":
     container = arguments[1]
     if "backup" in arguments:
@@ -84,6 +90,9 @@ if arguments[0] == "exec":
     sys.exit(1)
 if arguments[0] == "cp":
     container, _, inner = arguments[1].partition(":")
+    if os.environ.get("STUB_CP_FAIL"):
+        sys.stderr.write("the copy failed\\n")
+        sys.exit(1)
     path = os.path.join(STATE, "container", inner.lstrip("/"))
     shutil.copyfile(path, arguments[2])
     sys.exit(0)
@@ -125,6 +134,7 @@ class ControllerDbTest(unittest.TestCase):
         connection.commit()
         connection.close()
         self.snapshot = os.path.join(self.directory.name, "snapshot.db")
+        self.log = os.path.join(self.state, "docker.log")
         self.row = {
             "request_id": "proxy-call-1",
             "provider": "minimax",
@@ -135,16 +145,19 @@ class ControllerDbTest(unittest.TestCase):
             "received_at": "2026-12-01T19:05:54Z",
         }
 
-    def run_helper(self, *arguments, insert_after=None, row=None, corrupt=False):
+    def run_helper(self, *arguments, insert_after=None, row=None, corrupt=False, cp_fail=False):
         environment = dict(os.environ)
         environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
         environment["STUB_STATE"] = self.state
+        environment["STUB_LOG"] = self.log
         if insert_after is not None:
             environment["STUB_INSERT_AFTER"] = str(insert_after)
         if row is not None:
             environment["STUB_ROW"] = json.dumps(row)
         if corrupt:
             environment["STUB_CORRUPT"] = "1"
+        if cp_fail:
+            environment["STUB_CP_FAIL"] = "1"
         return subprocess.run(
             [HELPER] + list(arguments),
             env=environment,
@@ -153,11 +166,31 @@ class ControllerDbTest(unittest.TestCase):
             timeout=120,
         )
 
-    def snapshot_arguments(self):
+    def snapshot_arguments(self, out=None):
         return (
             "snapshot", "--container", "controller", "--db", "/var/lib/db.sqlite",
-            "--out", self.snapshot,
+            "--out", out or self.snapshot,
         )
+
+    def container_files(self):
+        """The files that are left in the container."""
+        found = []
+        for root, _, names in os.walk(os.path.join(self.state, "container")):
+            for name in names:
+                found.append(os.path.join(root, name))
+        return found
+
+    def backup_targets(self):
+        """The path every snapshot was written to inside the container."""
+        targets = []
+        if not os.path.exists(self.log):
+            return targets
+        with open(self.log, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if "backup" in parts:
+                    targets.append(parts[-1])
+        return targets
 
     def await_arguments(self, *extra):
         return (
@@ -235,6 +268,141 @@ class ControllerDbTest(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 1)
         self.assertIn("not readable", run.stderr)
+
+
+class SnapshotPathTest(unittest.TestCase):
+    """Every snapshot has a path of its own inside the container."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = os.path.join(self.directory.name, "state")
+        os.makedirs(self.state)
+        self.stub = os.path.join(self.directory.name, "docker")
+        with open(self.stub, "w", encoding="utf-8") as handle:
+            handle.write(STUB)
+        os.chmod(self.stub, 0o755)
+        self.database = os.path.join(self.state, "db.sqlite")
+        connection = sqlite3.connect(self.database)
+        connection.executescript(SCHEMA)
+        connection.commit()
+        connection.close()
+        self.log = os.path.join(self.state, "docker.log")
+
+    def run_helper(self, *arguments, cp_fail=False):
+        environment = dict(os.environ)
+        environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
+        environment["STUB_STATE"] = self.state
+        environment["STUB_LOG"] = self.log
+        if cp_fail:
+            environment["STUB_CP_FAIL"] = "1"
+        return subprocess.run(
+            [HELPER] + list(arguments),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def snapshot_arguments(self, out):
+        return (
+            "snapshot", "--container", "controller", "--db", "/var/lib/db.sqlite",
+            "--out", out,
+        )
+
+    def container_files(self):
+        found = []
+        for root, _, names in os.walk(os.path.join(self.state, "container")):
+            for name in names:
+                found.append(os.path.join(root, name))
+        return found
+
+    def backup_targets(self):
+        targets = []
+        if not os.path.exists(self.log):
+            return targets
+        with open(self.log, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if "backup" in parts:
+                    targets.append(parts[-1])
+        return targets
+
+    def test_a_snapshot_is_written_to_a_path_of_its_own(self):
+        out = os.path.join(self.directory.name, "snapshot.db")
+        run = self.run_helper(*self.snapshot_arguments(out))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        targets = self.backup_targets()
+        self.assertEqual(len(targets), 1)
+        self.assertTrue(targets[0].startswith("/var/lib/quota-router/"), targets[0])
+        self.assertNotEqual(targets[0], "/var/lib/quota-router/acceptance-snapshot.db")
+
+    def test_the_copy_in_the_container_is_removed_again(self):
+        out = os.path.join(self.directory.name, "snapshot.db")
+        run = self.run_helper(*self.snapshot_arguments(out))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.container_files(), [])
+
+    def test_two_parallel_snapshots_do_not_share_their_path(self):
+        # Two acceptance runs that share the container must not overwrite or
+        # delete each other's copy.
+        first = os.path.join(self.directory.name, "first.db")
+        second = os.path.join(self.directory.name, "second.db")
+        runs = {}
+
+        def take(name, out):
+            runs[name] = self.run_helper(*self.snapshot_arguments(out))
+
+        threads = [
+            threading.Thread(target=take, args=("first", first)),
+            threading.Thread(target=take, args=("second", second)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(runs["first"].returncode, 0, runs["first"].stderr)
+        self.assertEqual(runs["second"].returncode, 0, runs["second"].stderr)
+        self.assertTrue(os.path.exists(first))
+        self.assertTrue(os.path.exists(second))
+        targets = self.backup_targets()
+        self.assertEqual(len(targets), 2)
+        self.assertNotEqual(targets[0], targets[1])
+        self.assertEqual(self.container_files(), [])
+
+    def test_a_copy_that_failed_leaves_nothing_behind_in_the_container(self):
+        out = os.path.join(self.directory.name, "snapshot.db")
+        run = self.run_helper(*self.snapshot_arguments(out), cp_fail=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(self.container_files(), [])
+
+    def test_a_copy_that_is_not_readable_leaves_nothing_behind(self):
+        out = os.path.join(self.directory.name, "snapshot.db")
+        environment = dict(os.environ)
+        environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
+        environment["STUB_STATE"] = self.state
+        environment["STUB_LOG"] = self.log
+        environment["STUB_CORRUPT"] = "1"
+        run = subprocess.run(
+            [HELPER] + list(self.snapshot_arguments(out)),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not readable", run.stderr)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(self.container_files(), [])
+
+    def test_a_read_error_is_not_an_empty_database(self):
+        missing = os.path.join(self.directory.name, "missing.db")
+        run = self.run_helper("count", "--file", missing)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("could not be read", run.stderr)
+        self.assertEqual(run.stdout.strip(), "")
 
 
 if __name__ == "__main__":

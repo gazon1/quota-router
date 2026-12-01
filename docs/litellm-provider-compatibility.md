@@ -317,6 +317,30 @@ contract**. Verdict for this issue:
 > for automated polling. No production adapter should rely on them until #4
 > returns a documented/permitted decision.
 
+### Command Code health probe
+
+The catalogue endpoint is also the **health probe** of that provider. The
+controller asks `GET https://api.commandcode.ai/provider/v1/models` with the
+Provider API key and reads the answer, and it never infers, calls a model or
+asks for a balance:
+
+| Answer | Health |
+|---|---|
+| `200` | healthy — the provider answers |
+| `401`, `403` | unavailable — the credential is refused |
+| `429` | unavailable — the plan is capped |
+| `5xx` | unavailable — the provider is failing |
+| timeout, unreachable | unavailable — the provider does not answer |
+
+The probe is **opt-in by configuration**: without
+`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` nothing is probed, the health
+stays unknown, and the provider is excluded from routing. The probe says
+nothing about the quota: the quota of this provider stays `UNKNOWN` and
+`UNVERIFIED`, and no health answer ever turns it into a quota number. A
+provider whose probe fails is excluded, and the observation goes stale on its
+own (three polling intervals), so a provider that stopped answering stops being
+routed to.
+
 ## MiniMax Code (MCode) as the client
 
 Issue [#121](https://github.com/gazon1/quota-router/issues/121) measured the two

@@ -61,17 +61,23 @@ WORK=$(mktemp -d)
 chmod 700 "$WORK"
 # The controller container belongs to the operator. If this script stops it,
 # it starts it again - on every way out of the script, including a signal.
+#
+# The container is named by the environment, but a name is not an identity: a
+# container that takes the name in the meantime must not be stopped, and must
+# not be started either. So the helper answers with the id of the container it
+# accepted, and that id is what is stopped and what is started again.
 CONTROLLER_STOPPED=""
+CONTAINER_ID=""
 restore_controller() {
 	[ -n "$CONTROLLER_STOPPED" ] || return 0
 	# The start is retried by the helper: a start that races a stop that is
 	# still running would leave the container stopped.
-	if python3 "$CONTAINER_HELPER" start "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1; then
-		echo "the controller container $QUOTA_ROUTER_CONTAINER runs again"
+	if python3 "$CONTAINER_HELPER" start --id "$CONTAINER_ID" >"$WORK/restore.txt" 2>&1; then
+		echo "the controller container $CONTAINER_ID runs again"
 		CONTROLLER_STOPPED=""
 		return 0
 	fi
-	echo "the controller container $QUOTA_ROUTER_CONTAINER could not be started again" >&2
+	echo "the controller container $CONTAINER_ID could not be started again: $(head -1 "$WORK/restore.txt")" >&2
 	return 1
 }
 cleanup() {
@@ -122,6 +128,38 @@ error_class() {
 	sed -e 's/sk-[A-Za-z0-9_-]*/<redacted>/g' \
 		-e 's/user_[A-Za-z0-9]*/<redacted>/g' \
 		"${1:-$WORK/run.err}" 2>/dev/null | head -1 | cut -c1-160
+}
+
+# The controller's own view of its providers: the quota state and the health
+# state of each, with the reason of each. A leg that reports "no route" says
+# it with the controller's own words, so the reason is the observed state and
+# not a guess of the matrix.
+provider_states() {
+	curl -fsS --connect-timeout 2 --max-time 5 \
+		-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+		"$QUOTA_ROUTER_BASE_URL/v1/status" 2>/dev/null |
+		python3 -c '
+import json
+import sys
+
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("the status of the controller is unreadable")
+    raise SystemExit(0)
+parts = []
+for provider in doc.get("providers") or []:
+    health = provider.get("health") or {}
+    quota = provider.get("quota") or {}
+    hstate = health.get("state") or "unobserved"
+    if health.get("reason"):
+        hstate += " (" + health["reason"] + ")"
+    qstate = quota.get("state") or "unobserved"
+    if quota.get("unknown_reason"):
+        qstate += " (" + quota["unknown_reason"] + ")"
+    parts.append("%s: health %s, quota %s" % (provider.get("provider") or "?", hstate, qstate))
+print("; ".join(parts) or "the controller knows no provider")
+'
 }
 
 # A consistent snapshot of the controller's database.
@@ -306,11 +344,18 @@ for alias in $ALIAS_LIST; do
 	*)
 		# Command Code's quota is UNKNOWN with the reason
 		# UNSUPPORTED_NO_DOCUMENTED_QUOTA_API, which the operator's opt-in
-		# accepts, but its health is never observed (nothing probes it), so
-		# the health stage eliminates the candidate before the quota stage
-		# can matter. The launcher must refuse rather than guess.
-		if [ "$code" -eq 3 ]; then
-			result "controller-route-$alias" GAP "the controller has no route: $(head -1 "$WORK/launch.err")"
+		# accepts. Its health is observed separately, by the documented model
+		# listing, so the provider is routable when the probe answers and
+		# excluded when it does not: a provider nobody probed, or one whose
+		# probe failed, is never routed to.
+		#
+		# The three answers are distinct on purpose: a route that ran is a
+		# pass, no route is a gap (the provider was excluded, and the row
+		# says with which state), and anything else is a failure.
+		if [ "$code" -eq 0 ] && grep -q '"output":"PONG"' "$WORK/launch.out"; then
+			result "controller-route-$alias" PASS "the controller's route ran on MCode"
+		elif [ "$code" -eq 3 ]; then
+			result "controller-route-$alias" GAP "the controller has no route for $alias: $(head -1 "$WORK/launch.err"): $(provider_states)"
 		else
 			result "controller-route-$alias" FAIL "exit $code: $(head -1 "$WORK/launch.err")"
 		fi
@@ -525,57 +570,77 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	# stop the operator's deployment (issue #124).
 	#
 	# The helper answers 0 for the acceptance controller and refuses every
-	# other container, so a non-zero answer is a refusal with its reason.
+	# other container, so a non-zero answer is a refusal with its reason. On
+	# an answer of 0 it names the id of the container it accepted: a name is
+	# not an identity, so the stop is done by that id and a container that
+	# took the name in the meantime is not stopped (issue #127).
 	ownership=""
-	if ! python3 "$CONTAINER_HELPER" check "$QUOTA_ROUTER_CONTAINER" >"$WORK/ownership.txt" 2>&1; then
+	container_id=""
+	if ! python3 "$CONTAINER_HELPER" check "$QUOTA_ROUTER_CONTAINER" >"$WORK/ownership.id" 2>"$WORK/ownership.txt"; then
 		ownership=$(head -1 "$WORK/ownership.txt")
 		[ -n "$ownership" ] || ownership="the container $QUOTA_ROUTER_CONTAINER is not the acceptance controller"
+	else
+		container_id=$(head -1 "$WORK/ownership.id")
+		[ -n "$container_id" ] || ownership="the container $QUOTA_ROUTER_CONTAINER was accepted but carries no id"
 	fi
 	if [ -n "$ownership" ]; then
 		result "controller-down-inference" SKIPPED "$ownership"
 		result "recovery" SKIPPED "$ownership"
-	elif [ "$(docker inspect -f '{{.State.Running}}' "$QUOTA_ROUTER_CONTAINER" 2>/dev/null)" != "true" ]; then
+	elif [ "$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null)" != "true" ]; then
 		result "controller-down-inference" SKIPPED "the controller container is not running"
 		result "recovery" SKIPPED "the controller container is not running"
 	else
 		# The flag goes up before the stop, so a signal that lands while the
 		# stop is still running still leaves the container to restore.
 		CONTROLLER_STOPPED=1
-		docker stop "$QUOTA_ROUTER_CONTAINER" >/dev/null 2>&1 || true
-		set +e
-		mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-			"Reply with exactly: PONG"
-		offline_code=$?
-		set -e
-		if [ "$offline_code" -eq 0 ]; then
-			result "controller-down-inference" PASS "the proxy served the model while the controller was down"
+		CONTAINER_ID="$container_id"
+		# The stop is done by the id the check named, and the helper reads the
+		# compose labels of that very id again: a container that took the name
+		# in the meantime is not stopped, and then nothing is stopped at all.
+		if ! python3 "$CONTAINER_HELPER" stop --id "$CONTAINER_ID" >"$WORK/stop.txt" 2>&1; then
+			stop_reason=$(head -1 "$WORK/stop.txt")
+			[ -n "$stop_reason" ] || stop_reason="the container $CONTAINER_ID was not stopped"
+			# The helper refused to stop it, but the container may still be
+			# stopped, so it is started again by its id.
+			restore_controller || true
+			result "controller-down-inference" SKIPPED "$stop_reason"
+			result "recovery" SKIPPED "$stop_reason"
 		else
-			result "controller-down-inference" FAIL "the run failed with the controller down: $(error_class)"
-		fi
-		if restore_controller; then
-			sleep 5
-			# The run goes through the launcher, so the row is identified by
-			# the decision that routed it and not by a count of everybody's
-			# rows.
 			set +e
-			"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-				"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
-			code=$?
+			mcode_run "fast" --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+				"Reply with exactly: PONG"
+			offline_code=$?
 			set -e
-			decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
-			rows=0
-			diagnostics=""
-			if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
-				rows=$(usage_await --decision "$decision" || echo 0)
-				[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
-			fi
-			if [ "$rows" -eq 1 ]; then
-				result "recovery" PASS "the usage report reached the controller again"
+			if [ "$offline_code" -eq 0 ]; then
+				result "controller-down-inference" PASS "the proxy served the model while the controller was down"
 			else
-				result "recovery" FAIL "the request produced $rows usage row(s)${diagnostics:+: $diagnostics}: $(head -1 "$WORK/run.err")"
+				result "controller-down-inference" FAIL "the run failed with the controller down: $(error_class)"
 			fi
-		else
-			result "recovery" FAIL "the controller container could not be started again"
+			if restore_controller; then
+				sleep 5
+				# The run goes through the launcher, so the row is identified by
+				# the decision that routed it and not by a count of everybody's
+				# rows.
+				set +e
+				"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+					"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+				code=$?
+				set -e
+				decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
+				rows=0
+				diagnostics=""
+				if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
+					rows=$(usage_await --decision "$decision" || echo 0)
+					[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
+				fi
+				if [ "$rows" -eq 1 ]; then
+					result "recovery" PASS "the usage report reached the controller again"
+				else
+					result "recovery" FAIL "the request produced $rows usage row(s)${diagnostics:+: $diagnostics}: $(head -1 "$WORK/run.err")"
+				fi
+			else
+				result "recovery" FAIL "the controller container could not be started again"
+			fi
 		fi
 	fi
 else
