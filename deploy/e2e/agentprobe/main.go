@@ -68,7 +68,10 @@ func run() error {
 		ProxyURL:      os.Getenv("E2E_PROXY_URL"),
 		Token:         settings.Secret(os.Getenv("E2E_TOKEN")),
 		ProxyKey:      settings.Secret(os.Getenv("E2E_PROXY_KEY")),
-		HTTP:          &http.Client{Timeout: 30 * time.Second},
+		// The credential the proxy checks before it stays silent for this
+		// client's own attempt.
+		SelfReportedSecret: settings.Secret(os.Getenv("E2E_SELF_REPORTED_SECRET")),
+		HTTP:               &http.Client{Timeout: 30 * time.Second},
 	}
 
 	routed, err := client.Route(ctx, routing.RouteRequest{

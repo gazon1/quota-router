@@ -20,7 +20,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPER = os.path.join(REPO, "deploy", "mcode", "mcode-config.py")
 
 # The aliases the catalogue uses, and the ones nothing may use.
-USABLE_ALIASES = ["fast", "free-coding", "minimax/MiniMax-M2.7", "a.b_c-d/e", "0" * 128]
+USABLE_ALIASES = ["fast", "free-coding", "minimax/MiniMax-M2.7", "a.b_c-d/e", "a", "0" * 128]
 UNUSABLE_ALIASES = [
     "",
     " ",
@@ -33,6 +33,12 @@ UNUSABLE_ALIASES = [
     "fast\n  evil: 1",
     "fast #comment",
     "0" * 129,
+    # A newline at the end of the name is the case an anchored pattern
+    # accepted: "$" may match before the last character of the string.
+    "fast\n",
+    "fast\r",
+    "fast\r\n",
+    "fast\nfast",
 ]
 
 
@@ -66,6 +72,44 @@ class AliasTest(unittest.TestCase):
             with self.subTest(alias=alias):
                 with self.assertRaises(SystemExit):
                     self.helper.check_alias(alias, 2)
+
+    def test_the_length_of_an_alias_is_bounded_at_both_ends(self):
+        # One character is the shortest name the catalogue can serve and 128
+        # the longest; one more is refused.
+        self.assertEqual(self.helper.check_alias("a", 2), "a")
+        self.assertEqual(self.helper.check_alias("0" * 128, 2), "0" * 128)
+        with self.assertRaises(SystemExit):
+            self.helper.check_alias("0" * 129, 2)
+
+
+class DecisionIdTest(unittest.TestCase):
+    """The decision id the controller minted."""
+
+    def setUp(self):
+        self.helper = load_helper()
+
+    def test_a_decision_id_of_a_usable_length_is_accepted(self):
+        for decision_id in ("a" * 16, "5e0224dc5a8fa62cb6e82aaf", "a" * 64):
+            with self.subTest(decision_id=decision_id):
+                self.assertEqual(self.helper.check_decision_id(decision_id, 2), decision_id)
+
+    def test_a_decision_id_of_an_unusable_length_is_refused(self):
+        for decision_id in ("a" * 15, "a" * 65):
+            with self.subTest(decision_id=decision_id):
+                with self.assertRaises(SystemExit):
+                    self.helper.check_decision_id(decision_id, 2)
+
+    def test_a_decision_id_with_a_newline_is_refused(self):
+        # A trailing newline is not a hex string, and "$" may match before the
+        # last character of the string, so the pattern is matched whole.
+        with self.assertRaises(SystemExit):
+            self.helper.check_decision_id("a" * 16 + "\n", 2)
+
+    def test_a_decision_id_of_the_wrong_type_is_refused(self):
+        for decision_id in (None, 42, ["a" * 16]):
+            with self.subTest(decision_id=decision_id):
+                with self.assertRaises(SystemExit):
+                    self.helper.check_decision_id(decision_id, 2)
 
 
 class ConfigFileTest(unittest.TestCase):

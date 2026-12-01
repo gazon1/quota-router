@@ -528,10 +528,13 @@ class ProxyOriginTest(unittest.TestCase):
 
     def setUp(self):
         self.origin = shim.PROXY_ORIGIN
+        self.secret = shim.SELF_REPORTED_SECRET
         shim.PROXY_ORIGIN = "fast=minimax"
+        shim.SELF_REPORTED_SECRET = "e2e-self-reported-secret"
 
     def tearDown(self):
         shim.PROXY_ORIGIN = self.origin
+        shim.SELF_REPORTED_SECRET = self.secret
 
     def test_the_channel_is_closed_by_default(self):
         # Nothing is reported for a request that named nothing, unless a
@@ -585,15 +588,49 @@ class ProxyOriginTest(unittest.TestCase):
 
     def test_a_client_that_reports_the_attempt_itself_is_not_reported_again(self):
         # The client reports the attempt itself, so a row of the proxy's own
-        # would put the same attempt on record twice.
+        # would put the same attempt on record twice. The header names the
+        # deployment's credential, and the proxy believes it only then.
         named = proxy_payload()
-        named["metadata"]["requester_metadata"]["headers"] = {"x-quota-router-self-reported": "1"}
+        named["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-self-reported": "e2e-self-reported-secret"
+        }
         self.assertIsNone(shim.build_report(named, False, False))
 
     def test_the_marker_is_read_whatever_its_spelling(self):
         named = proxy_payload()
-        named["metadata"]["requester_metadata"]["headers"] = {"X-Quota-Router-Self-Reported": "1"}
+        named["metadata"]["requester_metadata"]["headers"] = {
+            "X-Quota-Router-Self-Reported": "e2e-self-reported-secret"
+        }
         self.assertIsNone(shim.build_report(named, False, False))
+
+    def test_a_client_that_forges_the_marker_is_still_reported(self):
+        # Every client that can reach the proxy may set any header it likes,
+        # so the header name alone decides nothing: only the credential does.
+        # A forged marker must not take the request off the proxy's books.
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {"x-quota-router-self-reported": "1"}
+        report = shim.build_report(named, False, False)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["source"], "litellm.proxy")
+        self.assertEqual(report["request_id"], "proxy-1f594cb8-e91b-4012-85b6-4fabc2792477")
+
+    def test_a_client_that_names_another_secret_is_still_reported(self):
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-self-reported": "not-the-deployment-secret"
+        }
+        self.assertIsNotNone(shim.build_report(named, False, False))
+
+    def test_without_a_configured_secret_no_request_is_trusted(self):
+        # A deployment that named no secret of its own trusts nobody: every
+        # request it serves is accounted, including one that claims to report
+        # its own attempt.
+        shim.SELF_REPORTED_SECRET = ""
+        named = proxy_payload()
+        named["metadata"]["requester_metadata"]["headers"] = {
+            "x-quota-router-self-reported": "e2e-self-reported-secret"
+        }
+        self.assertIsNotNone(shim.build_report(named, False, False))
 
     def test_a_client_that_named_its_request_is_still_reported(self):
         # A request id in a header is no promise to report the attempt, so the
@@ -643,6 +680,28 @@ class ProxyOriginTest(unittest.TestCase):
             with self.subTest(value=value):
                 shim.PROXY_ORIGIN = value
                 self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_a_name_with_a_newline_is_refused(self):
+        # A newline inside a name is not a name: an anchored pattern would
+        # have accepted a trailing newline, because "$" may match before the
+        # last character of the string.
+        for value in ("fast\n=minimax", "fast=mini\nmax", "fa\nst=minimax"):
+            with self.subTest(value=value):
+                shim.PROXY_ORIGIN = value
+                self.assertIsNone(shim.build_report(proxy_payload(), False, False))
+
+    def test_the_length_of_a_name_is_bounded_at_both_ends(self):
+        # One character is the shortest name and 128 the longest; one more is
+        # refused.
+        pairs, error = shim._parse_proxy_origin("a=minimax")
+        self.assertIsNone(error)
+        self.assertEqual(pairs, {"a": "minimax"})
+        pairs, error = shim._parse_proxy_origin("0" * 128 + "=minimax")
+        self.assertIsNone(error)
+        self.assertEqual(pairs, {"0" * 128: "minimax"})
+        pairs, error = shim._parse_proxy_origin("0" * 129 + "=minimax")
+        self.assertIsNotNone(error)
+        self.assertEqual(pairs, {})
 
     def test_a_refused_opt_in_is_logged_as_an_error(self):
         # The refusal is logged: a deployment that meant to open the channel

@@ -213,7 +213,10 @@ func (r *smokeRun) newClient(withManual bool) *agent.Client {
 		ProxyURL:      r.cfg.proxyURL,
 		Token:         settings.Secret(r.cfg.token),
 		ProxyKey:      settings.Secret(r.cfg.proxyKey),
-		HTTP:          &http.Client{Timeout: 30 * time.Second},
+		// The credential the proxy checks before it stays silent for this
+		// client's own attempt.
+		SelfReportedSecret: settings.Secret(r.cfg.selfReportedSecret),
+		HTTP:               &http.Client{Timeout: 30 * time.Second},
 	}
 	if withManual {
 		c.Manual = agent.ManualRoute{Alias: alias, Provider: providerName}

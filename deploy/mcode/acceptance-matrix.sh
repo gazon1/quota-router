@@ -304,8 +304,10 @@ for alias in $ALIAS_LIST; do
 		fi
 		;;
 	*)
-		# Command Code has no quota adapter, so the controller never observes
-		# its health and the candidate is eliminated before the quota opt-in
+		# Command Code's quota is UNKNOWN with the reason
+		# UNSUPPORTED_NO_DOCUMENTED_QUOTA_API, which the operator's opt-in
+		# accepts, but its health is never observed (nothing probes it), so
+		# the health stage eliminates the candidate before the quota stage
 		# can matter. The launcher must refuse rather than guess.
 		if [ "$code" -eq 3 ]; then
 			result "controller-route-$alias" GAP "the controller has no route: $(head -1 "$WORK/launch.err")"

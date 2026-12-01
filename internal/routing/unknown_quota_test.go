@@ -257,16 +257,21 @@ func TestUnknownQuotaOverrideNeedsTheSameOptIn(t *testing.T) {
 	assert.Equal(t, ReasonQuotaUnknownOptIn, d.UnknownQuotaOptInCode)
 }
 
-func TestUnknownQuotaOptInKeepsTheUnknownReason(t *testing.T) {
+// The opt-in accepts one situation only: a provider that documents no quota
+// source at all. Every other unknown quota is a missing measurement, and a
+// missing measurement is never an accepted one.
+func TestUnknownQuotaOptInCoversOnlyTheUnsupportedQuota(t *testing.T) {
 	cases := []struct {
-		name   string
-		snap   quota.Snapshot
-		reason quota.UnknownReason
+		name    string
+		snap    quota.Snapshot
+		reason  quota.UnknownReason
+		allowed bool
 	}{
 		{
-			name:   "unsupported quota api",
-			snap:   quota.Failed("commandcode", "test", selNow, quota.UnsupportedNoQuotaAPI),
-			reason: quota.UnsupportedNoQuotaAPI,
+			name:    "unsupported quota api",
+			snap:    quota.Failed("commandcode", "test", selNow, quota.UnsupportedNoQuotaAPI),
+			reason:  quota.UnsupportedNoQuotaAPI,
+			allowed: true,
 		},
 		{
 			name:   "stale observation",
@@ -277,6 +282,16 @@ func TestUnknownQuotaOptInKeepsTheUnknownReason(t *testing.T) {
 			name:   "transient fetch failure",
 			snap:   quota.Failed("commandcode", "test", selNow, quota.TransientFetchFailure),
 			reason: quota.TransientFetchFailure,
+		},
+		{
+			name:   "authentication failure",
+			snap:   quota.Failed("commandcode", "test", selNow, quota.AuthFailure),
+			reason: quota.AuthFailure,
+		},
+		{
+			name:   "malformed response",
+			snap:   quota.Failed("commandcode", "test", selNow, quota.MalformedResponse),
+			reason: quota.MalformedResponse,
 		},
 	}
 
@@ -290,8 +305,20 @@ func TestUnknownQuotaOptInKeepsTheUnknownReason(t *testing.T) {
 
 			d := s.Select(baseRequest(), state)
 
-			require.Equal(t, "cc-coding", d.SelectedAlias)
-			assert.Equal(t, ReasonQuotaUnknownOptIn, d.UnknownQuotaOptInCode)
+			if tc.allowed {
+				require.Equal(t, "cc-coding", d.SelectedAlias)
+				assert.Equal(t, ReasonQuotaUnknownOptIn, d.UnknownQuotaOptInCode)
+			} else {
+				assert.NotEqual(t, "cc-coding", d.SelectedAlias)
+				assert.Empty(t, d.UnknownQuotaOptInCode)
+				for _, r := range d.Rejected {
+					if r.Alias == "cc-coding" {
+						assert.Equal(t, ReasonQuotaUnknown, r.Code)
+					}
+				}
+			}
+			// The quota state stays UNKNOWN either way: the opt-in never
+			// invents a quota.
 			for _, c := range d.Candidates {
 				if c.Alias == "cc-coding" {
 					assert.Equal(t, string(quota.QuotaUnknown), c.QuotaState)
@@ -299,6 +326,68 @@ func TestUnknownQuotaOptInKeepsTheUnknownReason(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A provider nobody observed is not a provider with an unsupported quota: the
+// opt-in cannot carry a measurement that was never made.
+func TestUnknownQuotaOptInDoesNotCoverAProviderNobodyObserved(t *testing.T) {
+	cfg := optInCatalogue()
+	cfg.Routing.UnknownQuotaOptIn = []string{"commandcode"}
+	state := optInState(selNow)
+	delete(state.Quota, "commandcode")
+	s := Selector{Catalogue: cfg, Mode: settings.RoutingModeActive}
+
+	d := s.Select(baseRequest(), state)
+
+	assert.NotEqual(t, "cc-coding", d.SelectedAlias)
+	assert.Empty(t, d.UnknownQuotaOptInCode)
+	for _, r := range d.Rejected {
+		if r.Alias == "cc-coding" {
+			assert.Equal(t, ReasonQuotaNotObserved, r.Code)
+		}
+	}
+}
+
+// The explicit route follows the same rule: an override of a provider whose
+// quota was merely not established is refused, not honoured.
+func TestUnknownQuotaOverrideIsRefusedForATransientQuota(t *testing.T) {
+	cfg := optInCatalogue()
+	cfg.Routing.UnknownQuotaOptIn = []string{"commandcode"}
+	state := optInState(selNow)
+	state.Quota["commandcode"] = quota.Failed("commandcode", "test", selNow, quota.TransientFetchFailure)
+	s := Selector{Catalogue: cfg, Mode: settings.RoutingModeManual}
+
+	req := baseRequest()
+	req.Override = &ManualOverride{ModelAlias: "cc-coding"}
+	d := s.Select(req, state)
+
+	require.Empty(t, d.SelectedAlias)
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonQuotaUnknown, d.OverrideReasonCode)
+	assert.Empty(t, d.UnknownQuotaOptInCode)
+}
+
+// The session affinity holds its route through a transient exclusion, but the
+// opt-in is not what carries it: a quota that was merely not established is
+// never accepted by the opt-in, in the affinity path either.
+func TestUnknownQuotaOptInDoesNotCarryAnAffinityRoute(t *testing.T) {
+	cfg := optInCatalogue()
+	cfg.Routing.UnknownQuotaOptIn = []string{"commandcode"}
+	state := optInState(selNow)
+	state.Quota["commandcode"] = quota.Failed("commandcode", "test", selNow, quota.TransientFetchFailure)
+	req := baseRequest()
+	state.Affinity = &Affinity{SessionID: req.SessionID, Alias: "cc-coding", ExpiresAt: selNow.Add(time.Hour)}
+	s := Selector{Catalogue: cfg, Mode: settings.RoutingModeActive}
+
+	d := s.Select(req, state)
+
+	assert.Empty(t, d.UnknownQuotaOptInCode)
+	for _, c := range d.Candidates {
+		if c.Alias == "cc-coding" {
+			assert.Equal(t, string(quota.QuotaUnknown), c.QuotaState)
+			assert.Equal(t, string(quota.TransientFetchFailure), c.QuotaUnknownReason)
+		}
 	}
 }
 

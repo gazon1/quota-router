@@ -78,6 +78,9 @@ type smokeConfig struct {
 	proxyAddr      string
 	token          string
 	proxyKey       string
+	// selfReportedSecret is the credential the proxy trusts a client that
+	// reports its own attempts by. It is a test value, not a secret.
+	selfReportedSecret string
 }
 
 // smokeEvidence is what the scenarios leave for the later ones: the routed
@@ -114,16 +117,17 @@ func loadSmokeConfig(t *testing.T) smokeConfig {
 	controllerURL := envOr("E2E_CONTROLLER_URL", "http://127.0.0.1:8080")
 	proxyURL := envOr("E2E_PROXY_URL", "http://127.0.0.1:4000")
 	return smokeConfig{
-		project:        envOr("E2E_COMPOSE_PROJECT", "quota-router-e2e"),
-		baseFile:       filepath.Join(deployDir, "compose.yaml"),
-		overrideFile:   filepath.Join(wd, "compose.e2e.yaml"),
-		deployDir:      deployDir,
-		controllerURL:  controllerURL,
-		proxyURL:       proxyURL,
-		controllerAddr: hostPort(t, controllerURL),
-		proxyAddr:      hostPort(t, proxyURL),
-		token:          envOr("E2E_TOKEN", "e2e-controller-token"),
-		proxyKey:       envOr("E2E_PROXY_KEY", "sk-e2e-master-key"),
+		project:            envOr("E2E_COMPOSE_PROJECT", "quota-router-e2e"),
+		baseFile:           filepath.Join(deployDir, "compose.yaml"),
+		overrideFile:       filepath.Join(wd, "compose.e2e.yaml"),
+		deployDir:          deployDir,
+		controllerURL:      controllerURL,
+		proxyURL:           proxyURL,
+		controllerAddr:     hostPort(t, controllerURL),
+		proxyAddr:          hostPort(t, proxyURL),
+		token:              envOr("E2E_TOKEN", "e2e-controller-token"),
+		proxyKey:           envOr("E2E_PROXY_KEY", "sk-e2e-master-key"),
+		selfReportedSecret: envOr("E2E_SELF_REPORTED_SECRET", "e2e-self-reported-secret"),
 	}
 }
 

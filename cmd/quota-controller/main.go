@@ -18,6 +18,7 @@ import (
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/metrics"
 	"github.com/gazon1/quota-router/internal/poll"
+	"github.com/gazon1/quota-router/internal/provider/commandcode"
 	"github.com/gazon1/quota-router/internal/provider/minimax"
 	"github.com/gazon1/quota-router/internal/server"
 	"github.com/gazon1/quota-router/internal/store"
@@ -189,16 +190,25 @@ func pollingTargets(cfg config.Config) ([]poll.Target, error) {
 	var targets []poll.Target
 	for _, name := range names {
 		p := cfg.Providers[name]
-		if p.APIKey == "" {
-			return nil, fmt.Errorf("providers.%s.api_key is not set", name)
-		}
 		switch name {
 		case minimax.Provider:
+			if p.APIKey == "" {
+				return nil, fmt.Errorf("providers.%s.api_key is not set", name)
+			}
+			if p.BaseURL == "" {
+				return nil, fmt.Errorf("providers.%s.base_url is not set", name)
+			}
 			a, err := minimax.New(p, cfg.Routing.LowQuotaThreshold, cfg.Polling.RequestTimeout)
 			if err != nil {
 				return nil, err
 			}
 			targets = append(targets, poll.Target{Name: name, Source: a})
+		case commandcode.Provider:
+			// The adapter makes no request: it records that the provider
+			// documents no quota source at all. That is the observation the
+			// operator's unknown-quota opt-in needs, and it needs no
+			// credential, so none is required and none is used.
+			targets = append(targets, poll.Target{Name: name, Source: commandcode.Adapter{}})
 		default:
 			return nil, fmt.Errorf("providers.%s: no quota adapter for this provider", name)
 		}

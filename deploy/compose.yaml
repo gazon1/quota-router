@@ -83,6 +83,13 @@ services:
       # Where the shim posts its reports. The default is the controller
       # service of this deployment.
       QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
+      # The credential a client has to present for the proxy to stay silent
+      # for an attempt it reports itself. Empty means the proxy trusts
+      # nobody, so every request it serves is accounted by the proxy-origin
+      # channel. A deployment that runs the agent has to set the same value
+      # in the agent's configuration, or the agent's attempt is on record
+      # twice (docs/request-usage.md).
+      QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
     ports:
       # Localhost only by default. Use "4000:4000" to serve the LAN.
       - "127.0.0.1:4000:4000"

@@ -256,12 +256,13 @@ Two things this does **not** give:
 
 [deploy/mcode/acceptance-matrix.sh](../deploy/mcode/acceptance-matrix.sh)
 drives the legs and writes a JSONL result file. The results of the run on
-2026-12-01 (`20261201T190554Z-matrix.jsonl`) are in the table below; the raw
+2026-12-01 (`20261201T214210Z-matrix.jsonl`) are in the table below; the raw
 file is under `build/diagnostics/mcode-acceptance/` and is not committed.
 
 ### Verdict: PARTIAL
 
-16 legs passed, one is a gap and one is an observation. Every leg that could be
+16 legs passed, one is a gap and one is an observation: **16 PASS, 1 GAP,
+1 INFO, 0 FAIL — verdict PARTIAL**. Every leg that could be
 measured passed, and the gap is named rather than counted as a pass.
 
 The controller container is the operator's, so the matrix starts it again on
@@ -353,13 +354,17 @@ find it.
 ### The gaps
 
 1. **Command Code cannot be routed by the controller at all.** The candidate
-   is eliminated at the `provider_health` stage with `health_not_observed`,
-   because Command Code has no quota adapter: it is never polled, so it has no
-   health row. The unknown-quota opt-in relaxes the *quota* stage only, and
-   it never overrides another hard constraint. A Command Code leg therefore
-   runs as a direct MCode → proxy call with the alias named by hand, which
-   bypasses the controller's policy by construction — the matrix marks it
-   `GAP`, not `PASS`. See
+   is eliminated at the `provider_health` stage with `health_unknown`: the
+   Command Code adapter is polled like any other provider and records that the
+   provider documents no quota source — which is the observation the
+   unknown-quota opt-in needs — but it reports the health as `UNKNOWN`
+   (`NOT_PROBED`), because nothing probes Command Code. The acceptance
+   configuration lists it under `providers` with no base URL and no credential,
+   so the observation exists at runtime; the opt-in relaxes the
+   *quota* stage only, and it never overrides another hard constraint. A
+   Command Code leg therefore runs as a direct MCode → proxy call with the
+   alias named by hand, which bypasses the controller's policy by construction
+   — the matrix marks it `GAP`, not `PASS`. See
    [docs/unknown-quota-opt-in.md](./unknown-quota-opt-in.md#the-health-stage-still-refuses-command-code-today).
 2. **The Command Code free tier is not a reliable dependency.** Earlier on
    the same day the same alias answered `429` (`rate_limited_error`, "Upstream

@@ -33,8 +33,12 @@ litellm:
 providers:
   minimax:
     base_url: https://www.minimax.io/v1
-  # Command Code has no quota adapter: its subscription quota stays UNKNOWN
-  # (issue #4), so there is nothing to poll and no provider entry here.
+  # Command Code documents no quota API, so its quota stays UNKNOWN
+  # (issue #125). The adapter records that fact and calls nothing, so this
+  # entry needs no base_url and no credential. Listing it is what makes the
+  # quota reason observable at all: without the entry the provider would be
+  # "not observed" rather than "unsupported", and no opt-in could cover it.
+  commandcode: {}
 routing:
   # The acceptance stack selects by itself, so the launcher can be measured
   # the way it is used: one request, one route the controller chose. This is a

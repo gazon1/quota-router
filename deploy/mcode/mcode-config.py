@@ -27,10 +27,12 @@ import re
 import sys
 
 # An alias the proxy serves. The catalogue uses letters, digits, dots,
-# dashes, underscores and slashes; nothing else is accepted.
-ALIAS = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+# dashes, underscores and slashes; nothing else is accepted. The pattern is
+# matched whole: an anchored match would accept a trailing newline, because
+# "$" may match before the last character of the string.
+ALIAS = re.compile(r"[A-Za-z0-9._/-]{1,128}")
 # The decision id is the hex string the controller minted.
-DECISION_ID = re.compile(r"^[0-9a-f]{16,64}$")
+DECISION_ID = re.compile(r"[0-9a-f]{16,64}")
 
 
 def fail(message, code):
@@ -40,13 +42,13 @@ def fail(message, code):
 
 def check_alias(alias, code):
     """The alias, or nothing: an unusable alias never reaches the file."""
-    if not isinstance(alias, str) or not ALIAS.match(alias):
+    if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
         fail("the alias %r is not a usable alias" % (alias,), code)
     return alias
 
 
 def check_decision_id(decision_id, code):
-    if not isinstance(decision_id, str) or not DECISION_ID.match(decision_id):
+    if not isinstance(decision_id, str) or not DECISION_ID.fullmatch(decision_id):
         fail("the decision id %r is not a usable decision id" % (decision_id,), code)
     return decision_id
 
@@ -120,10 +122,10 @@ def read_decision(path):
     if not isinstance(decision, dict):
         fail("the answer carries no decision", 5)
     alias = decision.get("selected_alias")
-    if not isinstance(alias, str) or not ALIAS.match(alias):
+    if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
         fail("the decision names no usable alias", 5)
     decision_id = decision.get("decision_id")
-    if not isinstance(decision_id, str) or not DECISION_ID.match(decision_id):
+    if not isinstance(decision_id, str) or not DECISION_ID.fullmatch(decision_id):
         fail("the decision names no usable decision id", 5)
     print(alias)
     print(decision_id)

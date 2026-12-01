@@ -248,7 +248,8 @@ the proxy: the environment of a running process does not change under it.
 The opt-in is either wholly valid or refused. A repeated alias, an empty alias
 or provider, an entry that is not an `alias=provider` pair and a name that is
 not the catalogue's own make the whole opt-in unusable, and the refusal is
-logged as an error. Keeping the first provider of a repeated alias would report
+logged as an error. A name is matched **whole**: it is one to 128 characters of
+the catalogue's own alphabet, and a name that holds a newline is not a name. Keeping the first provider of a repeated alias would report
 the usage of one provider under the name of another, and skipping a malformed
 entry would read as an alias nobody named. A refused opt-in attributes no
 provider at all, so no row is written for those requests: a row about a
@@ -269,13 +270,39 @@ A request that arrives without metadata is then reported under the
 
 Two rules keep the channel from double counting:
 
-- A request whose **client headers carry `X-Quota-Router-Self-Reported`** is
-  left alone. The client says it reports the attempt itself, so a row of the
-  proxy's own would put the same attempt on record twice. The Go agent sets
-  that header on every proxy hop.
+- A request whose **client headers carry `X-Quota-Router-Self-Reported`** with
+  the deployment's self-reported secret is left alone. The client says it
+  reports the attempt itself, so a row of the proxy's own would put the same
+  attempt on record twice. The Go agent sets that header on every proxy hop.
 - A request that names its request id in the **metadata** is still reported by
   the agent channel, exactly as before. The proxy-origin channel is only for the
   requests that named nothing at all.
+
+#### The self-reported header is a claim, and the secret is the credential
+
+The header alone proves nothing: any client can set it. A client that forges
+it would make the proxy drop its own row of that request, and the usage would
+vanish — the opposite of what the header is for. So the proxy trusts the header
+only when it **carries the secret**:
+
+```sh
+# deploy/.env - the same value on both sides
+QUOTA_ROUTER_SELF_REPORTED_SECRET=<a long random string>
+```
+
+- The proxy compares the header value with `QUOTA_ROUTER_SELF_REPORTED_SECRET`
+  in constant time. The header is trusted only on an exact match.
+- **A forged header is still reported.** A client that sends
+  `X-Quota-Router-Self-Reported: 1`, or names another secret, gets its usage
+  counted by the proxy-origin channel like any other client: the marker is a
+  claim, and a claim that cannot be checked is not a promise.
+- **Without a configured secret, nobody is trusted.** The header is then worth
+  nothing and every request is reported. A deployment that opens the
+  proxy-origin channel *and* runs the Go agent must set the same secret on
+  both sides, or the agent's attempts are counted twice — once by the agent's
+  own channel and once by the proxy-origin channel. The secret is a credential:
+  it belongs in the deployment's secret store, never in the repository, and it
+  is not logged.
 
 A request id in a header is **not** that promise. `X-Request-Id` names the
 request for the audit trail; it says nothing about who reports the attempt. A
@@ -402,6 +429,21 @@ accepted as it stands (a wrong token, a report the controller does not
 accept, a conflict with a row it already holds); a `5xx` means the controller
 could not take it right now. The shim does not retry either: the report is
 best-effort, and a retry would need a backoff of its own.
+
+**The delivery is best-effort, and the guarantee stops there.** A report that
+could not be delivered is lost: the proxy holds no outbox and no queue, so a
+controller outage of any length loses the usage of the requests made during
+it. This is a deliberate trade-off — the alternative, a durable outbox in the
+proxy, is a storage, a retry policy and a replay path of its own — and the
+trade-off is stated here rather than left to be discovered:
+
+- the proxy never fails a request because a report was lost;
+- the loss is logged, so an outage is visible in the proxy's log;
+- a request whose usage was lost is not counted twice either: the report was
+  never accepted, so there is no row to reconcile.
+
+A deployment that cannot afford to lose usage rows needs the durable outbox,
+and this build does not have one.
 
 ### The tests
 

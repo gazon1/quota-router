@@ -97,6 +97,9 @@ const requestIDHeader = "X-Request-Id"
 
 // selfReportedHeader tells the proxy that this client reports the attempt
 // itself, so the proxy-origin channel of the usage shim keeps silent for it.
+// The header carries a credential, not a flag: the proxy trusts it only when
+// it names the secret the deployment configured, so a client that does not
+// know it cannot silence the proxy's own accounting.
 const selfReportedHeader = "X-Quota-Router-Self-Reported"
 
 // Client is one agent's routing client. Both hops go over HTTP itself; there is
@@ -113,6 +116,12 @@ type Client struct {
 	// ProxyKey is the proxy's master key, sent as the bearer token on the model
 	// call. Empty sends no Authorization header.
 	ProxyKey settings.Secret
+	// SelfReportedSecret is the credential the proxy checks before it stays
+	// silent for this client's own attempt. It is the same value the proxy
+	// deployment holds in QUOTA_ROUTER_SELF_REPORTED_SECRET. Empty sends no
+	// self-reported header at all: the proxy then accounts the attempt like
+	// any other one, and the attempt is on record twice.
+	SelfReportedSecret settings.Secret
 	// Manual is the explicit route an operator pins for controller outages. The
 	// zero value fails closed.
 	Manual ManualRoute
@@ -343,8 +352,13 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 	}
 	// The proxy must not add a row of its own for this attempt: the agent
 	// reports it, so a proxy-origin row would be a second row for the same
-	// attempt (docs/request-usage.md).
-	req.Header.Set(selfReportedHeader, "1")
+	// attempt (docs/request-usage.md). The header carries the deployment's
+	// credential, not a flag: the proxy trusts it only when it names the
+	// secret it holds, so any other client that sets the header is still
+	// accounted.
+	if c.SelfReportedSecret != "" {
+		req.Header.Set(selfReportedHeader, string(c.SelfReportedSecret))
+	}
 	c.authorize(req, c.ProxyKey)
 	return req, nil
 }

@@ -103,6 +103,11 @@ providers:
     base_url: https://www.minimax.io/v1
     # api_key: set QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY to the Token Plan
     # subscription key (sk-cp-...), the same credential litellm uses.
+  # A provider that documents no quota API is listed without a base_url and
+  # without a credential: its adapter calls nothing and records that no quota
+  # source exists. Without the entry the provider stays "not observed", and an
+  # operator's unknown-quota opt-in cannot cover it.
+  # commandcode: {}
 
 polling:
   interval: 30s

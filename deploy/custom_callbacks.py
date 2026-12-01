@@ -41,7 +41,11 @@ itself and never the token.
 One rule is an opt-in of its own (issue #123). A client that reports the
 attempt itself says so in a request header (``x-quota-router-self-reported``),
 and the shim stays silent for it: a row of the proxy's own would put the same
-attempt on record twice. A client that names nothing - MCode, for one - would
+attempt on record twice. The header carries a credential, not a flag: the shim
+believes it only when the header names the secret the deployment configured in
+``QUOTA_ROUTER_SELF_REPORTED_SECRET``, so a client that may reach the proxy
+cannot silence the proxy's accounting by setting a header. A client that names
+nothing - MCode, for one - would
 be missing from the accounting altogether, so a deployment can open a second
 channel: the **proxy-origin** channel. It is closed by default and opened by
 naming the aliases the proxy serves and the provider each one belongs to
@@ -60,6 +64,7 @@ origin row keeps its own identity and one row per request either way (issue
 #122).
 """
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -93,6 +98,13 @@ PROXY_ORIGIN = os.environ.get("QUOTA_ROUTER_PROXY_ORIGIN", "")
 # keeps silent for that request: the client's row and a proxy-origin row would
 # be two rows for one attempt.
 SELF_REPORTED_HEADER = "x-quota-router-self-reported"
+# The credential the header has to carry for the proxy to believe it. A header
+# alone is not a trust boundary: every client that can reach the proxy may set
+# any header it likes, so the header names a secret only the deployment's own
+# clients know. A request that names nothing else is accounted like any other
+# one. The deployment leaves this empty when no client of its own reports its
+# attempts.
+SELF_REPORTED_SECRET = os.environ.get("QUOTA_ROUTER_SELF_REPORTED_SECRET", "")
 # A report must not hold a request hostage: the controller is local, and a
 # slow one must not turn into a slow proxy.
 TIMEOUT_SECONDS = 5.0
@@ -288,8 +300,10 @@ def _model(payload):
 
 
 # The name of an alias or a provider: the catalogue's own characters, so a
-# name in the opt-in is a name and nothing else.
-PROXY_ORIGIN_NAME = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+# name in the opt-in is a name and nothing else. The pattern is matched
+# whole: an anchored match would accept a trailing newline, because "$" may
+# match before the last character of the string.
+PROXY_ORIGIN_NAME = re.compile(r"[A-Za-z0-9._/-]{1,128}")
 
 # The parsed opt-in, cached by the value it was parsed from: the value is read
 # from the environment when the module is loaded, so a deployment that changes
@@ -316,11 +330,13 @@ def _parse_proxy_origin(value):
         alias, separator, provider = entry.partition("=")
         if not separator:
             return {}, "the entry %r is not an alias=provider pair" % (entry,)
-        alias = alias.strip()
-        provider = provider.strip()
+        # Only spaces and tabs are trimmed around a name: a newline is a
+        # character of the name, and a name that holds one is not a name.
+        alias = alias.strip(" \t")
+        provider = provider.strip(" \t")
         if not alias or not provider:
             return {}, "the entry %r names no alias or no provider" % (entry,)
-        if not PROXY_ORIGIN_NAME.match(alias) or not PROXY_ORIGIN_NAME.match(provider):
+        if not PROXY_ORIGIN_NAME.fullmatch(alias) or not PROXY_ORIGIN_NAME.fullmatch(provider):
             return {}, "the entry %r holds a name that is not an alias or a provider" % (entry,)
         if alias in pairs:
             return {}, "the alias %s is named twice" % (alias,)
@@ -362,20 +378,29 @@ def _header(headers, name):
 
 
 def _self_reported(payload, requester):
-    """Whether the caller says it reports the attempt itself.
+    """Whether a trusted caller says it reports the attempt itself.
 
     A caller that reports its own attempt must say so, or the proxy-origin
     channel would put the same attempt on record twice: the caller's row and
     the proxy's row are two rows for one attempt.
 
-    The header is the marker, and it is the only one. A request id the client
-    put in a header is not a promise to report the attempt - a client may name
-    its request and report nothing - so it does not silence the proxy: such a
-    request would be missing from the accounting altogether.
+    The header is the marker, and the credential in it is the proof. The proxy
+    trusts a request only when the header names the secret the deployment
+    configured: any client that can reach the proxy may set the header, so the
+    header name alone decides nothing. A deployment that configured no secret
+    trusts nobody, and every request it serves is accounted.
+
+    A request id the client put in a header is not a promise to report the
+    attempt - a client may name its request and report nothing - so it does not
+    silence the proxy: such a request would be missing from the accounting
+    altogether.
     """
+    if not SELF_REPORTED_SECRET:
+        return False
     metadata = payload.get("metadata")
     for headers in (requester.get("headers"), metadata.get("headers") if isinstance(metadata, dict) else None):
-        if _header(headers, SELF_REPORTED_HEADER):
+        value = _header(headers, SELF_REPORTED_HEADER)
+        if value and hmac.compare_digest(value.encode("utf-8"), SELF_REPORTED_SECRET.encode("utf-8")):
             return True
     return False
 

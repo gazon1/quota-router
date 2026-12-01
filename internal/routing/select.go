@@ -327,7 +327,9 @@ func (s Selector) Select(req RouteRequest, state SelectState) Decision {
 //
 // The opt-in relaxes the quota stage only: the route's quota state stays
 // UNKNOWN, the candidate evaluation reports it as such, and the note names what
-// the operator accepted.
+// the operator accepted. It is recorded only for the situation the opt-in
+// covers: a provider that documents no quota source. A route that rests on a
+// missing measurement is not one the operator accepted.
 func (d *Decision) noteUnknownQuotaOptIn(cfg settings.Catalogue, state SelectState) {
 	if d.SelectedAlias == "" {
 		return
@@ -336,14 +338,12 @@ func (d *Decision) noteUnknownQuotaOptIn(cfg settings.Catalogue, state SelectSta
 	if !ok {
 		return
 	}
-	if !cfg.Routing.AllowsUnknownQuota(m.Provider(), m.Model) {
-		return
-	}
-	if !quotaUnknown(candidate{Alias: d.SelectedAlias, Provider: m.Provider(), Model: m}, state) {
+	c := candidate{Alias: d.SelectedAlias, Provider: m.Provider(), Model: m}
+	if !quotaOptInAllows(c, cfg, state) {
 		return
 	}
 	d.UnknownQuotaOptInCode = ReasonQuotaUnknownOptIn
-	d.UnknownQuotaOptInReason = fmt.Sprintf("unknown subscription quota accepted by explicit opt-in for %q (provider %q): the remaining quota is not known", m.Model, m.Provider())
+	d.UnknownQuotaOptInReason = fmt.Sprintf("unknown subscription quota accepted by explicit opt-in for %q (provider %q): the provider documents no quota source, so the remaining quota is not known", m.Model, m.Provider())
 	d.Reasons = append(d.Reasons, d.UnknownQuotaOptInReason)
 }
 

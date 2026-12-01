@@ -50,10 +50,32 @@ call to a report. Join on `request_id` + `attempt`, which the agent controls on
 both ends, and read `x-litellm-call-id` from the proxy response if a call id is
 needed in the agent's own logs.
 
-The proxy hop also carries `X-Quota-Router-Self-Reported: 1`. It tells the
+The proxy hop also carries `X-Quota-Router-Self-Reported: <secret>`. It tells the
 usage shim that this client reports the attempt itself, so the proxy-origin
 channel of [docs/request-usage.md](./request-usage.md) keeps silent for it: a
 row of the proxy's own would be a second row for one attempt.
+
+The header carries a **credential, not a flag**. The proxy trusts it only when
+it names the secret the deployment configured in
+`QUOTA_ROUTER_SELF_REPORTED_SECRET`, so a client that does not know the secret
+cannot silence the proxy's accounting — and a client that forges the header is
+still counted. Set `Client.SelfReportedSecret` to the same value the proxy
+holds:
+
+```go
+client := agent.Client{
+    ControllerURL:      "http://127.0.0.1:8080",
+    ProxyURL:           "http://127.0.0.1:4000",
+    Token:              settings.Secret(controllerToken),
+    ProxyKey:           settings.Secret(proxyKey),
+    SelfReportedSecret: settings.Secret(selfReportedSecret),
+}
+```
+
+An empty `SelfReportedSecret` sends no header at all: the proxy then accounts
+the attempt like any other one, and the attempt is on record twice — once by
+the agent's own channel and once by the proxy-origin channel. That is the
+safe direction to fail in, so an empty secret is not an error.
 
 `request_id` is what makes a usage report idempotent: `(request_id, attempt)` is
 unique in the usage store, so a redelivery writes nothing and a retry is a new
