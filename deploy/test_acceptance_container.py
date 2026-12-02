@@ -24,6 +24,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPER = os.path.join(REPO, "deploy", "mcode", "acceptance-container.py")
 MATRIX = os.path.join(REPO, "deploy", "mcode", "acceptance-matrix.sh")
+CLEANUP = os.path.join(REPO, "deploy", "mcode", "matrix-cleanup.sh")
 
 spec = importlib.util.spec_from_file_location("acceptance_container", HELPER)
 helper = importlib.util.module_from_spec(spec)
@@ -564,6 +565,8 @@ class MatrixContractTest(unittest.TestCase):
     def setUp(self):
         with open(MATRIX, encoding="utf-8") as handle:
             self.matrix = handle.read()
+        with open(CLEANUP, encoding="utf-8") as handle:
+            self.cleanup = handle.read()
 
     def test_the_database_is_read_by_the_id_the_check_accepted(self):
         self.assertIn('snapshot --container "$CONTAINER_ID"', self.matrix)
@@ -582,7 +585,10 @@ class MatrixContractTest(unittest.TestCase):
         # background, in a process group of its own, and waited for. A signal
         # reaches the trap while the matrix waits for the child.
         self.assertIn('. "$REPO/deploy/mcode/harness.sh"', self.matrix)
-        self.assertIn("harness_kill_all", self.matrix)
+        self.assertIn('. "$REPO/deploy/mcode/matrix-cleanup.sh"', self.matrix)
+        self.assertIn("matrix_traps", self.matrix)
+        # The children die with the cleanup library the matrix installs.
+        self.assertIn("harness_kill_all", self.cleanup)
         self.assertIn("harness_start", self.matrix)
         self.assertIn("harness_wait", self.matrix)
         self.assertNotIn('CHILDREN="$CHILDREN', self.matrix)

@@ -414,11 +414,16 @@ fi
 # MCode runs in the background for the same reason the route request does: a
 # signal has to reach the launcher at once, and the launcher stops the child
 # itself. MCode's own exit code is the launcher's exit code.
+#
+# The wait is the harness's one: it ends what is left of the group MCode led
+# when MCode ends by itself. A tool call MCode started that kept running would
+# otherwise stay behind with nobody to end it, while the launcher reports
+# that the run is over. The exit code of MCode is not touched by that.
 python3 -c "$HARNESS_CHILD_WRAPPER" "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
 	--model "custom_provider:litellm/$DECISION" "$@" &
 CHILD_PID=$!
 set +e
-wait "$CHILD_PID"
+harness_wait "$CHILD_PID"
 CODE=$?
 set -e
 CHILD_PID=""

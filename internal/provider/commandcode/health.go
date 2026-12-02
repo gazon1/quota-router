@@ -2,6 +2,7 @@ package commandcode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,8 +36,8 @@ const (
 	healthHost = "api.commandcode.ai"
 
 	// maxBody bounds the answer this probe reads. The listing is a few
-	// hundred kilobytes at most and the body is not parsed, so the read is
-	// capped and the rest of the answer is dropped.
+	// hundred kilobytes at most, so the read is capped and the rest of the
+	// answer is dropped.
 	maxBody = 1 << 20
 )
 
@@ -51,12 +52,19 @@ var errUnsafeOrigin = errors.New("health endpoint is not the documented Command 
 // Everything else is unavailable, with the reason that says which failure it
 // was - a provider that answered badly must not carry traffic.
 func (a *Adapter) probe(ctx context.Context) (quota.Health, quota.HealthReason) {
-	status, err := a.get(ctx)
+	status, body, err := a.get(ctx)
 	if err != nil {
 		return quota.Unavailable, transportReason(err)
 	}
 	switch {
 	case status >= 200 && status < 300:
+		// A 2xx is only half of the answer: the body has to be the listing
+		// itself. An intermediary that answers 200 with a page of its own
+		// would otherwise look like a healthy provider and would be given
+		// traffic it cannot serve.
+		if !listingOK(body) {
+			return quota.Unavailable, quota.ReasonServerError
+		}
 		return quota.Healthy, quota.ReasonNone
 	case status == http.StatusUnauthorized, status == http.StatusForbidden:
 		return quota.Unavailable, quota.ReasonAuthFailed
@@ -73,8 +81,39 @@ func (a *Adapter) probe(ctx context.Context) (quota.Health, quota.HealthReason) 
 	}
 }
 
+// listingOK reports whether the body is a model listing.
+//
+// The check is the minimal structure of the documented listing - an object
+// with a list of models, each with an id - and not the whole catalogue: the
+// listing holds what the account may call, and that changes. What must not
+// change is the shape, because a body that is not a listing says nothing
+// about the provider at all.
+func listingOK(body []byte) bool {
+	var listing struct {
+		Object string `json:"object"`
+		Data   []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &listing); err != nil {
+		return false
+	}
+	// The list has to be there: a body without it is not a listing, whatever
+	// else it holds. An empty listing is one - the provider answered and
+	// offers nothing.
+	if listing.Data == nil {
+		return false
+	}
+	for _, model := range listing.Data {
+		if model.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
 // get performs the request and reads a bounded body.
-func (a *Adapter) get(ctx context.Context) (int, error) {
+func (a *Adapter) get(ctx context.Context) (int, []byte, error) {
 	timeout := a.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -84,21 +123,21 @@ func (a *Adapter) get(ctx context.Context) (int, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url(), nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+string(a.Key))
 	res, err := a.client().Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer res.Body.Close()
-	// The body carries no signal, but it is drained so the connection can be
-	// reused, and it is bounded so a provider cannot stream an answer
-	// forever.
-	if _, err := io.Copy(io.Discard, io.LimitReader(res.Body, maxBody)); err != nil {
-		return 0, err
+	// The body is the signal, so it is read - but only as far as it can be:
+	// a provider that streams an answer forever must not hold the probe.
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
+	if err != nil {
+		return 0, nil, err
 	}
-	return res.StatusCode, nil
+	return res.StatusCode, body, nil
 }
 
 // client is the HTTP client the probe uses.

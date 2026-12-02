@@ -87,6 +87,14 @@ documented host on `https`, or a loopback address for a test, may receive the
 provider key. A base URL that would carry the credential elsewhere is a
 startup error, the way the MiniMax adapter's is.
 
+A 2xx is only half of the answer: the body has to be the **listing** itself —
+an object with a list of models, each with an id. An intermediary that answers
+200 with a page of its own says nothing about the provider, so it must not let
+the provider into routing: a body that is not a listing makes the provider
+`UNAVAILABLE` with the reason `PROVIDER_ERROR`. The check is the minimal
+structure of the listing and not the whole catalogue, because the listing
+holds what the account may call, and that changes.
+
 The quota is unaffected by all of it. `Fetch` returns the same
 `UNKNOWN`/`UnsupportedNoQuotaAPI` snapshot with or without a credential, and the
 unknown-quota opt-in

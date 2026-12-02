@@ -22,14 +22,27 @@ type probeServer struct {
 	authSeen []string
 }
 
+// The documented listing: an object with a list of models.
+const listingBody = `{"object":"list","data":[{"id":"stealth/glyph-cluster:free","object":"model"}]}`
+
 // newProbeServer starts a server that answers every request with status.
 func newProbeServer(t *testing.T, status int) *probeServer {
+	t.Helper()
+	return newProbeServerWithBody(t, status, listingBody)
+}
+
+// newProbeServerWithBody starts a server that answers with status and body.
+// The body is what tells a listing from a page of an intermediary, so most of
+// the tests need to choose it.
+func newProbeServerWithBody(t *testing.T, status int, body string) *probeServer {
 	t.Helper()
 	probe := &probeServer{}
 	probe.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probe.paths = append(probe.paths, r.URL.Path)
 		probe.authSeen = append(probe.authSeen, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(probe.Close)
 	return probe
@@ -202,4 +215,55 @@ func TestTheDocumentedBaseURLIsTheDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, DefaultBaseURL+modelsPath, a.url())
 	assert.Equal(t, HealthSource, "GET "+a.url())
+}
+
+// A 2xx is only half of the answer: the body has to be the listing itself. An
+// intermediary that answers 200 with a page of its own says nothing about the
+// provider, so it must not let the provider into routing.
+func TestAMalformedAnswerExcludesTheProvider(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"not json", "not a listing"},
+		{"a page of html", "<html><body>proxy</body></html>"},
+		{"a json object without models", `{"object":"list"}`},
+		{"models that are not a list", `{"data":"stealth/glyph-cluster:free"}`},
+		{"a model without an id", `{"object":"list","data":[{"object":"model"}]}`},
+		{"a json array", `[{"id":"stealth/glyph-cluster:free"}]`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			probe := newProbeServerWithBody(t, http.StatusOK, c.body)
+			a := adapterFor(t, probe.URL, 5*time.Second)
+
+			_, state := a.Fetch(context.Background())
+
+			assert.Equal(t, quota.Unavailable, state.Health)
+			assert.Equal(t, quota.ReasonServerError, state.Reason())
+		})
+	}
+}
+
+// The listing itself is healthy: the provider answers and accepts the
+// credential.
+func TestTheListingIsHealthy(t *testing.T) {
+	probe := newProbeServerWithBody(t, http.StatusOK, listingBody)
+	a := adapterFor(t, probe.URL, 5*time.Second)
+
+	_, state := a.Fetch(context.Background())
+
+	assert.Equal(t, quota.Healthy, state.Health)
+	assert.Equal(t, quota.ReasonNone, state.Reason())
+}
+
+// An empty listing is a listing: the provider answered and offers nothing.
+func TestAnEmptyListingIsStillAListing(t *testing.T) {
+	probe := newProbeServerWithBody(t, http.StatusOK, `{"object":"list","data":[]}`)
+	a := adapterFor(t, probe.URL, 5*time.Second)
+
+	_, state := a.Fetch(context.Background())
+
+	assert.Equal(t, quota.Healthy, state.Health)
+	assert.Equal(t, quota.ReasonNone, state.Reason())
 }

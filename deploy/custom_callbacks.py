@@ -109,6 +109,16 @@ SELF_REPORTED_SECRET = os.environ.get("QUOTA_ROUTER_SELF_REPORTED_SECRET", "")
 # slow one must not turn into a slow proxy.
 TIMEOUT_SECONDS = 5.0
 
+# How many usage reports may wait for the controller at the same time.
+#
+# The reports are posted in the background, so a controller that stops
+# answering would pile them up: the queue would grow with the traffic and the
+# proxy would hold every report in memory. There is no durable outbox here -
+# a report that is not posted is lost - so the limit is what keeps the memory
+# bounded. A report above the limit is dropped and logged, and the inference
+# it describes is served anyway: the accounting is not worth the proxy.
+MAX_PENDING_REPORTS = int(os.environ.get("QUOTA_ROUTER_MAX_PENDING_REPORTS", "64"))
+
 # The bounded vocabulary the controller accepts (internal/store/types.go).
 OUTCOME_SUCCESS = "SUCCESS"
 OUTCOME_FAILED_BEFORE_FIRST_TOKEN = "FAILED_BEFORE_FIRST_TOKEN"
@@ -779,6 +789,17 @@ def _schedule(report):
     """Post a report in the background."""
     if not TOKEN:
         log.warning("no controller token is configured, so no usage report is sent")
+        return
+    if len(_pending) >= MAX_PENDING_REPORTS:
+        # The controller is not answering and the queue is full. The report is
+        # dropped and the drop is logged: the proxy keeps serving inference,
+        # and the memory it holds stays bounded.
+        log.warning(
+            "the usage report of %s was dropped: %d reports are already waiting "
+            "for the controller",
+            _safe(report.get("request_id", "")),
+            len(_pending),
+        )
         return
     task = asyncio.create_task(_send(report))
     _pending.add(task)

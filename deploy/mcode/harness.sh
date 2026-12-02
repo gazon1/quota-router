@@ -44,9 +44,22 @@ harness_start() {
 
 # harness_wait <pid>: the exit code of the child. The code is the answer, so
 # the wait must not end the harness on a non-zero exit.
+#
+# The group of the child is read before the child is reaped: after the reap
+# its pid may belong to another process, and the group of a process that is
+# gone cannot be read any more. What is left of the group when the child ends
+# by itself is ended after the wait - a leader that exits while a tool call
+# it started keeps running would leave that tool call behind.
 harness_wait() {
 	harness_code=0
+	harness_pgid=$(harness_group pgid "$1" 2>/dev/null) || harness_pgid=""
+	if [ -z "$harness_pgid" ] || [ "$harness_pgid" = "none" ]; then
+		# The child is already gone, so its group cannot be read. The child
+		# leads a group of its own, so the group is named by its pid.
+		harness_pgid=$1
+	fi
 	wait "$1" || harness_code=$?
+	harness_group clean "$harness_pgid" "$HARNESS_GRACE" >/dev/null 2>&1 || true
 	harness_forget "$1"
 	return $harness_code
 }
@@ -80,6 +93,13 @@ harness_forget() {
 # call it started ignored it would leave that tool call behind, and the group
 # is the only thing that reaches it.
 #
+# "clean" ends what is left of a group whose leader is already gone: the soft
+# signal comes first, the group gets a bounded grace, and then the kill that
+# cannot be refused. Only the group is signalled, never the pid: the leader
+# has been reaped, and its pid may belong to another process by now.
+#
+# "pgid" only reads: it says which group the child leads.
+#
 # "wait" only watches: it says whether the child ended within the seconds.
 #
 # The answer is "gone" or "alive". The program never fails: a child that
@@ -98,7 +118,7 @@ grace = 5.0
 if what == "kill":
     number = getattr(signal, "SIG" + sys.argv[3].upper(), signal.SIGTERM)
     grace = float(sys.argv[4])
-else:
+elif what in ("clean", "wait"):
     grace = float(sys.argv[3])
 
 
@@ -154,6 +174,20 @@ def send(pgid, sig):
         pass
 
 
+def send_group(pgid, sig):
+    """The group alone, without the pid.
+
+    The leader of a cleaned group is gone and its pid may belong to another
+    process by now, so only the group is signalled.
+    """
+    if pgid is None or pgid <= 1 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
 def left(pgid):
     """Whether something of the child still runs."""
     if runs(pid):
@@ -162,6 +196,41 @@ def left(pgid):
         return False
     return bool(members(pgid))
 
+
+if what == "pgid":
+    # The group the child leads. The child sets it itself when it starts, so
+    # the group is read once the child leads one of its own.
+    settle = time.monotonic() + 0.5
+    while time.monotonic() < settle:
+        current = group_of(pid)
+        if current is None or current != os.getpgrp():
+            break
+        time.sleep(0.02)
+    pgid = group_of(pid)
+    if pgid is not None and pgid == os.getpgrp():
+        pgid = None
+    print(pgid if pgid is not None else "none")
+    raise SystemExit(0)
+
+if what == "clean":
+    # What is left of a group whose leader is gone. The soft signal comes
+    # first, the group gets a bounded grace, and then the kill that cannot be
+    # refused ends what ignored the soft signal.
+    pgid = pid
+    if pgid <= 1 or pgid == os.getpgrp() or not members(pgid):
+        print("gone")
+        raise SystemExit(0)
+    send_group(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and members(pgid):
+        time.sleep(0.05)
+    if members(pgid):
+        send_group(pgid, signal.SIGKILL)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and members(pgid):
+            time.sleep(0.05)
+    print("gone" if not members(pgid) else "alive")
+    raise SystemExit(0)
 
 if what == "wait":
     deadline = time.monotonic() + grace

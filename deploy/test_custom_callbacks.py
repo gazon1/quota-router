@@ -971,6 +971,106 @@ class PostingTest(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+class PendingReportsTest(unittest.TestCase):
+    """The queue of the background reports is bounded.
+
+    The reports are posted in the background, so a controller that stops
+    answering would pile them up: the queue would grow with the traffic and
+    the proxy would hold every report in memory. There is no durable outbox
+    here, so the limit is what keeps the memory bounded - a report above it is
+    dropped and logged, and the inference it describes is served anyway.
+    """
+
+    def setUp(self):
+        self.original_send = shim._send
+        self.original_token = shim.TOKEN
+        self.original_limit = shim.MAX_PENDING_REPORTS
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        shim._send = self.original_send
+        shim.TOKEN = self.original_token
+        shim.MAX_PENDING_REPORTS = self.original_limit
+        for task in list(shim._pending):
+            task.cancel()
+
+    def test_a_controller_that_hangs_does_not_grow_the_queue(self):
+        sent = []
+
+        async def fake_send(report):
+            sent.append(report)
+            # The controller hangs: the report never leaves the queue.
+            await asyncio.sleep(3600)
+
+        async def run():
+            shim.TOKEN = "test-token"
+            shim.MAX_PENDING_REPORTS = 3
+            shim._send = fake_send
+            with self.assertLogs(shim.log, level=logging.WARNING) as caught:
+                for index in range(10):
+                    shim._schedule({"request_id": "req-%d" % index})
+                await asyncio.sleep(0.05)
+                pending = len(shim._pending)
+            for task in list(shim._pending):
+                task.cancel()
+            await asyncio.gather(*list(shim._pending), return_exceptions=True)
+            return pending, caught.output
+
+        pending, output = asyncio.run(run())
+        self.assertLessEqual(pending, 3, "the queue grew past the limit")
+        self.assertEqual(len(sent), 3, "more reports were sent than the limit allows")
+        self.assertTrue(
+            any("dropped" in line for line in output),
+            "the drop of a report was not logged: %s" % output,
+        )
+
+    def test_the_queue_is_released_when_the_controller_answers(self):
+        sent = []
+
+        async def fake_send(report):
+            sent.append(report)
+
+        async def run():
+            shim.TOKEN = "test-token"
+            shim.MAX_PENDING_REPORTS = 3
+            shim._send = fake_send
+            for index in range(10):
+                shim._schedule({"request_id": "req-%d" % index})
+                # The controller answers, so the report leaves the queue and
+                # the next one may take its place.
+                await asyncio.sleep(0.02)
+            return len(shim._pending)
+
+        self.assertEqual(asyncio.run(run()), 0, "the finished reports stayed in the queue")
+        self.assertEqual(len(sent), 10, "the reports were not all sent")
+
+    def test_the_callback_still_serves_inference_when_the_queue_is_full(self):
+        # The queue is full of reports that wait for a controller that does not
+        # answer. The callback itself must not fail: the inference it describes
+        # is served anyway, and only the accounting is lost.
+        async def fake_send(report):
+            await asyncio.sleep(3600)
+
+        async def run():
+            shim.TOKEN = "test-token"
+            shim.MAX_PENDING_REPORTS = 1
+            shim._send = fake_send
+            logger = shim.QuotaRouterUsageLogger()
+            with self.assertLogs(shim.log, level=logging.WARNING):
+                for index in range(5):
+                    await logger.async_log_success_event(
+                        kwargs_of(payload()), None, None, None
+                    )
+            await asyncio.sleep(0.05)
+            pending = len(shim._pending)
+            for task in list(shim._pending):
+                task.cancel()
+            await asyncio.gather(*list(shim._pending), return_exceptions=True)
+            return pending
+
+        self.assertLessEqual(asyncio.run(run()), 1, "the queue grew past the limit")
+
+
 class PinnedImageTest(unittest.TestCase):
     def test_the_deployment_pins_the_measured_litellm_release(self):
         # The payloads above are measured, not guessed, so they belong to one

@@ -12,6 +12,7 @@ arguments.
 """
 import http.server
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -174,6 +175,126 @@ class ScriptContractTest(unittest.TestCase):
                 self.assertNotIn("Bearer $QUOTA_ROUTER_AUTH__TOKEN", text)
                 self.assertNotIn("Bearer $LITELLM_MASTER_KEY", text)
                 self.assertNotIn("-H \"Authorization", text)
+
+
+def raw_server(behaviour):
+    """A server that writes the answer itself, byte by byte.
+
+    The stub above answers with a whole body at once, so it cannot show what
+    happens to a server that dribbles its answer out or never finishes it.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+
+    def serve():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(4096)
+                behaviour(connection)
+        except OSError:
+            # The client gave up and closed the connection: that is the end of
+            # this answer.
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return port, listener
+
+
+def dribbling_answer(connection):
+    """An answer that arrives faster than the socket timeout, but never ends."""
+    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+    while True:
+        try:
+            connection.sendall(b"x")
+        except OSError:
+            return
+        time.sleep(0.05)
+
+
+def endless_answer(connection):
+    """An answer that never ends."""
+    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n")
+    while True:
+        try:
+            connection.sendall(b"x" * 4096)
+        except OSError:
+            return
+
+
+def big_answer(connection):
+    """An answer of five kilobytes."""
+    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n")
+    try:
+        connection.sendall(b"x" * 5000)
+    except OSError:
+        pass
+
+
+class DeadlineTest(unittest.TestCase):
+    """The helper is bounded by one deadline and by the size of the answer."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def run_helper(self, url, *arguments):
+        return subprocess.run(
+            [HELPER, "--url", url] + list(arguments),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_an_answer_that_dribbles_out_does_not_hold_the_caller(self):
+        # The socket timeout bounds one read, so a server that sends a byte
+        # faster than the timeout keeps the caller waiting for as long as it
+        # likes. The deadline is what ends it.
+        port, listener = raw_server(dribbling_answer)
+        self.addCleanup(listener.close)
+        started = time.monotonic()
+        run = self.run_helper(
+            "http://127.0.0.1:%d/v1/status" % port,
+            "--connect-timeout", "1", "--timeout", "1",
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertLess(elapsed, 15, "the helper held the caller for %.1fs" % elapsed)
+        self.assertGreater(elapsed, 1.0, "the helper gave up before its deadline")
+
+    def test_an_answer_that_never_ends_is_stopped(self):
+        port, listener = raw_server(endless_answer)
+        self.addCleanup(listener.close)
+        started = time.monotonic()
+        run = self.run_helper(
+            "http://127.0.0.1:%d/v1/status" % port,
+            "--connect-timeout", "1", "--timeout", "30", "--max-body", "100000",
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertIn("larger than", run.stderr)
+        self.assertLess(elapsed, 15, "the helper held the caller for %.1fs" % elapsed)
+
+    def test_an_answer_that_is_too_large_is_refused(self):
+        port, listener = raw_server(big_answer)
+        self.addCleanup(listener.close)
+        run = self.run_helper(
+            "http://127.0.0.1:%d/v1/status" % port,
+            "--connect-timeout", "2", "--timeout", "5", "--max-body", "1000",
+        )
+        self.assertEqual(run.returncode, 4, run.stderr)
+        self.assertIn("larger than", run.stderr)
+
+    def test_an_ordinary_answer_comes_in_time(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), StubServer)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/v1/status" % server.server_port
+        run = self.run_helper(url, "--connect-timeout", "2", "--timeout", "5")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "{}")
 
 
 if __name__ == "__main__":

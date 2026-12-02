@@ -295,6 +295,67 @@ class SessionIdentityTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(self.config), "MCode was started")
 
 
+class LeftoverGroupTest(unittest.TestCase):
+    """What MCode leaves behind when it ends by itself.
+
+    MCode starts tool calls of its own. A tool call that keeps running after
+    MCode ended would stay behind with nobody to end it, while the launcher
+    reports that the run is over. The group MCode led is what reaches it.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.child_file = os.path.join(self.directory.name, "mcode-child")
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                # A tool call that keeps running, and an MCode that ends at once.
+                "sh -c 'sleep 300 & echo $! >\"$FAKE_MCODE_CHILD\"; exit 0'\n"
+            )
+        os.chmod(self.mcode, 0o755)
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), StubController)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.address = "http://127.0.0.1:%d" % self.server.server_port
+
+    def test_the_tool_call_of_an_ended_mcode_does_not_stay_behind(self):
+        StubController.body = json.dumps(GOOD_DECISION).encode("utf-8")
+        environment = dict(os.environ)
+        environment.update({
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "FAKE_MCODE_CHILD": self.child_file,
+        })
+        run = subprocess.run(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        child = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if os.path.exists(self.child_file):
+                with open(self.child_file, encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    child = int(text)
+                    break
+            time.sleep(0.1)
+        self.assertIsNotNone(child, "MCode never named the tool call it started")
+        deadline = time.monotonic() + 10
+        while running(child) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(running(child), "the tool call outlived the run")
+
+
 class SignalTest(unittest.TestCase):
     """A signal ends the run (review finding 1).
 

@@ -8,33 +8,53 @@ goes through this helper: the token is read from the environment, the header
 is built here, and the arguments of the helper name only the *variable* that
 holds it.
 
-The helper is bounded twice: the connection has its own timeout and the
-answer has its own. A controller that accepts the connection and never
-answers must not hold the run forever.
+The helper is bounded three times. The connection has its own timeout and the
+answer has its own, and both share one deadline: a socket timeout bounds a
+single read, so a server that dribbles its answer out faster than the timeout
+would keep a caller waiting for as long as it likes. The answer is also read
+in pieces and no longer than the limit, so a server that streams forever
+cannot fill the memory of the caller.
 
 Usage:
     http-request.py --url <url> [--method GET|POST] [--data-file <file>]
                     [--header "Name: value"]... [--token-env <name>]
                     [--connect-timeout <seconds>] [--timeout <seconds>]
-                    [--body-out <file>] [--status-out <file>]
+                    [--max-body <bytes>] [--body-out <file>] [--status-out <file>]
 
 Exit codes:
     0  an answer came (the status may be anything the server said)
     2  the helper was used wrongly
-    4  no answer came: the connection failed or the answer did not come in time
+    4  no answer came: the connection failed, the deadline expired or the
+       answer was too large
 """
 import argparse
 import http.client
 import os
 import sys
+import time
 import urllib.parse
 
 DEFAULT_CONNECT_TIMEOUT = 5
 DEFAULT_TIMEOUT = 30
+# The answers this helper asks for are small: a status, a decision, a model
+# listing. The limit is there to keep a server that streams forever from
+# filling the memory of the caller, not to carry a large document.
+DEFAULT_MAX_BODY = 1 << 20
+# How much of the answer is read at a time. The body is read in pieces so the
+# deadline is checked between them.
+CHUNK = 64 * 1024
 
 
-def request(url, method, body, headers, connect_timeout, timeout):
-    """The status and the body of the answer, or None when there was none.
+class NoAnswer(Exception):
+    """The answer did not come: the deadline expired or the answer was too big."""
+
+
+def request(url, method, body, headers, connect_timeout, timeout, max_body):
+    """The status and the body of the answer.
+
+    One deadline covers the connection, the headers and the body: every
+    operation gets the time that is left, so the total is bounded by the
+    connect timeout and the answer timeout together, whatever the server does.
 
     http.client and not urllib: the two timeouts are different questions -
     how long the connection may take and how long the answer may take - and
@@ -49,6 +69,7 @@ def request(url, method, body, headers, connect_timeout, timeout):
     path = parts.path or "/"
     if parts.query:
         path = path + "?" + parts.query
+    deadline = time.monotonic() + connect_timeout + timeout
     if parts.scheme == "https":
         connection = http.client.HTTPSConnection(
             host, parts.port or 443, timeout=connect_timeout
@@ -59,13 +80,37 @@ def request(url, method, body, headers, connect_timeout, timeout):
         )
     try:
         connection.request(method, path, body=body, headers=headers)
+        # The connection took part of the deadline, and the rest of the answer
+        # shares what is left of it.
         if connection.sock is not None:
-            # The answer may take longer than the connection did.
-            connection.sock.settimeout(timeout)
+            connection.sock.settimeout(_left(deadline, url))
         response = connection.getresponse()
-        return response.status, response.read()
+        pieces = []
+        size = 0
+        while True:
+            if connection.sock is not None:
+                connection.sock.settimeout(_left(deadline, url))
+            chunk = response.read1(CHUNK)
+            if not chunk:
+                break
+            pieces.append(chunk)
+            size += len(chunk)
+            if size > max_body:
+                raise NoAnswer(
+                    "the answer of %s is larger than the allowed %d bytes"
+                    % (url, max_body)
+                )
+        return response.status, b"".join(pieces)
     finally:
         connection.close()
+
+
+def _left(deadline, url):
+    """The time that is left, or the failure that says there is none."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise NoAnswer("the server at %s did not answer in time" % url)
+    return left
 
 
 def main(argv):
@@ -82,6 +127,9 @@ def main(argv):
     )
     parser.add_argument("--connect-timeout", type=float, default=DEFAULT_CONNECT_TIMEOUT)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument(
+        "--max-body", type=int, default=DEFAULT_MAX_BODY, help="the largest answer"
+    )
     parser.add_argument("--body-out", help="the file the body is written to")
     parser.add_argument("--status-out", help="the file the status code is written to")
     arguments = parser.parse_args(argv[1:])
@@ -122,10 +170,16 @@ def main(argv):
             headers,
             arguments.connect_timeout,
             arguments.timeout,
+            arguments.max_body,
         )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
+    except NoAnswer as error:
+        # The reason of the failure never holds the token: the token was
+        # never in an argument.
+        print(str(error), file=sys.stderr)
+        return 4
     except (OSError, http.client.HTTPException) as error:
         # The reason of the failure never holds the token: the token was
         # never in an argument.

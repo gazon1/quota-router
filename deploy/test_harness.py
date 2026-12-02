@@ -111,6 +111,22 @@ trap '' TERM INT
 sleep 300
 """
 
+# The leader that ends by itself while the child it started keeps running. The
+# leader's exit code is the answer of the wait, and the child that stayed
+# behind has to be ended anyway: the group is what reaches it.
+LEADER_EXITS = '''#!/bin/sh
+. "$1"
+WORK=$2
+GRANDCHILD=$3
+CHILD_FILE=$4
+
+harness_start "$WORK/grandchild.out" "$WORK/grandchild.err" \\
+	sh -c 'sleep 300 & echo $! >"$1"; exit 0' sh "$GRANDCHILD"
+echo "$HARNESS_PID" >"$CHILD_FILE"
+harness_wait "$HARNESS_PID"
+echo "code=$?"
+'''
+
 
 def state_of(pid):
     """The state of a process, or None when the process is gone."""
@@ -319,6 +335,49 @@ class HarnessChildTest(unittest.TestCase):
             time.sleep(0.1)
         self.assertFalse(
             running(int(grandchild)), "the child of the dead leader outlived the harness"
+        )
+
+    def test_a_leader_that_exits_leaves_no_child_behind(self):
+        # The leader ends by itself with a code of 0, while the child it
+        # started keeps running. The code is the answer of the wait, and the
+        # child that stayed behind has to be ended anyway: the group is what
+        # reaches it.
+        script = os.path.join(self.directory.name, "exits.sh")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(LEADER_EXITS)
+        os.chmod(script, 0o755)
+        child_file = os.path.join(self.directory.name, "exits-child")
+        output_file = os.path.join(self.directory.name, "exits.out")
+        # The child that stays behind holds the output of the script, so the
+        # output goes into a file: a pipe would stay open until the child ends.
+        with open(output_file, "w", encoding="utf-8") as output:
+            process = subprocess.Popen(
+                [
+                    script,
+                    HARNESS,
+                    self.directory.name,
+                    self.grandchild_file,
+                    child_file,
+                ],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+            self.addCleanup(self.stop, process)
+            try:
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail("the wait did not end")
+        with open(output_file, encoding="utf-8") as handle:
+            output = handle.read()
+        self.assertEqual(process.returncode, 0, output)
+        self.assertIn("code=0", output)
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the leader never named its own child")
+        deadline = time.monotonic() + 10
+        while running(int(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(
+            running(int(grandchild)), "the child of the leader outlived the wait"
         )
 
 

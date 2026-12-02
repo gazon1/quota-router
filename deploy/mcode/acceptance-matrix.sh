@@ -104,6 +104,10 @@ fi
 # command would keep the shell from running its trap until that command is
 # over - so the controller would stay stopped until then.
 . "$REPO/deploy/mcode/harness.sh"
+# The cleanup of the run: the children first, then the controller, then the
+# temporary files. It is a library of its own, so the order it keeps can be
+# tested without running the whole matrix.
+. "$REPO/deploy/mcode/matrix-cleanup.sh"
 restore_controller() {
 	[ -n "$CONTROLLER_STOPPED" ] || return 0
 	# The start is retried by the helper: a start that races a stop that is
@@ -116,14 +120,7 @@ restore_controller() {
 	echo "the controller container $CONTAINER_ID could not be started again: $(head -1 "$WORK/restore.txt")" >&2
 	return 1
 }
-cleanup() {
-	restore_controller || true
-	harness_kill_all
-	rm -rf "$WORK"
-}
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+matrix_traps
 
 # MCode keeps its sessions in its own data dir. The matrix uses a private one,
 # so the operator's running MCode is not disturbed.

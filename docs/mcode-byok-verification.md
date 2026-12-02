@@ -389,6 +389,15 @@ would leave that tool call behind — the group is the only thing that reaches
 it. The leader is always reaped, so no caller waits for a process that cannot
 end, and the whole sequence is bounded, so a signal handler cannot hang.
 
+The same sequence ends what is left of a group whose leader **ended by
+itself**. MCode starts tool calls of its own; a tool call that keeps running
+after MCode exited would stay behind with nobody to end it, while the launcher
+reports that the run is over. So the group of the child is read before the
+child is reaped — afterwards its pid may belong to another process — and what
+is left of it is ended after the wait. The exit code is the answer of the wait
+and is not touched by that: a run that ended with 0 still ends with 0, and the
+tool call that stayed behind is gone.
+
 ### The secrets are not in the arguments
 
 The controller's bearer token and the proxy's master key give access to the
@@ -397,9 +406,41 @@ of every process of the machine, so a token in the arguments of `curl` is a
 token in the open. Every request therefore goes through
 [deploy/mcode/http-request.py](../deploy/mcode/http-request.py): the token is
 read from the environment, the header is built inside the helper, and the
-arguments of the helper name only the *variable* that holds it. The helper is
-bounded twice — the connection has its own timeout, the answer has its own —
-and no failure message of it ever holds a token.
+arguments of the helper name only the *variable* that holds it. No failure
+message of it ever holds a token.
+
+The helper is bounded by **one deadline** and by the size of the answer. A
+socket timeout bounds a single read, so a server that dribbles its answer out
+faster than the timeout would keep the caller waiting for as long as it likes:
+the deadline covers the connection, the headers and the body together, and
+every step gets only the time that is left of it. The answer is read in
+pieces and no longer than the limit, so a server that streams forever cannot
+fill the memory of the caller. The helper is used for a status, a decision and
+a model listing — small answers — so the limit is small too, and it is not a
+helper for inference requests.
+
+### The children end before the controller comes back
+
+The cleanup of the matrix ([deploy/mcode/matrix-cleanup.sh](../deploy/mcode/matrix-cleanup.sh))
+ends the children first and starts the controller again afterwards. A signal
+arrives while the operator has already asked for the run to stop: the agent
+must not keep calling tools through the proxy while the container is being
+restored.
+
+A controller that could not be started again is not hidden by `|| true`: the
+run keeps its own exit code — a signal still ends it with 130 or 143 — and
+the failure is written as its own result row, so the fact that the controller
+stayed stopped is on record for whoever reads the diagnostics.
+
+### The queue of the usage reports is bounded
+
+The proxy posts the usage report in the background, so a controller that stops
+answering would pile the reports up: the queue would grow with the traffic
+and the proxy would hold every report in memory. There is **no durable
+outbox** here — a report that is not posted is lost — so the limit is what
+keeps the memory bounded: at most 64 reports wait for the controller at the
+same time, a report above the limit is dropped and logged, and the inference
+it describes is served anyway. The accounting is not worth the proxy.
 
 ### The container comes back within a budget
 
