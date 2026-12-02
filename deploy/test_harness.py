@@ -75,6 +75,42 @@ echo "$HARNESS_PID" >"$CHILD_FILE"
 harness_wait "$HARNESS_PID"
 '''
 
+# The same script with a leader that dies on the soft signal while the tool
+# call it started ignores it. The leader is gone, so a mechanism that only
+# watches the leader would call the group finished and leave the tool call
+# behind: the group itself has to be ended.
+LEADER_DIES = '''#!/bin/sh
+. "$1"
+MARKER=$2
+GRANDCHILD=$3
+CHILD_FILE=$4
+STUBBORN_CHILD=$5
+
+restore() {
+	echo restored >>"$MARKER"
+}
+
+cleanup() {
+	restore
+	harness_kill_all
+}
+
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+harness_start "$MARKER.out" "$MARKER.err" \\
+	sh -c 'sh "$1" & echo $! >"$2"; wait' sh "$STUBBORN_CHILD" "$GRANDCHILD"
+echo "$HARNESS_PID" >"$CHILD_FILE"
+harness_wait "$HARNESS_PID"
+'''
+
+# The child of the leader that ignores every signal: it is what a tool call
+# that refuses to stop looks like.
+STUBBORN_CHILD = """#!/bin/sh
+trap '' TERM INT
+sleep 300
+"""
+
 
 def state_of(pid):
     """The state of a process, or None when the process is gone."""
@@ -115,6 +151,12 @@ class HarnessChildTest(unittest.TestCase):
         self.marker = os.path.join(self.directory.name, "restored")
         self.grandchild_file = os.path.join(self.directory.name, "grandchild")
         self.child_file = os.path.join(self.directory.name, "child")
+        # The child of the leader that ignores every signal. The name must not
+        # be the one a test uses for a pid file: the script would overwrite it.
+        self.stubborn_child = os.path.join(self.directory.name, "stubborn-child.sh")
+        with open(self.stubborn_child, "w", encoding="utf-8") as handle:
+            handle.write(STUBBORN_CHILD)
+        os.chmod(self.stubborn_child, 0o755)
 
     def start(self):
         process = subprocess.Popen(
@@ -234,6 +276,50 @@ class HarnessChildTest(unittest.TestCase):
         while running(int(child)) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertFalse(running(int(child)), "the child outlived the signal")
+
+    def test_a_leader_that_dies_leaves_no_child_behind(self):
+        # The leader ends on the soft signal, but the tool call it started
+        # ignores it. A mechanism that only watches the leader would call the
+        # group finished and leave the tool call behind: the group itself has
+        # to be ended, and the harness has to end within a bounded time.
+        dying = os.path.join(self.directory.name, "dying.sh")
+        with open(dying, "w", encoding="utf-8") as handle:
+            handle.write(LEADER_DIES)
+        os.chmod(dying, 0o755)
+        child_file = os.path.join(self.directory.name, "dying-child")
+        process = subprocess.Popen(
+            [
+                dying,
+                HARNESS,
+                self.marker,
+                self.grandchild_file,
+                child_file,
+                self.stubborn_child,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, process)
+        child = self.wait_for(child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the child never named its own child")
+        started = time.monotonic()
+        os.kill(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal did not end the run")
+        elapsed = time.monotonic() - started
+        self.assertEqual(process.returncode, 143)
+        self.assertLess(elapsed, 45, "the harness took too long to end")
+        deadline = time.monotonic() + 10
+        while running(int(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(
+            running(int(grandchild)), "the child of the dead leader outlived the harness"
+        )
 
 
 if __name__ == "__main__":

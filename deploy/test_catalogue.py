@@ -60,7 +60,7 @@ class CatalogueParsingTest(unittest.TestCase):
             self.status({"models": [{"alias": "fast"}]})
         )
         self.assertEqual(entries, [])
-        self.assertIn("holds no model", reason)
+        self.assertIn("damaged", reason)
 
     def test_a_catalogue_with_a_model_is_known(self):
         entries, reason = catalogue.parse_status(
@@ -160,7 +160,7 @@ class CatalogueCommandTest(unittest.TestCase):
         self.write(json.dumps({"models": [{"alias": "fast"}]}))
         run = self.run_helper("default", "--status", self.status_file)
         self.assertEqual(run.returncode, 1)
-        self.assertIn("holds no model", run.stdout)
+        self.assertIn("damaged", run.stdout)
 
     def test_a_catalogue_with_a_paid_model_refuses_the_default_route(self):
         self.write(json.dumps({
@@ -215,6 +215,86 @@ class CatalogueCommandTest(unittest.TestCase):
         run = self.run_helper("default", "--status", self.status_file, "--allow-paid")
         self.assertEqual(run.returncode, 1)
         self.assertIn("could not be read", run.stdout)
+
+
+class DamagedCatalogueTest(unittest.TestCase):
+    """A catalogue with a broken record is unknown as a whole.
+
+    The records are not filtered: one record that says nothing about its model
+    hides what the models behind the other records are. A run that may reach
+    one of them would spend quota nobody knows the price of, so the whole
+    catalogue is refused - and the opt-in of the operator does not lift that
+    refusal, because the word may spend a paid model, not an unknown one.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.status_file = os.path.join(self.directory.name, "status.json")
+
+    def write(self, models):
+        with open(self.status_file, "w", encoding="utf-8") as handle:
+            json.dump({"models": models}, handle)
+
+    def run_helper(self, *arguments):
+        return subprocess.run(
+            [HELPER] + list(arguments),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def free_model(self):
+        return {"alias": "free", "provider": "commandcode", "model": FREE}
+
+    def assert_refused(self, name):
+        # Both the alias and the default route are refused, with and without
+        # the opt-in: a run that may reach the broken record is not allowed.
+        for command in (("alias", "free"), ("default",)):
+            for opt_in in ([], ["--allow-paid"]):
+                with self.subTest(catalogue=name, command=command[0], opt_in=bool(opt_in)):
+                    run = self.run_helper(
+                        command[0], "--status", self.status_file, *opt_in, *command[1:]
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout)
+                    self.assertIn("damaged", run.stdout)
+
+    def test_a_free_model_next_to_a_broken_record_is_refused(self):
+        self.write([self.free_model(), None])
+        self.assert_refused("a null record")
+
+    def test_a_record_without_a_provider_is_refused(self):
+        self.write([self.free_model(), {"alias": "other", "model": FREE}])
+        self.assert_refused("a record without a provider")
+
+    def test_a_record_with_an_empty_model_is_refused(self):
+        self.write([self.free_model(), {"alias": "other", "provider": "commandcode", "model": ""}])
+        self.assert_refused("a record with an empty model")
+
+    def test_a_record_with_the_wrong_types_is_refused(self):
+        self.write([
+            self.free_model(),
+            {"alias": 42, "provider": "commandcode", "model": FREE},
+        ])
+        self.assert_refused("a record with a number as its alias")
+
+    def test_a_record_with_an_empty_alias_is_refused(self):
+        self.write([
+            self.free_model(),
+            {"alias": "  ", "provider": "commandcode", "model": FREE},
+        ])
+        self.assert_refused("a record with an empty alias")
+
+    def test_two_records_with_the_same_alias_are_refused(self):
+        self.write([
+            self.free_model(),
+            {"alias": "free", "provider": "commandcode", "model": FREE},
+        ])
+        self.assert_refused("a duplicate alias")
+
+    def test_a_record_that_is_not_an_object_is_refused(self):
+        self.write([self.free_model(), "free"])
+        self.assert_refused("a record that is a name")
 
 
 if __name__ == "__main__":

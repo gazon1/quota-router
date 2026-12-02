@@ -317,7 +317,8 @@ service, without compose labels, or one that cannot be examined at all, is
 refused. The legs that need the controller down are then reported as
 `SKIPPED` with the reason — never as a pass, and never by stopping the
 container. The same helper starts the container again, with retries, so a
-container stopped by this matrix always comes back.
+container stopped by this matrix always comes back — and the retries share one
+deadline, so a daemon that hangs cannot hold the restore.
 
 ### How the rows are read
 
@@ -341,35 +342,73 @@ share one description of it.
 The matrix must not spend the operator's weekly subscription quota, and only the
 catalogue knows which model a route reaches. So the catalogue is the guard, and
 it **fails closed**: a status that could not be read, a status that is not a
-status document, a status with no catalogue, an empty catalogue and a catalogue
-that names no model all say nothing about what a run would spend — and "nothing
-is known" is not "nothing is paid". Such a run is `SKIPPED`, never run.
+status document, a status with no catalogue and an empty catalogue all say
+nothing about what a run would spend — and "nothing is known" is not "nothing
+is paid". Such a run is `SKIPPED`, never run.
+
+A catalogue that is **damaged** is unknown as well, and the whole of it: one
+broken record hides what the models behind it are, so the records are not
+filtered but the catalogue is refused. A record is broken when it is not a
+record at all, when one of its `alias`, `provider` and `model` is missing, is
+not a name or is empty, or when the same alias is named twice. The opt-in does
+not lift this: it lifts the refusal of a *paid* model, never the refusal of an
+unknown one.
 
 [deploy/mcode/catalogue.py](../deploy/mcode/catalogue.py) holds the rules, so
 the matrix and the tests share one description of them. The free tier of Command
 Code is the provider's own marker (a model id that ends with `:free`); every
-other model of that provider is on the paid tier, and a model that is not named
-at all counts as paid.
+other model of that provider is on the paid tier.
 
 `QUOTA_ROUTER_ALLOW_PAID_MODELS=1` lifts the refusal of a **paid** model and
 nothing else: an alias the catalogue does not hold, and a catalogue that could
-not be read, stay refused. The opt-in may spend a paid model — it never turns
-an unknown model into a verifiably safe one.
+not be read or is damaged, stay refused. The opt-in may spend a paid model — it
+never turns an unknown model into a verifiably safe one.
 
-### The children of the harness
+### One mechanism to end a child
 
 Every long-lived child of the matrix — an MCode run, a launcher call, the stub
 server — runs through
 [deploy/mcode/harness.sh](../deploy/mcode/harness.sh): in the background, in a
-process group of its own, and waited for.
+process group of its own, and waited for. The launcher
+([run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh)) sources the same
+library, so a child of the matrix and a child of the launcher are ended the
+same way.
 
 The reason is the trap. A shell that waits for a **foreground** command cannot
 run its trap until that command is over, so a `SIGINT` during an MCode request
 would keep the run going and the controller would stay stopped until MCode
 answered. A background child makes the wait interruptible: the signal reaches
 the matrix while it waits for the child, the controller comes back and every
-child — MCode and the processes MCode started — is killed with its group. A
-child that ignores the signal is killed by a signal it cannot refuse.
+child — MCode and the processes MCode started — is killed with its group.
+
+Ending a group is one sequence, and it ends **the group**, not only its
+leader: the soft signal comes first, the whole group gets a bounded grace to
+end by itself, and then the kill that cannot be refused goes to the group. A
+leader that died on the soft signal while a tool call it started ignored it
+would leave that tool call behind — the group is the only thing that reaches
+it. The leader is always reaped, so no caller waits for a process that cannot
+end, and the whole sequence is bounded, so a signal handler cannot hang.
+
+### The secrets are not in the arguments
+
+The controller's bearer token and the proxy's master key give access to the
+routing API and to the usage ingestion. A process listing shows the arguments
+of every process of the machine, so a token in the arguments of `curl` is a
+token in the open. Every request therefore goes through
+[deploy/mcode/http-request.py](../deploy/mcode/http-request.py): the token is
+read from the environment, the header is built inside the helper, and the
+arguments of the helper name only the *variable* that holds it. The helper is
+bounded twice — the connection has its own timeout, the answer has its own —
+and no failure message of it ever holds a token.
+
+### The container comes back within a budget
+
+The restore of the controller is the last thing an emergency cleanup does, so
+it is bounded as a whole: one deadline covers every attempt, every docker call
+gets only the time that is left of it, and no attempt is started once the
+deadline is gone. A daemon that accepts a command and never answers it cannot
+turn the restore into minutes of waiting, and a restore that gives up says
+that the controller could not be restored.
 
 ### The row of one request, waited for
 

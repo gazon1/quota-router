@@ -35,6 +35,10 @@ set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 LAUNCHER="$REPO/deploy/mcode/run-mcode-route.sh"
 CONTAINER_HELPER="$REPO/deploy/mcode/acceptance-container.py"
+# The requests go through a helper, so the controller's token and the proxy's
+# master key are never in the arguments of a process: a process listing shows
+# every argument of every process of the machine.
+HTTP_HELPER="$REPO/deploy/mcode/http-request.py"
 # The controller binary inside the container. It takes the database snapshot
 # the matrix reads (see sync_db).
 CONTROLLER_BIN=${CONTROLLER_BIN:-/usr/local/bin/quota-controller}
@@ -171,9 +175,9 @@ error_class() {
 # it with the controller's own words, so the reason is the observed state and
 # not a guess of the matrix.
 provider_states() {
-	curl -fsS --connect-timeout 2 --max-time 5 \
-		-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
-		"$QUOTA_ROUTER_BASE_URL/v1/status" 2>/dev/null |
+	python3 "$HTTP_HELPER" --url "${QUOTA_ROUTER_BASE_URL%/}/v1/status" \
+		--token-env QUOTA_ROUTER_AUTH__TOKEN \
+		--connect-timeout 2 --timeout 5 2>/dev/null |
 		python3 -c '
 import json
 import sys
@@ -368,9 +372,10 @@ echo "   results:    $RESULT_FILE"
 # The status of the controller, once: every leg that may spend a model reads
 # it from here. A status that could not be read leaves an empty file behind,
 # and the guard above refuses the run on an empty catalogue.
-if ! curl -fsS --connect-timeout 2 --max-time 5 \
-	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
-	"$QUOTA_ROUTER_BASE_URL/v1/status" >"$STATUS_FILE" 2>/dev/null; then
+if ! python3 "$HTTP_HELPER" --url "${QUOTA_ROUTER_BASE_URL%/}/v1/status" \
+	--token-env QUOTA_ROUTER_AUTH__TOKEN \
+	--connect-timeout 2 --timeout 5 \
+	--body-out "$STATUS_FILE" >/dev/null 2>&1; then
 	: >"$STATUS_FILE"
 fi
 
@@ -432,11 +437,23 @@ done
 # model. The proxy's own rejection is recorded too, so the leg says what
 # refused the alias and not only that the run ended badly.
 write_config "no-such-alias" 2>/dev/null || true
-proxy_status=$(curl -sS -o /dev/null -w '%{http_code}' \
-	--connect-timeout 5 --max-time 60 \
-	-X POST "$LITELLM_BASE_URL/v1/chat/completions" \
-	-H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'content-type: application/json' \
-	-d '{"model":"no-such-alias","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}')
+cat >"$WORK/proxy-request.json" <<'JSON'
+{"model":"no-such-alias","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}
+JSON
+# The proxy's own refusal of the alias. The master key is not in the
+# arguments of the request: the helper reads it from the environment.
+set +e
+python3 "$HTTP_HELPER" --url "${LITELLM_BASE_URL%/}/v1/chat/completions" --method POST \
+	--data-file "$WORK/proxy-request.json" \
+	--header "Content-Type: application/json" \
+	--token-env LITELLM_MASTER_KEY \
+	--connect-timeout 5 --timeout 60 \
+	--body-out /dev/null --status-out "$WORK/proxy.status" >/dev/null 2>&1
+set -e
+proxy_status=$(cat "$WORK/proxy.status" 2>/dev/null || true)
+# A request that never came back leaves no status behind: the leg then says
+# the proxy refused nothing, which is not a pass.
+proxy_status=${proxy_status:-0}
 set +e
 harness_run "$WORK/run.out" "$WORK/run.err" \
 	"$MCODE_BIN" exec --config "$WORK/config-no-such-alias.yaml" \

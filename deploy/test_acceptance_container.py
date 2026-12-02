@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,8 +40,10 @@ if log:
     with open(log, "a", encoding="utf-8") as handle:
         handle.write(" ".join(sys.argv[1:]) + "\\n")
 
-if state.get("hang"):
-    # A docker that accepts the command and never answers it.
+hang = state.get("hang")
+if hang and (hang is True or hang == "all" or hang == sys.argv[1]):
+    # A docker that accepts the command and never answers it. The hang may be
+    # for one command only, so a test can watch a single step of the restore.
     time.sleep(300)
 
 
@@ -473,6 +476,80 @@ class ContainerStateTest(unittest.TestCase):
         code, _, stderr = self.run_helper("running", "--id", self.container_id)
         self.assertEqual(code, 2)
         self.assertIn("could not be examined", stderr)
+
+
+class RestoreDeadlineTest(unittest.TestCase):
+    """The restore of a container is bounded as a whole (review finding 4).
+
+    The restore is the last thing an emergency cleanup does. A docker daemon
+    that accepts a command and never answers must not turn it into minutes of
+    waiting: one deadline covers every attempt, and every docker call gets
+    only the time that is left of it.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state_file = os.path.join(self.directory.name, "state.json")
+        self.bin = os.path.join(self.directory.name, "bin")
+        os.mkdir(self.bin)
+        docker = os.path.join(self.bin, "docker")
+        with open(docker, "w", encoding="utf-8") as handle:
+            handle.write(STUB)
+        os.chmod(docker, 0o755)
+        self.path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.bin + os.pathsep + self.path
+        self.addCleanup(self.restore_path)
+        os.environ["DOCKER_STUB_STATE"] = self.state_file
+        os.environ["DOCKER_STUB_LOG"] = os.path.join(self.directory.name, "docker.log")
+
+    def restore_path(self):
+        os.environ["PATH"] = self.path
+
+    def write_state(self, hang):
+        with open(self.state_file, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "containers": {
+                        "acceptance": {
+                            "labels": {
+                                "com.docker.compose.project": "quota-router-acceptance",
+                                "com.docker.compose.service": "quota-controller",
+                            },
+                            "running": False,
+                            "id": "a" * 64,
+                        }
+                    },
+                    "hang": hang,
+                },
+                handle,
+            )
+
+    def test_a_hanging_docker_stays_inside_the_budget(self):
+        # Both steps of the restore may hang: the start itself, or the
+        # inspection that says whether the container runs again.
+        for hang in ("start", "inspect"):
+            with self.subTest(hang=hang):
+                self.write_state(hang)
+                started = time.monotonic()
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = helper.start_container(
+                        "acceptance", time.monotonic() + 3
+                    )
+                elapsed = time.monotonic() - started
+                self.assertEqual(code, 1)
+                self.assertIn("could not be restored", errors.getvalue())
+                self.assertLess(elapsed, 15, "the restore outlasted its deadline")
+
+    def test_the_restore_says_the_controller_could_not_be_restored(self):
+        # The message names the container and says that it could not be
+        # restored: a cleanup that failed has to say so.
+        self.write_state(hang="start")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            helper.start_container("acceptance", time.monotonic() + 1)
+        self.assertIn("the controller container acceptance could not be restored", errors.getvalue())
 
 
 class MatrixContractTest(unittest.TestCase):

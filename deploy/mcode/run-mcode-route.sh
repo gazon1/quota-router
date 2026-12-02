@@ -9,7 +9,9 @@
 # asks again, so a run cannot switch routes in the middle.
 #
 # Only the proxy's master key reaches MCode. The provider keys stay in the
-# proxy's own secret mechanism.
+# proxy's own secret mechanism. The controller's token never reaches a
+# command line either: the route request goes through a helper that reads
+# the token from the environment, so a process listing shows no secret.
 #
 # Usage:
 #   QUOTA_ROUTER_BASE_URL=http://127.0.0.1:18091 \
@@ -53,6 +55,12 @@ MCODE_BIN=${MCODE_BIN:-mcode}
 # The rules of the configuration file and of the decision live in one script,
 # so the launcher and its --config-only mode cannot drift apart.
 CONFIG_HELPER=${CONFIG_HELPER:-$(cd "$(dirname "$0")" && pwd)/mcode-config.py}
+# The route request goes through a helper, so the token is never in the
+# arguments of a process: a process listing shows them.
+HTTP_HELPER=${HTTP_HELPER:-$(cd "$(dirname "$0")" && pwd)/http-request.py}
+# The children are ended the way the acceptance harness ends them. One
+# mechanism for both, so a child of the launcher cannot outlive it.
+. "$(cd "$(dirname "$0")" && pwd)/harness.sh"
 
 # The controller is local, so a route request is short. The launcher waits a
 # bounded time and gives up instead of hanging the operator's run: a
@@ -222,10 +230,11 @@ cleanup() {
 stop_child() {
 	[ -n "$CHILD_PID" ] || return 0
 	# The group goes with the child: a tool call the run had started must not
-	# keep running after the run ended. The group exists only while the child
-	# leads one, so the second attempt stops the child alone.
-	kill "-$1" "-$CHILD_PID" 2>/dev/null || kill "-$1" "$CHILD_PID" 2>/dev/null || true
-	wait "$CHILD_PID" 2>/dev/null || true
+	# keep running after the run ended. The soft signal comes first, the whole
+	# group gets a bounded grace, and then the kill that cannot be refused
+	# ends what is left of it - so the handler cannot hang on a child that
+	# ignores the signal, and the cleanup still runs.
+	harness_kill "$CHILD_PID" "$1"
 	CHILD_PID=""
 }
 # A signal ends the run. The EXIT trap alone would clean up and then let the
@@ -260,14 +269,9 @@ trap on_terminate TERM
 # The child also takes the default SIGINT. A shell ignores SIGINT in a
 # background command when job control is off, and an ignored signal cannot be
 # forwarded: the run would keep going after the operator pressed Ctrl-C.
-CHILD_WRAPPER='import os, signal, sys
-signal.signal(signal.SIGINT, signal.SIG_DFL)
-os.setpgid(0, 0)
-try:
-    os.execvp(sys.argv[1], sys.argv[1:])
-except OSError as error:
-    sys.stderr.write("%s: %s\n" % (sys.argv[1], error.strerror))
-    raise SystemExit(127)'
+#
+# The wrapper comes from the harness library, so the launcher and the matrix
+# give their children the same group.
 
 # The route request. The capabilities are what the run needs, not what MCode
 # might use: the launcher never sends a prompt, a tool payload or a source
@@ -306,21 +310,48 @@ PY
 # The request runs in the background and the launcher waits for it: a shell
 # that waits for a foreground child cannot run its trap until the child is
 # gone, so an interrupted run would keep waiting for a controller that never
-# answers.
+# answers. The wait is bounded as well, so a request that does not end cannot
+# hold the run.
+#
+# The token is not in the arguments of the request: the helper reads it from
+# the environment, so a process listing never shows it.
 set +e
-python3 -c "$CHILD_WRAPPER" curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
-	--connect-timeout "$CONNECT_TIMEOUT" --max-time "$REQUEST_TIMEOUT" \
-	-X POST "${QUOTA_ROUTER_BASE_URL%/}/v1/route" \
-	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
-	-H 'Content-Type: application/json' \
-	--data-binary "@$WORKDIR/request.json" >"$WORKDIR/status" 2>"$WORKDIR/curl.err" &
+python3 -c "$HARNESS_CHILD_WRAPPER" "$HTTP_HELPER" \
+	--url "${QUOTA_ROUTER_BASE_URL%/}/v1/route" --method POST \
+	--data-file "$WORKDIR/request.json" \
+	--header "Content-Type: application/json" \
+	--token-env QUOTA_ROUTER_AUTH__TOKEN \
+	--connect-timeout "$CONNECT_TIMEOUT" --timeout "$REQUEST_TIMEOUT" \
+	--body-out "$WORKDIR/decision.json" --status-out "$WORKDIR/status" \
+	>"$WORKDIR/request.out" 2>"$WORKDIR/request.err" &
 CHILD_PID=$!
-wait "$CHILD_PID"
-CURL_CODE=$?
+# The wait is bounded and interruptible. The shell waits a second at a time,
+# so a signal reaches the launcher while it waits for the answer, and the
+# request may not outlast the timeouts it was given.
+ROUTE_WAIT=$(python3 -c 'import sys; print(int(float(sys.argv[1]) + float(sys.argv[2]) + 5))' \
+	"$CONNECT_TIMEOUT" "$REQUEST_TIMEOUT")
+ROUTE_LEFT=$ROUTE_WAIT
+while [ "$ROUTE_LEFT" -gt 0 ]; do
+	if [ "$(harness_wait_for "$CHILD_PID" 1)" = "gone" ]; then
+		break
+	fi
+	ROUTE_LEFT=$((ROUTE_LEFT - 1))
+done
+if [ "$ROUTE_LEFT" -le 0 ]; then
+	# The request did not end in time: it is stopped and the controller is
+	# said to have not answered.
+	harness_kill "$CHILD_PID" TERM
+	ROUTE_CODE=4
+else
+	wait "$CHILD_PID"
+	ROUTE_CODE=$?
+fi
 CHILD_PID=""
 set -e
-if [ "$CURL_CODE" -ne 0 ]; then
-	echo "$PROG: the controller at $QUOTA_ROUTER_BASE_URL did not answer: $(head -1 "$WORKDIR/curl.err")" >&2
+if [ "$ROUTE_CODE" -ne 0 ]; then
+	REASON=$(head -1 "$WORKDIR/request.err" 2>/dev/null || true)
+	[ -n "$REASON" ] || REASON="the request did not end in time"
+	echo "$PROG: the controller at $QUOTA_ROUTER_BASE_URL did not answer: $REASON" >&2
 	exit 4
 fi
 STATUS=$(cat "$WORKDIR/status")
@@ -383,7 +414,7 @@ fi
 # MCode runs in the background for the same reason the route request does: a
 # signal has to reach the launcher at once, and the launcher stops the child
 # itself. MCode's own exit code is the launcher's exit code.
-python3 -c "$CHILD_WRAPPER" "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
+python3 -c "$HARNESS_CHILD_WRAPPER" "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
 	--model "custom_provider:litellm/$DECISION" "$@" &
 CHILD_PID=$!
 set +e

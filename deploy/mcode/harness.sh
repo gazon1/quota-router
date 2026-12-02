@@ -24,6 +24,10 @@ except OSError as error:
     sys.stderr.write("%s: %s\n" % (sys.argv[1], error.strerror))
     raise SystemExit(127)'
 
+# How long a child gets to end by itself after the soft signal, before the
+# kill that cannot be refused is sent to the whole group.
+HARNESS_GRACE=${HARNESS_GRACE:-5}
+
 # The children that may still be running.
 HARNESS_CHILDREN=""
 
@@ -64,48 +68,162 @@ harness_forget() {
 	HARNESS_CHILDREN="$harness_remaining"
 }
 
-# harness_kill <pid>: the child and the group it leads.
+# harness_group <what> <pid> [signal] [seconds]: what is left of a child.
 #
-# The group goes first: the child leads it and everything it started is in
-# it. The signal is followed by a bounded wait and by a kill that cannot be
-# refused, so a child that ignores the signal does not outlive the harness.
-harness_kill() {
-	python3 - "$1" <<'PY' 2>/dev/null || true
+# This is the one mechanism that ends a child, and the matrix and the launcher
+# both use it, so a child of either is ended the same way.
+#
+# "kill" ends the child and the group it leads: the soft signal comes first,
+# the group gets a bounded grace to end by itself, and then the kill that
+# cannot be refused goes to the whole group. The grace is for the group and
+# not only for the leader: a leader that died on the soft signal while a tool
+# call it started ignored it would leave that tool call behind, and the group
+# is the only thing that reaches it.
+#
+# "wait" only watches: it says whether the child ended within the seconds.
+#
+# The answer is "gone" or "alive". The program never fails: a child that
+# cannot be reached at all is gone as far as the shell is concerned.
+harness_group() {
+	python3 - "$@" <<'PY'
 import os
 import signal
 import sys
 import time
 
-pid = int(sys.argv[1])
+what = sys.argv[1]
+pid = int(sys.argv[2])
+number = signal.SIGTERM
+grace = 5.0
+if what == "kill":
+    number = getattr(signal, "SIG" + sys.argv[3].upper(), signal.SIGTERM)
+    grace = float(sys.argv[4])
+else:
+    grace = float(sys.argv[3])
 
 
-def stopped():
-    # A child that died is a zombie until the shell reaps it, and a zombie
-    # still holds its pid: the state of the process says whether it runs.
+def fields_of(number):
     try:
-        with open("/proc/%d/stat" % pid, encoding="utf-8") as handle:
-            fields = handle.read().rsplit(") ", 1)[-1].split()
+        with open("/proc/%d/stat" % number, encoding="utf-8") as handle:
+            return handle.read().rsplit(") ", 1)[-1].split()
     except OSError:
-        return True
-    return fields[0] == "Z"
+        return None
 
 
-def send(number):
-    for target in (-pid, pid):
+def runs(number):
+    # A dead child is a zombie until the shell reaps it, and a zombie still
+    # holds its pid: the state of the process says whether it runs.
+    fields = fields_of(number)
+    return bool(fields) and fields[0] != "Z"
+
+
+def group_of(number):
+    fields = fields_of(number)
+    return int(fields[2]) if fields else None
+
+
+def members(pgid):
+    """The processes of the group that still run."""
+    alive = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return alive
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fields = fields_of(int(entry))
+        if not fields or fields[0] == "Z":
+            continue
+        if int(fields[2]) == pgid:
+            alive.append(int(entry))
+    return alive
+
+
+def send(pgid, sig):
+    # The group is only signalled when it is not the group of this program:
+    # a group that holds the harness would take the harness with it.
+    if pgid is not None and pgid > 1 and pgid != os.getpgrp():
         try:
-            os.kill(target, number)
+            os.killpg(pgid, sig)
         except OSError:
             pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
 
-send(signal.SIGTERM)
-deadline = time.monotonic() + 5
-while time.monotonic() < deadline and not stopped():
-    time.sleep(0.1)
-if not stopped():
-    send(signal.SIGKILL)
+def left(pgid):
+    """Whether something of the child still runs."""
+    if runs(pid):
+        return True
+    if pgid is None:
+        return False
+    return bool(members(pgid))
+
+
+if what == "wait":
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not runs(pid):
+            print("gone")
+            raise SystemExit(0)
+        time.sleep(0.05)
+    print("gone" if not runs(pid) else "alive")
+    raise SystemExit(0)
+
+# The group the child leads. The child sets it itself when it starts, so the
+# group is read once the child leads one of its own.
+settle = time.monotonic() + 0.5
+while time.monotonic() < settle:
+    current = group_of(pid)
+    if current is None or current != os.getpgrp():
+        break
+    time.sleep(0.02)
+pgid = group_of(pid)
+if pgid is not None and pgid == os.getpgrp():
+    pgid = None
+
+send(pgid, number)
+deadline = time.monotonic() + grace
+while time.monotonic() < deadline and left(pgid):
+    time.sleep(0.05)
+if left(pgid):
+    send(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and left(pgid):
+        time.sleep(0.05)
+print("gone" if not left(pgid) else "alive")
 PY
-	wait "$1" 2>/dev/null || true
+}
+
+# harness_wait_for <pid> <seconds>: whether the child ended in that time.
+#
+# The wait of a shell cannot be bounded, so the child is watched instead. The
+# child is a zombie once it ended, and a zombie is reaped at once, so the
+# wait of the shell after this one returns immediately.
+harness_wait_for() {
+	harness_waited=$(harness_group wait "$1" "$2") || harness_waited="alive"
+	printf '%s' "$harness_waited"
+}
+
+# harness_kill <pid> [signal]: the child and the group it leads.
+#
+# The group goes first: the child leads it and everything it started is in
+# it. The signal is followed by a bounded grace for the whole group and by a
+# kill that cannot be refused, so a child that ignores the signal does not
+# outlive the harness.
+#
+# The leader is reaped when it is gone, so the shell that waits for it is not
+# left waiting for a process that cannot end.
+harness_kill() {
+	harness_kill_signal=${2:-TERM}
+	harness_kill_state=$(harness_group kill "$1" "$harness_kill_signal" "$HARNESS_GRACE") ||
+		harness_kill_state="alive"
+	if [ "$harness_kill_state" = "gone" ]; then
+		wait "$1" 2>/dev/null || true
+	fi
 	harness_forget "$1"
 }
 

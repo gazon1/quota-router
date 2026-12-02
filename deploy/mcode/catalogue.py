@@ -6,9 +6,11 @@ to. Only the catalogue knows which model an alias reaches, so the catalogue is
 the guard: a run happens only when the catalogue was read and it says that the
 model behind the route is on the free tier.
 
-The guard fails closed. A catalogue that could not be read, that holds no
-model or that names no model says nothing about what a run would spend, and
-"nothing is known" is not "nothing is paid": such a run is refused. The opt-in
+The guard fails closed. A catalogue that could not be read, that names no
+catalogue or that is empty says nothing about what a run would spend, and
+"nothing is known" is not "nothing is paid": such a run is refused. A catalogue
+that is damaged is refused as well - one broken record hides what the models
+behind it are, so the whole catalogue is unknown. The opt-in
 (QUOTA_ROUTER_ALLOW_PAID_MODELS) lifts the refusal of a *paid* model and
 nothing else - it never turns an unknown model into a verifiably safe one.
 
@@ -41,6 +43,11 @@ def parse_status(text):
 
     Returns (entries, reason). A non-empty reason means the catalogue is
     unknown: nothing says what a run would spend, so the run must not happen.
+
+    A record that is broken makes the whole catalogue unknown. The records are
+    not filtered: one record that says nothing about its model hides what the
+    models behind the other records are, and a run that may reach one of them
+    would spend quota nobody knows the price of.
     """
     if not text.strip():
         return [], (
@@ -67,21 +74,34 @@ def parse_status(text):
             "the controller's catalogue is empty, so the model it would pick is unknown"
         )
     entries = []
-    for entry in models:
+    aliases = set()
+    for number, entry in enumerate(models, start=1):
         if not isinstance(entry, dict):
-            continue
-        entries.append(
-            {
-                "alias": entry.get("alias") or "",
-                "provider": entry.get("provider") or "",
-                "model": entry.get("model") or "",
-            }
-        )
-    if not any(entry["model"] for entry in entries):
-        return [], (
-            "the controller's catalogue holds no model, so the model it would pick is unknown"
-        )
+            return [], damaged("the entry %d is not a record of a model" % number)
+        record = {}
+        for field in ("alias", "provider", "model"):
+            value = entry.get(field)
+            if not isinstance(value, str):
+                return [], damaged(
+                    "the entry %d has a %s that is not a name" % (number, field)
+                )
+            value = value.strip()
+            if not value:
+                return [], damaged("the entry %d has an empty %s" % (number, field))
+            record[field] = value
+        if record["alias"] in aliases:
+            return [], damaged("the alias %s is named twice" % record["alias"])
+        aliases.add(record["alias"])
+        entries.append(record)
     return entries, ""
+
+
+def damaged(detail):
+    """The reason a catalogue that is broken is unknown."""
+    return (
+        "the controller's catalogue is damaged (%s), so the model it would pick "
+        "is unknown" % detail
+    )
 
 
 def is_paid(entry):
@@ -89,8 +109,7 @@ def is_paid(entry):
 
     The free tier is the provider's own marker: a Command Code model id ends
     with ":free" when it is on the free tier, and every other model of that
-    provider is on the paid tier. A model that is not named at all is not
-    known to be free, so it counts as paid.
+    provider is on the paid tier.
     """
     return entry["provider"] == QUOTA_PROVIDER and not entry["model"].endswith(FREE_MARKER)
 
@@ -123,11 +142,10 @@ def default_refusal(entries):
     """
     for entry in entries:
         if is_paid(entry):
-            if entry["alias"]:
-                where = "which the alias %s reaches" % entry["alias"]
-            else:
-                where = "which a route of the catalogue may reach"
-            return PAID, "the catalogue holds the paid model %s, %s" % (entry["model"], where)
+            return PAID, (
+                "the catalogue holds the paid model %s, which the alias %s reaches"
+                % (entry["model"], entry["alias"])
+            )
     return "", ""
 
 

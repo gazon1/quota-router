@@ -31,6 +31,12 @@ Every docker call is bounded (QUOTA_ROUTER_DOCKER_TIMEOUT, 60 seconds by
 default - the same bound the reader of the database uses). A call that timed
 out is a refusal, never an answer.
 
+The whole restore of a container is bounded as well
+(QUOTA_ROUTER_RESTORE_TIMEOUT, the same bound by default): one deadline
+covers every attempt, every docker call gets only the time that is left of
+it, and no attempt is started once the deadline is gone. A restore that gives
+up says that the controller could not be restored.
+
 `check` prints the id of the container it accepted on stdout; every refusal is
 printed with its reason on stderr. The expected project defaults to the
 acceptance project of the runbook (QUOTA_ROUTER_ACCEPTANCE_PROJECT), the
@@ -61,6 +67,20 @@ ID_PATTERN = re.compile(r"^[0-9a-f]{12,64}$")
 # The bound is the same in both helpers of the harness: the reader of the
 # database and the owner of the container wait for the same daemon.
 DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "60"))
+
+# The whole restore of a container is bounded as well. The restore is the last
+# thing an emergency cleanup does, and a daemon that hangs must not hold it
+# for minutes: one deadline covers every attempt, and every docker call gets
+# only the time that is left of it.
+RESTORE_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_RESTORE_TIMEOUT", str(DOCKER_TIMEOUT)))
+
+
+def remaining(deadline):
+    """The time a deadline leaves, or None when there is no deadline."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    return left if left > 0 else 0
 
 
 def docker(*arguments, timeout=None):
@@ -224,26 +244,47 @@ def stop(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     return 0
 
 
-def start_container(container):
+def start_container(container, deadline=None):
     """Start the container and wait until it runs again.
 
     The start is retried: a start that races the stop that is still running
     leaves the container stopped, and a container that was stopped by this
     matrix has to come back.
+
+    One deadline covers the whole restore. Every docker call gets only the
+    time that is left of it, and no attempt is started once the deadline is
+    gone - a daemon that hangs must not turn the restore into minutes of
+    waiting.
     """
+    if deadline is None:
+        deadline = time.monotonic() + RESTORE_TIMEOUT
     for _ in range(3):
-        docker("start", container)
-        time.sleep(1)
-        entry = inspect_container(container)
+        left = remaining(deadline)
+        if left <= 0:
+            break
+        docker("start", container, timeout=left)
+        # The container needs a moment to come up. The wait is inside the
+        # deadline as well: a restore may not outlast it.
+        pause = min(1, remaining(deadline))
+        if pause > 0:
+            time.sleep(pause)
+        left = remaining(deadline)
+        if left <= 0:
+            break
+        entry = inspect_container(container, timeout=left)
         if entry is not None and is_running(entry):
             return 0
-    print("the container %s could not be started again" % container, file=sys.stderr)
+    print(
+        "the controller container %s could not be restored: the deadline of %ds "
+        "expired before it ran again" % (container, RESTORE_TIMEOUT),
+        file=sys.stderr,
+    )
     return 1
 
 
-def start(container, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+def start(container, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE, deadline=None):
     """Start the container by name, after checking that it is ours."""
-    entry = inspect_container(container)
+    entry = inspect_container(container, timeout=remaining(deadline))
     if entry is None:
         print(
             "the container %s does not exist, so nothing is started" % container,
@@ -253,10 +294,12 @@ def start(container, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     code = check_labels(entry, container, project, service)
     if code != 0:
         return code
-    return start_container(container)
+    return start_container(container, deadline)
 
 
-def start_by_id(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+def start_by_id(
+    container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE, deadline=None
+):
     """Start exactly the container this id names, and nothing else.
 
     A container that took the name in the meantime is not started: the id
@@ -265,7 +308,7 @@ def start_by_id(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     if not ID_PATTERN.match(container_id):
         print("%s is not a container id, so nothing is started" % container_id, file=sys.stderr)
         return 2
-    entry = inspect_container(container_id)
+    entry = inspect_container(container_id, timeout=remaining(deadline))
     if entry is None:
         print(
             "the container %s does not exist any more, so nothing is started" % container_id,
@@ -281,7 +324,7 @@ def start_by_id(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     code = check_labels(entry, container_id, project, service)
     if code != 0:
         return code
-    return start_container(container_id)
+    return start_container(container_id, deadline)
 
 
 def running(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
@@ -353,10 +396,13 @@ def main(argv):
         return stop(arguments.id, project, service)
 
     if arguments.command == "start":
+        # One deadline for the whole restore: the check and the start may not
+        # outlast it together.
+        deadline = time.monotonic() + RESTORE_TIMEOUT
         if arguments.id:
-            return start_by_id(arguments.id, project, service)
+            return start_by_id(arguments.id, project, service, deadline)
         if arguments.container:
-            return start(arguments.container, project, service)
+            return start(arguments.container, project, service, deadline)
         parser.error("start needs a container or an --id")
 
     if arguments.command == "running":

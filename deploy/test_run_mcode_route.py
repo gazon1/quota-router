@@ -28,6 +28,16 @@ GOOD_DECISION = {
 }
 
 
+def running(pid):
+    """Whether the process runs. A dead child is a zombie until it is reaped."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8") as handle:
+            fields = handle.read().rsplit(") ", 1)[-1].split()
+    except OSError:
+        return False
+    return fields[0] != "Z"
+
+
 class StubController(http.server.BaseHTTPRequestHandler):
     """Answers every route request with one body."""
 
@@ -700,6 +710,182 @@ class ChildGroupTest(unittest.TestCase):
             os.path.exists(self.interrupt_file),
             "the child never got the interrupt the launcher got",
         )
+
+
+class StubbornMCodeTest(unittest.TestCase):
+    """A child that refuses the soft signal (review finding 2).
+
+    MCode can be busy in a tool call that does not react to the signal. The
+    launcher still has to end: the group gets a bounded grace, the kill that
+    cannot be refused goes to the whole group, and the tool call MCode started
+    goes with it.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.temporary = os.path.join(self.directory.name, "tmp")
+        os.mkdir(self.temporary)
+        self.config = os.path.join(self.directory.name, "config.yaml")
+        self.pid_file = os.path.join(self.directory.name, "mcode.pid")
+        self.child_pid_file = os.path.join(self.directory.name, "mcode-child.pid")
+        # A fake MCode that ignores every signal and starts a child of its own,
+        # the way a tool call does.
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "trap '' INT TERM\n"
+                "sleep 120 &\n"
+                "echo $! >\"$FAKE_MCODE_CHILD_PID\"\n"
+                "echo $$ >\"$FAKE_MCODE_PID\"\n"
+                "while true; do sleep 1; done\n"
+            )
+        os.chmod(self.mcode, 0o755)
+        StubController.body = json.dumps(GOOD_DECISION).encode("utf-8")
+        StubController.requests = []
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), StubController)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.address = "http://127.0.0.1:%d" % self.server.server_port
+
+    def wait_for(self, path, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    return text
+            time.sleep(0.05)
+        self.fail("%s never appeared" % path)
+
+    def wait_until_gone(self, pid, timeout=30):
+        """Wait until the process does not run any more."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not running(pid):
+                return
+            time.sleep(0.05)
+        self.fail("the process %d is still running" % pid)
+
+    def test_a_child_that_ignores_the_signal_does_not_outlive_the_launcher(self):
+        environment = dict(os.environ)
+        environment.update({
+            "TMPDIR": self.temporary,
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "FAKE_MCODE_CONFIG": self.config,
+            "FAKE_MCODE_PID": self.pid_file,
+            "FAKE_MCODE_CHILD_PID": self.child_pid_file,
+        })
+        process = subprocess.Popen(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        mcode_pid = int(self.wait_for(self.pid_file))
+        child_pid = int(self.wait_for(self.child_pid_file))
+        started = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        try:
+            process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail("the launcher did not stop after SIGINT")
+        elapsed = time.monotonic() - started
+        self.assertEqual(process.returncode, 130)
+        self.assertLess(elapsed, 45, "the launcher waited too long to end")
+        # The child that refused the signal is gone, and so is the tool call
+        # it started: the whole group is ended, not only its leader.
+        self.wait_until_gone(mcode_pid)
+        self.wait_until_gone(child_pid)
+
+
+class SecretInArgumentsTest(unittest.TestCase):
+    """The controller's token is in no process arguments (review finding 3).
+
+    A process listing shows the arguments of every process of the machine, so
+    a token in the arguments of the request would be a token in the open. The
+    request is in flight while the machine is looked at.
+    """
+
+    TOKEN = "token-that-must-not-be-in-a-command-line"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho PONG\n")
+        os.chmod(self.mcode, 0o755)
+        # A controller that accepts the connection and never answers, so the
+        # request is in flight for as long as the test needs it.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        self.address = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        self.connected = threading.Event()
+
+        def accept_and_wait():
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            self.connected.set()
+            with connection:
+                time.sleep(30)
+
+        thread = threading.Thread(target=accept_and_wait, daemon=True)
+        thread.start()
+
+    def arguments_holding(self, needle):
+        """The processes whose arguments hold the text."""
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % entry, "rb") as handle:
+                    arguments = handle.read()
+            except OSError:
+                continue
+            if needle.encode("utf-8") in arguments:
+                found.append("/proc/%s/cmdline" % entry)
+        return found
+
+    def test_the_token_is_in_no_process_arguments(self):
+        environment = dict(os.environ)
+        environment.update({
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": self.TOKEN,
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "QUOTA_ROUTER_CONNECT_TIMEOUT": "5",
+            "QUOTA_ROUTER_REQUEST_TIMEOUT": "30",
+        })
+        process = subprocess.Popen(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(process.kill)
+        self.assertTrue(
+            self.connected.wait(30), "the launcher never asked the controller"
+        )
+        holders = self.arguments_holding(self.TOKEN)
+        self.assertEqual(holders, [], "the token is in the arguments of %s" % holders)
+        process.communicate(timeout=60)
 
 
 if __name__ == "__main__":
