@@ -14,6 +14,7 @@ import subprocess
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,6 +81,10 @@ if arguments[0] == "exec":
             # A docker that accepts the command and never answers it.
             time.sleep(300)
         bump()
+        delay = os.environ.get("STUB_BACKUP_DELAY")
+        if delay:
+            # A snapshot that takes most of the time the wait has.
+            time.sleep(float(delay))
         after = os.environ.get("STUB_INSERT_AFTER")
         if after and count() >= int(after):
             row = json.loads(os.environ["STUB_ROW"])
@@ -216,10 +221,10 @@ class ControllerDbTest(unittest.TestCase):
                     targets.append(parts[-1])
         return targets
 
-    def await_arguments(self, *extra):
+    def await_arguments(self, *extra, timeout=6):
         return (
             "await", "--container", CONTAINER, "--db", "/var/lib/db.sqlite",
-            "--out", self.snapshot, "--timeout", "6", "--interval", "1",
+            "--out", self.snapshot, "--timeout", str(timeout), "--interval", "1",
         ) + extra
 
     def stub_calls(self):
@@ -292,6 +297,37 @@ class ControllerDbTest(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 1)
         self.assertIn("not readable", run.stderr)
+
+    def test_a_hanging_docker_call_does_not_outlast_the_deadline(self):
+        # A docker that accepts the command and never answers it must not
+        # hold the wait past the time it was given: the call inside the wait
+        # gets the time that is left, and the wait stops when the deadline is
+        # reached.
+        started = time.monotonic()
+        run = self.run_helper(
+            *self.await_arguments("--decision", self.row["decision_id"], timeout=5),
+            extra={"STUB_HANG": "1"},
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(run.returncode, 1)
+        self.assertLess(elapsed, 20, "the wait took %.1fs for a timeout of 5s" % elapsed)
+        self.assertIn("did not answer within", run.stderr)
+
+    def test_a_snapshot_that_nearly_exhausted_the_deadline_stops_the_wait(self):
+        # The first snapshot takes almost the whole time the wait has. The
+        # deadline is then reached, and the wait stops: it does not start
+        # another snapshot that has no time left to run in.
+        started = time.monotonic()
+        run = self.run_helper(
+            *self.await_arguments("--decision", self.row["decision_id"], timeout=5),
+            insert_after=2, row=self.row,
+            extra={"STUB_BACKUP_DELAY": "4.5"},
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertLess(elapsed, 8, "the wait took %.1fs for a timeout of 5s" % elapsed)
+        self.assertEqual(self.stub_calls(), 1)
+        self.assertIn("no matching row", run.stderr)
 
 
 class SnapshotPathTest(unittest.TestCase):

@@ -54,6 +54,7 @@ need() {
 
 need QUOTA_ROUTER_BASE_URL
 need QUOTA_ROUTER_AUTH__TOKEN
+BASE_URL=$QUOTA_ROUTER_BASE_URL
 need LITELLM_BASE_URL
 need LITELLM_MASTER_KEY
 command -v "$MCODE_BIN" >/dev/null 2>&1 || {
@@ -93,7 +94,12 @@ else
 fi
 # The children the matrix starts. A signal must take them with it: a stub
 # server or an agent run that outlives the matrix is a process nobody owns.
-CHILDREN=""
+#
+# They are all started through the harness, which runs every child in the
+# background, in a process group of its own, and waits for it. A foreground
+# command would keep the shell from running its trap until that command is
+# over - so the controller would stay stopped until then.
+. "$REPO/deploy/mcode/harness.sh"
 restore_controller() {
 	[ -n "$CONTROLLER_STOPPED" ] || return 0
 	# The start is retried by the helper: a start that races a stop that is
@@ -108,9 +114,7 @@ restore_controller() {
 }
 cleanup() {
 	restore_controller || true
-	for child in $CHILDREN; do
-		kill "$child" 2>/dev/null || true
-	done
+	harness_kill_all
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -136,7 +140,7 @@ result() {
 # The MCode config of one alias, written by the launcher so both scripts share
 # one description of the MCode side.
 write_config() {
-	"$LAUNCHER" --config-only "$1" >"$WORK/config-$1.yaml"
+	harness_run "$WORK/config-$1.yaml" "$WORK/config-$1.err" "$LAUNCHER" --config-only "$1"
 	chmod 600 "$WORK/config-$1.yaml"
 }
 
@@ -146,8 +150,9 @@ mcode_run() {
 	alias=$1
 	shift
 	set +e
-	"$MCODE_BIN" exec --config "$WORK/config-$alias.yaml" \
-		--model "custom_provider:litellm/$alias" "$@" >"$WORK/run.out" 2>"$WORK/run.err"
+	harness_run "$WORK/run.out" "$WORK/run.err" \
+		"$MCODE_BIN" exec --config "$WORK/config-$alias.yaml" \
+		--model "custom_provider:litellm/$alias" "$@"
 	code=$?
 	set -e
 	return $code
@@ -197,33 +202,26 @@ print("; ".join(parts) or "the controller knows no provider")
 # model id it reaches. The guard below needs the model, not the alias - only
 # the catalogue knows which model a route reaches.
 #
-# The read is the same one the leg about the provider states makes, and it
-# fails closed: an empty catalogue means the matrix knows no model and spends
-# nothing.
-CATALOGUE="$WORK/catalogue.tsv"
-catalogue() {
-	curl -fsS --connect-timeout 2 --max-time 5 \
-		-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
-		"$QUOTA_ROUTER_BASE_URL/v1/status" 2>/dev/null |
-		python3 -c '
-import json
-import sys
-
-try:
-    doc = json.load(sys.stdin)
-except Exception:
-    raise SystemExit(0)
-for entry in doc.get("models") or []:
-    alias = entry.get("alias") or ""
-    if alias:
-        print("\t".join([alias, entry.get("provider") or "", entry.get("model") or ""]))
-'
-}
+# The read is the status of the controller, and it is read once: every leg
+# that may spend a model reads it from here. A status that could not be read
+# leaves an empty file behind, and an empty catalogue is never permission to
+# run - the guard fails closed, so an unreadable catalogue refuses the run
+# instead of allowing it.
+CATALOGUE_HELPER="$REPO/deploy/mcode/catalogue.py"
+STATUS_FILE="$WORK/status.json"
 
 # The operator's word that a paid model may be spent. Without it, an alias
 # that reaches a paid Command Code model is not run: the weekly subscription
 # quota of the operator is not something an acceptance run may spend.
+#
+# The word lifts the refusal of a paid model and nothing else. It never turns
+# an unknown model into a verifiably safe one.
 ALLOW_PAID_MODELS=${QUOTA_ROUTER_ALLOW_PAID_MODELS:-0}
+if [ "$ALLOW_PAID_MODELS" = "1" ]; then
+	ALLOW_PAID_FLAG="--allow-paid"
+else
+	ALLOW_PAID_FLAG=""
+fi
 
 # Why an alias may not run, or nothing when it may.
 #
@@ -231,52 +229,42 @@ ALLOW_PAID_MODELS=${QUOTA_ROUTER_ALLOW_PAID_MODELS:-0}
 # ":free" when it is on the free tier, and every other model of that provider
 # is on the paid tier. An alias the catalogue does not hold is refused too: the
 # model it reaches is unknown, and an unknown model is not a free one.
+#
+# The rules live in the helper, so the matrix and its tests share one
+# description of them.
 refusal_of() {
-	[ "$ALLOW_PAID_MODELS" = "1" ] && return 0
-	python3 - "$CATALOGUE" "$1" <<'PY'
-import sys
-
-catalogue, alias = sys.argv[1], sys.argv[2]
-try:
-    with open(catalogue, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if parts and parts[0] == alias:
-                provider = parts[1] if len(parts) > 1 else ""
-                model = parts[2] if len(parts) > 2 else ""
-                break
-        else:
-            print("the alias %s is not in the controller's catalogue, so the model it reaches is unknown" % alias)
-            raise SystemExit(0)
-except OSError:
-    print("the controller's catalogue could not be read, so the model the alias reaches is unknown")
-    raise SystemExit(0)
-if provider == "commandcode" and not model.endswith(":free"):
-    print("the alias %s reaches the paid model %s" % (alias, model))
-PY
+	set +e
+	reason=$(python3 "$CATALOGUE_HELPER" alias --status "$STATUS_FILE" \
+		$ALLOW_PAID_FLAG "$1" 2>&1)
+	code=$?
+	set -e
+	if [ "$code" -eq 0 ]; then
+		return 0
+	fi
+	if [ -z "$reason" ]; then
+		reason="the controller's catalogue could not be read, so the model is unknown"
+	fi
+	printf '%s' "$reason"
+	return 0
 }
 
 # Why a run without a named alias may not run, or nothing when it may. The
 # controller chooses the model there, so every model of the catalogue has to
-# be one the run may spend.
+# be one the run may spend - and the catalogue has to be known at all.
 default_route_refusal() {
-	[ "$ALLOW_PAID_MODELS" = "1" ] && return 0
-	python3 - "$CATALOGUE" <<'PY'
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 3:
-                continue
-            alias, provider, model = parts[0], parts[1], parts[2]
-            if provider == "commandcode" and not model.endswith(":free"):
-                print("the catalogue holds the paid model %s, which the alias %s reaches" % (model, alias))
-                raise SystemExit(0)
-except OSError:
-    print("the controller's catalogue could not be read")
-PY
+	set +e
+	reason=$(python3 "$CATALOGUE_HELPER" default --status "$STATUS_FILE" \
+		$ALLOW_PAID_FLAG 2>&1)
+	code=$?
+	set -e
+	if [ "$code" -eq 0 ]; then
+		return 0
+	fi
+	if [ -z "$reason" ]; then
+		reason="the controller's catalogue could not be read, so the model is unknown"
+	fi
+	printf '%s' "$reason"
+	return 0
 }
 
 # A consistent snapshot of the controller's database.
@@ -377,8 +365,14 @@ echo "   proxy:      $LITELLM_BASE_URL"
 echo "   mcode:      $($MCODE_BIN --version 2>/dev/null || echo unknown)"
 echo "   results:    $RESULT_FILE"
 
-# The catalogue, once: every leg that may spend a model reads it from here.
-catalogue >"$CATALOGUE" 2>/dev/null || : >"$CATALOGUE"
+# The status of the controller, once: every leg that may spend a model reads
+# it from here. A status that could not be read leaves an empty file behind,
+# and the guard above refuses the run on an empty catalogue.
+if ! curl -fsS --connect-timeout 2 --max-time 5 \
+	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+	"$QUOTA_ROUTER_BASE_URL/v1/status" >"$STATUS_FILE" 2>/dev/null; then
+	: >"$STATUS_FILE"
+fi
 
 for alias in $ALIAS_LIST; do
 	write_config "$alias"
@@ -444,9 +438,10 @@ proxy_status=$(curl -sS -o /dev/null -w '%{http_code}' \
 	-H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'content-type: application/json' \
 	-d '{"model":"no-such-alias","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}')
 set +e
-"$MCODE_BIN" exec --config "$WORK/config-no-such-alias.yaml" \
+harness_run "$WORK/run.out" "$WORK/run.err" \
+	"$MCODE_BIN" exec --config "$WORK/config-no-such-alias.yaml" \
 	--model "custom_provider:litellm/no-such-alias" --cwd "$WORK" --max-steps 1 --timeout 60s \
-	--output-format json "Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+	--output-format json "Reply with exactly: PONG"
 unknown_code=$?
 set -e
 if [ "$unknown_code" -ne 0 ] && [ "$proxy_status" -ge 400 ] && [ "$proxy_status" -lt 500 ] &&
@@ -468,8 +463,9 @@ for alias in $ALIAS_LIST; do
 		continue
 	fi
 	set +e
-	"$LAUNCHER" --alias "$alias" --cwd "$WORK" --max-steps 1 --timeout 120s \
-		--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+	harness_run "$WORK/launch.out" "$WORK/launch.err" "$LAUNCHER" --alias "$alias" --cwd "$WORK" \
+		--max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG"
 	code=$?
 	set -e
 	case "$alias" in
@@ -512,8 +508,9 @@ if [ -n "$FAST_REFUSAL" ]; then
 	result "correlation-decision-id" SKIPPED "$FAST_REFUSAL"
 else
 set +e
-"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s \
-	--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+harness_run "$WORK/launch.out" "$WORK/launch.err" "$LAUNCHER" --alias fast --cwd "$WORK" \
+	--max-steps 1 --timeout 120s \
+	--output-format json "Reply with exactly: PONG"
 code=$?
 set -e
 decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/launch.out" | head -1)
@@ -548,8 +545,9 @@ if [ -n "$DEFAULT_REFUSAL" ]; then
 	result "session-resume" SKIPPED "$DEFAULT_REFUSAL"
 else
 	set +e
-	"$LAUNCHER" --cwd "$WORK" --max-steps 1 --timeout 120s \
-		--output-format json "Reply with exactly: PONG" >"$WORK/session1.out" 2>"$WORK/session1.err"
+	harness_run "$WORK/session1.out" "$WORK/session1.err" "$LAUNCHER" --cwd "$WORK" --max-steps 1 \
+		--timeout 120s \
+		--output-format json "Reply with exactly: PONG"
 	first_code=$?
 	set -e
 	session=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session1.out" | head -1)
@@ -558,11 +556,13 @@ else
 		result "session-resume" FAIL "the first run named no MCode session (exit $first_code): $(error_class "$WORK/session1.err")"
 	else
 		set +e
-		"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
-			--output-format json "Reply with exactly: PONG2" >"$WORK/session2.out" 2>"$WORK/session2.err"
+		harness_run "$WORK/session2.out" "$WORK/session2.err" "$LAUNCHER" --session "$session" --cwd "$WORK" \
+			--max-steps 1 --timeout 120s \
+			--output-format json "Reply with exactly: PONG2"
 		second_code=$?
-		"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
-			--output-format json "Reply with exactly: PONG3" >"$WORK/session3.out" 2>"$WORK/session3.err"
+		harness_run "$WORK/session3.out" "$WORK/session3.err" "$LAUNCHER" --session "$session" --cwd "$WORK" \
+			--max-steps 1 --timeout 120s \
+			--output-format json "Reply with exactly: PONG3"
 		third_code=$?
 		set -e
 		second_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
@@ -589,9 +589,13 @@ fi
 
 # The controller is unreachable: the launcher must refuse to run.
 set +e
-QUOTA_ROUTER_BASE_URL="http://127.0.0.1:1" "$LAUNCHER" --alias fast --cwd "$WORK" \
-	--max-steps 1 --timeout 30s "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+QUOTA_ROUTER_BASE_URL="http://127.0.0.1:1"
+export QUOTA_ROUTER_BASE_URL
+harness_run "$WORK/launch.out" "$WORK/launch.err" "$LAUNCHER" --alias fast --cwd "$WORK" \
+	--max-steps 1 --timeout 30s "Reply with exactly: PONG"
 code=$?
+QUOTA_ROUTER_BASE_URL="$BASE_URL"
+export QUOTA_ROUTER_BASE_URL
 set -e
 if [ "$code" -eq 4 ]; then
 	result "controller-outage" PASS "the launcher refused to run: $(head -1 "$WORK/launch.err")"
@@ -619,10 +623,9 @@ http.server.HTTPServer(("127.0.0.1", 18099), Handler).serve_forever()
 PY
 STUB_PORT=${STUB_PORT:-18097}
 sed -i "s/18099/$STUB_PORT/" "$WORK/stub.py"
-python3 "$WORK/stub.py" &
-stub=$!
+harness_start "$WORK/stub.out" "$WORK/stub.err" python3 "$WORK/stub.py"
+stub=$HARNESS_PID
 # The stub is a child of this script: a signal must take it with it.
-CHILDREN="$CHILDREN $stub"
 i=0
 while [ $i -lt 20 ]; do
 	curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null \
@@ -631,11 +634,15 @@ while [ $i -lt 20 ]; do
 	sleep 1
 done
 set +e
-QUOTA_ROUTER_BASE_URL="http://127.0.0.1:$STUB_PORT" "$LAUNCHER" --alias fast --cwd "$WORK" \
-	--max-steps 1 --timeout 30s "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
+QUOTA_ROUTER_BASE_URL="http://127.0.0.1:$STUB_PORT"
+export QUOTA_ROUTER_BASE_URL
+harness_run "$WORK/launch.out" "$WORK/launch.err" "$LAUNCHER" --alias fast --cwd "$WORK" \
+	--max-steps 1 --timeout 30s "Reply with exactly: PONG"
 code=$?
+QUOTA_ROUTER_BASE_URL="$BASE_URL"
+export QUOTA_ROUTER_BASE_URL
 set -e
-kill "$stub" 2>/dev/null || true
+harness_kill "$stub"
 if [ "$code" -eq 5 ]; then
 	result "controller-malformed" PASS "the launcher refused a malformed decision"
 else
@@ -659,8 +666,9 @@ elif [ -z "$CONTAINER_ID" ]; then
 	result "accounting-last-rows" SKIPPED "$CONTAINER_REFUSAL"
 else
 	set +e
-	"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-		"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+	harness_run "$WORK/run.out" "$WORK/run.err" "$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 \
+		--timeout 120s --output-format json \
+		"Reply with exactly: PONG"
 	code=$?
 	set -e
 	decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
@@ -700,16 +708,15 @@ else
 	before=$(usage_rows)
 	before_id=$(usage_max_id)
 	set +e
-	"$MCODE_BIN" exec --config "$WORK/config-fast.yaml" --model custom_provider:litellm/fast \
+	harness_start "$WORK/run.out" "$WORK/run.err" \
+		"$MCODE_BIN" exec --config "$WORK/config-fast.yaml" --model custom_provider:litellm/fast \
 		--cwd "$WORK" --permission full --max-steps 6 --timeout 300s \
-		"Write the numbers 1 to 400, one per line, into numbers.txt, then reply with how many lines you wrote." \
-		>"$WORK/run.out" 2>"$WORK/run.err" &
-	run=$!
+		"Write the numbers 1 to 400, one per line, into numbers.txt, then reply with how many lines you wrote."
+	run=$HARNESS_PID
 	# The run is a child of this script: a signal must take it with it.
-	CHILDREN="$CHILDREN $run"
 	sleep 5
 	kill -INT "$run" 2>/dev/null
-	wait "$run"
+	harness_wait "$run"
 	code=$?
 	set -e
 	after=$(usage_rows)
@@ -787,8 +794,9 @@ else
 				# the decision that routed it and not by a count of everybody's
 				# rows.
 				set +e
-				"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-					"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+				harness_run "$WORK/run.out" "$WORK/run.err" "$LAUNCHER" --alias fast --cwd "$WORK" \
+					--max-steps 1 --timeout 120s --output-format json \
+					"Reply with exactly: PONG"
 				code=$?
 				set -e
 				decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)

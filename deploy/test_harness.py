@@ -1,0 +1,240 @@
+"""The children of the acceptance harness.
+
+The matrix runs MCode and the launcher as children of its own shell. A shell
+that waits for a foreground command cannot run its trap until that command is
+over, so an interrupted matrix would keep running and the controller would stay
+stopped. Every child therefore runs in the background, leads a process group of
+its own and is waited for - and a signal takes it with it.
+
+These tests drive the harness library the way the matrix drives it: a script
+that starts a child, is interrupted, and has to restore the controller and end
+every process it started - the child and the child's own children.
+"""
+import os
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HARNESS = os.path.join(REPO, "deploy", "mcode", "harness.sh")
+
+# The script the tests drive. It does what the matrix does: it starts a child,
+# it waits for it, and a signal makes it restore the controller and take every
+# child with it.
+#
+# The child starts a child of its own, so the group has more than one member.
+SCRIPT = '''#!/bin/sh
+. "$1"
+MARKER=$2
+GRANDCHILD=$3
+CHILD_FILE=$4
+
+restore() {
+	echo restored >>"$MARKER"
+}
+
+cleanup() {
+	restore
+	harness_kill_all
+}
+
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+harness_start "$MARKER.out" "$MARKER.err" \\
+	sh -c 'sleep 300 & echo $! >"$1"; wait' sh "$GRANDCHILD"
+echo "$HARNESS_PID" >"$CHILD_FILE"
+harness_wait "$HARNESS_PID"
+'''
+
+# The same script with a child that refuses to be stopped by a signal: the
+# harness has to end it anyway.
+STUBBORN = '''#!/bin/sh
+. "$1"
+MARKER=$2
+GRANDCHILD=$3
+CHILD_FILE=$4
+
+restore() {
+	echo restored >>"$MARKER"
+}
+
+cleanup() {
+	restore
+	harness_kill_all
+}
+
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+harness_start "$MARKER.out" "$MARKER.err" \\
+	sh -c 'trap "" TERM INT; sleep 300 & echo $! >"$1"; wait' sh "$GRANDCHILD"
+echo "$HARNESS_PID" >"$CHILD_FILE"
+harness_wait "$HARNESS_PID"
+'''
+
+
+def state_of(pid):
+    """The state of a process, or None when the process is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8") as handle:
+            fields = handle.read().rsplit(") ", 1)[-1].split()
+    except OSError:
+        return None
+    return fields[0]
+
+
+def group_of(pid):
+    """The process group of a process, or None when the process is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8") as handle:
+            fields = handle.read().rsplit(") ", 1)[-1].split()
+    except OSError:
+        return None
+    return int(fields[2])
+
+
+def running(pid):
+    """Whether the process runs. A dead child is a zombie until it is reaped."""
+    state = state_of(pid)
+    return state is not None and state != "Z"
+
+
+class HarnessChildTest(unittest.TestCase):
+    """Every child of the harness leads a group of its own and dies with it."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.script = os.path.join(self.directory.name, "case.sh")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(SCRIPT)
+        os.chmod(self.script, 0o755)
+        self.marker = os.path.join(self.directory.name, "restored")
+        self.grandchild_file = os.path.join(self.directory.name, "grandchild")
+        self.child_file = os.path.join(self.directory.name, "child")
+
+    def start(self):
+        process = subprocess.Popen(
+            [
+                self.script,
+                HARNESS,
+                self.marker,
+                self.grandchild_file,
+                self.child_file,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, process)
+        return process
+
+    def stop(self, process):
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+    def wait_for(self, path, seconds=15):
+        """The content of a file the script writes, or None."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    return text
+            time.sleep(0.1)
+        return None
+
+    def test_the_child_leads_a_process_group_of_its_own(self):
+        # The group of a child that shares the group of the harness would take
+        # the harness with it when it is killed.
+        process = self.start()
+        child = self.wait_for(self.child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        self.assertNotEqual(group_of(int(child)), group_of(process.pid))
+        self.assertEqual(group_of(int(child)), int(child))
+
+    def test_an_interrupt_reaches_the_child(self):
+        # A background command ignores SIGINT while job control is off, so the
+        # child takes the default signal: an interrupt has to stop it.
+        process = self.start()
+        child = self.wait_for(self.child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        os.kill(int(child), signal.SIGINT)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("the interrupt did not end the run")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertFalse(running(int(child)), "the child outlived the interrupt")
+
+    def test_a_signal_ends_the_children_and_restores_the_controller(self):
+        # The scenario the reviewer named: the signal arrives while a request
+        # runs, the controller is stopped, and the controller has to come back
+        # while MCode and its children end.
+        process = self.start()
+        child = self.wait_for(self.child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the child never named its own child")
+        os.kill(process.pid, signal.SIGINT)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal did not end the run")
+        self.assertEqual(process.returncode, 130)
+        # The controller is restored by the trap, before the script ends.
+        self.assertTrue(os.path.exists(self.marker), "the controller was not restored")
+        deadline = time.monotonic() + 10
+        while running(int(child)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(running(int(child)), "the child outlived the signal")
+        deadline = time.monotonic() + 10
+        while running(int(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(running(int(grandchild)), "the child's child outlived the signal")
+
+    def test_a_child_that_ignores_the_signal_is_killed(self):
+        # A child that ignores SIGTERM must not outlive the harness: the kill
+        # that cannot be refused ends it.
+        stubborn = os.path.join(self.directory.name, "case.sh")
+        with open(stubborn, "w", encoding="utf-8") as handle:
+            handle.write(STUBBORN)
+        os.chmod(stubborn, 0o755)
+        child_file = os.path.join(self.directory.name, "stubborn-child")
+        process = subprocess.Popen(
+            [
+                stubborn,
+                HARNESS,
+                self.marker,
+                self.grandchild_file,
+                child_file,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, process)
+        child = self.wait_for(child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        os.kill(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal did not end the run")
+        self.assertEqual(process.returncode, 143)
+        deadline = time.monotonic() + 10
+        while running(int(child)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(running(int(child)), "the child outlived the signal")
+
+
+if __name__ == "__main__":
+    unittest.main()

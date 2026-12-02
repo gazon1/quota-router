@@ -27,8 +27,9 @@ Exit codes:
     1  the container is refused / it could not be started / it is stopped
     2  the container could not be examined at all
 
-Every docker call is bounded (QUOTA_ROUTER_DOCKER_TIMEOUT, 30 seconds by
-default). A call that timed out is a refusal, never an answer.
+Every docker call is bounded (QUOTA_ROUTER_DOCKER_TIMEOUT, 60 seconds by
+default - the same bound the reader of the database uses). A call that timed
+out is a refusal, never an answer.
 
 `check` prints the id of the container it accepted on stdout; every refusal is
 printed with its reason on stderr. The expected project defaults to the
@@ -56,17 +57,25 @@ ID_PATTERN = re.compile(r"^[0-9a-f]{12,64}$")
 # Every docker call is bounded. A daemon that accepts a command and never
 # answers must not hold the acceptance run forever, and a call that timed out
 # is never an answer: it is a refusal, not an empty one.
-DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "30"))
+#
+# The bound is the same in both helpers of the harness: the reader of the
+# database and the owner of the container wait for the same daemon.
+DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "60"))
 
 
-def docker(*arguments):
-    """One bounded docker call, or None when it failed or timed out."""
+def docker(*arguments, timeout=None):
+    """One bounded docker call, or None when it failed or timed out.
+
+    The timeout is the time the call may take. A caller that waits for
+    something passes the time it has left, so a docker call cannot outlast
+    the wait that asked for it.
+    """
     try:
         return subprocess.run(
             ["docker", *arguments],
             capture_output=True,
             text=True,
-            timeout=DOCKER_TIMEOUT,
+            timeout=DOCKER_TIMEOUT if timeout is None else timeout,
         )
     except subprocess.TimeoutExpired:
         return None
@@ -74,13 +83,13 @@ def docker(*arguments):
         return None
 
 
-def inspect_container(reference):
+def inspect_container(reference, timeout=None):
     """The whole inspection of a container, or None when it cannot be read.
 
     One call, so the id and the labels belong to the same container: two calls
     could read two different containers.
     """
-    result = docker("inspect", reference)
+    result = docker("inspect", reference, timeout=timeout)
     if result is None or result.returncode != 0:
         return None
     try:

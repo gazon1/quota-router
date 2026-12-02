@@ -501,15 +501,31 @@ class MatrixContractTest(unittest.TestCase):
         self.assertIn('mktemp "$RESULT_DIR/', self.matrix)
 
     def test_a_signal_takes_the_children_with_it(self):
-        self.assertIn('CHILDREN="$CHILDREN $stub"', self.matrix)
-        self.assertIn('CHILDREN="$CHILDREN $run"', self.matrix)
-        self.assertIn('kill "$child"', self.matrix)
+        # Every child of the matrix runs through the harness: in the
+        # background, in a process group of its own, and waited for. A signal
+        # reaches the trap while the matrix waits for the child.
+        self.assertIn('. "$REPO/deploy/mcode/harness.sh"', self.matrix)
+        self.assertIn("harness_kill_all", self.matrix)
+        self.assertIn("harness_start", self.matrix)
+        self.assertIn("harness_wait", self.matrix)
+        self.assertNotIn('CHILDREN="$CHILDREN', self.matrix)
+        # The agent runs and the launcher calls are children too.
+        self.assertIn('harness_run "$WORK/run.out" "$WORK/run.err" \\', self.matrix)
+        self.assertIn('"$MCODE_BIN" exec', self.matrix)
+        self.assertIn('"$LAUNCHER" --config-only', self.matrix)
 
     def test_an_alias_that_reaches_a_paid_model_is_not_run(self):
         self.assertIn("QUOTA_ROUTER_ALLOW_PAID_MODELS", self.matrix)
         self.assertIn("refusal_of", self.matrix)
         self.assertIn("default_route_refusal", self.matrix)
         self.assertIn("SKIPPED", self.matrix)
+
+    def test_a_catalogue_that_is_not_read_refuses_the_run(self):
+        # The guard fails closed: a catalogue that could not be read says
+        # nothing about what a run would spend.
+        self.assertIn("CATALOGUE_HELPER", self.matrix)
+        self.assertIn("catalogue.py", self.matrix)
+        self.assertIn("STATUS_FILE", self.matrix)
 
 
 if __name__ == "__main__":

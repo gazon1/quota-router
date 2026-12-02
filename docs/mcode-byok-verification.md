@@ -336,6 +336,41 @@ self-contained file out of the container and checks it again on the host
 reading — the snapshot, the counts and the wait — so the matrix and its tests
 share one description of it.
 
+### The catalogue is the guard
+
+The matrix must not spend the operator's weekly subscription quota, and only the
+catalogue knows which model a route reaches. So the catalogue is the guard, and
+it **fails closed**: a status that could not be read, a status that is not a
+status document, a status with no catalogue, an empty catalogue and a catalogue
+that names no model all say nothing about what a run would spend — and "nothing
+is known" is not "nothing is paid". Such a run is `SKIPPED`, never run.
+
+[deploy/mcode/catalogue.py](../deploy/mcode/catalogue.py) holds the rules, so
+the matrix and the tests share one description of them. The free tier of Command
+Code is the provider's own marker (a model id that ends with `:free`); every
+other model of that provider is on the paid tier, and a model that is not named
+at all counts as paid.
+
+`QUOTA_ROUTER_ALLOW_PAID_MODELS=1` lifts the refusal of a **paid** model and
+nothing else: an alias the catalogue does not hold, and a catalogue that could
+not be read, stay refused. The opt-in may spend a paid model — it never turns
+an unknown model into a verifiably safe one.
+
+### The children of the harness
+
+Every long-lived child of the matrix — an MCode run, a launcher call, the stub
+server — runs through
+[deploy/mcode/harness.sh](../deploy/mcode/harness.sh): in the background, in a
+process group of its own, and waited for.
+
+The reason is the trap. A shell that waits for a **foreground** command cannot
+run its trap until that command is over, so a `SIGINT` during an MCode request
+would keep the run going and the controller would stay stopped until MCode
+answered. A background child makes the wait interruptible: the signal reaches
+the matrix while it waits for the child, the controller comes back and every
+child — MCode and the processes MCode started — is killed with its group. A
+child that ignores the signal is killed by a signal it cannot refuse.
+
 ### The row of one request, waited for
 
 The proxy posts the usage report in the background, so the row of a request can
@@ -355,6 +390,12 @@ started after and by the model it used.
 The wait is what the delayed write needs: the test drives the reader against a
 database whose row appears only on the third snapshot, and the reader has to
 find it.
+
+The timeout is one deadline for the whole wait, not a budget per command: every
+docker call of a snapshot gets the time that is left, and the wait stops when
+the deadline is reached instead of starting a snapshot that has no time to run
+in. A docker that accepts a command and never answers it therefore cannot hold
+the wait past the time it was given.
 
 | Leg | Result | What it shows |
 |---|---|---|

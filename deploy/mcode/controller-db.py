@@ -9,7 +9,9 @@ acceptance runs that share the container do not overwrite or delete each
 other's copy. A snapshot that could not be taken is a failed read - never an
 empty database, which would read as a controller that lost its rows.
 
-The wait for a row is bounded and says what it saw. A usage report leaves the
+The wait for a row is bounded by one deadline and says what it saw: every
+docker call of the wait gets the time that is left, so the whole wait stays
+inside the time the caller asked for. A usage report leaves the
 request path - it is posted by a background task - so the row of a request can
 arrive after the request itself is over. A reader that looks once would call
 that a failure, so the reader waits, and when it gives up it says how many
@@ -77,19 +79,23 @@ def container_helper():
     return module
 
 
-def verify_container(container):
+def verify_container(container, deadline=None):
     """Whether the container id names the acceptance controller.
 
     Returns (ok, reason). The labels are read from that very id, so a
     container of another project is refused - and so is a name, because a name
     is not an identity.
+
+    The deadline is the wait the snapshot is part of: the inspection gets only
+    the time that is left, so a daemon that never answers cannot outlast the
+    wait that asked for the snapshot.
     """
     helper = container_helper()
     if not helper.ID_PATTERN.match(container):
         return False, (
             "the container %s is not a container id, so its database is not read" % container
         )
-    entry = helper.inspect_container(container)
+    entry = helper.inspect_container(container, timeout=remaining(deadline))
     if entry is None:
         return False, (
             "the container %s could not be examined, so its database is not read" % container
@@ -126,14 +132,41 @@ def snapshot_target(out):
     return "%s/acceptance-snapshot-%s-%s.db" % (TARGET_DIR, name, uuid.uuid4().hex)
 
 
-def run(command):
+def run(command, timeout=None):
     """One command, with its output captured, or None when it timed out."""
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT if timeout is None else timeout,
+        )
     except subprocess.TimeoutExpired:
         return None
     except OSError:
         return None
+
+
+def remaining(deadline):
+    """The seconds left until the deadline, or None when there is none.
+
+    A deadline is one moment in time, not a budget per command: every command
+    of a snapshot gets what is left of it, so the whole snapshot and the whole
+    wait stay inside the time the caller asked for.
+    """
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    return left if left > 0 else 0.0
+
+
+def describe_timeout(timeout):
+    """The time a call was given, as it is written in a message."""
+    if timeout is None:
+        return "%ds" % DOCKER_TIMEOUT
+    if float(timeout).is_integer():
+        return "%ds" % int(timeout)
+    return "%.1fs" % timeout
 
 
 def first_line(text):
@@ -156,7 +189,7 @@ def check_snapshot(path):
     return True, ""
 
 
-def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
+def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN, deadline=None):
     """A consistent copy of the controller's database on the host.
 
     Returns (ok, reason). A snapshot that could not be taken is a failed read,
@@ -168,30 +201,40 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
 
     The container is checked before anything is copied: only the acceptance
     controller's own database is read.
+
+    Every docker call gets the time that is left until the deadline, so a
+    snapshot that runs into the deadline does not push the wait that asked for
+    it beyond it.
     """
-    ok, reason = verify_container(container)
+    ok, reason = verify_container(container, deadline)
     if not ok:
         return False, reason
     if os.path.exists(out):
         os.remove(out)
     target = snapshot_target(out)
     try:
+        left = remaining(deadline)
+        if left is not None and left <= 0:
+            return False, "the deadline expired before the snapshot was taken"
         result = run([
             "docker", "exec", container, controller_bin, "backup", "--path", db, target,
-        ])
+        ], timeout=left)
         if result is None:
-            return False, "the backup command did not answer within %ds" % DOCKER_TIMEOUT
+            return False, "the backup command did not answer within %s" % describe_timeout(left)
         if result.returncode != 0:
             return False, "the controller's backup failed: %s" % (
                 first_line(result.stderr) or "no reason given"
             )
-        result = run(["docker", "cp", "%s:%s" % (container, target), out])
+        left = remaining(deadline)
+        if left is not None and left <= 0:
+            return False, "the deadline expired before the copy was made"
+        result = run(["docker", "cp", "%s:%s" % (container, target), out], timeout=left)
         if result is None:
             # A copy that did not arrive is not a database: it must not be
             # left behind to be read as one.
             if os.path.exists(out):
                 os.remove(out)
-            return False, "the copy command did not answer within %ds" % DOCKER_TIMEOUT
+            return False, "the copy command did not answer within %s" % describe_timeout(left)
         if result.returncode != 0:
             # A copy that did not arrive is not a database: it must not be
             # left behind to be read as one.
@@ -206,8 +249,13 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
         return ok, reason
     finally:
         # The copy in the container is of no use to anybody else, and it is
-        # this run's own file.
-        run(["docker", "exec", container, "rm", "-f", target])
+        # this run's own file. The removal gets the time that is left, and at
+        # least a second: a copy that stays behind is garbage in the volume.
+        left = remaining(deadline)
+        run(
+            ["docker", "exec", container, "rm", "-f", target],
+            timeout=DOCKER_TIMEOUT if left is None else max(left, 1.0),
+        )
 
 
 def where(filters):
@@ -279,14 +327,21 @@ def await_row(container, db, out, filters, timeout, interval, controller_bin):
 
     Returns (count, diagnostics). The count is the number of rows the last
     snapshot held; the diagnostics say what the wait saw when it gave up.
+
+    The timeout is one deadline for the whole wait: every snapshot gets the
+    time that is left, and the wait stops when the deadline is reached instead
+    of starting a snapshot that has no time to run in.
     """
     deadline = time.monotonic() + timeout
     snapshots = 0
     last_count = 0
     last_reason = ""
     while True:
+        left = remaining(deadline)
+        if left is not None and left <= 0:
+            break
         snapshots += 1
-        ok, reason = take_snapshot(container, db, out, controller_bin)
+        ok, reason = take_snapshot(container, db, out, controller_bin, deadline=deadline)
         if ok:
             count = count_rows(out, filters)
             if count is None:
@@ -297,9 +352,10 @@ def await_row(container, db, out, filters, timeout, interval, controller_bin):
                     return count, ""
         else:
             last_reason = reason
-        if time.monotonic() >= deadline:
+        left = remaining(deadline)
+        if left is not None and left <= 0:
             break
-        time.sleep(interval)
+        time.sleep(interval if left is None else min(interval, left))
     diagnostics = "no matching row after %d snapshot(s) in %.0fs" % (
         snapshots, timeout,
     )
