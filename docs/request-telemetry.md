@@ -235,7 +235,11 @@ consumer changing with it.
 
 **#24 and #28** consume exactly these rows and must not reinterpret them: a
 `SUCCESS` is a completed attempt, an `estimated` count is an estimate, and an
-absent count is not zero. **#26** derives metrics from the same semantics and
+absent count is not zero. An absent **row** is not a zero either: reporting is
+best-effort, so a request that produced no row was still served and still spent
+what it spent. A sum over these events is a floor of what was reported, never a
+count of what was consumed ([docs/request-usage.md](./request-usage.md#what-happens-when-the-controller-is-down)).
+**#26** derives metrics from the same semantics and
 must aggregate on the bounded values only — outcome, error class, stream
 state, provider, task class — never on `event_id`, `request_id` or
 `decision_id`.

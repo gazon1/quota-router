@@ -103,6 +103,11 @@ different content, `413` for a body over 64 KiB, `503` when the database is busy
   row copies another's token counts.
 - **Missing stays missing.** No tokenizer runs here, and nothing is estimated to
   zero. A reported `0` is stored as `0`.
+- **An absent row is not a zero.** Reporting is best-effort
+  ([below](#what-happens-when-the-controller-is-down)): a report lost to an
+  outage, a refused answer or a full queue leaves **no row**, and the request it
+  described was served and did spend tokens. A sum over these rows is a floor of
+  what was measured, never a count of what was consumed.
 - **Unknown outcomes are UNKNOWN.** The store does not guess between a broken
   stream and a cancellation.
 - **Provenance is never merged or promoted.** An estimate stays an estimate, and
@@ -502,7 +507,10 @@ number between 1 and 10000; a value that is not one is refused with an error
 that names the variable, and the default is used.
 
 A deployment that cannot afford to lose usage rows needs the durable outbox,
-and this build does not have one.
+and this build does not have one. Until it does, **an attempt with no row is an
+attempt of unknown usage, not an attempt that consumed nothing**: the absence of
+a row is the absence of an observation, and a report nobody read cannot be
+distinguished from a request nobody made.
 
 ### The tests
 
