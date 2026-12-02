@@ -29,7 +29,8 @@ const (
 	ReasonTimeout HealthReason = "TIMEOUT"
 	// ReasonRateLimited means the provider returned a rate or usage limit.
 	ReasonRateLimited HealthReason = "RATE_LIMITED"
-	// ReasonServerError means the provider answered 5xx or an unusable body.
+	// ReasonServerError means the provider answered 5xx, a redirect or an
+	// unusable body.
 	ReasonServerError HealthReason = "PROVIDER_ERROR"
 	// ReasonUnreachable means the connection failed or was refused.
 	ReasonUnreachable HealthReason = "UNREACHABLE"

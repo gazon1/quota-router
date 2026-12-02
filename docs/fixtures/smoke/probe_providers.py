@@ -15,6 +15,12 @@ Usage:
 
 Exit code is non-zero when a case that must hold regresses, so this doubles as a
 gate. Authenticated cases are skipped, not failed, when their key is unset.
+
+Command Code's paid models bill the subscription, which has a weekly quota. The
+free tier is marked by the provider's own ":free" suffix on the model id, so a
+paid model is never driven live unless the operator opts in with
+QUOTA_ROUTER_ALLOW_PAID_MODELS=1. The cases that would drive one are recorded as
+SKIPPED, with the reason, instead of spending the quota.
 """
 from __future__ import annotations
 
@@ -45,6 +51,11 @@ CC_MESSAGES_ONLY_MODEL = os.environ.get("CC_MESSAGES_ONLY_MODEL", "claude-sonnet
 # The proxy's model_name for the Anthropic-shaped model; it is the string a
 # client sends and must match deploy/litellm-config.yaml exactly.
 CC_LITELLM_MESSAGES_MODEL = os.environ.get("CC_LITELLM_MESSAGES_MODEL", "commandcode/deepseek-v4.1-flash")
+# Command Code's paid models bill the account's subscription, which has a weekly
+# quota; the free tier is marked by the provider's own ":free" suffix on the
+# model id. A paid model is never driven live unless the operator opts in, so a
+# smoke run cannot spend the subscription quota by accident.
+ALLOW_PAID_MODELS = os.environ.get("QUOTA_ROUTER_ALLOW_PAID_MODELS", "0") == "1"
 USER_AGENT = "quota-router-smoke/1.0"
 
 REDACT_KEYS = ("key", "authorization", "cookie", "secret", "token",
@@ -72,6 +83,27 @@ SECRET_PATTERNS = (
     re.compile(r"\b(sub|price|gen|resp|call)_[A-Za-z0-9]{6,}"),
     re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
 )
+
+
+def is_paid_model(model) -> bool:
+    """True when a model id is not on Command Code's free tier.
+
+    The provider marks its free models with a ":free" suffix on the id; our own
+    "commandcode/" prefix carries no meaning for the tier, so it is stripped
+    before the check.
+    """
+    ident = str(model or "")
+    if ident.startswith("commandcode/"):
+        ident = ident[len("commandcode/"):]
+    return ":free" not in ident
+
+
+def paid_refusal(model):
+    """The reason a paid model is not driven, or None when it may run."""
+    if ALLOW_PAID_MODELS or not is_paid_model(model):
+        return None
+    return (f"{model} is not on the free tier and bills the subscription's weekly "
+            "quota; set QUOTA_ROUTER_ALLOW_PAID_MODELS=1 to run it anyway")
 
 
 def scrub_text(text):
@@ -257,6 +289,7 @@ def main() -> int:
 
     failures: list[str] = []
     blocked: list[str] = []
+    skipped: list[str] = []
 
     def shape(value):
         """Field names and JSON types, without any value."""
@@ -387,6 +420,17 @@ def main() -> int:
             json.dumps({"case": name, "response": results[name]}, indent=2) + "\n",
             encoding="utf-8")
 
+    def skip(name, reason):
+        """Records a case that must not run.
+
+        A skipped case is not a failure: the evidence is absent, not negative.
+        The reason travels in the fixture so a reader of the committed evidence
+        knows why the case has no verdict.
+        """
+        results[name] = {"verdict": "SKIPPED", "reason": reason}
+        skipped.append(name)
+        write(name)
+
     # --- MiniMax Token Plan: quota surface and inference are separate hosts.
     if mm_key:
         auth = {"Authorization": f"Bearer {mm_key}"}
@@ -487,12 +531,16 @@ def main() -> int:
                call("POST", f"{COMMANDCODE_BASE}/responses", auth,
                     {"model": CC_OPENAI_MODEL, "input": "Reply with exactly: pong"}, timeout=90),
                allow_refusal=True, need=("a responses output", lambda b: bool(b.get("output") or b.get("id"))))
-        record("commandcode_messages",
-               call("POST", f"{COMMANDCODE_BASE}/messages",
-                    {**auth, "anthropic-version": "2023-06-01"},
-                    {"model": CC_ANTHROPIC_MODEL, "max_tokens": 16,
-                     "messages": chat["messages"]}, timeout=90), allow_refusal=True,
-               need=("a message content block", lambda b: bool(b.get("content"))))
+        refusal = paid_refusal(CC_ANTHROPIC_MODEL)
+        if refusal:
+            skip("commandcode_messages", refusal)
+        else:
+            record("commandcode_messages",
+                   call("POST", f"{COMMANDCODE_BASE}/messages",
+                        {**auth, "anthropic-version": "2023-06-01"},
+                        {"model": CC_ANTHROPIC_MODEL, "max_tokens": 16,
+                         "messages": chat["messages"]}, timeout=90), allow_refusal=True,
+                   need=("a message content block", lambda b: bool(b.get("content"))))
         record("commandcode_tool_call",
                call("POST", f"{COMMANDCODE_BASE}/chat/completions", auth,
                     {"model": CC_OPENAI_MODEL, "max_tokens": 100,
@@ -505,10 +553,14 @@ def main() -> int:
                allow_refusal=True, need=("a tool call with JSON arguments", has_tool_calls))
         # Endpoint/model mismatch must be rejected, never silently rerouted. A
         # messages-only model is used so the OpenAi-side attempt cannot succeed.
-        record("commandcode_mismatch_anthropic_on_chat",
-               call("POST", f"{COMMANDCODE_BASE}/chat/completions", auth,
-                    {"model": CC_MESSAGES_ONLY_MODEL, "max_tokens": 8, "messages": chat["messages"]}),
-               expect=400)
+        refusal = paid_refusal(CC_MESSAGES_ONLY_MODEL)
+        if refusal:
+            skip("commandcode_mismatch_anthropic_on_chat", refusal)
+        else:
+            record("commandcode_mismatch_anthropic_on_chat",
+                   call("POST", f"{COMMANDCODE_BASE}/chat/completions", auth,
+                        {"model": CC_MESSAGES_ONLY_MODEL, "max_tokens": 8, "messages": chat["messages"]}),
+                   expect=400)
         record("commandcode_mismatch_openai_on_messages",
                call("POST", f"{COMMANDCODE_BASE}/messages",
                     {**auth, "anthropic-version": "2023-06-01"},
@@ -567,11 +619,15 @@ def main() -> int:
                         {"model": "commandcode/" + CC_OPENAI_MODEL, "input": "ping"}, timeout=90),
                    allow_refusal=True,
                    need=("a responses output", lambda b: bool(b.get("output") or b.get("id"))))
-            record("litellm_messages",
-                   call("POST", f"{litellm}/v1/messages", h,
-                        {"model": CC_LITELLM_MESSAGES_MODEL, "max_tokens": 16,
-                         "messages": chat["messages"]}, timeout=90), allow_refusal=True,
-               need=("a message content block", lambda b: bool(b.get("content"))))
+            refusal = paid_refusal(CC_LITELLM_MESSAGES_MODEL)
+            if refusal:
+                skip("litellm_messages", refusal)
+            else:
+                record("litellm_messages",
+                       call("POST", f"{litellm}/v1/messages", h,
+                            {"model": CC_LITELLM_MESSAGES_MODEL, "max_tokens": 16,
+                             "messages": chat["messages"]}, timeout=90), allow_refusal=True,
+                   need=("a message content block", lambda b: bool(b.get("content"))))
             for name in list(results):
                 write(name)
 
@@ -614,34 +670,42 @@ def main() -> int:
         # A cancelled stream is billed for what was produced; recorded for the
         # "never retry after partial output" contract.
         auth = {"Authorization": f"Bearer {cc_key}"}
-        before = call("GET", "https://api.commandcode.ai/alpha/billing/credits", auth)
-        body = json.dumps({"model": CC_OPENAI_MODEL, "max_tokens": 600, "stream": True,
-                           "messages": [{"role": "user", "content": "Write 500 words about the sea."}]}).encode()
-        req = urllib.request.Request(f"{COMMANDCODE_BASE}/chat/completions", data=body,
-                                     headers={**auth, "Content-Type": "application/json"}, method="POST")
-        received = 0
-        resp = urllib.request.urlopen(req, timeout=60)
-        for line in resp:
-            if line.startswith(b"data:"):
-                received += 1
-            if received >= 3:
-                break
-        resp.close()
-        time.sleep(5)
-        after = call("GET", "https://api.commandcode.ai/alpha/billing/credits", auth)
-        try:
-            delta = (after["body"]["windowLimits"]["fiveHour"]["used"]
-                     - before["body"]["windowLimits"]["fiveHour"]["used"])
-        except Exception:
-            delta = None
-        results["commandcode_cancellation"] = {
-            "ok": True, "status": 200, "chunks_before_cancel": received,
-            "five_hour_credits_delta": round(delta, 6) if delta is not None else None,
-            "note": "client closed the stream mid-flight; the produced tokens are billed",
-        }
-        write("commandcode_cancellation")
+        refusal = paid_refusal(CC_OPENAI_MODEL)
+        if refusal:
+            skip("commandcode_cancellation", refusal)
+        else:
+            before = call("GET", "https://api.commandcode.ai/alpha/billing/credits", auth)
+            body = json.dumps({"model": CC_OPENAI_MODEL, "max_tokens": 600, "stream": True,
+                               "messages": [{"role": "user", "content": "Write 500 words about the sea."}]}).encode()
+            req = urllib.request.Request(f"{COMMANDCODE_BASE}/chat/completions", data=body,
+                                         headers={**auth, "Content-Type": "application/json"}, method="POST")
+            received = 0
+            resp = urllib.request.urlopen(req, timeout=60)
+            for line in resp:
+                if line.startswith(b"data:"):
+                    received += 1
+                if received >= 3:
+                    break
+            resp.close()
+            time.sleep(5)
+            after = call("GET", "https://api.commandcode.ai/alpha/billing/credits", auth)
+            try:
+                delta = (after["body"]["windowLimits"]["fiveHour"]["used"]
+                         - before["body"]["windowLimits"]["fiveHour"]["used"])
+            except Exception:
+                delta = None
+            results["commandcode_cancellation"] = {
+                "ok": True, "status": 200, "chunks_before_cancel": received,
+                "five_hour_credits_delta": round(delta, 6) if delta is not None else None,
+                "note": "client closed the stream mid-flight; the produced tokens are billed",
+            }
+            write("commandcode_cancellation")
 
     print(f"\n{len(results)} cases; fixtures in {out}")
+    if skipped:
+        # Skipped cases are absent evidence, not passing evidence: they are
+        # counted out loud so "all expectations held" cannot hide them.
+        print(f"{len(skipped)} case(s) SKIPPED and not verified: {', '.join(skipped)}")
     if failures:
         print("FAILED:")
         for f in failures:
@@ -653,6 +717,9 @@ def main() -> int:
     if blocked:
         print(f"expectations held for the cases that ran; {len(blocked)} case(s) "
               f"BLOCKED_BY_PLAN and not verified: {', '.join(blocked)}")
+        return 0
+    if skipped:
+        print("expectations held for the cases that ran")
         return 0
     print("all expectations held")
     return 0

@@ -19,6 +19,10 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPER = os.path.join(REPO, "deploy", "mcode", "controller-db.py")
 
+# The container is named by id: a name is not an identity, and the reader
+# checks the compose labels of that very id before it copies anything.
+CONTAINER = "c" * 64
+
 # The docker of the test: it serves one database file as if it were the
 # controller's, and it counts its own snapshots.
 STUB = '''#!/usr/bin/env python3
@@ -27,6 +31,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import time
 
 STATE = os.environ["STUB_STATE"]
 DB = os.path.join(STATE, "db.sqlite")
@@ -54,9 +59,26 @@ def bump():
         handle.write(str(value))
 
 
+if arguments[0] == "inspect":
+    # The ownership check reads the compose labels of the container id itself.
+    container = arguments[-1]
+    print(json.dumps([{
+        "Id": os.environ.get("STUB_INSPECT_ID", container),
+        "Config": {"Labels": {
+            "com.docker.compose.project": os.environ.get(
+                "STUB_PROJECT", "quota-router-acceptance"),
+            "com.docker.compose.service": os.environ.get(
+                "STUB_SERVICE", "quota-controller"),
+        }},
+        "State": {"Running": True},
+    }]))
+    sys.exit(0)
 if arguments[0] == "exec":
     container = arguments[1]
     if "backup" in arguments:
+        if os.environ.get("STUB_HANG"):
+            # A docker that accepts the command and never answers it.
+            time.sleep(300)
         bump()
         after = os.environ.get("STUB_INSERT_AFTER")
         if after and count() >= int(after):
@@ -145,7 +167,8 @@ class ControllerDbTest(unittest.TestCase):
             "received_at": "2026-12-01T19:05:54Z",
         }
 
-    def run_helper(self, *arguments, insert_after=None, row=None, corrupt=False, cp_fail=False):
+    def run_helper(self, *arguments, insert_after=None, row=None, corrupt=False, cp_fail=False,
+                   extra=None):
         environment = dict(os.environ)
         environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
         environment["STUB_STATE"] = self.state
@@ -158,6 +181,7 @@ class ControllerDbTest(unittest.TestCase):
             environment["STUB_CORRUPT"] = "1"
         if cp_fail:
             environment["STUB_CP_FAIL"] = "1"
+        environment.update(extra or {})
         return subprocess.run(
             [HELPER] + list(arguments),
             env=environment,
@@ -168,7 +192,7 @@ class ControllerDbTest(unittest.TestCase):
 
     def snapshot_arguments(self, out=None):
         return (
-            "snapshot", "--container", "controller", "--db", "/var/lib/db.sqlite",
+            "snapshot", "--container", CONTAINER, "--db", "/var/lib/db.sqlite",
             "--out", out or self.snapshot,
         )
 
@@ -194,7 +218,7 @@ class ControllerDbTest(unittest.TestCase):
 
     def await_arguments(self, *extra):
         return (
-            "await", "--container", "controller", "--db", "/var/lib/db.sqlite",
+            "await", "--container", CONTAINER, "--db", "/var/lib/db.sqlite",
             "--out", self.snapshot, "--timeout", "6", "--interval", "1",
         ) + extra
 
@@ -306,7 +330,7 @@ class SnapshotPathTest(unittest.TestCase):
 
     def snapshot_arguments(self, out):
         return (
-            "snapshot", "--container", "controller", "--db", "/var/lib/db.sqlite",
+            "snapshot", "--container", CONTAINER, "--db", "/var/lib/db.sqlite",
             "--out", out,
         )
 
@@ -403,6 +427,90 @@ class SnapshotPathTest(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIn("could not be read", run.stderr)
         self.assertEqual(run.stdout.strip(), "")
+
+
+class ContainerOwnershipTest(unittest.TestCase):
+    """The database is read from the acceptance controller and from no one else.
+
+    The reader checks the compose labels of the very id it is given before it
+    copies anything, so a container of another project - the operator's own
+    deployment - is never read. A docker call that never answers is a failed
+    read, never an empty database.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = os.path.join(self.directory.name, "state")
+        os.makedirs(self.state)
+        self.stub = os.path.join(self.directory.name, "docker")
+        with open(self.stub, "w", encoding="utf-8") as handle:
+            handle.write(STUB)
+        os.chmod(self.stub, 0o755)
+        self.snapshot = os.path.join(self.directory.name, "snapshot.db")
+        self.log = os.path.join(self.state, "docker.log")
+        # The controller's database the stub serves.
+        database = os.path.join(self.state, "db.sqlite")
+        connection = sqlite3.connect(database)
+        connection.executescript(SCHEMA)
+        connection.commit()
+        connection.close()
+
+    def run_helper(self, *arguments, extra=None):
+        environment = dict(os.environ)
+        environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
+        environment["STUB_STATE"] = self.state
+        environment["STUB_LOG"] = self.log
+        environment.update(extra or {})
+        return subprocess.run(
+            [HELPER] + list(arguments),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def snapshot_arguments(self, container=CONTAINER):
+        return (
+            "snapshot", "--container", container, "--db", "/var/lib/db.sqlite",
+            "--out", self.snapshot,
+        )
+
+    def backups(self):
+        """The snapshots that were taken inside the container."""
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, encoding="utf-8") as handle:
+            return [line for line in handle.read().splitlines() if "backup" in line]
+
+    def test_the_database_of_the_acceptance_controller_is_read(self):
+        run = self.run_helper(*self.snapshot_arguments())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_the_database_of_another_project_is_never_read(self):
+        # The operator's own deployment: same service name, other project.
+        run = self.run_helper(*self.snapshot_arguments(), extra={"STUB_PROJECT": "quota-router"})
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("quota-router", run.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_name_is_not_an_id(self):
+        run = self.run_helper(*self.snapshot_arguments(container="controller"))
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not a container id", run.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_docker_call_that_never_answers_is_a_failed_read(self):
+        # A timeout is an error, not an empty database: an empty database would
+        # read as a controller that lost its rows.
+        run = self.run_helper(
+            *self.snapshot_arguments(),
+            extra={"STUB_HANG": "1", "QUOTA_ROUTER_DOCKER_TIMEOUT": "1"},
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("did not answer within 1s", run.stderr)
+        self.assertFalse(os.path.exists(self.snapshot))
 
 
 if __name__ == "__main__":

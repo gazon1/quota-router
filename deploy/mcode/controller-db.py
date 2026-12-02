@@ -16,13 +16,19 @@ that a failure, so the reader waits, and when it gives up it says how many
 snapshots it took, how many rows the last one held and whether the last
 snapshot failed at all.
 
+The container is named by id, never by name: a name is not an identity, and
+between the check and the read the name can point at another container. Every
+read checks the compose labels of that very id before it copies anything, so
+the database of a container that is not the acceptance controller is never
+read (issue #127).
+
 Usage:
-    controller-db.py snapshot --container <c> --db <path> --out <file>
+    controller-db.py snapshot --container <id> --db <path> --out <file>
     controller-db.py count --file <file> [--decision <id>] [--model <m>]
                              [--after-id <n>] [--outcome <o>] [--source <s>]
     controller-db.py max-id --file <file>
     controller-db.py tail --file <file> [--limit <n>]
-    controller-db.py await --container <c> --db <path> --out <file>
+    controller-db.py await --container <id> --db <path> --out <file>
                              [--decision <id>] [--model <m>] [--after-id <n>]
                              [--outcome <o>] [--source <s>]
                              --timeout <seconds> --interval <seconds>
@@ -33,6 +39,9 @@ Exit codes:
     2  the helper was used wrongly
 """
 import argparse
+import contextlib
+import importlib.util
+import io
 import os
 import shutil
 import sqlite3
@@ -47,6 +56,58 @@ CONTROLLER_BIN = "/usr/local/bin/quota-controller"
 # Where the snapshot is written inside the container. The container's own
 # volume, not a path of the host.
 TARGET_DIR = "/var/lib/quota-router"
+
+# Every docker call is bounded. A daemon that accepts a command and never
+# answers must not hold the acceptance run forever, and a call that timed out
+# is a failed read - never an empty database.
+DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "60"))
+
+
+def container_helper():
+    """The sibling helper that knows what the acceptance controller is.
+
+    The rules of the ownership check live in one place: the helper that stops
+    the container checks the same labels, so a reader of the database cannot
+    accept a container the stopper would refuse.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acceptance-container.py")
+    spec = importlib.util.spec_from_file_location("acceptance_container", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def verify_container(container):
+    """Whether the container id names the acceptance controller.
+
+    Returns (ok, reason). The labels are read from that very id, so a
+    container of another project is refused - and so is a name, because a name
+    is not an identity.
+    """
+    helper = container_helper()
+    if not helper.ID_PATTERN.match(container):
+        return False, (
+            "the container %s is not a container id, so its database is not read" % container
+        )
+    entry = helper.inspect_container(container)
+    if entry is None:
+        return False, (
+            "the container %s could not be examined, so its database is not read" % container
+        )
+    if not helper.resolves_to_itself(entry, container):
+        return False, (
+            "the container %s does not resolve to itself, so its database is not read" % container
+        )
+    project = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_PROJECT", helper.DEFAULT_PROJECT)
+    service = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_SERVICE", helper.DEFAULT_SERVICE)
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        code = helper.check_labels(entry, container, project, service)
+    if code != 0:
+        lines = [line.strip() for line in captured.getvalue().splitlines() if line.strip()]
+        detail = lines[-1] if lines else "it is not the acceptance controller"
+        return False, "the container %s is refused: %s" % (container, detail)
+    return True, ""
 
 
 def snapshot_target(out):
@@ -66,8 +127,13 @@ def snapshot_target(out):
 
 
 def run(command):
-    """One command, with its output captured."""
-    return subprocess.run(command, capture_output=True, text=True)
+    """One command, with its output captured, or None when it timed out."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        return None
 
 
 def first_line(text):
@@ -99,7 +165,13 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
     The copy inside the container has a path of its own, and it is removed
     again on every way out - a copy that failed to reach the host leaves
     nothing behind, and the removal never touches the copy of another run.
+
+    The container is checked before anything is copied: only the acceptance
+    controller's own database is read.
     """
+    ok, reason = verify_container(container)
+    if not ok:
+        return False, reason
     if os.path.exists(out):
         os.remove(out)
     target = snapshot_target(out)
@@ -107,11 +179,19 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN):
         result = run([
             "docker", "exec", container, controller_bin, "backup", "--path", db, target,
         ])
+        if result is None:
+            return False, "the backup command did not answer within %ds" % DOCKER_TIMEOUT
         if result.returncode != 0:
             return False, "the controller's backup failed: %s" % (
                 first_line(result.stderr) or "no reason given"
             )
         result = run(["docker", "cp", "%s:%s" % (container, target), out])
+        if result is None:
+            # A copy that did not arrive is not a database: it must not be
+            # left behind to be read as one.
+            if os.path.exists(out):
+                os.remove(out)
+            return False, "the copy command did not answer within %ds" % DOCKER_TIMEOUT
         if result.returncode != 0:
             # A copy that did not arrive is not a database: it must not be
             # left behind to be read as one.

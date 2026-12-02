@@ -138,6 +138,30 @@ func TestProbeTimeoutAndUnreachableExcludeTheProvider(t *testing.T) {
 	})
 }
 
+// A redirect is never followed: the provider key would travel to the place the
+// redirect points at, and that place never passed the origin check. The
+// redirect is an answer the probe cannot use, so the provider is excluded.
+func TestARedirectIsNotFollowedAndNeverCarriesTheKey(t *testing.T) {
+	var seen []string
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer second.Close()
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL+modelsPath, http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	a := adapterFor(t, first.URL, 5*time.Second)
+	_, state := a.Fetch(context.Background())
+
+	assert.Equal(t, quota.Unavailable, state.Health)
+	assert.Equal(t, quota.ReasonServerError, state.Reason())
+	assert.Empty(t, seen, "the key reached the place the redirect pointed at")
+}
+
 // A provider without a credential is not probed at all: its health stays
 // unknown, which excludes it from routing without claiming it is broken.
 func TestAProviderWithoutACredentialIsNotProbed(t *testing.T) {

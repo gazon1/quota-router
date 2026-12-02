@@ -64,6 +64,10 @@ func (a *Adapter) probe(ctx context.Context) (quota.Health, quota.HealthReason) 
 		// A rate-limited provider would answer every routed request with the
 		// same limit, so it is excluded until a later probe succeeds.
 		return quota.Unavailable, quota.ReasonRateLimited
+	case status >= 300 && status < 400:
+		// A redirect is not an answer the probe may use: the key is never
+		// sent to the place it points at.
+		return quota.Unavailable, quota.ReasonServerError
 	default:
 		return quota.Unavailable, quota.ReasonServerError
 	}
@@ -83,11 +87,7 @@ func (a *Adapter) get(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+string(a.Key))
-	client := a.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	res, err := client.Do(req)
+	res, err := a.client().Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -99,6 +99,25 @@ func (a *Adapter) get(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return res.StatusCode, nil
+}
+
+// client is the HTTP client the probe uses.
+//
+// It never follows a redirect. A redirect would carry the provider key to
+// another origin, and Go keeps the Authorization header for a host that is a
+// subdomain of the first one - so a redirect could hand the key to an origin
+// the origin check never saw. The transport and the timeouts of a configured
+// client are kept; only the redirect rule is replaced. A redirect is then an
+// answer like any other, and a 3xx is a failed probe.
+func (a *Adapter) client() *http.Client {
+	client := http.Client{}
+	if a.Client != nil {
+		client = *a.Client
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &client
 }
 
 // url is the documented model listing of the configured base URL.

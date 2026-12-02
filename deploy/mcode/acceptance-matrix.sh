@@ -21,6 +21,11 @@
 #                           (default: /var/lib/quota-router/quota-router.db)
 #   RESULT_DIR              where the JSONL results are written
 #                           (default: build/diagnostics/mcode-acceptance)
+#   QUOTA_ROUTER_ALLOW_PAID_MODELS
+#                           "1" lets the matrix run an alias that reaches a
+#                           paid Command Code model. It is off by default: the
+#                           weekly subscription quota of the operator is not
+#                           something an acceptance run may spend.
 #
 # The matrix drives the operator's own credentials: the provider keys stay in
 # the proxy's secret mechanism and only the proxy's master key reaches MCode.
@@ -35,7 +40,6 @@ CONTAINER_HELPER="$REPO/deploy/mcode/acceptance-container.py"
 CONTROLLER_BIN=${CONTROLLER_BIN:-/usr/local/bin/quota-controller}
 MCODE_BIN=${MCODE_BIN:-mcode}
 RESULT_DIR=${RESULT_DIR:-$REPO/build/diagnostics/mcode-acceptance}
-RESULT_FILE="$RESULT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-matrix.jsonl"
 ALIASES=${ALIASES:-fast,free-coding}
 # The alias list is comma separated, like the catalogue's task list.
 ALIAS_LIST=$(printf '%s' "$ALIASES" | tr ',' ' ')
@@ -65,9 +69,31 @@ chmod 700 "$WORK"
 # The container is named by the environment, but a name is not an identity: a
 # container that takes the name in the meantime must not be stopped, and must
 # not be started either. So the helper answers with the id of the container it
-# accepted, and that id is what is stopped and what is started again.
+# accepted, and that id is what is stopped, what is started again and what the
+# database is read from.
+#
+# The check happens before the first read: a container that is not the
+# acceptance controller has a database this matrix must not touch.
 CONTROLLER_STOPPED=""
 CONTAINER_ID=""
+CONTAINER_REFUSAL=""
+if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
+	if python3 "$CONTAINER_HELPER" check "$QUOTA_ROUTER_CONTAINER" \
+		>"$WORK/ownership.id" 2>"$WORK/ownership.txt"; then
+		CONTAINER_ID=$(head -1 "$WORK/ownership.id")
+		[ -n "$CONTAINER_ID" ] ||
+			CONTAINER_REFUSAL="the container $QUOTA_ROUTER_CONTAINER was accepted but carries no id"
+	else
+		CONTAINER_REFUSAL=$(head -1 "$WORK/ownership.txt")
+		[ -n "$CONTAINER_REFUSAL" ] ||
+			CONTAINER_REFUSAL="the container $QUOTA_ROUTER_CONTAINER is not the acceptance controller"
+	fi
+else
+	CONTAINER_REFUSAL="no QUOTA_ROUTER_CONTAINER"
+fi
+# The children the matrix starts. A signal must take them with it: a stub
+# server or an agent run that outlives the matrix is a process nobody owns.
+CHILDREN=""
 restore_controller() {
 	[ -n "$CONTROLLER_STOPPED" ] || return 0
 	# The start is retried by the helper: a start that races a stop that is
@@ -82,6 +108,9 @@ restore_controller() {
 }
 cleanup() {
 	restore_controller || true
+	for child in $CHILDREN; do
+		kill "$child" 2>/dev/null || true
+	done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -95,7 +124,9 @@ export MINIMAX_DATA_DIR
 mkdir -p "$MINIMAX_DATA_DIR"
 
 mkdir -p "$RESULT_DIR"
-: >"$RESULT_FILE"
+# Every run has a result file of its own: two runs that start in the same
+# second must not write into the same file.
+RESULT_FILE=$(mktemp "$RESULT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX-matrix.jsonl")
 
 result() {
 	python3 "$REPO/deploy/mcode/record-result.py" "$RESULT_FILE" "$1" "$2" "$3"
@@ -162,6 +193,92 @@ print("; ".join(parts) or "the controller knows no provider")
 '
 }
 
+# The catalogue of the controller: the alias, the provider behind it and the
+# model id it reaches. The guard below needs the model, not the alias - only
+# the catalogue knows which model a route reaches.
+#
+# The read is the same one the leg about the provider states makes, and it
+# fails closed: an empty catalogue means the matrix knows no model and spends
+# nothing.
+CATALOGUE="$WORK/catalogue.tsv"
+catalogue() {
+	curl -fsS --connect-timeout 2 --max-time 5 \
+		-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
+		"$QUOTA_ROUTER_BASE_URL/v1/status" 2>/dev/null |
+		python3 -c '
+import json
+import sys
+
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for entry in doc.get("models") or []:
+    alias = entry.get("alias") or ""
+    if alias:
+        print("\t".join([alias, entry.get("provider") or "", entry.get("model") or ""]))
+'
+}
+
+# The operator's word that a paid model may be spent. Without it, an alias
+# that reaches a paid Command Code model is not run: the weekly subscription
+# quota of the operator is not something an acceptance run may spend.
+ALLOW_PAID_MODELS=${QUOTA_ROUTER_ALLOW_PAID_MODELS:-0}
+
+# Why an alias may not run, or nothing when it may.
+#
+# The free tier is the provider's own marker: a Command Code model id ends with
+# ":free" when it is on the free tier, and every other model of that provider
+# is on the paid tier. An alias the catalogue does not hold is refused too: the
+# model it reaches is unknown, and an unknown model is not a free one.
+refusal_of() {
+	[ "$ALLOW_PAID_MODELS" = "1" ] && return 0
+	python3 - "$CATALOGUE" "$1" <<'PY'
+import sys
+
+catalogue, alias = sys.argv[1], sys.argv[2]
+try:
+    with open(catalogue, encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if parts and parts[0] == alias:
+                provider = parts[1] if len(parts) > 1 else ""
+                model = parts[2] if len(parts) > 2 else ""
+                break
+        else:
+            print("the alias %s is not in the controller's catalogue, so the model it reaches is unknown" % alias)
+            raise SystemExit(0)
+except OSError:
+    print("the controller's catalogue could not be read, so the model the alias reaches is unknown")
+    raise SystemExit(0)
+if provider == "commandcode" and not model.endswith(":free"):
+    print("the alias %s reaches the paid model %s" % (alias, model))
+PY
+}
+
+# Why a run without a named alias may not run, or nothing when it may. The
+# controller chooses the model there, so every model of the catalogue has to
+# be one the run may spend.
+default_route_refusal() {
+	[ "$ALLOW_PAID_MODELS" = "1" ] && return 0
+	python3 - "$CATALOGUE" <<'PY'
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3:
+                continue
+            alias, provider, model = parts[0], parts[1], parts[2]
+            if provider == "commandcode" and not model.endswith(":free"):
+                print("the catalogue holds the paid model %s, which the alias %s reaches" % (model, alias))
+                raise SystemExit(0)
+except OSError:
+    print("the controller's catalogue could not be read")
+PY
+}
+
 # A consistent snapshot of the controller's database.
 #
 # The database is SQLite in WAL mode and the controller keeps writing while the
@@ -177,10 +294,14 @@ print("; ".join(parts) or "the controller knows no provider")
 DB_HELPER="$REPO/deploy/mcode/controller-db.py"
 DB_PATH=${QUOTA_ROUTER_DB_PATH:-/var/lib/quota-router/quota-router.db}
 SNAPSHOT="$WORK/db/snapshot.db"
+# The database is read by the id of the container the ownership check
+# accepted, never by the name from the environment: a name is not an identity.
+# The helper checks the labels of that id again before every copy, so a
+# container that is not the acceptance controller is never read.
 sync_db() {
-	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
+	[ -n "$CONTAINER_ID" ] || return 1
 	mkdir -p "$WORK/db"
-	python3 "$DB_HELPER" snapshot --container "$QUOTA_ROUTER_CONTAINER" \
+	python3 "$DB_HELPER" snapshot --container "$CONTAINER_ID" \
 		--db "$DB_PATH" --out "$SNAPSHOT" --controller-bin "$CONTROLLER_BIN" \
 		>/dev/null 2>&1
 }
@@ -219,7 +340,7 @@ usage_success_rows_after_model() {
 
 # The last usage rows, redacted: no request id, no credential, no prompt.
 usage_tail() {
-	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || {
+	[ -n "$CONTAINER_ID" ] || {
 		echo "no controller container"
 		return
 	}
@@ -243,9 +364,9 @@ usage_tail() {
 # on stdout; the diagnostics are left in $WORK/await.err.
 USAGE_WAIT_TIMEOUT=${QUOTA_ROUTER_USAGE_WAIT_TIMEOUT:-30}
 usage_await() {
-	[ -n "${QUOTA_ROUTER_CONTAINER:-}" ] || return 1
+	[ -n "$CONTAINER_ID" ] || return 1
 	mkdir -p "$WORK/db"
-	python3 "$DB_HELPER" await --container "$QUOTA_ROUTER_CONTAINER" \
+	python3 "$DB_HELPER" await --container "$CONTAINER_ID" \
 		--db "$DB_PATH" --out "$SNAPSHOT" --timeout "$USAGE_WAIT_TIMEOUT" \
 		--interval 1 --controller-bin "$CONTROLLER_BIN" "$@" 2>"$WORK/await.err"
 }
@@ -255,6 +376,9 @@ echo "   controller: $QUOTA_ROUTER_BASE_URL"
 echo "   proxy:      $LITELLM_BASE_URL"
 echo "   mcode:      $($MCODE_BIN --version 2>/dev/null || echo unknown)"
 echo "   results:    $RESULT_FILE"
+
+# The catalogue, once: every leg that may spend a model reads it from here.
+catalogue >"$CATALOGUE" 2>/dev/null || : >"$CATALOGUE"
 
 for alias in $ALIAS_LIST; do
 	write_config "$alias"
@@ -267,6 +391,16 @@ done
 # measure what the model can do, not what the controller would choose.
 
 for alias in $ALIAS_LIST; do
+	# An alias that reaches a paid model is not run: the run would spend the
+	# operator's subscription quota, and an acceptance run is not allowed to
+	# do that without the operator's word.
+	refusal=$(refusal_of "$alias")
+	if [ -n "$refusal" ]; then
+		result "agent-task-$alias" SKIPPED "$refusal"
+		result "tool-execution-$alias" SKIPPED "$refusal"
+		result "session-continuation-$alias" SKIPPED "$refusal"
+		continue
+	fi
 	# A plain agent turn.
 	if mcode_run "$alias" --cwd "$WORK" --max-steps 1 --timeout 120s \
 		--output-format json "Reply with exactly: PONG" &&
@@ -328,6 +462,11 @@ fi
 # hands MCode the alias the controller returned.
 
 for alias in $ALIAS_LIST; do
+	refusal=$(refusal_of "$alias")
+	if [ -n "$refusal" ]; then
+		result "controller-route-$alias" SKIPPED "$refusal"
+		continue
+	fi
 	set +e
 	"$LAUNCHER" --alias "$alias" --cwd "$WORK" --max-steps 1 --timeout 120s \
 		--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
@@ -365,6 +504,13 @@ done
 
 # The correlation: the run the launcher drove must be on record with the
 # decision that routed it.
+#
+# The alias is the one the accounting legs use, so it carries the same guard:
+# a run that reaches a paid model is not made.
+FAST_REFUSAL=$(refusal_of fast)
+if [ -n "$FAST_REFUSAL" ]; then
+	result "correlation-decision-id" SKIPPED "$FAST_REFUSAL"
+else
 set +e
 "$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s \
 	--output-format json "Reply with exactly: PONG" >"$WORK/launch.out" 2>"$WORK/launch.err"
@@ -385,6 +531,7 @@ if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ] && [ "$r
 else
 	result "correlation-decision-id" FAIL "exit $code, decision '$decision', $rows rows${diagnostics:+: $diagnostics}"
 fi
+fi
 
 # The session identity: one id for both sides.
 #
@@ -394,42 +541,49 @@ fi
 # which pins the route to it. So both runs use one controller session id and
 # one model - and the model is the one the controller chose, not one the
 # caller named.
-set +e
-"$LAUNCHER" --cwd "$WORK" --max-steps 1 --timeout 120s \
-	--output-format json "Reply with exactly: PONG" >"$WORK/session1.out" 2>"$WORK/session1.err"
-first_code=$?
-set -e
-session=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session1.out" | head -1)
-first_scope=$(sed -n 's/.*scope=\([^ ]*\).*/\1/p' "$WORK/session1.out" | head -1)
-if [ "$first_code" -ne 0 ] || [ -z "$session" ]; then
-	result "session-resume" FAIL "the first run named no MCode session (exit $first_code): $(error_class "$WORK/session1.err")"
+# The route is the one the controller picks, so every model of the catalogue
+# has to be one this run may spend.
+DEFAULT_REFUSAL=$(default_route_refusal)
+if [ -n "$DEFAULT_REFUSAL" ]; then
+	result "session-resume" SKIPPED "$DEFAULT_REFUSAL"
 else
 	set +e
-	"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
-		--output-format json "Reply with exactly: PONG2" >"$WORK/session2.out" 2>"$WORK/session2.err"
-	second_code=$?
-	"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
-		--output-format json "Reply with exactly: PONG3" >"$WORK/session3.out" 2>"$WORK/session3.err"
-	third_code=$?
+	"$LAUNCHER" --cwd "$WORK" --max-steps 1 --timeout 120s \
+		--output-format json "Reply with exactly: PONG" >"$WORK/session1.out" 2>"$WORK/session1.err"
+	first_code=$?
 	set -e
-	second_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
-	second_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
-	third_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
-	third_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
-	second_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session2.out" | head -1)
-	third_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session3.out" | head -1)
-	if [ "$second_code" -ne 0 ] || [ "$third_code" -ne 0 ]; then
-		result "session-resume" FAIL "a resumed run failed (exit $second_code, exit $third_code): $(error_class "$WORK/session2.err")"
-	elif [ "$first_scope" != "invocation" ]; then
-		result "session-resume" FAIL "a run without a named session claimed the scope '$first_scope'"
-	elif [ "$second_session" != "$session" ] || [ "$third_session" != "$session" ]; then
-		result "session-resume" FAIL "the controller session id was not the MCode session id ($second_session, $third_session, expected $session)"
-	elif [ "$second_mcode" != "$session" ] || [ "$third_mcode" != "$session" ]; then
-		result "session-resume" FAIL "MCode did not resume the session ($second_mcode, $third_mcode, expected $session)"
-	elif [ -z "$second_route" ] || [ "$second_route" != "$third_route" ]; then
-		result "session-resume" FAIL "the resumed runs chose different models ($second_route, $third_route)"
+	session=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session1.out" | head -1)
+	first_scope=$(sed -n 's/.*scope=\([^ ]*\).*/\1/p' "$WORK/session1.out" | head -1)
+	if [ "$first_code" -ne 0 ] || [ -z "$session" ]; then
+		result "session-resume" FAIL "the first run named no MCode session (exit $first_code): $(error_class "$WORK/session1.err")"
 	else
-		result "session-resume" PASS "both resumed runs used the controller session $session and the model $second_route"
+		set +e
+		"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
+			--output-format json "Reply with exactly: PONG2" >"$WORK/session2.out" 2>"$WORK/session2.err"
+		second_code=$?
+		"$LAUNCHER" --session "$session" --cwd "$WORK" --max-steps 1 --timeout 120s \
+			--output-format json "Reply with exactly: PONG3" >"$WORK/session3.out" 2>"$WORK/session3.err"
+		third_code=$?
+		set -e
+		second_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
+		second_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session2.out" | head -1)
+		third_session=$(sed -n 's/.*session=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
+		third_route=$(sed -n 's/.*route=\([^ ]*\).*/\1/p' "$WORK/session3.out" | head -1)
+		second_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session2.out" | head -1)
+		third_mcode=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$WORK/session3.out" | head -1)
+		if [ "$second_code" -ne 0 ] || [ "$third_code" -ne 0 ]; then
+			result "session-resume" FAIL "a resumed run failed (exit $second_code, exit $third_code): $(error_class "$WORK/session2.err")"
+		elif [ "$first_scope" != "invocation" ]; then
+			result "session-resume" FAIL "a run without a named session claimed the scope '$first_scope'"
+		elif [ "$second_session" != "$session" ] || [ "$third_session" != "$session" ]; then
+			result "session-resume" FAIL "the controller session id was not the MCode session id ($second_session, $third_session, expected $session)"
+		elif [ "$second_mcode" != "$session" ] || [ "$third_mcode" != "$session" ]; then
+			result "session-resume" FAIL "MCode did not resume the session ($second_mcode, $third_mcode, expected $session)"
+		elif [ -z "$second_route" ] || [ "$second_route" != "$third_route" ]; then
+			result "session-resume" FAIL "the resumed runs chose different models ($second_route, $third_route)"
+		else
+			result "session-resume" PASS "both resumed runs used the controller session $session and the model $second_route"
+		fi
 	fi
 fi
 
@@ -467,6 +621,8 @@ STUB_PORT=${STUB_PORT:-18097}
 sed -i "s/18099/$STUB_PORT/" "$WORK/stub.py"
 python3 "$WORK/stub.py" &
 stub=$!
+# The stub is a child of this script: a signal must take it with it.
+CHILDREN="$CHILDREN $stub"
 i=0
 while [ $i -lt 20 ]; do
 	curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null \
@@ -493,30 +649,51 @@ fi
 # The run goes through the launcher, so the row is identified by the decision
 # that routed it. A count of the whole database would be a count of everybody's
 # rows, and a request of another client would change it.
-set +e
-"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
-	"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
-code=$?
-set -e
-decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
-rows=0
-diagnostics=""
-if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
-	rows=$(usage_await --decision "$decision" || echo 0)
-	[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
-fi
-if [ "$code" -ne 0 ]; then
-	result "accounting-one-row" FAIL "the run failed: $(error_class)"
-elif [ "$rows" -ne 1 ]; then
-	result "accounting-one-row" FAIL "the request produced $rows usage row(s) that name the decision $decision${diagnostics:+: $diagnostics}"
+# The run spends the alias the legs name, and the rows come from the
+# controller's own database - so both guards apply here.
+if [ -n "$FAST_REFUSAL" ]; then
+	result "accounting-one-row" SKIPPED "$FAST_REFUSAL"
+	result "accounting-last-rows" SKIPPED "$FAST_REFUSAL"
+elif [ -z "$CONTAINER_ID" ]; then
+	result "accounting-one-row" SKIPPED "$CONTAINER_REFUSAL"
+	result "accounting-last-rows" SKIPPED "$CONTAINER_REFUSAL"
 else
-	result "accounting-one-row" PASS "the request produced exactly one usage row (decision $decision)"
+	set +e
+	"$LAUNCHER" --alias fast --cwd "$WORK" --max-steps 1 --timeout 120s --output-format json \
+		"Reply with exactly: PONG" >"$WORK/run.out" 2>"$WORK/run.err"
+	code=$?
+	set -e
+	decision=$(sed -n 's/.*decision_id=\([^ ]*\).*/\1/p' "$WORK/run.out" | head -1)
+	rows=0
+	diagnostics=""
+	if [ "$code" -eq 0 ] && [ -n "$decision" ] && [ "$decision" != "none" ]; then
+		rows=$(usage_await --decision "$decision" || echo 0)
+		[ "$rows" -gt 0 ] || diagnostics=$(cat "$WORK/await.err" 2>/dev/null || true)
+	fi
+	if [ "$code" -ne 0 ]; then
+		result "accounting-one-row" FAIL "the run failed: $(error_class)"
+	elif [ "$rows" -ne 1 ]; then
+		result "accounting-one-row" FAIL "the request produced $rows usage row(s) that name the decision $decision${diagnostics:+: $diagnostics}"
+	else
+		result "accounting-one-row" PASS "the request produced exactly one usage row (decision $decision)"
+	fi
+	result "accounting-last-rows" INFO "$(usage_tail | head -1)"
 fi
-result "accounting-last-rows" INFO "$(usage_tail | head -1)"
 
 # --- The cancellation and recovery legs -----------------------------------
 
-if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
+# The legs need the controller's database, so they need the container the
+# ownership check accepted - and the model they spend has to be one the run may
+# spend. A leg that cannot run is skipped, never passed.
+if [ -z "$CONTAINER_ID" ]; then
+	result "cancellation" SKIPPED "$CONTAINER_REFUSAL"
+	result "controller-down-inference" SKIPPED "$CONTAINER_REFUSAL"
+	result "recovery" SKIPPED "$CONTAINER_REFUSAL"
+elif [ -n "$FAST_REFUSAL" ]; then
+	result "cancellation" SKIPPED "$FAST_REFUSAL"
+	result "controller-down-inference" SKIPPED "$FAST_REFUSAL"
+	result "recovery" SKIPPED "$FAST_REFUSAL"
+else
 	# Cancellation: a running agent is interrupted. The process must end
 	# because of the signal, and the interrupted request must not be counted
 	# as a finished one.
@@ -528,6 +705,8 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 		"Write the numbers 1 to 400, one per line, into numbers.txt, then reply with how many lines you wrote." \
 		>"$WORK/run.out" 2>"$WORK/run.err" &
 	run=$!
+	# The run is a child of this script: a signal must take it with it.
+	CHILDREN="$CHILDREN $run"
 	sleep 5
 	kill -INT "$run" 2>/dev/null
 	wait "$run"
@@ -569,31 +748,17 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 	# name comes from the environment, and a wrong name must not be able to
 	# stop the operator's deployment (issue #124).
 	#
-	# The helper answers 0 for the acceptance controller and refuses every
-	# other container, so a non-zero answer is a refusal with its reason. On
-	# an answer of 0 it names the id of the container it accepted: a name is
-	# not an identity, so the stop is done by that id and a container that
-	# took the name in the meantime is not stopped (issue #127).
-	ownership=""
-	container_id=""
-	if ! python3 "$CONTAINER_HELPER" check "$QUOTA_ROUTER_CONTAINER" >"$WORK/ownership.id" 2>"$WORK/ownership.txt"; then
-		ownership=$(head -1 "$WORK/ownership.txt")
-		[ -n "$ownership" ] || ownership="the container $QUOTA_ROUTER_CONTAINER is not the acceptance controller"
-	else
-		container_id=$(head -1 "$WORK/ownership.id")
-		[ -n "$container_id" ] || ownership="the container $QUOTA_ROUTER_CONTAINER was accepted but carries no id"
-	fi
-	if [ -n "$ownership" ]; then
-		result "controller-down-inference" SKIPPED "$ownership"
-		result "recovery" SKIPPED "$ownership"
-	elif [ "$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null)" != "true" ]; then
+	# The container was checked when this run started, and the helper checks
+	# the compose labels of that very id again before it stops it: a name is
+	# not an identity, so a container that took the name in the meantime is not
+	# stopped, and then nothing is stopped at all (issue #127).
+	if ! python3 "$CONTAINER_HELPER" running --id "$CONTAINER_ID" >"$WORK/running.txt" 2>&1; then
 		result "controller-down-inference" SKIPPED "the controller container is not running"
 		result "recovery" SKIPPED "the controller container is not running"
 	else
 		# The flag goes up before the stop, so a signal that lands while the
 		# stop is still running still leaves the container to restore.
 		CONTROLLER_STOPPED=1
-		CONTAINER_ID="$container_id"
 		# The stop is done by the id the check named, and the helper reads the
 		# compose labels of that very id again: a container that took the name
 		# in the meantime is not stopped, and then nothing is stopped at all.
@@ -643,10 +808,6 @@ if [ -n "${QUOTA_ROUTER_CONTAINER:-}" ]; then
 			fi
 		fi
 	fi
-else
-	result "cancellation" SKIPPED "no QUOTA_ROUTER_CONTAINER"
-	result "controller-down-inference" SKIPPED "no QUOTA_ROUTER_CONTAINER"
-	result "recovery" SKIPPED "no QUOTA_ROUTER_CONTAINER"
 fi
 
 echo

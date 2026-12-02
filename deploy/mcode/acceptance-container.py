@@ -20,11 +20,15 @@ Usage:
     acceptance-container.py stop --id <id> [--project <p>] [--service <s>]
     acceptance-container.py start <container>
     acceptance-container.py start --id <id>
+    acceptance-container.py running --id <id> [--project <p>] [--service <s>]
 
 Exit codes:
-    0  the container is the acceptance controller / it runs again
-    1  the container is refused / it could not be started
+    0  the container is the acceptance controller / it runs again / it runs
+    1  the container is refused / it could not be started / it is stopped
     2  the container could not be examined at all
+
+Every docker call is bounded (QUOTA_ROUTER_DOCKER_TIMEOUT, 30 seconds by
+default). A call that timed out is a refusal, never an answer.
 
 `check` prints the id of the container it accepted on stdout; every refusal is
 printed with its reason on stderr. The expected project defaults to the
@@ -49,6 +53,26 @@ SERVICE_LABEL = "com.docker.compose.service"
 # name is not an id, so a name can never be passed where an id is expected.
 ID_PATTERN = re.compile(r"^[0-9a-f]{12,64}$")
 
+# Every docker call is bounded. A daemon that accepts a command and never
+# answers must not hold the acceptance run forever, and a call that timed out
+# is never an answer: it is a refusal, not an empty one.
+DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "30"))
+
+
+def docker(*arguments):
+    """One bounded docker call, or None when it failed or timed out."""
+    try:
+        return subprocess.run(
+            ["docker", *arguments],
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        return None
+
 
 def inspect_container(reference):
     """The whole inspection of a container, or None when it cannot be read.
@@ -56,12 +80,8 @@ def inspect_container(reference):
     One call, so the id and the labels belong to the same container: two calls
     could read two different containers.
     """
-    result = subprocess.run(
-        ["docker", "inspect", reference],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    result = docker("inspect", reference)
+    if result is None or result.returncode != 0:
         return None
     try:
         data = json.loads(result.stdout)
@@ -172,11 +192,14 @@ def stop(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     code = check_labels(entry, container_id, project, service)
     if code != 0:
         return code
-    result = subprocess.run(
-        ["docker", "stop", container_id],
-        capture_output=True,
-        text=True,
-    )
+    result = docker("stop", container_id)
+    if result is None:
+        print(
+            "the docker call that stops %s did not answer within %ds, so nothing is stopped"
+            % (container_id, DOCKER_TIMEOUT),
+            file=sys.stderr,
+        )
+        return 2
     if result.returncode != 0:
         reason = ""
         for line in (result.stderr or "").splitlines():
@@ -200,7 +223,7 @@ def start_container(container):
     matrix has to come back.
     """
     for _ in range(3):
-        subprocess.run(["docker", "start", container], capture_output=True, text=True)
+        docker("start", container)
         time.sleep(1)
         entry = inspect_container(container)
         if entry is not None and is_running(entry):
@@ -252,6 +275,33 @@ def start_by_id(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     return start_container(container_id)
 
 
+def running(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
+    """Whether the container with this id runs, after the same checks.
+
+    The checks are the ones the stop makes: the id has to resolve to itself and
+    to carry the compose labels of the acceptance controller. A container that
+    does not is not the one the matrix may stop.
+    """
+    if not ID_PATTERN.match(container_id):
+        print("%s is not a container id, so its state is unknown" % container_id, file=sys.stderr)
+        return 2
+    entry = inspect_container(container_id)
+    if entry is None:
+        print("the container %s could not be examined" % container_id, file=sys.stderr)
+        return 2
+    if not resolves_to_itself(entry, container_id):
+        print("the container %s does not resolve to itself" % container_id, file=sys.stderr)
+        return 2
+    code = check_labels(entry, container_id, project, service)
+    if code != 0:
+        return code
+    if is_running(entry):
+        print("running")
+        return 0
+    print("stopped")
+    return 1
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Decide whether the acceptance matrix may stop a container.",
@@ -270,6 +320,11 @@ def main(argv):
     start_command = commands.add_parser("start", help="start a container again")
     start_command.add_argument("container", nargs="?", help="the container, by name or by id")
     start_command.add_argument("--id", help="the id of the container to start")
+
+    running_command = commands.add_parser("running", help="whether a container runs")
+    running_command.add_argument("--id", required=True, help="the id of the container")
+    running_command.add_argument("--project", help="the compose project to expect")
+    running_command.add_argument("--service", help="the compose service to expect")
 
     arguments = parser.parse_args(argv[1:])
     project = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_PROJECT", DEFAULT_PROJECT)
@@ -294,6 +349,13 @@ def main(argv):
         if arguments.container:
             return start(arguments.container, project, service)
         parser.error("start needs a container or an --id")
+
+    if arguments.command == "running":
+        if arguments.project:
+            project = arguments.project
+        if arguments.service:
+            service = arguments.service
+        return running(arguments.id, project, service)
 
     parser.error("unknown command %s" % arguments.command)
 

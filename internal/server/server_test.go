@@ -622,6 +622,25 @@ func TestStatusEndpoint(t *testing.T) {
 	assert.Equal(t, "HEALTHY", found.Health.State)
 }
 
+// The status names the model every alias reaches, sorted by alias: a consumer
+// that must not spend a paid model's quota reads the model, not the alias.
+func TestStatusEndpointListsTheCatalogue(t *testing.T) {
+	cfg := testRoutingConfig()
+	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: &fakeStore{}})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer "+testRoutingToken)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	var resp statusResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, []statusModel{
+		{Alias: "cc-coding", Provider: "commandcode", Model: "commandcode/glyph:free"},
+		{Alias: "mm-fast", Provider: "minimax", Model: "minimax/MiniMax-M2.7"},
+	}, resp.Models)
+}
+
 // A persisted quota row from before a process crash or a polling stop reads as
 // stale at the status boundary: the freshness bound is anchored to the last poll
 // attempt, not only to the observation it left behind.

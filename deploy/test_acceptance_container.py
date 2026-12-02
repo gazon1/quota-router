@@ -31,13 +31,17 @@ spec.loader.exec_module(helper)
 # A stub `docker` that answers from a state file: the labels of every known
 # container, its id and whether it runs.
 STUB = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 state = json.load(open(os.environ["DOCKER_STUB_STATE"], encoding="utf-8"))
 log = os.environ.get("DOCKER_STUB_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as handle:
         handle.write(" ".join(sys.argv[1:]) + "\\n")
+
+if state.get("hang"):
+    # A docker that accepts the command and never answers it.
+    time.sleep(300)
 
 
 def find(reference):
@@ -379,6 +383,133 @@ class ContainerIdentityTest(unittest.TestCase):
         self.assertIn('stop --id "$CONTAINER_ID"', matrix)
         self.assertIn('start --id "$CONTAINER_ID"', matrix)
         self.assertNotIn('docker stop "$QUOTA_ROUTER_CONTAINER"', matrix)
+
+
+class ContainerStateTest(unittest.TestCase):
+    """Whether the acceptance controller runs, and what a hanging docker means.
+
+    The matrix asks the helper whether the container runs before it stops it, so
+    the answer has to come from the same checks the stop makes. A docker call
+    that never answers is a refusal, not an answer: a silent container must not
+    read as a container that is up.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state_file = os.path.join(self.directory.name, "state.json")
+        self.bin = os.path.join(self.directory.name, "bin")
+        os.mkdir(self.bin)
+        docker = os.path.join(self.bin, "docker")
+        with open(docker, "w", encoding="utf-8") as handle:
+            handle.write(STUB)
+        os.chmod(docker, 0o755)
+        self.path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.bin + os.pathsep + self.path
+        self.addCleanup(self.restore_path)
+        os.environ["DOCKER_STUB_STATE"] = self.state_file
+        # The log of this test's own stub: the path of another test's stub is
+        # gone with its directory, and a stub that cannot write its log would
+        # answer nothing.
+        os.environ["DOCKER_STUB_LOG"] = os.path.join(self.directory.name, "docker.log")
+        self.container_id = "a" * 64
+
+    def restore_path(self):
+        os.environ["PATH"] = self.path
+
+    def write_state(self, running=True, project="quota-router-acceptance", hang=False):
+        with open(self.state_file, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "containers": {
+                        "acceptance": {
+                            "labels": {
+                                "com.docker.compose.project": project,
+                                "com.docker.compose.service": "quota-controller",
+                            },
+                            "running": running,
+                            "id": self.container_id,
+                        }
+                    },
+                    "hang": hang,
+                },
+                handle,
+            )
+
+    def run_helper(self, *arguments):
+        result = subprocess.run(
+            [HELPER] + list(arguments), capture_output=True, text=True, timeout=60
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def test_a_running_container_runs(self):
+        self.write_state(running=True)
+        code, stdout, stderr = self.run_helper("running", "--id", self.container_id)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("running", stdout)
+
+    def test_a_stopped_container_is_stopped(self):
+        self.write_state(running=False)
+        code, stdout, stderr = self.run_helper("running", "--id", self.container_id)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("stopped", stdout)
+
+    def test_a_container_of_another_project_is_refused(self):
+        self.write_state(project="quota-router")
+        code, _, stderr = self.run_helper("running", "--id", self.container_id)
+        self.assertEqual(code, 1)
+        self.assertIn("quota-router", stderr)
+
+    def test_a_name_is_not_an_id(self):
+        self.write_state()
+        code, _, stderr = self.run_helper("running", "--id", "acceptance")
+        self.assertEqual(code, 2)
+        self.assertIn("not a container id", stderr)
+
+    def test_a_docker_that_never_answers_is_a_refusal(self):
+        self.write_state(hang=True)
+        os.environ["QUOTA_ROUTER_DOCKER_TIMEOUT"] = "1"
+        self.addCleanup(os.environ.pop, "QUOTA_ROUTER_DOCKER_TIMEOUT", None)
+        code, _, stderr = self.run_helper("running", "--id", self.container_id)
+        self.assertEqual(code, 2)
+        self.assertIn("could not be examined", stderr)
+
+
+class MatrixContractTest(unittest.TestCase):
+    """What the matrix does with the container, the results and the quota.
+
+    The matrix is a script, so its contract is read from it: the container is
+    named by the id the ownership check accepted, the results of two parallel
+    runs do not share a file, a signal takes the children with it, and an alias
+    that reaches a paid model is not run.
+    """
+
+    def setUp(self):
+        with open(MATRIX, encoding="utf-8") as handle:
+            self.matrix = handle.read()
+
+    def test_the_database_is_read_by_the_id_the_check_accepted(self):
+        self.assertIn('snapshot --container "$CONTAINER_ID"', self.matrix)
+        self.assertIn('await --container "$CONTAINER_ID"', self.matrix)
+        self.assertNotIn('snapshot --container "$QUOTA_ROUTER_CONTAINER"', self.matrix)
+
+    def test_the_state_of_the_container_is_asked_of_the_helper(self):
+        self.assertIn('running --id "$CONTAINER_ID"', self.matrix)
+        self.assertNotIn("docker inspect -f", self.matrix)
+
+    def test_two_runs_do_not_share_their_result_file(self):
+        self.assertIn('mktemp "$RESULT_DIR/', self.matrix)
+
+    def test_a_signal_takes_the_children_with_it(self):
+        self.assertIn('CHILDREN="$CHILDREN $stub"', self.matrix)
+        self.assertIn('CHILDREN="$CHILDREN $run"', self.matrix)
+        self.assertIn('kill "$child"', self.matrix)
+
+    def test_an_alias_that_reaches_a_paid_model_is_not_run(self):
+        self.assertIn("QUOTA_ROUTER_ALLOW_PAID_MODELS", self.matrix)
+        self.assertIn("refusal_of", self.matrix)
+        self.assertIn("default_route_refusal", self.matrix)
+        self.assertIn("SKIPPED", self.matrix)
 
 
 if __name__ == "__main__":
