@@ -251,9 +251,11 @@ not the catalogue's own make the whole opt-in unusable, and the refusal is
 logged as an error. A name is matched **whole**: it is one to 128 characters of
 the catalogue's own alphabet, and a name that holds a newline is not a name. Keeping the first provider of a repeated alias would report
 the usage of one provider under the name of another, and skipping a malformed
-entry would read as an alias nobody named. A refused opt-in attributes no
-provider at all, so no row is written for those requests: a row about a
-provider nobody can name would be a guess.
+entry would read as an alias nobody named. A refused opt-in **closes the
+channel**, not only the mapping: no proxy-origin row is written for those
+requests at all, not even for a model whose own id names a provider — half a
+channel is not a closed one, and the operator was told that the mapping is
+either wholly valid or refused.
 
 A request that arrives without metadata is then reported under the
 **proxy-origin** channel:
@@ -476,7 +478,7 @@ could not take it right now. The shim does not retry either: the report is
 best-effort, and a retry would need a backoff of its own.
 
 **The delivery is best-effort, and the guarantee stops there.** A report that
-could not be delivered is lost: the proxy holds no outbox and no queue, so a
+could not be delivered is lost: the proxy holds no durable outbox, so a
 controller outage of any length loses the usage of the requests made during
 it. This is a deliberate trade-off — the alternative, a durable outbox in the
 proxy, is a storage, a retry policy and a replay path of its own — and the
@@ -486,6 +488,13 @@ trade-off is stated here rather than left to be discovered:
 - the loss is logged, so an outage is visible in the proxy's log;
 - a request whose usage was lost is not counted twice either: the report was
   never accepted, so there is no row to reconcile.
+
+The queue of the reports that wait for the controller is **bounded**, so the
+memory of the proxy is bounded too: at most 64 reports wait at the same time
+(`QUOTA_ROUTER_MAX_PENDING_REPORTS`), a report above the limit is dropped and
+logged, and the inference it describes is served anyway. The limit is a whole
+number between 1 and 10000; a value that is not one is refused with an error
+that names the variable, and the default is used.
 
 A deployment that cannot afford to lose usage rows needs the durable outbox,
 and this build does not have one.

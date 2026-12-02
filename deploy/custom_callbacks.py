@@ -54,8 +54,8 @@ metadata is then reported under an identity derived from the proxy's own call
 id, with attempt 1 and no decision id: the proxy cannot know which decision
 routed the request, and it never says that it does. The opt-in is either
 wholly valid or refused: a repeated alias or a malformed entry leaves the
-channel attributing no provider at all, because a row about a provider nobody
-can name would be a guess.
+channel closed, because a row about a provider nobody can name would be a
+guess, and half a channel is not a closed one.
 
 A client that does know - a launcher that asked the controller for a route -
 may say so in a request header (``x-quota-router-decision-id``). The shim
@@ -117,7 +117,45 @@ TIMEOUT_SECONDS = 5.0
 # a report that is not posted is lost - so the limit is what keeps the memory
 # bounded. A report above the limit is dropped and logged, and the inference
 # it describes is served anyway: the accounting is not worth the proxy.
-MAX_PENDING_REPORTS = int(os.environ.get("QUOTA_ROUTER_MAX_PENDING_REPORTS", "64"))
+DEFAULT_MAX_PENDING_REPORTS = 64
+# The largest limit a deployment may name: a queue of ten thousand reports is
+# already more than the proxy should hold, and a number that large is a
+# mistake rather than a decision.
+MAX_PENDING_REPORTS_CEILING = 10000
+
+
+def _pending_limit(value):
+    """The limit of the pending reports, or None when the value is not one.
+
+    A value that is not a whole number of reports is not turned into one: a
+    deployment that named "many" does not get a queue of many reports, and a
+    deployment that named 0 does not get a channel that reports nothing. The
+    caller says what went wrong and uses the default.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 1 or number > MAX_PENDING_REPORTS_CEILING:
+        return None
+    return number
+
+
+_pending_limit_value = _pending_limit(
+    os.environ.get("QUOTA_ROUTER_MAX_PENDING_REPORTS", str(DEFAULT_MAX_PENDING_REPORTS))
+)
+if _pending_limit_value is None:
+    # The value is refused, and the deployment is told so: a limit that was
+    # meant to hold the memory of the proxy and does not is worth a word. The
+    # default is used, so the queue stays bounded either way.
+    log.error(
+        "QUOTA_ROUTER_MAX_PENDING_REPORTS is not a number between 1 and %d, "
+        "so the reports wait for the controller in a queue of %d",
+        MAX_PENDING_REPORTS_CEILING,
+        DEFAULT_MAX_PENDING_REPORTS,
+    )
+    _pending_limit_value = DEFAULT_MAX_PENDING_REPORTS
+MAX_PENDING_REPORTS = _pending_limit_value
 
 # The bounded vocabulary the controller accepts (internal/store/types.go).
 OUTCOME_SUCCESS = "SUCCESS"
@@ -354,23 +392,30 @@ def _parse_proxy_origin(value):
     return pairs, None
 
 
-def _proxy_origin_aliases():
-    """The alias -> provider pairs the deployment opted in with.
+def _proxy_origin():
+    """The alias -> provider pairs the deployment opted in with, and their state.
 
-    A refused opt-in leaves the mapping empty, so no row is attributed to a
-    provider: a row about a provider nobody can name would be a guess, and a
-    guess about the provider is worse than no row at all.
+    The state is whether the opt-in is usable at all. A refused opt-in leaves
+    the mapping empty **and** the channel closed: a deployment that named a
+    broken mapping gets no proxy-origin row at all, not even for a model that
+    names its own provider. Half a channel is not a closed one - the operator
+    was told that the mapping is either wholly valid or refused, and a model id
+    that happens to carry a provider would otherwise keep the channel open
+    behind the operator's back.
     """
     global _PROXY_ORIGIN_CACHE
     value = PROXY_ORIGIN
-    cached_value, cached_pairs = _PROXY_ORIGIN_CACHE
+    cached_value, cached_state = _PROXY_ORIGIN_CACHE
     if cached_value == value:
-        return cached_pairs
+        return cached_state
     pairs, error = _parse_proxy_origin(value)
     if error:
         log.error("the proxy-origin opt-in is refused, so no row is attributed: %s", error)
-    _PROXY_ORIGIN_CACHE = (value, pairs)
-    return pairs
+        state = ({}, False)
+    else:
+        state = (pairs, True)
+    _PROXY_ORIGIN_CACHE = (value, state)
+    return state
 
 
 def _header(headers, name):
@@ -447,6 +492,12 @@ def _proxy_identity(payload, requester, call_id):
     """
     if not PROXY_ORIGIN.strip():
         return None
+    # A refused opt-in closes the channel, not only the mapping: a model id
+    # that carries a provider must not keep the channel open behind the
+    # operator's back.
+    _pairs, valid = _proxy_origin()
+    if not valid:
+        return None
     if _self_reported(payload, requester):
         return None
     call_id = _text(call_id)
@@ -468,13 +519,20 @@ def _proxy_provider(payload):
     when the group is missing, so the provider has to be read from the same
     place - otherwise the request of a model that names its own provider
     would be dropped for a reason that does not hold.
+
+    The prefix of a name is only read when the opt-in is usable: a refused
+    opt-in closes the channel, and the channel is closed before any name is
+    read.
     """
     name = _text(payload.get("model_group"))
     if not name:
         name = _text(payload.get("model"))
     if not name:
         return None
-    mapped = _proxy_origin_aliases().get(name)
+    pairs, valid = _proxy_origin()
+    if not valid:
+        return None
+    mapped = pairs.get(name)
     if mapped:
         return mapped
     if "/" in name:

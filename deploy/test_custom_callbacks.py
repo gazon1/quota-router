@@ -709,6 +709,32 @@ class ProxyOriginTest(unittest.TestCase):
         shim.PROXY_ORIGIN = "fast=minimax,fast=commandcode"
         self.assertIsNone(shim.build_report(proxy_payload(), False, False))
 
+    def test_a_refused_opt_in_closes_the_channel_even_for_a_named_model(self):
+        # The refusal closes the channel, not only the mapping: a model id
+        # that carries its own provider must not keep the channel open behind
+        # the operator's back.
+        shim.PROXY_ORIGIN = "fast=minimax,invalid-entry"
+        named = proxy_payload()
+        named["model_group"] = "minimax/MiniMax-M2.7"
+        self.assertIsNone(shim.build_report(named, False, False))
+
+        bare = proxy_payload()
+        del bare["model_group"]
+        bare["model"] = "minimax/MiniMax-M2.7"
+        self.assertIsNone(shim.build_report(bare, False, False))
+
+    def test_a_valid_opt_in_names_the_provider_of_an_alias_and_of_a_model(self):
+        # A usable opt-in is open: the alias takes the provider of the
+        # mapping, and a model that carries one takes its own prefix.
+        shim.PROXY_ORIGIN = "fast=minimax"
+        aliased = proxy_payload()
+        aliased["model_group"] = "fast"
+        self.assertEqual(shim.build_report(aliased, False, False)["provider"], "minimax")
+
+        named = proxy_payload()
+        named["model_group"] = "minimax/MiniMax-M2.7"
+        self.assertEqual(shim.build_report(named, False, False)["provider"], "minimax")
+
     def test_a_malformed_entry_refuses_the_whole_opt_in(self):
         # An entry that is not an alias=provider pair, an empty name and a
         # name that is not one make the opt-in unusable. Skipping such an
@@ -1129,6 +1155,65 @@ class PinnedImageTest(unittest.TestCase):
             "measure them again and update MEASURED_LITELLM_VERSION"
             % (version, MEASURED_LITELLM_VERSION),
         )
+
+
+class PendingLimitTest(unittest.TestCase):
+    """The limit of the pending reports is a number, and a broken one is said out loud.
+
+    The limit is read when the module is loaded, so a value that cannot be a
+    limit has to be refused there: a value that raises while the module is
+    imported is a proxy that does not load its callback at all, and the
+    telemetry of the deployment is lost without a word.
+    """
+
+    def load_with(self, value):
+        """The shim, loaded with the limit set to the given value."""
+        name = "QUOTA_ROUTER_MAX_PENDING_REPORTS"
+        previous = os.environ.get(name)
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+        try:
+            return _load_shim()
+        finally:
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
+
+    def test_a_value_that_is_no_limit_is_refused(self):
+        for value in ("0", "-1", "many", "", " ", "64.0", "1e3"):
+            with self.subTest(value=value):
+                self.assertIsNone(shim._pending_limit(value))
+
+    def test_a_limit_that_is_too_large_is_refused(self):
+        self.assertIsNone(shim._pending_limit(str(shim.MAX_PENDING_REPORTS_CEILING + 1)))
+        self.assertEqual(
+            shim._pending_limit(str(shim.MAX_PENDING_REPORTS_CEILING)),
+            shim.MAX_PENDING_REPORTS_CEILING,
+        )
+
+    def test_a_limit_is_a_whole_number_of_reports(self):
+        self.assertEqual(shim._pending_limit("64"), 64)
+        self.assertEqual(shim._pending_limit("1"), 1)
+
+    def test_no_limit_at_all_is_the_default(self):
+        module = self.load_with(None)
+        self.assertEqual(module.MAX_PENDING_REPORTS, module.DEFAULT_MAX_PENDING_REPORTS)
+
+    def test_a_limit_that_is_named_is_the_limit(self):
+        module = self.load_with("7")
+        self.assertEqual(module.MAX_PENDING_REPORTS, 7)
+
+    def test_a_broken_limit_does_not_break_the_module(self):
+        with self.assertLogs("quota_router.usage_callback", level="ERROR") as captured:
+            module = self.load_with("many")
+        self.assertTrue(
+            any("QUOTA_ROUTER_MAX_PENDING_REPORTS" in message for message in captured.output),
+            captured.output,
+        )
+        self.assertEqual(module.MAX_PENDING_REPORTS, module.DEFAULT_MAX_PENDING_REPORTS)
 
 
 if __name__ == "__main__":
