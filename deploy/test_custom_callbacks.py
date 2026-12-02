@@ -9,14 +9,17 @@ against it: the field names are the ones of LiteLLM's
 Run: python3 -m unittest discover -s deploy
 """
 import asyncio
+import http.server
 import importlib.util
 import json
 import logging
 import os
+import socket
 import sys
+import threading
+import time
 import types
 import unittest
-import urllib.error
 
 
 def _stub_litellm():
@@ -55,6 +58,99 @@ def _load_shim():
 
 
 shim = _load_shim()
+
+
+class _UsageHandler(http.server.BaseHTTPRequestHandler):
+    """The controller of the tests: it answers as the test asks it to.
+
+    The shim posts its usage reports to a real controller here, so the bounds
+    of the answer - the deadline and the size - are the bounds of a real
+    socket and not of a stub.
+    """
+
+    def log_message(self, *args):
+        # The access log of the server is noise in the output of the tests.
+        pass
+
+    def do_POST(self):
+        controller = self.server.controller
+        controller.requests += 1
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        if controller.mode == "refuse":
+            self.send_response(controller.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if controller.mode == "huge":
+            self.send_response(200)
+            self.send_header("Content-Length", str(controller.huge))
+            self.end_headers()
+            self._write_huge(controller)
+            return
+        if controller.mode == "dribble":
+            # No length: the answer ends when the connection ends. A little
+            # every now and then, for as long as the client listens.
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                while True:
+                    self.wfile.write(b"x" * 32)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except (BrokenPipeError, ConnectionResetError):
+                controller.client_gone = True
+            return
+        self.send_response(controller.status)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def _write_huge(self, controller):
+        """Write a body far larger than the shim may read."""
+        written = 0
+        try:
+            while written < controller.huge:
+                self.wfile.write(b"x" * 65536)
+                self.wfile.flush()
+                written += 65536
+        except (BrokenPipeError, ConnectionResetError):
+            # The client read what it may and closed the connection.
+            controller.client_gone = True
+
+
+class _Controller:
+    """A local controller the shim may post its usage reports to."""
+
+    def __init__(self, mode="normal", status=200):
+        self.mode = mode
+        self.status = status
+        self.requests = 0
+        self.client_gone = False
+        self.huge = 4 * 1024 * 1024
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UsageHandler)
+        self.server.daemon_threads = True
+        self.server.controller = self
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/v1/usage" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def _closed_port():
+    """A port nothing listens on."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 # The LiteLLM release the payloads below were measured on. The deployment
@@ -920,37 +1016,27 @@ class IdentityTest(unittest.TestCase):
 
 class PostingTest(unittest.TestCase):
     def test_a_report_that_cannot_be_sent_breaks_nothing(self):
-        calls = []
-
-        def boom(*args, **kwargs):
-            calls.append(args)
-            raise urllib.error.URLError("the controller is down")
-
-        original = shim.urllib.request.urlopen
-        shim.urllib.request.urlopen = boom
+        original = shim.USAGE_URL
+        shim.USAGE_URL = "http://127.0.0.1:%d/v1/usage" % _closed_port()
         try:
-            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+            with self.assertLogs(shim.log, level="WARNING"):
+                self.assertIsNone(shim._post({"request_id": "req-abc"}))
         finally:
-            shim.urllib.request.urlopen = original
-        self.assertEqual(len(calls), 1)
+            shim.USAGE_URL = original
 
     def test_a_report_the_controller_refuses_is_logged(self):
         # The report is not on record, so the refusal has to be visible: a
         # wrong token, a report the controller does not accept, a busy
         # database. Only the status is logged - never the report and never the
         # token.
-        for status in (400, 401, 500):
-            with self.subTest(status=status):
-
-                def refuse(*args, **kwargs):
-                    raise urllib.error.HTTPError(
-                        "http://quota-controller:8080/v1/usage", status, "refused", {}, None
-                    )
-
-                original_urlopen, original_token = shim.urllib.request.urlopen, shim.TOKEN
-                shim.urllib.request.urlopen = refuse
-                shim.TOKEN = "secret-token"
-                try:
+        controller = _Controller(mode="refuse")
+        self.addCleanup(controller.close)
+        original_url, original_token = shim.USAGE_URL, shim.TOKEN
+        shim.USAGE_URL, shim.TOKEN = controller.url, "secret-token"
+        try:
+            for status in (400, 401, 500):
+                with self.subTest(status=status):
+                    controller.status = status
                     with self.assertLogs(shim.log, level="WARNING") as logged:
                         asyncio.run(
                             shim._send(
@@ -961,33 +1047,23 @@ class PostingTest(unittest.TestCase):
                                 }
                             )
                         )
-                finally:
-                    shim.urllib.request.urlopen = original_urlopen
-                    shim.TOKEN = original_token
-                self.assertIn(str(status), logged.output[0])
-                self.assertNotIn("secret-token", logged.output[0])
-                self.assertNotIn("4242", logged.output[0])
+                    self.assertIn(str(status), logged.output[0])
+                    self.assertNotIn("secret-token", logged.output[0])
+                    self.assertNotIn("4242", logged.output[0])
+        finally:
+            shim.USAGE_URL, shim.TOKEN = original_url, original_token
 
     def test_a_report_the_controller_accepts_is_not_logged(self):
-        class Answer:
-            status = 202
-
-            def read(self):
-                return b"{}"
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        original_urlopen = shim.urllib.request.urlopen
-        shim.urllib.request.urlopen = lambda *args, **kwargs: Answer()
+        controller = _Controller(mode="normal", status=202)
+        self.addCleanup(controller.close)
+        original_url, original_token = shim.USAGE_URL, shim.TOKEN
+        shim.USAGE_URL, shim.TOKEN = controller.url, "test-token"
         try:
             with self.assertNoLogs(shim.log, level="WARNING"):
                 asyncio.run(shim._send({"request_id": "req-abc", "attempt": 1}))
         finally:
-            shim.urllib.request.urlopen = original_urlopen
+            shim.USAGE_URL, shim.TOKEN = original_url, original_token
+        self.assertEqual(controller.requests, 1)
 
     def test_the_callback_posts_the_report_in_the_background(self):
         sent = []
@@ -1214,6 +1290,84 @@ class PendingLimitTest(unittest.TestCase):
             captured.output,
         )
         self.assertEqual(module.MAX_PENDING_REPORTS, module.DEFAULT_MAX_PENDING_REPORTS)
+
+
+class BoundedAnswerTest(unittest.TestCase):
+    """The answer of the controller is bounded in time and in size.
+
+    The shim posts its reports to a real controller here, so these are the
+    bounds of a real socket: a controller that dribbles its answer out and a
+    controller that streams a document both have to be given up on.
+    """
+
+    def setUp(self):
+        self.original_url = shim.USAGE_URL
+        self.original_timeout = shim.TIMEOUT_SECONDS
+        self.original_token = shim.TOKEN
+        shim.TOKEN = "test-token"
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        shim.USAGE_URL = self.original_url
+        shim.TIMEOUT_SECONDS = self.original_timeout
+        shim.TOKEN = self.original_token
+
+    def controller(self, mode="normal", status=200):
+        controller = _Controller(mode=mode, status=status)
+        self.addCleanup(controller.close)
+        shim.USAGE_URL = controller.url
+        return controller
+
+    def test_a_controller_that_dribbles_its_answer_out_is_given_up_on(self):
+        # The answer arrives faster than the socket timeout, so the timeout
+        # alone would never end the wait: only the deadline of the whole
+        # request does.
+        self.controller(mode="dribble")
+        shim.TIMEOUT_SECONDS = 0.5
+        started = time.monotonic()
+        with self.assertLogs(shim.log, level="WARNING"):
+            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_an_answer_that_is_too_large_is_refused(self):
+        controller = self.controller(mode="huge")
+        started = time.monotonic()
+        with self.assertLogs(shim.log, level="WARNING"):
+            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(controller.requests, 1)
+
+    def test_the_connection_is_closed_when_the_answer_is_refused(self):
+        created = []
+        original = shim.http.client.HTTPConnection
+
+        class Recording(original):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        shim.http.client.HTTPConnection = Recording
+        self.addCleanup(setattr, shim.http.client, "HTTPConnection", original)
+        self.controller(mode="huge")
+        with self.assertLogs(shim.log, level="WARNING"):
+            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+        self.assertTrue(created)
+        for connection in created:
+            # A closed connection has no socket any more.
+            self.assertIsNone(connection.sock)
+
+    def test_a_report_after_a_refused_one_still_goes_through(self):
+        controller = self.controller(mode="huge")
+        with self.assertLogs(shim.log, level="WARNING"):
+            self.assertIsNone(shim._post({"request_id": "req-abc"}))
+        controller.mode = "normal"
+        self.assertEqual(shim._post({"request_id": "req-def"}), 200)
+        self.assertEqual(controller.requests, 2)
+
+    def test_an_answer_within_the_bounds_is_read(self):
+        controller = self.controller(mode="normal", status=200)
+        self.assertEqual(shim._post({"request_id": "req-abc"}), 200)
+        self.assertEqual(controller.requests, 1)
 
 
 if __name__ == "__main__":

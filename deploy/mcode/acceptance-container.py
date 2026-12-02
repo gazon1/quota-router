@@ -26,6 +26,7 @@ Exit codes:
     0  the container is the acceptance controller / it runs again / it runs
     1  the container is refused / it could not be started / it is stopped
     2  the container could not be examined at all
+    3  the configuration of the helper is refused, so no container is touched
 
 Every docker call is bounded (QUOTA_ROUTER_DOCKER_TIMEOUT, 60 seconds by
 default - the same bound the reader of the database uses). A call that timed
@@ -36,6 +37,13 @@ The whole restore of a container is bounded as well
 covers every attempt, every docker call gets only the time that is left of
 it, and no attempt is started once the deadline is gone. A restore that gives
 up says that the controller could not be restored.
+
+Both bounds have to be whole numbers of seconds between 1 and an hour. A
+bound of zero would expire before the first attempt, so the restore would
+fail at once and leave the controller stopped - and the controller is what
+the matrix stops in the first place. A configuration that is refused is
+refused before anything is touched: the helper answers with exit code 3 and
+the matrix stops no container at all.
 
 `check` prints the id of the container it accepted on stdout; every refusal is
 printed with its reason on stderr. The expected project defaults to the
@@ -66,13 +74,68 @@ ID_PATTERN = re.compile(r"^[0-9a-f]{12,64}$")
 #
 # The bound is the same in both helpers of the harness: the reader of the
 # database and the owner of the container wait for the same daemon.
-DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "60"))
+DEFAULT_DOCKER_TIMEOUT = 60
+# The largest bound a deployment may name. An hour is already longer than any
+# docker call of the harness should take, and a number that large is a
+# mistake rather than a decision.
+MAX_TIMEOUT = 3600
 
+
+def _timeout(value, default):
+    """A whole number of seconds within the bounds, or None.
+
+    A value that is not a whole number of seconds is not turned into one: a
+    deployment that named "soon" does not get a wait of "soon", and a
+    deployment that named 0 does not get a deadline that is already gone -
+    that would expire before the first attempt of a restore and leave the
+    controller stopped.
+    """
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 1 or number > MAX_TIMEOUT:
+        return None
+    return number
+
+
+def _configured_timeout(name, default):
+    """The bound the environment names, and whether it is usable."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default, True
+    value = _timeout(raw, default)
+    if value is None:
+        return default, False
+    return value, True
+
+
+DOCKER_TIMEOUT, DOCKER_TIMEOUT_OK = _configured_timeout(
+    "QUOTA_ROUTER_DOCKER_TIMEOUT", DEFAULT_DOCKER_TIMEOUT
+)
 # The whole restore of a container is bounded as well. The restore is the last
 # thing an emergency cleanup does, and a daemon that hangs must not hold it
 # for minutes: one deadline covers every attempt, and every docker call gets
 # only the time that is left of it.
-RESTORE_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_RESTORE_TIMEOUT", str(DOCKER_TIMEOUT)))
+RESTORE_TIMEOUT, RESTORE_TIMEOUT_OK = _configured_timeout(
+    "QUOTA_ROUTER_RESTORE_TIMEOUT", DOCKER_TIMEOUT
+)
+
+
+def _timeout_refusal():
+    """Why the bounds of the helper are refused, or None when they are fine."""
+    for name, usable in (
+        ("QUOTA_ROUTER_DOCKER_TIMEOUT", DOCKER_TIMEOUT_OK),
+        ("QUOTA_ROUTER_RESTORE_TIMEOUT", RESTORE_TIMEOUT_OK),
+    ):
+        if not usable:
+            return (
+                "the %s is not a number of seconds between 1 and %d, so no "
+                "container is touched" % (name, MAX_TIMEOUT)
+            )
+    return None
 
 
 def remaining(deadline):
@@ -379,6 +442,14 @@ def main(argv):
     running_command.add_argument("--service", help="the compose service to expect")
 
     arguments = parser.parse_args(argv[1:])
+    # The bounds are checked before any command runs: a bound that is not one
+    # would leave the restore without a deadline at all, and the controller
+    # that the matrix stops would stay stopped. A refused configuration stops
+    # nothing.
+    refusal = _timeout_refusal()
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
     project = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_PROJECT", DEFAULT_PROJECT)
     service = os.environ.get("QUOTA_ROUTER_ACCEPTANCE_SERVICE", DEFAULT_SERVICE)
 

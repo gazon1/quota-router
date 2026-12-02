@@ -553,6 +553,122 @@ class RestoreDeadlineTest(unittest.TestCase):
         self.assertIn("the controller container acceptance could not be restored", errors.getvalue())
 
 
+class TimeoutConfigurationTest(unittest.TestCase):
+    """The bounds of the helper have to be bounds (review finding 1).
+
+    A bound of zero would expire before the first attempt of a restore, so the
+    controller that the matrix stops would stay stopped - and the restore is
+    the last thing an emergency cleanup does. A bound that is not a number at
+    all is not a bound either. A configuration that is refused is refused
+    before anything is touched: the helper stops no container and starts none.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state_file = os.path.join(self.directory.name, "state.json")
+        self.log_file = os.path.join(self.directory.name, "docker.log")
+        self.bin = os.path.join(self.directory.name, "bin")
+        os.mkdir(self.bin)
+        docker = os.path.join(self.bin, "docker")
+        with open(docker, "w", encoding="utf-8") as handle:
+            handle.write(STUB)
+        os.chmod(docker, 0o755)
+        self.path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.bin + os.pathsep + self.path
+        self.addCleanup(self.restore_path)
+        os.environ["DOCKER_STUB_STATE"] = self.state_file
+        os.environ["DOCKER_STUB_LOG"] = self.log_file
+        self.container_id = "a" * 64
+        self.write_state()
+
+    def restore_path(self):
+        os.environ["PATH"] = self.path
+
+    def write_state(self, running=True):
+        with open(self.state_file, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "containers": {
+                        "acceptance": {
+                            "labels": {
+                                "com.docker.compose.project": "quota-router-acceptance",
+                                "com.docker.compose.service": "quota-controller",
+                            },
+                            "running": running,
+                            "id": self.container_id,
+                        }
+                    }
+                },
+                handle,
+            )
+
+    def read_state(self):
+        with open(self.state_file, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def run_helper(self, *arguments, **environment):
+        env = dict(os.environ)
+        env.update(environment)
+        result = subprocess.run(
+            [HELPER] + list(arguments), capture_output=True, text=True, timeout=60, env=env
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def test_a_restore_bound_that_is_no_bound_is_refused(self):
+        # Zero, a negative number, an empty value, a word and a number that is
+        # too large are all no bounds at all.
+        for value in ("0", "-1", "", "soon", str(helper.MAX_TIMEOUT + 1)):
+            with self.subTest(value=value):
+                code, _, stderr = self.run_helper(
+                    "check", "acceptance", QUOTA_ROUTER_RESTORE_TIMEOUT=value
+                )
+                self.assertEqual(code, 3)
+                self.assertIn("QUOTA_ROUTER_RESTORE_TIMEOUT", stderr)
+                self.assertIn("between 1 and", stderr)
+
+    def test_a_docker_bound_that_is_no_bound_is_refused(self):
+        for value in ("0", "-1", "", "soon", str(helper.MAX_TIMEOUT + 1)):
+            with self.subTest(value=value):
+                code, _, stderr = self.run_helper(
+                    "check", "acceptance", QUOTA_ROUTER_DOCKER_TIMEOUT=value
+                )
+                self.assertEqual(code, 3)
+                self.assertIn("QUOTA_ROUTER_DOCKER_TIMEOUT", stderr)
+
+    def test_a_bound_that_is_usable_is_accepted(self):
+        code, stdout, stderr = self.run_helper(
+            "check", "acceptance", QUOTA_ROUTER_RESTORE_TIMEOUT="5"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout.strip(), self.container_id)
+
+    def test_a_refused_configuration_stops_no_container(self):
+        # The check is what the matrix asks first, so a refused configuration
+        # is refused before the container may be stopped at all.
+        code, _, stderr = self.run_helper(
+            "check", "acceptance", QUOTA_ROUTER_RESTORE_TIMEOUT="0"
+        )
+        self.assertEqual(code, 3)
+        self.assertTrue(self.read_state()["containers"]["acceptance"]["running"])
+        code, _, stderr = self.run_helper(
+            "stop", "--id", self.container_id, QUOTA_ROUTER_RESTORE_TIMEOUT="0"
+        )
+        self.assertEqual(code, 3)
+        self.assertTrue(self.read_state()["containers"]["acceptance"]["running"])
+        # The helper refused before it called docker at all, so not one
+        # container was looked at.
+        self.assertFalse(os.path.exists(self.log_file))
+
+    def test_a_refused_configuration_starts_no_container(self):
+        self.write_state(running=False)
+        code, _, stderr = self.run_helper(
+            "start", "--id", self.container_id, QUOTA_ROUTER_RESTORE_TIMEOUT="0"
+        )
+        self.assertEqual(code, 3)
+        self.assertFalse(self.read_state()["containers"]["acceptance"]["running"])
+
+
 class MatrixContractTest(unittest.TestCase):
     """What the matrix does with the container, the results and the quota.
 
@@ -596,6 +712,14 @@ class MatrixContractTest(unittest.TestCase):
         self.assertIn('harness_run "$WORK/run.out" "$WORK/run.err" \\', self.matrix)
         self.assertIn('"$MCODE_BIN" exec', self.matrix)
         self.assertIn('"$LAUNCHER" --config-only', self.matrix)
+
+    def test_the_ownership_check_comes_before_the_stop(self):
+        # A configuration the helper refuses is refused by the check, so the
+        # matrix never gets the id it would stop the container by.
+        self.assertLess(
+            self.matrix.index('"$CONTAINER_HELPER" check'),
+            self.matrix.index('"$CONTAINER_HELPER" stop'),
+        )
 
     def test_an_alias_that_reaches_a_paid_model_is_not_run(self):
         self.assertIn("QUOTA_ROUTER_ALLOW_PAID_MODELS", self.matrix)

@@ -65,12 +65,13 @@ origin row keeps its own identity and one row per request either way (issue
 """
 import asyncio
 import hmac
+import http.client
 import json
 import logging
 import os
 import re
-import urllib.error
-import urllib.request
+import time
+import urllib.parse
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -106,8 +107,18 @@ SELF_REPORTED_HEADER = "x-quota-router-self-reported"
 # attempts.
 SELF_REPORTED_SECRET = os.environ.get("QUOTA_ROUTER_SELF_REPORTED_SECRET", "")
 # A report must not hold a request hostage: the controller is local, and a
-# slow one must not turn into a slow proxy.
+# slow one must not turn into a slow proxy. The bound covers the whole
+# request - the connection, the answer and every piece of the body - not one
+# blocking operation: a server that dribbles its answer out faster than the
+# bound would keep a worker of the proxy busy for as long as it likes.
 TIMEOUT_SECONDS = 5.0
+# The answer of the usage route is small: a status and nothing else. The limit
+# is there to keep a server that streams forever from filling the memory of
+# the proxy, not to carry a large document.
+MAX_RESPONSE_BYTES = 64 * 1024
+# How much of the answer is read at a time, so the deadline is checked
+# between the pieces and a piece may not be a whole document.
+CHUNK_BYTES = 16 * 1024
 
 # How many usage reports may wait for the controller at the same time.
 #
@@ -794,29 +805,97 @@ def build_report(payload, stream, failed, call_id=""):
     return report
 
 
+class _NoAnswer(Exception):
+    """The controller did not answer in time, or answered too much."""
+
+
+def _left(deadline):
+    """The time that is left, or None when it is gone."""
+    left = deadline - time.monotonic()
+    return left if left > 0 else None
+
+
 def _post(body):
     """One report to the controller.
 
     Returns the status the controller answered with, or None when it could not
     be reached at all.
+
+    The answer is bounded three times: one deadline covers the whole request,
+    the body is read in pieces, and the body may not be larger than the answer
+    of a usage route may be. A server that dribbles its answer out faster than
+    the deadline would otherwise hold a worker of the proxy for as long as it
+    likes, and a server that streams a document would fill the memory of the
+    proxy. The connection is closed either way.
     """
-    request = urllib.request.Request(
-        USAGE_URL,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN},
-    )
+    parts = urllib.parse.urlsplit(USAGE_URL)
+    if parts.scheme not in ("http", "https"):
+        log.warning("the usage url %s names no http scheme", USAGE_URL)
+        return None
+    host = parts.hostname
+    if not host:
+        log.warning("the usage url %s names no host", USAGE_URL)
+        return None
+    path = parts.path or "/"
+    if parts.query:
+        path = path + "?" + parts.query
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    # The report is serialized before the connection is opened: a report that
+    # cannot be written is not a report the controller refused.
+    payload = json.dumps(body).encode("utf-8")
+    if parts.scheme == "https":
+        connection = http.client.HTTPSConnection(
+            host, parts.port or 443, timeout=TIMEOUT_SECONDS
+        )
+    else:
+        connection = http.client.HTTPConnection(
+            host, parts.port or 80, timeout=TIMEOUT_SECONDS
+        )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as answer:
-            answer.read()
-            return answer.status
-    except urllib.error.HTTPError as exc:
-        # The controller answered and refused the report. The body is not
-        # read: it repeats nothing this shim needs.
-        return exc.code
+        connection.request(
+            "POST",
+            path,
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + TOKEN,
+            },
+        )
+        # The connection took part of the deadline, and the rest of the answer
+        # shares what is left of it.
+        left = _left(deadline)
+        if left is None:
+            raise _NoAnswer("the controller at %s did not answer in time" % USAGE_URL)
+        if connection.sock is not None:
+            connection.sock.settimeout(left)
+        response = connection.getresponse()
+        if 200 <= response.status < 300:
+            # Only the answer of an accepted report is read: the answer of a
+            # refusal repeats nothing this shim needs.
+            size = 0
+            while True:
+                left = _left(deadline)
+                if left is None:
+                    raise _NoAnswer(
+                        "the controller at %s did not answer in time" % USAGE_URL
+                    )
+                if connection.sock is not None:
+                    connection.sock.settimeout(left)
+                chunk = response.read1(CHUNK_BYTES)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    raise _NoAnswer(
+                        "the answer of the controller at %s is larger than the allowed %d bytes"
+                        % (USAGE_URL, MAX_RESPONSE_BYTES)
+                    )
+        return response.status
     except Exception as exc:  # a controller that is down is not the caller's problem
         log.warning("the usage report did not reach the controller: %s", exc)
         return None
+    finally:
+        connection.close()
 
 
 async def _send(report):

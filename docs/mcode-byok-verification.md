@@ -342,6 +342,17 @@ container. The same helper starts the container again, with retries, so a
 container stopped by this matrix always comes back — and the retries share one
 deadline, so a daemon that hangs cannot hold the restore.
 
+Both bounds of the helper — `QUOTA_ROUTER_DOCKER_TIMEOUT` (60 s) and
+`QUOTA_ROUTER_RESTORE_TIMEOUT` (the same by default) — have to be whole
+seconds between 1 and 3600. A bound of zero would expire before the first
+attempt of a restore and leave the controller stopped, and the restore is the
+last thing an emergency cleanup does. A configuration that is refused is
+therefore refused **before** anything is touched: the helper answers with exit
+code 3, names the variable and the range, and the matrix stops no container at
+all — the check that asks for the ownership of the container is the first
+thing that runs, so the legs that need the controller down are reported as
+`SKIPPED` with the reason.
+
 ### How the rows are read
 
 The controller's database is SQLite in WAL mode and the controller keeps

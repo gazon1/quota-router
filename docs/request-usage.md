@@ -464,10 +464,15 @@ never touched — the identity comes from the metadata alone.
 ### What happens when the controller is down
 
 The report leaves the request path: a background task posts it, with a five
-second timeout. A controller that is down, slow or busy delays nothing and
-breaks nothing — the proxied request is answered as usual and the failure is
-logged. The proxy and the controller have no `depends_on` edge for the same
-reason.
+second deadline that covers the **whole** request — the connection, the
+answer and every piece of it. A socket timeout alone would not: a controller
+that dribbles its answer out faster than the timeout would keep a worker of
+the proxy busy for as long as it likes. The answer is read in pieces and may
+not be larger than 64 KiB, so a controller that streams a document cannot fill
+the memory of the proxy either. The connection is closed in every case. A
+controller that is down, slow or busy delays nothing and breaks nothing — the
+proxied request is answered as usual and the failure is logged. The proxy and
+the controller have no `depends_on` edge for the same reason.
 
 A controller that **answers and refuses** the report is the same case: the
 report is not on record, so the refusal is logged — the status only, never the
