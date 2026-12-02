@@ -1,0 +1,65 @@
+# Controller configuration of the MCode acceptance stack (issues #121, #124).
+#
+# It is the shipped example with three changes that the acceptance run needs:
+# the MiniMax alias carries the capabilities that MCode actually uses, the
+# Command Code alias is present for the same reason, and Command Code is
+# opted in for its unknown subscription quota (issue #125).
+#
+# No credential is in this file: the provider keys arrive through the
+# environment (QUOTA_ROUTER_PROVIDERS__<NAME>__API_KEY), the proxy's master
+# key through QUOTA_ROUTER_LITELLM__API_KEY.
+litellm:
+  # The proxy of this compose network, not the host's loopback.
+  base_url: http://litellm:4000
+  model_aliases:
+    # Measured through MiniMax Code on 2026-12-01: a streaming agent turn and
+    # a tool call both worked. See docs/mcode-byok-verification.md.
+    fast:
+      model: minimax/MiniMax-M2.7
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
+    # The Command Code alias of the shipped catalogue.
+    free-coding:
+      model: commandcode/stealth/glyph-cluster:free
+      context_limit: 256000
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
+      tasks: [coding]
+providers:
+  minimax:
+    base_url: https://www.minimax.io/v1
+  # Command Code documents no quota API, so its quota stays UNKNOWN
+  # (issue #125). The adapter records that fact and calls nothing for it, so
+  # this entry needs no base_url. Listing it is what makes the quota reason
+  # observable at all: without the entry the provider would be "not observed"
+  # rather than "unsupported", and no opt-in could cover it.
+  #
+  # The credential (QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY) is what
+  # enables the health probe: the controller asks the documented model listing
+  # whether the provider answers, and a provider nobody probed stays unknown
+  # and is excluded from routing. The quota verdict is unaffected either way.
+  commandcode: {}
+routing:
+  # The acceptance stack selects by itself, so the launcher can be measured
+  # the way it is used: one request, one route the controller chose. This is a
+  # test deployment of its own - the operator's deployment keeps the shipped
+  # safe default (no automatic selection).
+  mode: active
+  providers:
+    commandcode:
+      priority: 1
+      models:
+        free-coding: 1
+    minimax:
+      priority: 2
+      models:
+        fast: 1
+  # The explicit opt-in of issue #125, used by this acceptance deployment
+  # only: Command Code's subscription quota is UNKNOWN and stays UNKNOWN.
+  unknown_quota_opt_in:
+    - commandcode

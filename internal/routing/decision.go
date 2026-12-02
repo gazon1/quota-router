@@ -115,6 +115,9 @@ func configFingerprint(cfg settings.Catalogue) string {
 	}
 	write("routing.low_quota_threshold", fmt.Sprintf("%.17g", cfg.Routing.LowQuotaThreshold))
 	write("routing.reserve_fraction", fmt.Sprintf("%.17g", cfg.Routing.ReserveFraction))
+	optIn := append([]string(nil), cfg.Routing.UnknownQuotaOptIn...)
+	sort.Strings(optIn)
+	write("routing.unknown_quota_opt_in", strings.Join(optIn, ","))
 	write("performance.enabled", fmt.Sprintf("%t", cfg.Performance.Enabled))
 	write("performance.metric", string(cfg.Performance.Metric))
 	write("performance.window", cfg.Performance.Window.String())

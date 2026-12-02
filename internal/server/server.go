@@ -18,6 +18,7 @@ import (
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/routing"
+	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -373,8 +374,29 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.writeJSON(w, http.StatusOK, statusResponse{
 		RoutingMode: string(s.cfg.Routing.Mode.OrDefault()),
-		Providers:   s.statusProviders(cycles),
+		// The opt-in list is part of the status: an operator has to be able to
+		// see that a provider is routed with an unknown subscription quota
+		// because they said so, and not because the controller decided to.
+		UnknownQuotaOptIn: s.cfg.Routing.UnknownQuotaOptIn,
+		Providers:         s.statusProviders(cycles),
+		Models:            s.statusModels(),
 	})
+}
+
+// statusModels lists the catalogue, sorted by alias, so the payload is stable
+// from one read to the next.
+func (s *Server) statusModels() []statusModel {
+	aliases := settings.SortedAliases(s.selector.Catalogue.ModelAliases)
+	out := make([]statusModel, 0, len(aliases))
+	for _, alias := range aliases {
+		model := s.selector.Catalogue.ModelAliases[alias]
+		out = append(out, statusModel{
+			Alias:    alias,
+			Provider: model.Provider(),
+			Model:    model.Model,
+		})
+	}
+	return out
 }
 
 // statusResponse is the GET /v1/status payload: the effective routing mode and
@@ -385,8 +407,25 @@ type statusResponse struct {
 	// mode the configuration says, resolved to the safe default when the
 	// setting is absent, so a consumer never has to guess whether automatic
 	// routing is on.
-	RoutingMode string           `json:"routing_mode"`
-	Providers   []statusProvider `json:"providers"`
+	RoutingMode string `json:"routing_mode"`
+	// UnknownQuotaOptIn lists the providers and models the operator opted in to
+	// routing with an unknown subscription quota. It is empty unless the
+	// operator configured it, and it never means those providers have quota.
+	UnknownQuotaOptIn []string         `json:"unknown_quota_opt_in,omitempty"`
+	Providers         []statusProvider `json:"providers"`
+	// Models is the catalogue: the routing alias and the model id the proxy
+	// serves under that name. A consumer that must know which model a route
+	// reaches reads it here instead of guessing from the alias - an operator
+	// who must not spend a paid model's quota needs the model, not the name.
+	Models []statusModel `json:"models,omitempty"`
+}
+
+// statusModel is one catalogue entry: the routing alias, the provider behind
+// it and the model id the proxy serves under that alias.
+type statusModel struct {
+	Alias    string `json:"alias"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
 }
 
 // statusProvider is the status of one provider: its subscription quota and its

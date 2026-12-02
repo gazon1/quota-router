@@ -43,9 +43,12 @@ const (
 
 // Config is the whole runtime configuration.
 type Config struct {
-	Server        Server              `koanf:"server"`
-	LiteLLM       LiteLLM             `koanf:"litellm"`
-	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required,endkeys,required"`
+	Server  Server  `koanf:"server"`
+	LiteLLM LiteLLM `koanf:"litellm"`
+	// An empty provider entry is not refused here: a provider that documents
+	// no quota API has nothing to configure. A provider that does need a URL
+	// or a credential is refused at startup, by its own adapter.
+	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required"`
 	Polling       Polling             `koanf:"polling"`
 	Routing       Routing             `koanf:"routing"`
 	Performance   Performance         `koanf:"performance"`
@@ -80,7 +83,11 @@ type LiteLLM struct {
 
 // Provider is one quota provider the controller polls directly.
 type Provider struct {
-	BaseURL string `koanf:"base_url" validate:"required,http_url"`
+	// BaseURL is the provider's quota surface. It is required only for a
+	// provider whose quota adapter calls the provider: a provider that
+	// documents no quota API has no surface to point at, and the adapter that
+	// records that fact needs neither a URL nor a credential.
+	BaseURL string `koanf:"base_url" validate:"omitempty,http_url"`
 	APIKey  Secret `koanf:"api_key"`
 }
 
@@ -343,6 +350,15 @@ func load(src []string, path string) (Config, error) {
 			m.Tasks[i] = strings.TrimSpace(m.Tasks[i])
 		}
 		cfg.LiteLLM.ModelAliases[alias] = m
+	}
+	// The unknown-quota opt-in is a list too: accept "commandcode,other/model"
+	// as several entries, the way the task classes accept a comma-separated
+	// value.
+	if len(cfg.Routing.UnknownQuotaOptIn) == 1 {
+		cfg.Routing.UnknownQuotaOptIn = strings.Split(cfg.Routing.UnknownQuotaOptIn[0], ",")
+	}
+	for i := range cfg.Routing.UnknownQuotaOptIn {
+		cfg.Routing.UnknownQuotaOptIn[i] = strings.TrimSpace(cfg.Routing.UnknownQuotaOptIn[i])
 	}
 	if err := cfg.validate(); err != nil {
 		errs = append(errs, err)

@@ -50,6 +50,33 @@ call to a report. Join on `request_id` + `attempt`, which the agent controls on
 both ends, and read `x-litellm-call-id` from the proxy response if a call id is
 needed in the agent's own logs.
 
+The proxy hop also carries `X-Quota-Router-Self-Reported: <secret>`. It tells the
+usage shim that this client reports the attempt itself, so the proxy-origin
+channel of [docs/request-usage.md](./request-usage.md) keeps silent for it: a
+row of the proxy's own would be a second row for one attempt.
+
+The header carries a **credential, not a flag**. The proxy trusts it only when
+it names the secret the deployment configured in
+`QUOTA_ROUTER_SELF_REPORTED_SECRET`, so a client that does not know the secret
+cannot silence the proxy's accounting — and a client that forges the header is
+still counted. Set `Client.SelfReportedSecret` to the same value the proxy
+holds:
+
+```go
+client := agent.Client{
+    ControllerURL:      "http://127.0.0.1:8080",
+    ProxyURL:           "http://127.0.0.1:4000",
+    Token:              settings.Secret(controllerToken),
+    ProxyKey:           settings.Secret(proxyKey),
+    SelfReportedSecret: settings.Secret(selfReportedSecret),
+}
+```
+
+An empty `SelfReportedSecret` sends no header at all: the proxy then accounts
+the attempt like any other one, and the attempt is on record twice — once by
+the agent's own channel and once by the proxy-origin channel. That is the
+safe direction to fail in, so an empty secret is not an error.
+
 `request_id` is what makes a usage report idempotent: `(request_id, attempt)` is
 unique in the usage store, so a redelivery writes nothing and a retry is a new
 attempt rather than a duplicate. `decision_id` is what joins the attempt to the
@@ -117,22 +144,48 @@ a reporter that cannot tell the two apart names one channel and stays simple,
 while one that can — a provider count beside a locally counted one — names
 both.
 
-## The proxy channel is opt-in, and this agent does not use it
+## The two usage channels
 
-The proxy can report attempts itself: `deploy/custom_callbacks.py` is a LiteLLM
-callback that posts one usage row per attempt
-([docs/request-usage.md](./request-usage.md#the-proxy-channel-the-litellm-callback-shim)).
-It is **opt-in**, and the switch is the request's `metadata`: without a
-`request_id` in the metadata the shim reports nothing, because a report of its
-own would be a second row for an attempt somebody else may have reported
-already.
+An attempt reaches the usage store on one of two channels, and a deployment
+that runs both has to decide which one counts.
+
+| Channel | Who writes the row | How it is opened |
+|---|---|---|
+| **agent-origin** | the client itself, with `POST /v1/usage` | always available; the client reports what it did |
+| **proxy-origin** | the proxy's callback shim, `deploy/custom_callbacks.py` | closed by default; opened by naming the served aliases in `QUOTA_ROUTER_PROXY_ORIGIN` |
+
+Both are described in
+[docs/request-usage.md](./request-usage.md#the-proxy-origin-channel). The short
+version: the agent-origin row names the decision that routed the attempt, and
+the proxy-origin row cannot — the proxy never saw the routing decision, so it
+reports the attempt under the proxy's own call id, with attempt 1 and no
+decision.
 
 The Go agent in `internal/agent` sends **no** `metadata` object — `ProxyRequest`
-rewrites the `model` field and sets the `X-Request-Id` header, and nothing
-else — so the shim stays silent for its requests and the two channels never
-write the same attempt twice. A client that wants the proxy channel instead of
-the agent's own report sends the metadata itself and does not report the
-attempt itself.
+rewrites the `model` field, sets the `X-Request-Id` header and nothing else —
+and it reports its own attempts, so it is an agent-origin client. Whether the
+proxy also writes a row for it depends on the proxy-origin channel and on the
+self-reported secret.
+
+### What the agent's attempt is on record as
+
+| Proxy-origin channel | `Client.SelfReportedSecret` | Rows for the agent's attempt |
+|---|---|---|
+| closed | unset | **one** — the agent's own row |
+| closed | set | **one** — the agent's own row; the channel is closed, so the header has nothing to silence |
+| open | unset | **two** — the agent's row and a proxy-origin row; the attempt is on record twice |
+| open | set to the deployment's secret | **one** — the agent's own row; the proxy stays silent for that request |
+| open | set to another value | **two** — a forged header is not a promise, so the proxy counts the request like any other |
+
+The double row is the safe direction to fail in, which is why an empty secret
+is not an error: it costs a duplicate, not a missing attempt. A deployment that
+opens the proxy-origin channel **and** runs the Go agent sets the same secret
+on both sides.
+
+MCode is the other half of this table: it cannot report usage at all, so with
+the proxy-origin channel closed its attempts are missing from the accounting
+altogether. That is the reason the channel exists — the launcher, not the
+proxy, is what accounts for an MCode run.
 
 ## When the controller is unavailable
 
@@ -381,6 +434,51 @@ Two measured behaviours worth knowing:
   real provider's *numbers* are its own; this check says nothing about them.
 
 
+## A client that is not this agent: MiniMax Code
+
+MiniMax Code (MCode) is the client an operator actually runs, and it is not a
+Go program: it cannot speak the controller's route request and it cannot report
+usage. Issue [#122](https://github.com/gazon1/quota-router/issues/122) therefore
+adds a **launcher**, not a client library:
+[deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh).
+
+The launcher is a POSIX shell script that does four things and stops:
+
+1. asks the controller for one route (`POST /v1/route`), with the session id,
+   the capabilities the run needs and the task class;
+2. writes an MCode configuration that points MCode at the **LiteLLM proxy** —
+   not at the controller — with the alias the controller chose as the model;
+3. runs `mcode exec --model custom_provider:litellm/<alias>`, so the model is
+   chosen **once per run** and never re-asked;
+4. exits with its own codes: `0` MCode's own, `2` a usage or environment
+   problem, `3` no route (`409`), `4` the controller unreachable or
+   unexpected, `5` an answer that is not a decision.
+
+It fails closed at every step: an unreachable controller, a `409` no-route and
+a malformed answer each stop the run before MCode starts. No mid-run switch is
+possible, because the model is in the configuration MCode was started with.
+
+**The correlation is possible.** The launcher puts the decision id into the
+MCode configuration's `options.headers`, so every request of the run carries an
+`x-quota-router-decision-id` header. The proxy's callback shim relays that claim
+into the usage row, and the row can be found from the decision
+([docs/request-usage.md](./request-usage.md#a-client-may-name-the-decision-that-routed-it)).
+The claim is relayed, never checked: the proxy cannot know whether the id is
+real, so the trust level is the same as the `decision_id` the Go agent sends in
+its request metadata. It is a diagnostic correlation, never evidence that this
+decision routed this request, and it feeds no routing or policy judgement
+([docs/request-usage.md](./request-usage.md#the-trust-contract-of-a-proxy-origin-decision_id)).
+
+**The accounting is the proxy's.** MCode cannot report usage, so the rows of
+its requests come from the proxy-origin channel — the deployment opts into it
+by naming the aliases the proxy serves
+([docs/request-usage.md](./request-usage.md#the-proxy-origin-channel)).
+
+What the launcher is not: an SDK for MCode's runtime (which is not public), and
+not an ACP client (which would add a daemon and a second protocol for one
+decision per run). The measurements and the gaps are in
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
+
 ## What is deliberately not here
 
 - **Session affinity and lease lifecycle** — [#19](https://github.com/gazon1/quota-router/issues/19).
@@ -393,9 +491,10 @@ Two measured behaviours worth knowing:
   Switching models mid-turn is a context rebuild from a checkpoint, not a retry,
   and it is the agent's decision.
 - **A LiteLLM callback shim** — [#69](https://github.com/gazon1/quota-router/issues/69).
-  It exists, as a deployment file (`deploy/custom_callbacks.py`), and is opt-in
-  per request through the request metadata. This document covers the agent
-  report channel, and the agent sends no metadata, so the two never overlap.
+  It exists, as a deployment file (`deploy/custom_callbacks.py`), and it is
+  opt-in: per request through the request metadata, and per deployment through
+  the proxy-origin channel. The two channels above describe when it writes a
+  row and when it stays silent.
 - **Prometheus metrics and telemetry** — [#23](https://github.com/gazon1/quota-router/issues/23),
   [#26](https://github.com/gazon1/quota-router/issues/26). The controller's own
   Prometheus endpoint is a separate surface

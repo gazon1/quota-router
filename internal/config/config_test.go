@@ -88,6 +88,20 @@ func TestLoadFileSetsNestedAndMapValues(t *testing.T) {
 	assert.Equal(t, "https://api.minimax.io/v1", cfg.Providers["minimax"].BaseURL, "want minimax from the file")
 }
 
+// A provider that documents no quota API is configured without a base URL:
+// its adapter calls nothing, so there is no surface to point at. The entry
+// still matters, because without it the provider stays "not observed" and no
+// operator's opt-in could cover it.
+func TestLoadAcceptsAProviderWithoutABaseURL(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, "providers:\n  commandcode: {}\n"))
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Contains(t, cfg.Providers, "commandcode", "the provider entry is dropped")
+	assert.Empty(t, cfg.Providers["commandcode"].BaseURL, "no quota surface is configured")
+}
+
 func TestLoadRejectsCredentialsInConfigFile(t *testing.T) {
 	for _, tt := range []struct{ name, body, want string }{
 		{"provider key", "providers:\n  minimax:\n    api_key: file-secret", "providers.minimax.api_key"},

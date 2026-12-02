@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gazon1/quota-router/internal/agent"
 )
 
 // scenarioCallbackAttempt proves that the proxy's callback shim reports the
@@ -41,6 +45,132 @@ func scenarioCallbackAttempt(t *testing.T, ctx context.Context, run *smokeRun) {
 	// The shim posts its report in the background, so the row appears a
 	// moment after the call.
 	run.waitUsageRow(t, callbackRequestID)
+}
+
+// scenarioProxyOriginRequest proves that a request the proxy served without
+// any Quota Router metadata of its own is on record as a row of its own
+// (issue #123). MCode sends no metadata, so without this channel its traffic
+// would be missing from the accounting altogether.
+func scenarioProxyOriginRequest(t *testing.T, ctx context.Context, run *smokeRun) {
+	t.Helper()
+	before := run.proxyOriginRequestIDs(t)
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, alias, promptMarker)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, run.cfg.proxyURL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build the proxy request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+run.cfg.proxyKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := smokeHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("call the proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the proxy answered %d", resp.StatusCode)
+	}
+	// The shim posts its report in the background, so the row appears a
+	// moment after the call.
+	deadline := time.Now().Add(30 * time.Second)
+	var requestID string
+	for time.Now().Before(deadline) && requestID == "" {
+		for _, id := range run.proxyOriginRequestIDs(t) {
+			if !slices.Contains(before, id) {
+				requestID = id
+				break
+			}
+		}
+		if requestID == "" {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if requestID == "" {
+		t.Fatal("the proxy-origin channel reported no row for the request")
+	}
+	// One request, one row: the identity is the proxy's own call id, so a
+	// repeated callback for the same call is the same row.
+	rows := run.usageRowsFor(t, requestID)
+	if len(rows) != 1 {
+		t.Fatalf("the proxy-origin request has %d rows, want exactly 1", len(rows))
+	}
+	row := rows[0]
+	if row.Source != "litellm.proxy" {
+		t.Errorf("the proxy-origin row says source %q, want %q", row.Source, "litellm.proxy")
+	}
+	if row.Attempt != 1 {
+		t.Errorf("the proxy-origin row says attempt %d, want 1", row.Attempt)
+	}
+	if row.Provider != providerName {
+		t.Errorf("the proxy-origin row names provider %q, want %q", row.Provider, providerName)
+	}
+	if row.Model != alias {
+		t.Errorf("the proxy-origin row names model %q, want %q", row.Model, alias)
+	}
+	if row.Outcome != agent.OutcomeSuccess {
+		t.Errorf("the proxy-origin row says outcome %q, want %q", row.Outcome, agent.OutcomeSuccess)
+	}
+	// The proxy never saw the routing decision, so the row carries none:
+	// a decision is never invented.
+	if row.DecisionID.Valid && row.DecisionID.String != "" {
+		t.Errorf("the proxy-origin row carries decision %q, want none", row.DecisionID.String)
+	}
+	if row.RouteSource.Valid && row.RouteSource.String != "" {
+		t.Errorf("the proxy-origin row carries route source %q, want none", row.RouteSource.String)
+	}
+}
+
+// scenarioProxyOriginDecisionID proves that a client which names the decision
+// that routed it gets that name into its usage row (issue #122). The proxy
+// relays the claim and never invents one: the header is the only source.
+func scenarioProxyOriginDecisionID(t *testing.T, ctx context.Context, run *smokeRun) {
+	t.Helper()
+	const claimed = "dec-client-claimed"
+	before := run.proxyOriginRequestIDs(t)
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, alias, promptMarker)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, run.cfg.proxyURL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build the proxy request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+run.cfg.proxyKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-quota-router-decision-id", claimed)
+	resp, err := smokeHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("call the proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the proxy answered %d", resp.StatusCode)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	var requestID string
+	for time.Now().Before(deadline) && requestID == "" {
+		for _, id := range run.proxyOriginRequestIDs(t) {
+			if !slices.Contains(before, id) {
+				requestID = id
+				break
+			}
+		}
+		if requestID == "" {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if requestID == "" {
+		t.Fatal("the proxy-origin channel reported no row for the request")
+	}
+	// One request, one row: the header adds a correlation, not a second row.
+	rows := run.usageRowsFor(t, requestID)
+	if len(rows) != 1 {
+		t.Fatalf("the request has %d rows, want exactly 1", len(rows))
+	}
+	if rows[0].DecisionID.String != claimed {
+		t.Errorf("the row carries decision %q, want the claimed %q", rows[0].DecisionID.String, claimed)
+	}
+	if rows[0].RouteSource.Valid && rows[0].RouteSource.String != "" {
+		t.Errorf("the row carries route source %q, want none", rows[0].RouteSource.String)
+	}
 }
 
 // scenarioCallbackPartialStream proves that a stream that broke after a chunk

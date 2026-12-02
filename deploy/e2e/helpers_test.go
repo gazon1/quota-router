@@ -107,6 +107,84 @@ func findFile(t *testing.T, dir, name string) string {
 	return found
 }
 
+// usageDB copies the controller's database out of the container and opens it.
+//
+// The database is copied instead of read in place: the controller keeps
+// writing while it runs, and a copy that was caught mid-write is not
+// readable.
+func (r *smokeRun) usageDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dir := t.TempDir()
+	if out, err := r.compose(t, "cp", "quota-controller:"+dbPathInContainer, dir); err != nil {
+		t.Fatalf("copy the database: %v\n%s", err, out)
+	}
+	dbPath := findFile(t, dir, "quota-router.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open the database: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// usageRow is one row of the usage table as the proxy-origin scenario reads
+// it: the identity of the attempt, the channel that reported it and the
+// decision it carries.
+type usageRow struct {
+	RequestID   string
+	Attempt     int
+	Provider    string
+	Model       string
+	Source      string
+	Outcome     string
+	DecisionID  sql.NullString
+	RouteSource sql.NullString
+}
+
+// usageRowsFor returns the rows of one request.
+func (r *smokeRun) usageRowsFor(t *testing.T, requestID string) []usageRow {
+	t.Helper()
+	db := r.usageDB(t)
+	rows, err := db.Query(`SELECT request_id, attempt, provider, model, source, outcome,
+		decision_id, route_source FROM usage_records WHERE request_id = ?`, requestID)
+	if err != nil {
+		t.Fatalf("read the usage rows of %q: %v", requestID, err)
+	}
+	defer rows.Close()
+	var all []usageRow
+	for rows.Next() {
+		var row usageRow
+		if err := rows.Scan(&row.RequestID, &row.Attempt, &row.Provider, &row.Model,
+			&row.Source, &row.Outcome, &row.DecisionID, &row.RouteSource); err != nil {
+			t.Fatalf("scan a usage row: %v", err)
+		}
+		all = append(all, row)
+	}
+	return all
+}
+
+// proxyOriginRequestIDs lists the requests the proxy-origin channel
+// reported: the rows of the requests that carried no metadata of their own
+// (issue #123).
+func (r *smokeRun) proxyOriginRequestIDs(t *testing.T) []string {
+	t.Helper()
+	db := r.usageDB(t)
+	rows, err := db.Query(`SELECT request_id FROM usage_records WHERE source = ?`, "litellm.proxy")
+	if err != nil {
+		t.Fatalf("read the proxy-origin rows: %v", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan a usage row: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // waitUsageRow waits until the controller holds a usage row for the request.
 //
 // The proxy's callback shim posts its report in the background, so the row
@@ -117,19 +195,11 @@ func (r *smokeRun) waitUsageRow(t *testing.T, requestID string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		dir := t.TempDir()
-		if out, err := r.compose(t, "cp", "quota-controller:"+dbPathInContainer, dir); err != nil {
-			t.Fatalf("copy the database: %v\n%s", err, out)
-		}
-		dbPath := findFile(t, dir, "quota-router.db")
-		db, err := sql.Open("sqlite", dbPath)
-		if err == nil {
-			var n int
-			err = db.QueryRow(`SELECT COUNT(*) FROM usage_records WHERE request_id = ?`, requestID).Scan(&n)
-			db.Close()
-			if err == nil && n > 0 {
-				return
-			}
+		db := r.usageDB(t)
+		var n int
+		err := db.QueryRow(`SELECT COUNT(*) FROM usage_records WHERE request_id = ?`, requestID).Scan(&n)
+		if err == nil && n > 0 {
+			return
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -143,7 +213,10 @@ func (r *smokeRun) newClient(withManual bool) *agent.Client {
 		ProxyURL:      r.cfg.proxyURL,
 		Token:         settings.Secret(r.cfg.token),
 		ProxyKey:      settings.Secret(r.cfg.proxyKey),
-		HTTP:          &http.Client{Timeout: 30 * time.Second},
+		// The credential the proxy checks before it stays silent for this
+		// client's own attempt.
+		SelfReportedSecret: settings.Secret(r.cfg.selfReportedSecret),
+		HTTP:               &http.Client{Timeout: 30 * time.Second},
 	}
 	if withManual {
 		c.Manual = agent.ManualRoute{Alias: alias, Provider: providerName}

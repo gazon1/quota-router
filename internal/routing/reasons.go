@@ -58,6 +58,10 @@ const (
 	ReasonQuotaReserved ReasonCode = "quota_reserved"
 	// ReasonQuotaIneligible means the quota state is not an eligible one.
 	ReasonQuotaIneligible ReasonCode = "quota_ineligible"
+	// ReasonQuotaUnknownOptIn means the selected route's eligibility rests on
+	// the operator's explicit opt-in for a provider whose subscription quota is
+	// unknown. It is a caveat on the decision: the quota state stays UNKNOWN.
+	ReasonQuotaUnknownOptIn ReasonCode = "quota_unknown_opt_in"
 
 	// ReasonProviderCooldown means routing policy cooled the provider down.
 	ReasonProviderCooldown ReasonCode = "provider_cooldown"
@@ -107,7 +111,7 @@ func (c ReasonCode) Known() bool {
 		ReasonModelDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
 		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
 		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
-		ReasonQuotaIneligible, ReasonProviderCooldown,
+		ReasonQuotaIneligible, ReasonQuotaUnknownOptIn, ReasonProviderCooldown,
 		ReasonOverrideTargetUnknown, ReasonOverrideProviderMismatch,
 		ReasonOverrideAffinityConflict, ReasonManualModeNoRoute, ReasonNoEligibleCandidate:
 		return true

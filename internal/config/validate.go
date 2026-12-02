@@ -19,6 +19,7 @@ func (c Config) validate() error {
 	errs := make([]error, 0, 8)
 	collectFieldErrors(getValidator().Struct(c), &errs)
 	errs = append(errs, validateRoutingCatalogue(c)...)
+	errs = append(errs, validateUnknownQuotaOptIn(c)...)
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
@@ -369,6 +370,31 @@ func validateRoutingCatalogue(c Config) []error {
 			continue
 		}
 		errs = append(errs, fmt.Errorf("routing.providers is missing provider %q for enabled catalogue aliases %s", provider, strings.Join(aliases, ", ")))
+	}
+	return errs
+}
+
+// validateUnknownQuotaOptIn reports every opt-in entry that names neither a
+// configured provider nor a configured model. A misspelled entry would
+// otherwise be accepted silently and the provider it was meant to cover would
+// stay ineligible.
+func validateUnknownQuotaOptIn(c Config) []error {
+	if len(c.Routing.UnknownQuotaOptIn) == 0 {
+		return nil
+	}
+	cat := c.Catalogue()
+	providers := map[string]bool{}
+	models := map[string]bool{}
+	for _, m := range cat.ModelAliases {
+		providers[m.Provider()] = true
+		models[m.Model] = true
+	}
+	var errs []error
+	for _, entry := range c.Routing.UnknownQuotaOptIn {
+		if providers[entry] || models[entry] {
+			continue
+		}
+		errs = append(errs, fmt.Errorf("routing.unknown_quota_opt_in names %q, which is neither a configured provider nor a configured model", entry))
 	}
 	return errs
 }

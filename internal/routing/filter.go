@@ -131,6 +131,12 @@ func filterHealth(cs []candidate, state SelectState) ([]candidate, []RejectedCan
 func filterQuota(cs []candidate, cfg settings.Catalogue, req RouteRequest, state SelectState) ([]candidate, []RejectedCandidate) {
 	var elim []RejectedCandidate
 	for _, c := range cs {
+		// The operator's explicit opt-in accepts a provider that documents no
+		// quota source at all. It relaxes this stage only: the quota state
+		// stays UNKNOWN, and every other hard constraint still applies.
+		if quotaOptInAllows(c, cfg, state) {
+			continue
+		}
 		snap, ok := state.Quota[c.Provider]
 		if !ok {
 			elim = append(elim, RejectedCandidate{Alias: c.Alias, Provider: c.Provider, Stage: "subscription_quota", Code: ReasonQuotaNotObserved, Reason: "quota unknown: not observed", Transient: true})
@@ -161,6 +167,40 @@ func quotaFreshness(state SelectState) time.Duration {
 	// Zero fails closed via quota.StateAt: an unset freshness bound must not
 	// accept stale quota as available.
 	return state.QuotaMaxAge
+}
+
+// quotaUnknownReason reports why the candidate's provider has an unknown
+// subscription quota, or "" when the quota is known or was never observed.
+//
+// A provider nobody observed is not a provider with an unsupported quota: the
+// two are different facts, and only the second one may be accepted by an
+// operator's opt-in.
+func quotaUnknownReason(c candidate, state SelectState) quota.UnknownReason {
+	snap, ok := state.Quota[c.Provider]
+	if !ok {
+		return ""
+	}
+	st, reason := snap.StateAt(state.Now, quotaFreshness(state))
+	if st != quota.QuotaUnknown {
+		return ""
+	}
+	return reason
+}
+
+// quotaOptInAllows reports whether the operator's explicit opt-in may carry
+// this candidate.
+//
+// The opt-in accepts one situation only: a provider that documents no quota
+// source at all (UnsupportedNoQuotaAPI). A stale, transient, malformed or
+// not-yet-observed quota is a missing measurement, not an accepted one: the
+// operator accepted an unknown subscription limit, not an unchecked quota.
+// Every stage of the decision reads this one rule, so an ordinary selection, a
+// manual override and a session affinity cannot disagree about it.
+func quotaOptInAllows(c candidate, cfg settings.Catalogue, state SelectState) bool {
+	if !cfg.Routing.AllowsUnknownQuota(c.Provider, c.Model.Model) {
+		return false
+	}
+	return quotaUnknownReason(c, state) == quota.UnsupportedNoQuotaAPI
 }
 
 func reserveApplies(req RouteRequest, cfg settings.Catalogue) bool {

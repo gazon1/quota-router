@@ -136,6 +136,11 @@ Rules:
   routing decision — it is **never** a Prometheus label.
 - A report **without** a `request_id` cannot be deduplicated and is stored as
   sent.
+- A `request_id` may also be **derived by the reporter**: the proxy-origin
+  channel of the usage callback names the request by the proxy's own call id
+  (`proxy-<call id>`), because that client named nothing and the call is the
+  attempt. See
+  [docs/request-usage.md](./request-usage.md#the-proxy-origin-channel).
 - The **schema version belongs to the store**: a report cannot put an event under
   a version this build does not speak. Two events of one identity that carry
   different versions are not the same event, so a report that meets a stored
@@ -230,7 +235,11 @@ consumer changing with it.
 
 **#24 and #28** consume exactly these rows and must not reinterpret them: a
 `SUCCESS` is a completed attempt, an `estimated` count is an estimate, and an
-absent count is not zero. **#26** derives metrics from the same semantics and
+absent count is not zero. An absent **row** is not a zero either: reporting is
+best-effort, so a request that produced no row was still served and still spent
+what it spent. A sum over these events is a floor of what was reported, never a
+count of what was consumed ([docs/request-usage.md](./request-usage.md#what-happens-when-the-controller-is-down)).
+**#26** derives metrics from the same semantics and
 must aggregate on the bounded values only — outcome, error class, stream
 state, provider, task class — never on `event_id`, `request_id` or
 `decision_id`.

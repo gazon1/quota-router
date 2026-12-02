@@ -154,6 +154,21 @@ is the actionable state and `unknown_reason` explains `UNKNOWN`. `health.reason`
 appears only when there is a reason to report — an omitted key means there is
 none, not that the state is unknown.
 
+`models` lists the catalogue, sorted by alias: the routing alias, the provider
+behind it and the model id the proxy serves under that name.
+
+```json
+{
+  "models": [
+    { "alias": "fast", "provider": "minimax", "model": "minimax/MiniMax-M2.7" }
+  ]
+}
+```
+
+A consumer that must know which model a route reaches reads it here instead of
+guessing from the alias: the decision names the alias and the provider, not the
+model id.
+
 ### `POST /v1/route` / `POST /v1/routing/select`
 
 Auth required. Body is the versioned route request (`version: 1`, session id,

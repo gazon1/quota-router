@@ -195,6 +195,12 @@ distinguishes *plan/usage exhaustion* (`2056`) from *authentication failure*
 OpenAI-compatible or Anthropic-compatible request shapes are wrong; it indicates
 no remaining quota on this account.
 
+**Later (2026-12-01): the plan had quota again.** The same Token Plan key was
+measured through the proxy with MiniMax Code as the client, and a streaming
+agent turn and a tool call both completed. The `2056` block above is a
+statement about the account on 2026-11-26, not a property of the key. See
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
+
 ### MiniMax Token Plan quota
 
 `GET https://www.minimax.io/v1/token_plan/remains` with the Token Plan key,
@@ -310,6 +316,57 @@ contract**. Verdict for this issue:
 > are undocumented, may change without notice, and were not confirmed as permitted
 > for automated polling. No production adapter should rely on them until #4
 > returns a documented/permitted decision.
+
+### Command Code health probe
+
+The catalogue endpoint is also the **health probe** of that provider. The
+controller asks `GET https://api.commandcode.ai/provider/v1/models` with the
+Provider API key and reads the answer, and it never infers, calls a model or
+asks for a balance:
+
+| Answer | Health |
+|---|---|
+| `200` | healthy — the provider answers |
+| `401`, `403` | unavailable — the credential is refused |
+| `429` | unavailable — the plan is capped |
+| `5xx` | unavailable — the provider is failing |
+| timeout, unreachable | unavailable — the provider does not answer |
+
+The probe is **opt-in by configuration**: without
+`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` nothing is probed, the health
+stays unknown, and the provider is excluded from routing. The probe says
+nothing about the quota: the quota of this provider stays `UNKNOWN` and
+`UNVERIFIED`, and no health answer ever turns it into a quota number. A
+provider whose probe fails is excluded, and the observation goes stale on its
+own (three polling intervals), so a provider that stopped answering stops being
+routed to.
+
+## MiniMax Code (MCode) as the client
+
+Issue [#121](https://github.com/gazon1/quota-router/issues/121) measured the two
+aliases with **MiniMax Code 0.8.0** as the client instead of `curl`, because
+MCode is the client an operator actually runs. Both aliases answered a
+streaming agent turn and a tool call (a file write) through the pinned proxy:
+
+| Alias | Model | Streaming agent turn | Tool call | Context limit |
+|---|---|---|---|---|
+| `fast` | `minimax/MiniMax-M2.7` | answered | wrote the file | none reported by the proxy |
+| `free-coding` | `commandcode/stealth/glyph-cluster:free` | answered | wrote the file | 256000 |
+
+What the client is changes three things the `curl` probe could not show:
+
+- **MCode streams every request**, so the proxy's streamed path is the normal
+  path, not the exception.
+- **MCode calls `POST /v1/responses/input_tokens`** next to
+  `POST /v1/chat/completions`. That call produces no usage row: it is a token
+  count, not an inference.
+- **MCode cannot report usage itself.** Its own output carries the token
+  counts, but nothing reaches the controller from it, so the accounting depends
+  on the proxy-origin channel of
+  [docs/request-usage.md](./request-usage.md) (#123).
+
+The full matrix, the runbook and the gaps are in
+[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
 
 ## Credential matrix
 

@@ -30,6 +30,11 @@ services:
       - state:/state
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      # The routing mode of the smoke deployment. The base file names manual,
+      # and an environment variable outranks the configuration file, so the
+      # mode the smoke run needs is named here: the run has to exercise the
+      # policy selection path (see e2e/controller-config.yaml).
+      QUOTA_ROUTER_ROUTING__MODE: active
       # Test credentials, not secrets: the double and the proxy both accept
       # them, and no real key is in play.
       QUOTA_ROUTER_AUTH__TOKEN: e2e-controller-token
@@ -76,6 +81,15 @@ services:
       # controller of this deployment holds the same token.
       QUOTA_ROUTER_AUTH__TOKEN: e2e-controller-token
       QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
+      # The proxy-origin channel (issue #123): the rows of the requests
+      # that carry no Quota Router metadata of their own. It is closed by
+      # default; a deployment opens it by naming the aliases its proxy
+      # serves and the provider each one belongs to.
+      QUOTA_ROUTER_PROXY_ORIGIN: "fast=minimax"
+      # The credential a client has to present for the proxy to stay silent
+      # for its own attempt. A test value, not a secret: the header names it,
+      # and a client that does not know it is still accounted.
+      QUOTA_ROUTER_SELF_REPORTED_SECRET: e2e-self-reported-secret
 
   # The agent that runs inside the compose network: the second topology of
   # issue #76. The test starts it once, with the probe binary mounted in, and
@@ -94,6 +108,9 @@ services:
       # host, so this is the path an agent on the compose network uses.
       E2E_CONTROLLER_URL: http://quota-controller:8080
       E2E_PROXY_URL: http://litellm:4000
+      # The credential the proxy checks before it stays silent for this
+      # client's own attempt.
+      E2E_SELF_REPORTED_SECRET: e2e-self-reported-secret
     networks: [internal]
 
 volumes:

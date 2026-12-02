@@ -859,6 +859,34 @@ func TestUsageCallbackWiring(t *testing.T) {
 		".env.example does not declare the controller token the shim reports with")
 }
 
+// TestClientHeadersAreNotForwardedUpstream guards the one hop that could leak a
+// credential: the proxy's own header X-Quota-Router-Self-Reported carries the
+// deployment's secret (docs/request-usage.md). LiteLLM forwards client headers
+// to the provider when forward_client_headers_to_llm_api is on, so the setting
+// has to stay off in every config the deployment ships.
+func TestClientHeadersAreNotForwardedUpstream(t *testing.T) {
+	for _, path := range []string{"litellm-config.yaml", "e2e/litellm-config.yaml"} {
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err, "read %s", path)
+		var doc struct {
+			General map[string]any `yaml:"general_settings"`
+			LLM     map[string]any `yaml:"litellm_settings"`
+		}
+		require.NoError(t, yaml.Unmarshal(raw, &doc), "parse %s", path)
+		for name, section := range map[string]map[string]any{
+			"general_settings": doc.General,
+			"litellm_settings": doc.LLM,
+		} {
+			value, ok := section["forward_client_headers_to_llm_api"]
+			if !ok {
+				continue
+			}
+			assert.NotEqual(t, true, value,
+				"%s: %s.forward_client_headers_to_llm_api forwards the client's headers - and the self-reported secret - to the provider", path, name)
+		}
+	}
+}
+
 // TestEnvExampleCoversConfig reads the variables litellm-config.yaml injects and
 // requires each to be declared in .env.example, so setup cannot miss one.
 func TestEnvExampleCoversConfig(t *testing.T) {

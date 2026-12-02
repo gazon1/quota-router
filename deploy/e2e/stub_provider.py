@@ -29,7 +29,10 @@ logs go through loguru.
 Every POST is recorded in /state/calls.jsonl without its body: how many
 upstream calls happened and with which model, never a prompt, a key or a
 conversation. The model name is untrusted input, so it is recorded only when it
-is one of STUB_EXPECTED_MODELS. The path is never taken from the request: the
+is one of STUB_EXPECTED_MODELS. Whether the request carried a header of the
+Quota Router's own naming is recorded as a yes or no: a client header that
+reached the provider would be a leak of the deployment's contract, and no
+header value is ever written down. The path is never taken from the request: the
 router matches the documented paths exactly, and every handler writes its own
 constant (or "other" for the catch-all), so a prompt sent as a path can
 neither be served nor reach the log. The server's access log is off for the
@@ -101,18 +104,33 @@ def safe_model(value) -> str:
     return value if isinstance(value, str) and value in EXPECTED_MODELS else "unexpected"
 
 
-def record(path: str, m: str, body: dict, size: int) -> None:
-    """Append one call record. No body, no headers: nothing sensitive."""
+def record(path: str, m: str, body: dict, size: int, headers=None) -> None:
+    """Append one call record. No body, no header values: nothing sensitive.
+
+    The record says whether the request carried a header of the Quota Router's
+    own naming, and nothing more: a client header that reached the provider
+    would be a leak of the deployment's own contract, and the name of such a
+    header is not worth writing down. The value never is, so a secret in a
+    header cannot reach the log.
+    """
     line = json.dumps({
         "path": path,
         "mode": m,
         "model": safe_model(body.get("model")),
         "body_bytes": size,
         "stream": bool(body.get("stream")),
+        "quota_router_header": quota_router_header(headers),
         "at": time.time(),
     })
     with CALLS_FILE.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
+
+
+def quota_router_header(headers) -> bool:
+    """Whether the request carried a header of the Quota Router's own naming."""
+    if headers is None:
+        return False
+    return any(str(name).lower().startswith("x-quota-router-") for name in headers.keys())
 
 
 async def read_body(request: Request) -> tuple[bytes, dict]:
@@ -227,7 +245,7 @@ async def chat(request: Request) -> Response:
     raw, body = await read_body(request)
     m = mode()
     # recorded before it is answered, refused ones included
-    record(CHAT_PATH, m, body, len(raw))
+    record(CHAT_PATH, m, body, len(raw), request.headers)
     if m in FAILURES:
         status, message = FAILURES[m]
         return Response({"error": {"message": message}}, status_code=status)
@@ -245,7 +263,7 @@ async def other(request: Request) -> None:
     fixed 404 that repeats nothing from the request."""
     if request.method == "POST":
         raw, body = await read_body(request)
-        record("other", mode(), body, len(raw))
+        record("other", mode(), body, len(raw), request.headers)
     raise NotFoundException()
 
 

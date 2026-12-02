@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gazon1/quota-router/internal/config"
+	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -460,6 +461,7 @@ func TestPollingTargetsRejectsUnsupportedAndIncomplete(t *testing.T) {
 	}{
 		{"no adapter", config.Config{Providers: map[string]config.Provider{"other": full}}, "no quota adapter"},
 		{"no key", config.Config{Providers: map[string]config.Provider{"minimax": {BaseURL: full.BaseURL}}}, "api_key is not set"},
+		{"no url", config.Config{Providers: map[string]config.Provider{"minimax": {APIKey: full.APIKey}}}, "base_url is not set"},
 		{"wrong host", config.Config{Providers: map[string]config.Provider{"minimax": {BaseURL: "https://api.minimax.io/v1", APIKey: full.APIKey}}}, "base_url"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -475,6 +477,26 @@ func TestPollingTargetsRejectsUnsupportedAndIncomplete(t *testing.T) {
 	require.NoError(t, err, "pollingTargets")
 	require.Len(t, targets, 1)
 	assert.Equal(t, "minimax", targets[0].Name)
+}
+
+// A provider that documents no quota source is observed, not refused: the
+// observation is what the operator's unknown-quota opt-in needs. The adapter
+// makes no request, so it needs no base URL and no credential.
+func TestPollingTargetsObserveAProviderWithoutAQuotaAPI(t *testing.T) {
+	targets, err := pollingTargets(config.Config{Providers: map[string]config.Provider{
+		"commandcode": {},
+	}})
+	require.NoError(t, err, "pollingTargets")
+	require.Len(t, targets, 1)
+	assert.Equal(t, "commandcode", targets[0].Name)
+
+	snap, state := targets[0].Source.Fetch(context.Background())
+	st, reason := snap.State()
+	assert.Equal(t, quota.QuotaUnknown, st)
+	assert.Equal(t, quota.UnsupportedNoQuotaAPI, reason)
+	// Nothing was probed, so health says so: the provider is not known to be
+	// reachable, and the absence of an observation is not a healthy one.
+	assert.Equal(t, quota.HealthUnknown, state.Health)
 }
 
 // pollState reads the poll bookkeeping through its own connection, so the test

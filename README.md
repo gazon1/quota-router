@@ -117,6 +117,27 @@ scheduler or restart. It is file-configured only.
 [docs/model-catalogue.md](./docs/model-catalogue.md#recurring-unavailability-windows)
 has the fields, the overnight and DST rules, and the decision explanation.
 
+## MiniMax Code (MCode)
+
+MCode is the client an operator actually runs, and it is not a Go program: it
+cannot speak the route request and it cannot report usage. Two pieces bridge
+that gap:
+
+- **A launcher**, [deploy/mcode/run-mcode-route.sh](./deploy/mcode/run-mcode-route.sh):
+  asks the controller for one route, writes MCode a private configuration that
+  points at the proxy with the chosen alias, and runs `mcode exec --model`. It
+  fails closed on a controller outage, a `409` and a malformed answer, and the
+  model is chosen once per run, so a run cannot switch routes in the middle.
+  The configuration declares no context limit: the launcher has no verified
+  number to declare, and the catalogue holds the verified ones.
+- **The proxy-origin usage channel**, opened by
+  `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`: one usage
+  row per request MCode makes, with the decision relayed from the
+  `x-quota-router-decision-id` header the launcher sets.
+
+The measured capabilities, the acceptance matrix, the verdict and the runbook:
+[docs/mcode-byok-verification.md](./docs/mcode-byok-verification.md).
+
 ## Routing request contract
 
 [internal/routing](./internal/routing) defines the versioned agent-to-router
@@ -211,6 +232,21 @@ preference is applied last and only among candidates this order does not
 distinguish ([docs/performance-analysis.md](./docs/performance-analysis.md)).
 See
 [docs/routing-priorities.md](./docs/routing-priorities.md).
+
+## Unknown subscription quota
+
+A provider whose subscription quota cannot be established is `UNKNOWN`, and the
+selector excludes it by default: routing on a quota nobody can read is not a
+decision the policy can make on evidence. `routing.unknown_quota_opt_in` is the
+operator's explicit exception — a list of provider names (`commandcode`) or
+model ids (`commandcode/stealth/glyph-cluster:free`). An opted-in candidate is
+eligible only when every other hard constraint passes, and the quota state
+stays `UNKNOWN` everywhere: the decision reports the code
+`quota_unknown_opt_in` next to `quota_state: UNKNOWN`, and `GET /v1/status`
+lists the opt-in. Command Code's subscription quota stays unverified and
+UNKNOWN with or without the opt-in; opting in means accepting unknown
+subscription limits and provider-side 429s. See
+[docs/unknown-quota-opt-in.md](./docs/unknown-quota-opt-in.md).
 
 ## Performance analysis and the performance preference
 
@@ -433,6 +469,7 @@ environment is a startup error too.
 | `QUOTA_ROUTER_ROUTING__RESERVE_FRACTION` | `0` | Remaining-quota fraction reserved for reasoning/coding workloads, in `[0, 1]`; `0` disables it. Must be `0` or `>= low_quota_threshold`. |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__PRIORITY` | unset | Static provider preference rank; lower positive integer means higher preference |
 | `QUOTA_ROUTER_ROUTING__PROVIDERS__<PROVIDER>__MODELS__<ALIAS>` | unset | Per-provider model alias preference rank; lower positive integer means higher preference, scoped to that provider. The alias may be written with literal hyphens, with the `_H_` escape (`FREE_H_CODING` for alias `free-coding`) or with underscores (`FREE_CODING`), which the loader maps to the hyphenated catalogue alias only when unambiguous. Two variables that address one alias are rejected at startup. |
+| `QUOTA_ROUTER_ROUTING__UNKNOWN_QUOTA_OPT_IN` | unset | Comma-separated providers, or single `<provider>/<model>` ids, whose unknown subscription quota the operator accepts. Empty (the default) keeps an unknown quota ineligible. See [unknown-quota-opt-in.md](./docs/unknown-quota-opt-in.md). |
 | `QUOTA_ROUTER_SHADOW__MIN_OBSERVATION_DURATION` | `24h` | Minimum span the observations must cover before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_SHADOW__MIN_CORRELATED_OBSERVATIONS` | `100` | Minimum number of evaluations correlated to an observed request before the report may call the evidence sufficient |
 | `QUOTA_ROUTER_PERFORMANCE__ENABLED` | `false` | Let measured performance break a tie the configured order leaves open (#25) |
