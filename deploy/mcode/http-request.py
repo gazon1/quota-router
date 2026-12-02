@@ -15,6 +15,11 @@ would keep a caller waiting for as long as it likes. The answer is also read
 in pieces and no longer than the limit, so a server that streams forever
 cannot fill the memory of the caller.
 
+The url is refused when it carries a user name, a password, a query or a
+fragment. The url is in the arguments of the helper, so a process listing
+shows it, and the messages of the helper end up in the diagnostics of a run:
+only the server is named there, never the url.
+
 Usage:
     http-request.py --url <url> [--method GET|POST] [--data-file <file>]
                     [--header "Name: value"]... [--token-env <name>]
@@ -49,6 +54,55 @@ class NoAnswer(Exception):
     """The answer did not come: the deadline expired or the answer was too big."""
 
 
+def safe_endpoint(url):
+    """The server the url names, and nothing else.
+
+    The url is in the arguments of this helper, so a process listing shows it.
+    A url that names a user name, a password or a secret in its query would
+    show that secret to everybody on the machine, and the messages of the
+    helper end up in the diagnostics of a run. So only the server is named:
+    the scheme, the host and the port.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return "the server"
+    if not parts.scheme or not parts.hostname:
+        return "the server"
+    return "%s://%s%s" % (
+        parts.scheme,
+        parts.hostname,
+        ":%d" % port if port else "",
+    )
+
+
+def check_url(url):
+    """The parts of the url, if the url may be asked.
+
+    The helper is for the endpoints of the router, and those are named by a
+    path. A url that carries a user name, a password, a query or a fragment
+    is refused: the first two are credentials that a process listing would
+    show, and the last two are not part of any endpoint this helper asks.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError:
+        raise ValueError("the url cannot be read")
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("the url names no http scheme")
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise ValueError("the url carries a user name and a password")
+    if parts.query:
+        raise ValueError("the url carries a query string")
+    if parts.fragment:
+        raise ValueError("the url carries a fragment")
+    if not parts.hostname:
+        raise ValueError("the url names no host")
+    return parts
+
+
 def request(url, method, body, headers, connect_timeout, timeout, max_body):
     """The status and the body of the answer.
 
@@ -60,15 +114,10 @@ def request(url, method, body, headers, connect_timeout, timeout, max_body):
     how long the connection may take and how long the answer may take - and
     only here can they be told apart.
     """
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("the url %s names no http scheme" % url)
+    parts = check_url(url)
     host = parts.hostname
-    if not host:
-        raise ValueError("the url %s names no host" % url)
     path = parts.path or "/"
-    if parts.query:
-        path = path + "?" + parts.query
+    endpoint = safe_endpoint(url)
     deadline = time.monotonic() + connect_timeout + timeout
     if parts.scheme == "https":
         connection = http.client.HTTPSConnection(
@@ -83,13 +132,13 @@ def request(url, method, body, headers, connect_timeout, timeout, max_body):
         # The connection took part of the deadline, and the rest of the answer
         # shares what is left of it.
         if connection.sock is not None:
-            connection.sock.settimeout(_left(deadline, url))
+            connection.sock.settimeout(_left(deadline, endpoint))
         response = connection.getresponse()
         pieces = []
         size = 0
         while True:
             if connection.sock is not None:
-                connection.sock.settimeout(_left(deadline, url))
+                connection.sock.settimeout(_left(deadline, endpoint))
             chunk = response.read1(CHUNK)
             if not chunk:
                 break
@@ -98,18 +147,18 @@ def request(url, method, body, headers, connect_timeout, timeout, max_body):
             if size > max_body:
                 raise NoAnswer(
                     "the answer of %s is larger than the allowed %d bytes"
-                    % (url, max_body)
+                    % (endpoint, max_body)
                 )
         return response.status, b"".join(pieces)
     finally:
         connection.close()
 
 
-def _left(deadline, url):
+def _left(deadline, endpoint):
     """The time that is left, or the failure that says there is none."""
     left = deadline - time.monotonic()
     if left <= 0:
-        raise NoAnswer("the server at %s did not answer in time" % url)
+        raise NoAnswer("the server at %s did not answer in time" % endpoint)
     return left
 
 
@@ -182,9 +231,10 @@ def main(argv):
         return 4
     except (OSError, http.client.HTTPException) as error:
         # The reason of the failure never holds the token: the token was
-        # never in an argument.
+        # never in an argument. Nor does it hold the url: only the server is
+        # named, so a url that names a secret cannot leak it here.
         print(
-            "the server at %s did not answer: %s" % (arguments.url, error),
+            "the server at %s did not answer: %s" % (safe_endpoint(arguments.url), error),
             file=sys.stderr,
         )
         return 4

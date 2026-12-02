@@ -234,7 +234,8 @@ stop_child() {
 	# group gets a bounded grace, and then the kill that cannot be refused
 	# ends what is left of it - so the handler cannot hang on a child that
 	# ignores the signal, and the cleanup still runs.
-	harness_kill "$CHILD_PID" "$1"
+	harness_kill "$CHILD_PID" "$1" ||
+		echo "$PROG: the child group could not be ended (pid/pgid: ${HARNESS_UNSTOPPED:-})" >&2
 	CHILD_PID=""
 }
 # A signal ends the run. The EXIT trap alone would clean up and then let the

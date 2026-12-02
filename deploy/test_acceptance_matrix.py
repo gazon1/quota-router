@@ -89,6 +89,10 @@ result() {
 	printf '{"leg": "%s", "status": "%s", "detail": "%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
 }
 
+harness_kill_all() {
+	return 0
+}
+
 restore_controller() {
 	[ "$FAIL_RESTORE" = "1" ] && return 1
 	return 0
@@ -113,6 +117,10 @@ result() {
 	printf '{"leg": "%s", "status": "%s", "detail": "%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
 }
 
+harness_kill_all() {
+	return 0
+}
+
 restore_controller() {
 	return 1
 }
@@ -123,6 +131,36 @@ matrix_traps
 while true; do
 	sleep 1
 done
+'''
+
+
+# The script that cleans up with children that cannot be ended: the cleanup
+# has to name the groups that survived and say that the controller was
+# restored while they were still running.
+UNSTOPPED_SCRIPT = r'''#!/bin/sh
+. "$1"
+WORK=$2
+RESULT_FILE=$3
+MARKER=$4
+
+harness_kill_all() {
+	HARNESS_UNSTOPPED="1234/1234 5678/5678"
+	return 1
+}
+
+restore_controller() {
+	echo restored >>"$MARKER"
+	return 0
+}
+
+result() {
+	printf '{"leg": "%s", "status": "%s", "detail": "%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
+}
+
+mkdir -p "$WORK"
+matrix_cleanup
+matrix_verdict
+exit $?
 '''
 
 
@@ -233,6 +271,58 @@ class MatrixCleanupTest(unittest.TestCase):
         )
 
 
+class MatrixChildrenCleanupTest(unittest.TestCase):
+    """A cleanup that could not end the children is on record."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.script = os.path.join(self.directory.name, "unstopped.sh")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(UNSTOPPED_SCRIPT)
+        os.chmod(self.script, 0o755)
+        self.work = os.path.join(self.directory.name, "work")
+        self.result_file = os.path.join(self.directory.name, "results.jsonl")
+        self.marker = os.path.join(self.directory.name, "marker")
+
+    def run_the_cleanup(self):
+        return subprocess.run(
+            [self.script, CLEANUP, self.work, self.result_file, self.marker],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+
+    def rows(self):
+        if not os.path.exists(self.result_file):
+            return []
+        with open(self.result_file, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_the_groups_that_survived_are_named_and_the_run_fails(self):
+        process = self.run_the_cleanup()
+        rows = self.rows()
+        failures = [row for row in rows if row["leg"] == "children-cleanup"]
+        self.assertTrue(failures, "the children that survived are not on record: %s" % rows)
+        self.assertEqual(failures[0]["status"], "FAIL")
+        self.assertNotEqual(process.returncode, 0, "the run passed with children running")
+
+    def test_the_failure_names_the_pid_and_the_group(self):
+        self.run_the_cleanup()
+        detail = [row for row in self.rows() if row["leg"] == "children-cleanup"][0]["detail"]
+        self.assertIn("1234/1234", detail, "the pid and the group are not named: %s" % detail)
+        self.assertIn("5678/5678", detail, "the pid and the group are not named: %s" % detail)
+
+    def test_the_failure_says_that_the_controller_was_restored_afterwards(self):
+        self.run_the_cleanup()
+        detail = [row for row in self.rows() if row["leg"] == "children-cleanup"][0]["detail"]
+        self.assertIn("restored", detail, "the restore is not reported: %s" % detail)
+        self.assertTrue(
+            os.path.exists(self.marker), "the controller was not restored at all"
+        )
+
+
 class MatrixContractTest(unittest.TestCase):
     """The matrix uses the cleanup of the library."""
 
@@ -241,6 +331,18 @@ class MatrixContractTest(unittest.TestCase):
             text = handle.read()
         self.assertIn("matrix-cleanup.sh", text)
         self.assertIn("matrix_traps", text)
+
+    def test_the_harness_is_loaded_before_the_container_is_stopped(self):
+        # The grace of the harness is checked where the harness is loaded, so
+        # a grace that cannot bound the wait stops the run before the
+        # controller is touched.
+        with open(MATRIX, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertLess(
+            text.index('. "$REPO/deploy/mcode/harness.sh"'),
+            text.index('"$CONTAINER_HELPER" stop'),
+            "the container is stopped before the harness is loaded",
+        )
 
     def test_the_cleanup_ends_the_children_before_the_controller(self):
         with open(CLEANUP, encoding="utf-8") as handle:

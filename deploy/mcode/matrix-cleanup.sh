@@ -9,6 +9,10 @@
 # The cleanup is idempotent: the signal handler and the EXIT trap both call it,
 # and only the first one does the work.
 #
+# A cleanup that could not end the children is not a silent success: the groups
+# that survived are named, and the restore of the controller is reported as
+# the thing that happened while they were still running.
+#
 # The matrix provides what the cleanup needs: the function that starts the
 # controller again (restore_controller) and the function that writes a result
 # (result). A signal that arrives very early may find neither of them, and
@@ -24,8 +28,32 @@ matrix_cleanup() {
 	MATRIX_CLEANED=1
 	# The children first: an agent that keeps running would keep calling
 	# tools through the proxy while the controller is being restored.
-	harness_kill_all || true
+	matrix_cleanup_unstopped=""
+	if ! harness_kill_all; then
+		matrix_cleanup_unstopped=$(printf '%s' "${HARNESS_UNSTOPPED:-}" | sed -e 's/^ *//')
+	fi
+	matrix_cleanup_restored=1
 	if ! restore_controller; then
+		matrix_cleanup_restored=0
+	fi
+	if [ -n "$matrix_cleanup_unstopped" ]; then
+		# The children are still running. The controller is restored anyway -
+		# a controller that stays stopped is worse than a child that runs on
+		# - but the run has to say so: the groups that survived are named,
+		# and the operator is told that the restore happened while they were
+		# still running.
+		if [ "$matrix_cleanup_restored" = "1" ]; then
+			matrix_cleanup_detail="the child groups could not be ended (pid/pgid: $matrix_cleanup_unstopped); the controller was restored while they were still running"
+		else
+			matrix_cleanup_detail="the child groups could not be ended (pid/pgid: $matrix_cleanup_unstopped); the controller could not be restored either"
+		fi
+		if command -v result >/dev/null 2>&1 && [ -n "${RESULT_FILE:-}" ]; then
+			result "children-cleanup" FAIL "$matrix_cleanup_detail"
+		else
+			echo "$matrix_cleanup_detail" >&2
+		fi
+	fi
+	if [ "$matrix_cleanup_restored" = "0" ]; then
 		# The controller stayed stopped. The run keeps its own exit code - a
 		# signal that ended it still ends it with 130 or 143 - but the
 		# failure is on record, so the operator sees it.

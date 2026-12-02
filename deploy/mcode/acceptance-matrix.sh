@@ -664,7 +664,8 @@ code=$?
 QUOTA_ROUTER_BASE_URL="$BASE_URL"
 export QUOTA_ROUTER_BASE_URL
 set -e
-harness_kill "$stub"
+harness_kill "$stub" ||
+	echo "the stub server could not be ended (pid/pgid: ${HARNESS_UNSTOPPED:-})" >&2
 if [ "$code" -eq 5 ]; then
 	result "controller-malformed" PASS "the launcher refused a malformed decision"
 else

@@ -127,6 +127,45 @@ harness_wait "$HARNESS_PID"
 echo "code=$?"
 '''
 
+# The script that drives the harness against a group that cannot be ended: the
+# mechanism reports the group as alive, and the harness has to say so instead
+# of calling it a success.
+ALIVE_SCRIPT = '''#!/bin/sh
+. "$1"
+WORK=$2
+
+# The group of the child survives every signal, so the mechanism reports it.
+harness_group() {
+	case "$1" in
+	kill) echo alive ;;
+	pgid) echo 4242 ;;
+	*) echo gone ;;
+	esac
+}
+
+harness_start "$WORK/one.out" "$WORK/one.err" sleep 300
+first=$HARNESS_PID
+harness_start "$WORK/two.out" "$WORK/two.err" sleep 300
+second=$HARNESS_PID
+
+harness_kill "$first"
+echo "kill=$?"
+echo "children=$HARNESS_CHILDREN"
+echo "unstopped=$HARNESS_UNSTOPPED"
+
+harness_kill_all
+echo "all=$?"
+echo "unstopped=$HARNESS_UNSTOPPED"
+
+# The children are real processes: the stubbed mechanism never ends them.
+kill -9 "$first" "$second" 2>/dev/null || true
+'''
+
+# The grace of the harness. A grace that cannot bound the wait is refused
+# before the harness starts anything.
+BAD_GRACES = ("0", "-1", "nan", "inf", "1e309", "soon", "60.5")
+GOOD_GRACES = ("5", "0.5", "60")
+
 
 def state_of(pid):
     """The state of a process, or None when the process is gone."""
@@ -379,6 +418,85 @@ class HarnessChildTest(unittest.TestCase):
         self.assertFalse(
             running(int(grandchild)), "the child of the leader outlived the wait"
         )
+
+
+class UnstoppedGroupTest(unittest.TestCase):
+    """A group that cannot be ended is named, and the harness says so."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.script = os.path.join(self.directory.name, "alive.sh")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(ALIVE_SCRIPT)
+        os.chmod(self.script, 0o755)
+
+    def run_script(self):
+        process = subprocess.run(
+            [self.script, HARNESS, self.directory.name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+        return process
+
+    def lines(self, process):
+        return [line.strip() for line in process.stdout.splitlines() if line.strip()]
+
+    def test_a_group_that_survives_is_not_a_success(self):
+        process = self.run_script()
+        lines = self.lines(process)
+        self.assertIn("kill=1", lines, "the kill of a live group reported success: %s" % lines)
+        self.assertIn("all=1", lines, "the cleanup of a live group reported success: %s" % lines)
+
+    def test_the_children_that_survive_stay_owned_by_the_harness(self):
+        process = self.run_script()
+        lines = self.lines(process)
+        children = [line for line in lines if line.startswith("children=")]
+        self.assertTrue(children, "the harness forgot the children it owns: %s" % lines)
+        self.assertEqual(len(children[0].split()), 3, "a child was forgotten: %s" % children)
+
+    def test_the_groups_that_survive_are_named(self):
+        # The pid of the child and the group it leads: a cleanup that cannot
+        # say which groups survived cannot be trusted.
+        process = self.run_script()
+        lines = self.lines(process)
+        unstopped = [line for line in lines if line.startswith("unstopped=")]
+        self.assertTrue(unstopped, "the groups that survived are not named: %s" % lines)
+        self.assertIn("/4242", unstopped[0], "the group of the child is not named: %s" % lines)
+        self.assertIn("/4242", unstopped[-1], "the groups of the cleanup are not named: %s" % lines)
+
+
+class HarnessGraceTest(unittest.TestCase):
+    """The grace of the harness bounds the wait."""
+
+    def load(self, value):
+        return subprocess.run(
+            ["sh", "-c", '. "$1"', "sh", HARNESS],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            env=dict(os.environ, HARNESS_GRACE=value),
+        )
+
+    def test_a_grace_that_cannot_bound_the_wait_is_refused(self):
+        # An endless grace would wait for a child that ignores the soft signal
+        # forever, and the controller would stay stopped while it waits.
+        for value in BAD_GRACES:
+            with self.subTest(grace=value):
+                run = self.load(value)
+                self.assertNotEqual(
+                    run.returncode, 0, "the harness started with the grace %s" % value
+                )
+                self.assertIn("HARNESS_GRACE", run.stderr, "the reason was not said")
+
+    def test_an_ordinary_grace_is_accepted(self):
+        for value in GOOD_GRACES:
+            with self.subTest(grace=value):
+                run = self.load(value)
+                self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

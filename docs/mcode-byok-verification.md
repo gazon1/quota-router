@@ -431,6 +431,14 @@ is left of it is ended after the wait. The exit code is the answer of the wait
 and is not touched by that: a run that ended with 0 still ends with 0, and the
 tool call that stayed behind is gone.
 
+The grace of that sequence has to **bound** the wait, so it is checked where
+the harness is loaded — before the matrix stops the container or starts a
+child. `HARNESS_GRACE` has to be a number of seconds between 0 and 60: a
+grace of `inf` would wait for a child that ignores the soft signal forever,
+and the controller would stay stopped while the wait never ends. A grace that
+cannot bound the wait is refused with exit code 2 and a message that names the
+variable and the range.
+
 ### The secrets are not in the arguments
 
 The controller's bearer token and the proxy's master key give access to the
@@ -441,6 +449,13 @@ token in the open. Every request therefore goes through
 read from the environment, the header is built inside the helper, and the
 arguments of the helper name only the *variable* that holds it. No failure
 message of it ever holds a token.
+
+The **url** is in the arguments of the helper, so it is held to the same rule:
+a url that names a user name, a password, a query or a fragment is refused
+(exit code 2), because the first two are credentials that a process listing
+would show and the last two are not part of any endpoint the helper asks. The
+messages of the helper name the **server** — scheme, host and port — and never
+the url, so a failure message cannot leak what the url held.
 
 The helper is bounded by **one deadline** and by the size of the answer. A
 socket timeout bounds a single read, so a server that dribbles its answer out
@@ -464,6 +479,14 @@ A controller that could not be started again is not hidden by `|| true`: the
 run keeps its own exit code — a signal still ends it with 130 or 143 — and
 the failure is written as its own result row, so the fact that the controller
 stayed stopped is on record for whoever reads the diagnostics.
+
+The same is true of the children. A group that is still running after the kill
+that cannot be refused is **not** a successful cleanup: the child stays in the
+list the harness owns, the group is named as `pid/pgid`, and the cleanup writes
+its own `FAIL` row (`children-cleanup`) that says the controller was restored
+while those groups were still running. The restore happens anyway — a
+controller that stays stopped is worse than a child that runs on — but the run
+fails because of it, and the operator sees which groups survived.
 
 ### The queue of the usage reports is bounded
 

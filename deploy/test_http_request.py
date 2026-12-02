@@ -164,6 +164,54 @@ class RequestTest(unittest.TestCase):
         return found
 
 
+class UrlSafetyTest(unittest.TestCase):
+    """The url of the helper may not carry a secret.
+
+    The url is in the arguments of the helper, so a process listing shows it,
+    and the messages of the helper end up in the diagnostics of a run. A url
+    that names a user name, a password or a secret in its query is refused,
+    and the messages name the server and not the url.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def run_helper(self, url, *arguments):
+        return subprocess.run(
+            [HELPER, "--url", url] + list(arguments),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_a_url_with_a_user_name_is_refused(self):
+        run = self.run_helper("http://operator:the-password@127.0.0.1:9/v1/route")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertNotIn("operator", run.stderr)
+        self.assertNotIn("the-password", run.stderr)
+
+    def test_a_url_with_a_query_is_refused(self):
+        run = self.run_helper("http://127.0.0.1:9/v1/route?token=the-secret")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertNotIn("the-secret", run.stderr)
+        self.assertNotIn("token", run.stderr)
+
+    def test_a_url_with_a_fragment_is_refused(self):
+        run = self.run_helper("http://127.0.0.1:9/v1/route#the-secret")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertNotIn("the-secret", run.stderr)
+
+    def test_a_failure_names_the_server_and_not_the_url(self):
+        # The server cannot be reached, so the helper says where it tried.
+        # The path of the url stays out of the message.
+        run = self.run_helper("http://127.0.0.1:9/the-path-of-the-url")
+        self.assertEqual(run.returncode, 4)
+        self.assertIn("127.0.0.1:9", run.stderr)
+        self.assertNotIn("/the-path-of-the-url", run.stderr)
+        self.assertNotIn("the-path-of-the-url", run.stderr)
+
+
 class ScriptContractTest(unittest.TestCase):
     """The scripts of the harness never put a secret into an argument."""
 

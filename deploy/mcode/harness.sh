@@ -26,10 +26,34 @@ except OSError as error:
 
 # How long a child gets to end by itself after the soft signal, before the
 # kill that cannot be refused is sent to the whole group.
+#
+# The value is checked here, where the harness is loaded and before anything
+# is started: a grace that never ends would wait for a child that ignores the
+# soft signal forever, and the controller would stay stopped while the wait
+# never ends. So a grace that cannot bound the wait stops the harness here,
+# with a message that says what is wrong.
 HARNESS_GRACE=${HARNESS_GRACE:-5}
+if ! python3 -c '
+import math
+import sys
+
+try:
+    grace = float(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if math.isfinite(grace) and 0 < grace <= 60 else 1)
+' "$HARNESS_GRACE" 2>/dev/null; then
+	echo "HARNESS_GRACE must be a number of seconds between 0 and 60, but it is '$HARNESS_GRACE'" >&2
+	exit 2
+fi
 
 # The children that may still be running.
 HARNESS_CHILDREN=""
+
+# The groups that could not be ended. Every entry names the pid of the child
+# and the group it leads as "pid/pgid": a group that keeps running has to be
+# named, not forgotten, because the cleanup reports it.
+HARNESS_UNSTOPPED=""
 
 # harness_start <out> <err> <command...>: the child runs in the background
 # and its pid is left in $HARNESS_PID.
@@ -59,7 +83,13 @@ harness_wait() {
 		harness_pgid=$1
 	fi
 	wait "$1" || harness_code=$?
-	harness_group clean "$harness_pgid" "$HARNESS_GRACE" >/dev/null 2>&1 || true
+	harness_clean_state=$(harness_group clean "$harness_pgid" "$HARNESS_GRACE" 2>/dev/null) ||
+		harness_clean_state="alive"
+	if [ "$harness_clean_state" != "gone" ]; then
+		# The leader is gone, but its group still runs. The pid cannot be
+		# reached any more, so the group is named for the cleanup.
+		harness_record_unstopped "$1" "$harness_pgid"
+	fi
 	harness_forget "$1"
 	return $harness_code
 }
@@ -79,6 +109,12 @@ harness_forget() {
 		fi
 	done
 	HARNESS_CHILDREN="$harness_remaining"
+}
+
+# harness_record_unstopped <pid> <pgid>: the group of the child still runs, so
+# it is named for whoever cleans up.
+harness_record_unstopped() {
+	HARNESS_UNSTOPPED="$HARNESS_UNSTOPPED $1/$2"
 }
 
 # harness_group <what> <pid> [signal] [seconds]: what is left of a child.
@@ -110,6 +146,7 @@ import os
 import signal
 import sys
 import time
+import math
 
 what = sys.argv[1]
 pid = int(sys.argv[2])
@@ -120,6 +157,11 @@ if what == "kill":
     grace = float(sys.argv[4])
 elif what in ("clean", "wait"):
     grace = float(sys.argv[3])
+
+if not math.isfinite(grace) or not 0 < grace <= 60:
+    # A grace that never ends would wait for a child that ignores the soft
+    # signal forever: the wait has to be bounded, or the cleanup never ends.
+    raise SystemExit("the grace of the harness is not a number of seconds between 0 and 60")
 
 
 def fields_of(number):
@@ -286,20 +328,38 @@ harness_wait_for() {
 #
 # The leader is reaped when it is gone, so the shell that waits for it is not
 # left waiting for a process that cannot end.
+#
+# A group that is still running after the kill is not a success: the child
+# stays in the list of the children the harness owns, the group is named, and
+# the call fails. A cleanup that cannot say which groups survived is a
+# cleanup that cannot be trusted.
 harness_kill() {
 	harness_kill_signal=${2:-TERM}
 	harness_kill_state=$(harness_group kill "$1" "$harness_kill_signal" "$HARNESS_GRACE") ||
 		harness_kill_state="alive"
 	if [ "$harness_kill_state" = "gone" ]; then
 		wait "$1" 2>/dev/null || true
+		harness_forget "$1"
+		return 0
 	fi
-	harness_forget "$1"
+	harness_kill_pgid=$(harness_group pgid "$1" 2>/dev/null) || harness_kill_pgid=""
+	if [ -z "$harness_kill_pgid" ] || [ "$harness_kill_pgid" = "none" ]; then
+		harness_kill_pgid=$1
+	fi
+	harness_record_unstopped "$1" "$harness_kill_pgid"
+	return 1
 }
 
 # harness_kill_all: every child the harness still owns.
+#
+# The children that could not be ended are named in HARNESS_UNSTOPPED and the
+# call fails: the groups that keep running are what the caller has to hear
+# about before the controller is restored.
 harness_kill_all() {
+	HARNESS_UNSTOPPED=""
+	harness_kill_failed=0
 	for harness_child in $HARNESS_CHILDREN; do
-		harness_kill "$harness_child"
+		harness_kill "$harness_child" || harness_kill_failed=1
 	done
-	HARNESS_CHILDREN=""
+	return $harness_kill_failed
 }
