@@ -323,12 +323,17 @@ class SignalTest(unittest.TestCase):
         listener.listen(1)
         self.addCleanup(listener.close)
         self.address = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        # The launcher is in its route request once the controller has the
+        # connection. The temporary files alone would say too little: they
+        # appear before the launcher has even installed its signal handlers.
+        self.connected = threading.Event()
 
         def accept_and_wait():
             try:
                 connection, _ = listener.accept()
             except OSError:
                 return
+            self.connected.set()
             with connection:
                 time.sleep(30)
 
@@ -362,11 +367,9 @@ class SignalTest(unittest.TestCase):
         process = self.run_launcher()
         # The launcher has to be in its route request before the signal
         # arrives, or the test would measure something else.
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if os.listdir(self.temporary):
-                break
-            time.sleep(0.05)
+        self.assertTrue(
+            self.connected.wait(30), "the launcher never asked the controller"
+        )
         # The signal goes to the launcher alone: a child that also got it
         # would hide a launcher that waits for its child.
         process.send_signal(number)
@@ -600,6 +603,103 @@ class SignalDuringMCodeTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.temporary), [], "the temporary files are left behind")
         self.wait_until_gone(mcode_pid)
         self.wait_until_gone(child_pid)
+
+
+class ChildGroupTest(unittest.TestCase):
+    """The child of the launcher leads its own process group.
+
+    A signal ends the run, and the run has to leave nothing behind: the
+    child and the tool call it started. A shell's job control cannot be
+    relied on for that - it needs a terminal, and dash refuses it without
+    one - so the launcher gives the child its own process group itself.
+
+    The child also has to take the default SIGINT: a shell ignores SIGINT
+    in a background command, and a signal that is ignored cannot be
+    forwarded to the child, so the run would keep going.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.temporary = os.path.join(self.directory.name, "tmp")
+        os.mkdir(self.temporary)
+        self.config = os.path.join(self.directory.name, "config.yaml")
+        self.pid_file = os.path.join(self.directory.name, "mcode.pid")
+        self.interrupt_file = os.path.join(self.directory.name, "mcode.interrupt")
+        # A fake MCode that reports the interrupt it got and then stops.
+        self.mcode = os.path.join(self.directory.name, "mcode")
+        with open(self.mcode, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "trap 'echo INT >\"$FAKE_MCODE_INTERRUPT\"; exit 130' INT\n"
+                "echo $$ >\"$FAKE_MCODE_PID\"\n"
+                "while true; do sleep 1; done\n"
+            )
+        os.chmod(self.mcode, 0o755)
+        StubController.body = json.dumps(GOOD_DECISION).encode("utf-8")
+        StubController.requests = []
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), StubController)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.address = "http://127.0.0.1:%d" % self.server.server_port
+
+    def start(self):
+        environment = dict(os.environ)
+        environment.update({
+            "TMPDIR": self.temporary,
+            "QUOTA_ROUTER_BASE_URL": self.address,
+            "QUOTA_ROUTER_AUTH__TOKEN": "token",
+            "LITELLM_BASE_URL": "http://127.0.0.1:4000",
+            "LITELLM_MASTER_KEY": "master",
+            "MCODE_BIN": self.mcode,
+            "FAKE_MCODE_CONFIG": self.config,
+            "FAKE_MCODE_PID": self.pid_file,
+            "FAKE_MCODE_INTERRUPT": self.interrupt_file,
+        })
+        process = subprocess.Popen(
+            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not os.path.exists(self.pid_file):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(self.pid_file), "MCode never started")
+        with open(self.pid_file, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+        self.addCleanup(self.stop, process, pid)
+        return process, pid
+
+    def stop(self, process, pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        process.kill()
+        process.communicate()
+
+    def test_the_child_leads_its_own_process_group(self):
+        _, pid = self.start()
+        self.assertEqual(
+            os.getpgid(pid), pid,
+            "the child shares the launcher's process group, so nothing can "
+            "stop the tool calls it started",
+        )
+
+    def test_an_interrupt_reaches_the_child(self):
+        process, _ = self.start()
+        process.send_signal(signal.SIGINT)
+        try:
+            process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("the launcher did not stop after SIGINT")
+        self.assertEqual(process.returncode, 130)
+        self.assertTrue(
+            os.path.exists(self.interrupt_file),
+            "the child never got the interrupt the launcher got",
+        )
 
 
 if __name__ == "__main__":

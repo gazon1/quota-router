@@ -247,11 +247,27 @@ trap cleanup EXIT
 trap on_interrupt INT
 trap on_terminate TERM
 
-# Every background child of this launcher leads its own process group. A signal
-# then reaches the whole group, so a tool call MCode had started stops with the
+# Every child of this launcher leads its own process group. A signal then
+# reaches the whole group, so a tool call MCode had started stops with the
 # run instead of outliving it. The group kill falls back to the child alone, so
-# a shell without job control still stops MCode itself.
-set -m
+# a shell without job control still stops the child itself.
+#
+# A shell's job control cannot be relied on for this: it needs a terminal, and
+# dash refuses it without one ("can't access tty"), so on a machine without a
+# terminal every child would share the launcher's group and the group kill
+# would have nothing to kill. The child therefore sets the group itself.
+#
+# The child also takes the default SIGINT. A shell ignores SIGINT in a
+# background command when job control is off, and an ignored signal cannot be
+# forwarded: the run would keep going after the operator pressed Ctrl-C.
+CHILD_WRAPPER='import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.setpgid(0, 0)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as error:
+    sys.stderr.write("%s: %s\n" % (sys.argv[1], error.strerror))
+    raise SystemExit(127)'
 
 # The route request. The capabilities are what the run needs, not what MCode
 # might use: the launcher never sends a prompt, a tool payload or a source
@@ -292,7 +308,7 @@ PY
 # gone, so an interrupted run would keep waiting for a controller that never
 # answers.
 set +e
-curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
+python3 -c "$CHILD_WRAPPER" curl -sS -o "$WORKDIR/decision.json" -w '%{http_code}' \
 	--connect-timeout "$CONNECT_TIMEOUT" --max-time "$REQUEST_TIMEOUT" \
 	-X POST "${QUOTA_ROUTER_BASE_URL%/}/v1/route" \
 	-H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
@@ -367,7 +383,7 @@ fi
 # MCode runs in the background for the same reason the route request does: a
 # signal has to reach the launcher at once, and the launcher stops the child
 # itself. MCode's own exit code is the launcher's exit code.
-"$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
+python3 -c "$CHILD_WRAPPER" "$MCODE_BIN" exec --config "$WORKDIR/config.yaml" \
 	--model "custom_provider:litellm/$DECISION" "$@" &
 CHILD_PID=$!
 set +e
