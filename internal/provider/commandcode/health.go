@@ -88,6 +88,11 @@ func (a *Adapter) probe(ctx context.Context) (quota.Health, quota.HealthReason) 
 // listing holds what the account may call, and that changes. What must not
 // change is the shape, because a body that is not a listing says nothing
 // about the provider at all.
+//
+// The kind of the object is part of that shape: the endpoint answers with a
+// list, and an answer that calls itself something else - an error, say - is
+// not a listing even when it carries models. A body with no kind at all is
+// refused for the same reason.
 func listingOK(body []byte) bool {
 	var listing struct {
 		Object string `json:"object"`
@@ -96,6 +101,9 @@ func listingOK(body []byte) bool {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &listing); err != nil {
+		return false
+	}
+	if listing.Object != "list" {
 		return false
 	}
 	// The list has to be there: a body without it is not a listing, whatever

@@ -764,6 +764,44 @@ class ProxyOriginTest(unittest.TestCase):
         named["model_group"] = "minimax/MiniMax-M2.7"
         self.assertEqual(shim.build_report(named, False, False)["provider"], "minimax")
 
+    def test_the_alias_names_the_provider_of_the_mapping(self):
+        # The group is the alias the request was routed under, and the
+        # deployment named the provider of that alias.
+        aliased = proxy_payload()
+        aliased["model_group"] = "fast"
+        self.assertEqual(shim.build_report(aliased, False, False)["provider"], "minimax")
+
+    def test_a_model_without_a_group_names_its_own_provider(self):
+        # A request that carries no model group is read by its model: the
+        # callback can name the model, so it has to be able to name the
+        # provider of it too.
+        bare = proxy_payload()
+        del bare["model_group"]
+        bare["model"] = "minimax/MiniMax-M2.7"
+        report = shim.build_report(bare, False, False)
+        self.assertEqual(report["provider"], "minimax")
+        self.assertEqual(report["model"], "minimax/MiniMax-M2.7")
+
+    def test_an_alias_in_the_model_names_the_provider_of_the_mapping(self):
+        bare = proxy_payload()
+        del bare["model_group"]
+        bare["model"] = "fast"
+        self.assertEqual(shim.build_report(bare, False, False)["provider"], "minimax")
+
+    def test_a_request_without_a_group_and_without_a_model_is_not_reported(self):
+        # There is no name to read the provider from, so there is no report.
+        bare = proxy_payload()
+        del bare["model_group"]
+        del bare["model"]
+        self.assertIsNone(shim.build_report(bare, False, False))
+
+    def test_a_model_that_names_no_provider_is_not_reported(self):
+        # The provider of a bare model name is unknown, and it is not guessed.
+        bare = proxy_payload()
+        del bare["model_group"]
+        bare["model"] = "MiniMax-M2.7"
+        self.assertIsNone(shim.build_report(bare, False, False))
+
     def test_a_payload_without_a_call_id_is_not_reported(self):
         # There is no identity to name the request by, so nothing is sent.
         anonymous = proxy_payload()

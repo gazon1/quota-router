@@ -6,6 +6,14 @@
 # run is reported as SKIPPED, never as a pass, and a leg that fails is a
 # failure of the product, not of the operator's setup.
 #
+# The exit code is the verdict of the run:
+#   0    every leg passed, was skipped or informed - the run is complete
+#   1    a leg failed
+#   2    the matrix was called wrongly
+#   3    no leg failed, but the run left a gap in the coverage
+#   130  the run was interrupted (SIGINT)
+#   143  the run was terminated (SIGTERM)
+#
 # Usage:
 #   QUOTA_ROUTER_BASE_URL=http://127.0.0.1:18091 \
 #   QUOTA_ROUTER_AUTH__TOKEN=... \
@@ -834,14 +842,13 @@ fi
 
 echo
 echo "== results: $RESULT_FILE"
-python3 - "$RESULT_FILE" <<'PY'
-import collections, json, sys
-counts = collections.Counter()
-with open(sys.argv[1], encoding="utf-8") as handle:
-    for line in handle:
-        line = line.strip()
-        if line:
-            counts[json.loads(line)["status"]] += 1
-for status, count in sorted(counts.items()):
-    print("%6d %s" % (count, status))
-PY
+# The cleanup runs before the verdict, not after it: a controller that could
+# not be started again is a failure of the run, and the run has to fail
+# because of it. The cleanup is idempotent, so the trap that ends the script
+# finds the work already done.
+matrix_cleanup
+set +e
+matrix_verdict
+verdict=$?
+set -e
+exit "$verdict"

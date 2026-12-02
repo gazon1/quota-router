@@ -262,11 +262,19 @@ A request that arrives without metadata is then reported under the
 |---|---|
 | `request_id` | `proxy-<call id>` — the proxy's own call id, prefixed so a proxy-origin row can never be mistaken for a row an agent reported. |
 | `attempt` | `1`. The call is the attempt: the proxy makes one attempt per call, and the number keeps the identity unique in the store. |
-| `provider` | The provider the deployment named for the alias. A request whose provider cannot be named is **not reported** — nothing is guessed. |
+| `provider` | The provider of the name the request was routed under: the provider the deployment named for the alias, or the prefix of a model id that carries one (`minimax/MiniMax-M2.7` → `minimax`). The name is the model group if the proxy set one, and the model otherwise. A request whose provider cannot be named is **not reported** — nothing is guessed. |
 | `model` | The alias the caller asked for. |
 | `source` | `litellm.proxy`, so a deployment can tell the rows the proxy reported from the rows an agent reported. |
 | `decision_id` | **Absent, always.** The proxy never saw the routing decision, so the row says nothing about one. A decision id is never invented. |
 | `route_source` | Absent, for the same reason: the proxy cannot say whether the route came from the controller or was a manual one. |
+
+The provider is read from the name the request was routed under, and the name
+is the **model group** if the proxy set one and the **model** otherwise. The
+callback can read the model when the group is missing, so it has to be able to
+read the provider from the same place: a request of a model that names its own
+provider (`minimax/MiniMax-M2.7`) would otherwise be dropped for a reason that
+does not hold. A name that names no provider — neither through the opt-in nor
+through its own prefix — is still not reported.
 
 Two rules keep the channel from double counting:
 

@@ -40,6 +40,45 @@ matrix_cleanup() {
 	return 0
 }
 
+# matrix_verdict: the exit code of the run, from the results it wrote.
+#
+# A run that failed is not a successful run. A leg that failed says the
+# product did not do what the operator needs, and a gap says the run covered
+# less than it was asked to cover. Both are non-zero, and the code says which
+# one it was:
+#
+#   0  every leg passed, was skipped or informed - the run is complete
+#   1  a leg failed
+#   3  no leg failed, but the run left a gap in the coverage
+#
+# The verdict is read after the cleanup, because the cleanup writes a result
+# of its own: a controller that could not be started again is a failure of the
+# run, and the run has to fail because of it.
+#
+# A signal keeps its own code: the run that a signal ended is 130 or 143,
+# whatever the results say.
+matrix_verdict() {
+	if [ -z "${RESULT_FILE:-}" ] || [ ! -f "$RESULT_FILE" ]; then
+		return 0
+	fi
+	python3 - "$RESULT_FILE" <<'PY'
+import collections, json, sys
+
+counts = collections.Counter()
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line:
+            counts[json.loads(line)["status"]] += 1
+for status, count in sorted(counts.items()):
+    print("%6d %s" % (count, status))
+if counts["FAIL"]:
+    sys.exit(1)
+if counts["GAP"]:
+    sys.exit(3)
+PY
+}
+
 # matrix_traps: the handlers of the signals and of the end of the run.
 matrix_traps() {
 	trap 'matrix_cleanup; exit 130' INT

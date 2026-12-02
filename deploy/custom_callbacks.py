@@ -462,15 +462,23 @@ def _proxy_provider(payload):
     it. A model id that carries one ("minimax/MiniMax-M2.7") names its own.
     Nothing is guessed: a request whose provider cannot be named is not
     reported at all.
+
+    The name is the one the request was routed under: the model group if the
+    proxy set one, and the model otherwise. The callback can read the model
+    when the group is missing, so the provider has to be read from the same
+    place - otherwise the request of a model that names its own provider
+    would be dropped for a reason that does not hold.
     """
-    alias = _text(payload.get("model_group"))
-    if not alias:
+    name = _text(payload.get("model_group"))
+    if not name:
+        name = _text(payload.get("model"))
+    if not name:
         return None
-    mapped = _proxy_origin_aliases().get(alias)
+    mapped = _proxy_origin_aliases().get(name)
     if mapped:
         return mapped
-    if "/" in alias:
-        return alias.split("/", 1)[0]
+    if "/" in name:
+        return name.split("/", 1)[0]
     return None
 
 
@@ -572,7 +580,7 @@ def build_report(payload, stream, failed, call_id=""):
             # so it is left out rather than guessed.
             log.warning(
                 "the request for %s names no provider, so its usage is not reported",
-                _safe(_text(payload.get("model_group"))),
+                _safe(_model(payload)),
             )
             return None
     if not _fits_key(request_id):

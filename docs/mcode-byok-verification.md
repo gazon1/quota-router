@@ -293,6 +293,28 @@ every way out of the script — including a signal. That was measured, not
 assumed: a `SIGTERM` sent while the container was down left it running again
 (the script ended with exit 143).
 
+### The exit code is the verdict of the run
+
+A run that failed may not look like a successful one. The matrix therefore ends
+with the verdict of its own results: a leg that failed, or a controller that
+could not be started again, is written as a `FAIL` and the script ends with a
+non-zero code; a run with no failure but with a gap in the coverage ends with
+the code of an incomplete run. A signal keeps its own code — 130 for `SIGINT`,
+143 for `SIGTERM` — even when the restore failed as well: the failure is on
+record in the result file, and the code still says which signal ended the run.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every leg passed, was skipped or informed — the run is complete |
+| 1 | a leg failed |
+| 2 | the matrix was called wrongly |
+| 3 | no leg failed, but the run left a gap in the coverage |
+| 130 / 143 | the run was interrupted (`SIGINT` / `SIGTERM`) |
+
+The verdict is read after the cleanup, not before it: the cleanup writes a
+result of its own when the controller stayed stopped, so the run fails because
+of it.
+
 The session resume leg is the launcher leg with an identity: the first run
 creates the MCode session and is invocation-scoped, the next two name that
 session and have to show the same controller session id, the same MCode session

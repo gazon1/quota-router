@@ -231,6 +231,9 @@ func TestAMalformedAnswerExcludesTheProvider(t *testing.T) {
 		{"models that are not a list", `{"data":"stealth/glyph-cluster:free"}`},
 		{"a model without an id", `{"object":"list","data":[{"object":"model"}]}`},
 		{"a json array", `[{"id":"stealth/glyph-cluster:free"}]`},
+		{"an object that calls itself an error", `{"object":"error","data":[{"id":"some-error-id"}]}`},
+		{"an object without a kind", `{"data":[{"id":"stealth/glyph-cluster:free"}]}`},
+		{"an object that calls itself something else", `{"object":"models","data":[{"id":"stealth/glyph-cluster:free"}]}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

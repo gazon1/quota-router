@@ -12,6 +12,7 @@ cleanup does and in which order.
 The controller that stayed stopped has to be visible afterwards, and the exit
 code of the run must stay the one that says which signal it was.
 """
+import json
 import os
 import signal
 import subprocess
@@ -67,6 +68,57 @@ restore_controller() {
 mkdir -p "$WORK"
 harness_start "$WORK/child.out" "$WORK/child.err" sleep 300
 echo "$HARNESS_PID" >"$CHILD_FILE"
+matrix_traps
+while true; do
+	sleep 1
+done
+'''
+
+
+# The script that reads a verdict: it writes one result and then asks the
+# library what the run of that result is worth. The restore of the controller
+# fails when the script is told to, so the run can be a failure of its own.
+VERDICT_SCRIPT = r'''#!/bin/sh
+. "$1"
+WORK=$2
+RESULT_FILE=$3
+STATUS=$4
+FAIL_RESTORE=$5
+
+result() {
+	printf '{"leg": "%s", "status": "%s", "detail": "%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
+}
+
+restore_controller() {
+	[ "$FAIL_RESTORE" = "1" ] && return 1
+	return 0
+}
+
+mkdir -p "$WORK"
+result "leg-one" "$STATUS" "the leg did what it expected"
+matrix_cleanup
+matrix_verdict
+exit $?
+'''
+
+
+# The script that waits for a signal: the restore of the controller fails, so
+# the run ends with a failure of its own and with the code of the signal.
+SIGNAL_SCRIPT = r'''#!/bin/sh
+. "$1"
+WORK=$2
+RESULT_FILE=$3
+
+result() {
+	printf '{"leg": "%s", "status": "%s", "detail": "%s"}\n' "$1" "$2" "$3" >>"$RESULT_FILE"
+}
+
+restore_controller() {
+	return 1
+}
+
+mkdir -p "$WORK"
+result "leg-one" PASS "the leg did what it expected"
 matrix_traps
 while true; do
 	sleep 1
@@ -199,6 +251,112 @@ class MatrixContractTest(unittest.TestCase):
         files = body.index('rm -rf "${WORK:-}"')
         self.assertLess(children, restore, "the controller is restored before the children end")
         self.assertLess(restore, files, "the temporary files go before the controller is restored")
+
+    def test_the_matrix_cleans_up_before_it_asks_for_the_verdict(self):
+        # The cleanup writes a result of its own - a controller that stayed
+        # stopped - so the verdict has to be read after it.
+        with open(MATRIX, encoding="utf-8") as handle:
+            text = handle.read()
+        cleanup = text.rindex("matrix_cleanup")
+        verdict = text.rindex("matrix_verdict")
+        self.assertLess(cleanup, verdict, "the verdict is read before the cleanup")
+        self.assertIn('exit "$verdict"', text, "the run does not end with the verdict")
+
+
+class MatrixVerdictTest(unittest.TestCase):
+    """The exit code of the run is the verdict of its results.
+
+    A run that failed is not a successful run: a leg that failed and a
+    controller that stayed stopped both have to be visible in the exit code,
+    and a signal keeps the code that says which signal it was.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.script = os.path.join(self.directory.name, "verdict.sh")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(VERDICT_SCRIPT)
+        os.chmod(self.script, 0o755)
+        self.work = os.path.join(self.directory.name, "work")
+        self.result_file = os.path.join(self.directory.name, "results.jsonl")
+
+    def run_the_matrix(self, status="PASS", fail_restore="0"):
+        process = subprocess.run(
+            [
+                self.script,
+                CLEANUP,
+                self.work,
+                self.result_file,
+                status,
+                fail_restore,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+        return process
+
+    def rows(self):
+        if not os.path.exists(self.result_file):
+            return []
+        with open(self.result_file, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_a_run_that_passed_ends_with_zero(self):
+        process = self.run_the_matrix("PASS")
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_a_failed_leg_ends_the_run_with_a_failure(self):
+        process = self.run_the_matrix("FAIL")
+        self.assertNotEqual(process.returncode, 0)
+
+    def test_a_gap_leaves_the_run_incomplete(self):
+        # A gap is not a failure of the product, but the run covered less than
+        # it was asked to cover, so it is not a complete run either.
+        process = self.run_the_matrix("GAP")
+        self.assertEqual(process.returncode, 3)
+
+    def test_a_controller_that_stayed_stopped_fails_the_run(self):
+        process = self.run_the_matrix("PASS", "1")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertTrue(
+            any(
+                row["leg"] == "controller-restore" and row["status"] == "FAIL"
+                for row in self.rows()
+            ),
+            "the controller that stayed stopped is not on record: %s" % self.rows(),
+        )
+
+    def test_a_signal_keeps_its_own_code_even_when_the_restore_fails(self):
+        script = os.path.join(self.directory.name, "signal.sh")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(SIGNAL_SCRIPT)
+        os.chmod(script, 0o755)
+        process = subprocess.Popen(
+            [script, CLEANUP, self.work, self.result_file],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(process.kill)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stderr.close)
+        time.sleep(2)
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal did not end the run")
+        self.assertEqual(process.returncode, 143)
+        self.assertTrue(
+            any(
+                row["leg"] == "controller-restore" and row["status"] == "FAIL"
+                for row in self.rows()
+            ),
+            "the controller that stayed stopped is not on record: %s" % self.rows(),
+        )
 
 
 if __name__ == "__main__":
