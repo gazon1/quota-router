@@ -1,0 +1,761 @@
+{
+  "config_acceptance": {
+    "accepted": [
+      "disable_cooldowns",
+      "num_retries",
+      "retry_policy",
+      "allowed_fails",
+      "allowed_fails_policy",
+      "cooldown_time",
+      "fallbacks",
+      "health_check_interval",
+      "health_check_concurrency"
+    ],
+    "not_enabled_in_production": true,
+    "probe_result": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit-model",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "1",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-model-api-base": "http://stub/b/v1",
+        "x-litellm-model-group": "fit/backup",
+        "x-litellm-model-name": "openai/fit-upstream-b",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "startup_only": [
+      "disable_cooldowns",
+      "retry_policy",
+      "allowed_fails",
+      "allowed_fails_policy",
+      "cooldown_time",
+      "health_check_interval",
+      "health_check_concurrency"
+    ],
+    "verified_behaviors": [
+      "fallbacks",
+      "num_retries=0"
+    ]
+  },
+  "cooldown_auth": {
+    "first": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-model-name": "openai/fit-upstream-a"
+      },
+      "status": 401
+    },
+    "second": {
+      "body": {
+        "error": {
+          "code": "429",
+          "message": "No deployments available for selected model, Try again in 30 seconds. All deployments for selected model are in cooldown. Passed model=fit/fast. pre-call-checks=False, cooldown_list=['<deployment-id>']",
+          "param": null,
+          "type": "all_deployments_in_cooldown"
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "retry-after": "30",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY"
+      },
+      "status": 429
+    },
+    "verdict": "MASKED_AUTH_CAUSE"
+  },
+  "cooldown_disabled": {
+    "first": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-model-name": "openai/fit-upstream-a"
+      },
+      "status": 401
+    },
+    "second": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-model-name": "openai/fit-upstream-a"
+      },
+      "status": 401
+    },
+    "verdict": "ORIGINAL_CAUSE_PRESERVED"
+  },
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "failure_matrix": {
+    "auth_401": {
+      "mode": "auth401",
+      "result": {
+        "body": {
+          "error": {
+            "code": "401",
+            "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "authentication_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 401
+      },
+      "upstream_calls": 1
+    },
+    "chat_completions": {
+      "mode": "ok",
+      "result": {
+        "body": {
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "message": {
+                "content": "pong",
+                "role": "assistant"
+              },
+              "provider_specific_fields": {}
+            }
+          ],
+          "created": 1700000000,
+          "id": "chatcmpl-fit-ok",
+          "model": "fit/fast",
+          "object": "chat.completion",
+          "usage": {
+            "completion_tokens": 1,
+            "prompt_tokens": 3,
+            "total_tokens": 4
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-model-api-base": "http://stub/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-name": "openai/fit-upstream-a",
+          "x-litellm-version": "1.110.0"
+        },
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "connection_reset": {
+      "mode": "reset",
+      "result": {
+        "body": {
+          "error": {
+            "code": "500",
+            "message": "litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "internal_server_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 500
+      },
+      "upstream_calls": 1
+    },
+    "forbidden_403": {
+      "mode": "forbidden403",
+      "result": {
+        "body": {
+          "error": {
+            "code": "403",
+            "message": "litellm.APIError: APIError: OpenAIException - provider permission denied\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "permission_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 403
+      },
+      "upstream_calls": 1
+    },
+    "invalid_alias": {
+      "mode": "n/a",
+      "result": {
+        "body": {
+          "error": {
+            "code": "400",
+            "message": "/chat/completions: Invalid model name passed in model=does/not-exist. Call `/v1/models` to view available models for your key.",
+            "param": null,
+            "provider_specific_fields": {
+              "error": "/chat/completions: Invalid model name passed in model=does/not-exist. Call `/v1/models` to view available models for your key."
+            },
+            "type": "invalid_request_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY"
+        },
+        "status": 400
+      },
+      "upstream_calls": 0
+    },
+    "minimax_2056": {
+      "mode": "minimax2056",
+      "result": {
+        "body": {
+          "error": {
+            "code": "429",
+            "message": "litellm.RateLimitError: RateLimitError: OpenAIException - Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "throttling_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 429
+      },
+      "upstream_calls": 1
+    },
+    "rate_429": {
+      "mode": "rate429",
+      "result": {
+        "body": {
+          "error": {
+            "code": "429",
+            "message": "litellm.RateLimitError: RateLimitError: OpenAIException - rate limit reached\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "throttling_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 429
+      },
+      "upstream_calls": 1
+    },
+    "server_503": {
+      "mode": "down503",
+      "result": {
+        "body": {
+          "error": {
+            "code": "503",
+            "message": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "internal_server_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 503
+      },
+      "upstream_calls": 1
+    },
+    "stream_partial": {
+      "mode": "stream_partial",
+      "result": {
+        "bytes": 802,
+        "events": [
+          "chunk",
+          "chunk",
+          "chunk",
+          "error",
+          "[DONE]"
+        ],
+        "headers": {
+          "Transfer-Encoding": "chunked",
+          "cache-control": "no-cache",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "text/event-stream; charset=utf-8",
+          "llm_provider-cache-control": "no-cache",
+          "x-accel-buffering": "no",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-model-api-base": "http://stub/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-name": "openai/fit-upstream-a",
+          "x-litellm-response-cost-discount-amount": "0.0",
+          "x-litellm-response-cost-input": "0.0",
+          "x-litellm-response-cost-margin-amount": "0.0",
+          "x-litellm-response-cost-margin-percent": "0.0",
+          "x-litellm-response-cost-original": "0.0",
+          "x-litellm-response-cost-output": "0.0",
+          "x-litellm-response-cost-tool-usage": "0.0",
+          "x-litellm-version": "1.110.0"
+        },
+        "read_error": "",
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "stream_tool_partial": {
+      "mode": "stream_tool_partial",
+      "result": {
+        "bytes": 757,
+        "events": [
+          "chunk",
+          "chunk",
+          "error",
+          "[DONE]"
+        ],
+        "headers": {
+          "Transfer-Encoding": "chunked",
+          "cache-control": "no-cache",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "text/event-stream; charset=utf-8",
+          "llm_provider-cache-control": "no-cache",
+          "x-accel-buffering": "no",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-model-api-base": "http://stub/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-name": "openai/fit-upstream-a",
+          "x-litellm-response-cost-discount-amount": "0.0",
+          "x-litellm-response-cost-input": "0.0",
+          "x-litellm-response-cost-margin-amount": "0.0",
+          "x-litellm-response-cost-margin-percent": "0.0",
+          "x-litellm-response-cost-original": "0.0",
+          "x-litellm-response-cost-output": "0.0",
+          "x-litellm-response-cost-tool-usage": "0.0",
+          "x-litellm-version": "1.110.0"
+        },
+        "read_error": "",
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "timeout": {
+      "mode": "timeout",
+      "result": {
+        "body": {
+          "error": {
+            "code": "408",
+            "message": "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value=1.0, time taken=1.0 seconds\n\nDeployment Info: request_timeout: None\ntimeout: None\nstream_timeout: None\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "invalid_request_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 408
+      },
+      "upstream_calls": 1
+    },
+    "truncated_nonstream": {
+      "mode": "truncated",
+      "result": {
+        "body": {
+          "error": {
+            "code": "500",
+            "message": "litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "internal_server_error"
+          }
+        },
+        "headers": {
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-model-name": "openai/fit-upstream-a"
+        },
+        "status": 500
+      },
+      "upstream_calls": 1
+    }
+  },
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "issue": "gazon1/quota-router#135",
+  "litellm_version": "1.110.0",
+  "plugin_probe": {
+    "empty_candidate_result": {
+      "body": {
+        "error": {
+          "code": "500",
+          "message": "No deployments left after routing-plugin filtering. candidate_models=[]",
+          "param": null,
+          "type": "internal_server_error"
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY"
+      },
+      "status": 500
+    },
+    "empty_candidate_upstream_calls": 0,
+    "fail_closed": true,
+    "import": "router_settings.plugins -> fit_plugin.plugin",
+    "served": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit/fast",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "0",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-model-api-base": "http://stub/a/v1",
+        "x-litellm-model-group": "fit/fast",
+        "x-litellm-model-name": "openai/fit-upstream-a",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    }
+  },
+  "quota_plugin_matrix": {
+    "cases": {
+      "all_exhausted": {
+        "reason": "no_eligible_candidate",
+        "status": 500,
+        "upstream_calls": 0
+      },
+      "concurrent": {
+        "all_chose": "b",
+        "requests": 24
+      },
+      "endpoint_unavailable": {
+        "reason": "snapshot_unavailable",
+        "status": 500,
+        "upstream_calls": 0
+      },
+      "endpoint_unavailable_last_known_good": {
+        "fresh_before_failure": true,
+        "upstream_calls": 0,
+        "verdict": "immediate fail closed on failed refresh; last-known-good was not served"
+      },
+      "fallback_quota_policy": {
+        "upstream_calls": 1,
+        "verdict": "plugin ran on the fallback group and failed closed; no bypass"
+      },
+      "missing_from_snapshot": {
+        "status": 500,
+        "upstream_calls": 0
+      },
+      "partial_stream": {
+        "upstream_calls": 1
+      },
+      "producer_epoch_restart": {
+        "accepted_version": 1,
+        "verdict": "a new producer epoch may restart version numbering without being read as a rollback"
+      },
+      "producer_rollback": {
+        "producer_status": 409,
+        "verdict": "Go rejects a same-epoch rollback; the last valid snapshot remains usable"
+      },
+      "request_immutability": {
+        "messages": true,
+        "stream": true,
+        "tools": true
+      },
+      "same_session_candidates": {
+        "first": "http://stub/a/v1",
+        "note": "RoutingPlugin filters candidates; native affinity is not a durable lease",
+        "same_deployment": true,
+        "second": "http://stub/a/v1"
+      },
+      "snapshot_churn": {
+        "mixed_versions": 0,
+        "only_200_or_500": true,
+        "published_versions": 20,
+        "requests": 40,
+        "versioned_decisions_at_least": true
+      },
+      "snapshot_corrupt": {
+        "reason": "snapshot_unavailable",
+        "status": 500,
+        "upstream_calls": 0
+      },
+      "snapshot_stale": {
+        "reason": "snapshot_unavailable",
+        "status": 500,
+        "upstream_calls": 0
+      },
+      "stale_rewind": {
+        "status_while_stale": 500,
+        "verdict": "a replayed older version invalidates the cache; requests fail closed until a newer version arrives"
+      },
+      "worst_window_and_unknown": {
+        "chosen": "b"
+      }
+    },
+    "decision_owner": "Python plugin reads the snapshot and decides; it does not call a Go selector endpoint",
+    "eligible_pool": "not measured; pool mode returns all eligible candidates under the same policy",
+    "exact_selection": "candidate narrowed to the Python decision",
+    "go_reference": {
+      "candidates": [
+        "openai/fit-upstream-a",
+        "openai/fit-upstream-b",
+        "openai/fit-upstream-c"
+      ],
+      "eligible": [
+        "openai/fit-upstream-b"
+      ],
+      "mode": "exact",
+      "reason": "eligible",
+      "selected": "openai/fit-upstream-b",
+      "version": 30
+    },
+    "lifecycle": {
+      "cache_instances": 1,
+      "close_registered": true,
+      "reload_probe": "no public Proxy reload hook was exercised; one module import per proxy"
+    },
+    "parity_scope": "quota eligibility, priority order and reserve only; not the full Go selector",
+    "policy_inputs": "FIT_POLICY_MODE and FIT_TASK_CLASS are server-owned env inputs, not request metadata",
+    "policy_version": "fixture quota-eligibility v1; not the Go routing.v1 selector",
+    "reserve_parity": {
+      "coding": {
+        "go_eligible": [
+          "openai/fit-upstream-b"
+        ],
+        "match": true,
+        "plugin_eligible": [
+          "openai/fit-upstream-b"
+        ],
+        "served_status": 200
+      },
+      "reasoning": {
+        "go_eligible": [
+          "openai/fit-upstream-b"
+        ],
+        "match": true,
+        "plugin_eligible": [
+          "openai/fit-upstream-b"
+        ],
+        "served_status": 200
+      },
+      "routine": {
+        "go_eligible": [
+          "openai/fit-upstream-a",
+          "openai/fit-upstream-b"
+        ],
+        "match": true,
+        "plugin_eligible": [
+          "openai/fit-upstream-a",
+          "openai/fit-upstream-b"
+        ],
+        "served_status": 200
+      }
+    },
+    "snapshot_contract": {
+      "fields": [
+        "producer_epoch",
+        "version",
+        "observed_at",
+        "accounts",
+        "content_hash"
+      ],
+      "hash_owner": "the plugin recomputes a canonical hash from parsed fields; the producer content_hash is advisory",
+      "max_age_seconds": 30,
+      "producer_invariant": "single writer per epoch; a retired epoch cannot return",
+      "replacement": "Go publishes one immutable snapshot under a mutex",
+      "rollback_policy": "same-epoch rollback, same-version content conflict, or a retired producer epoch invalidates the cache",
+      "unknown_or_stale_is_ineligible": true,
+      "version_monotonic_per_epoch": true
+    }
+  },
+  "retry_after": {
+    "cooldown_observed": "a then b, then b again",
+    "declared_header": "Retry-After: 1",
+    "first": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit-model",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "1",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-model-api-base": "http://stub/b/v1",
+        "x-litellm-model-group": "fit",
+        "x-litellm-model-name": "openai/fit-upstream-b",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "second": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "headers": {
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "0",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-model-api-base": "http://stub/b/v1",
+        "x-litellm-model-group": "fit",
+        "x-litellm-model-name": "openai/fit-upstream-b",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "verdict": "the first response is the automatic failover answer, not the 429"
+  },
+  "status": "PASS",
+  "version": ""
+}
