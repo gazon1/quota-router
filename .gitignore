@@ -10,3 +10,6 @@ config.yaml
 build/
 __pycache__/
 *.pyc
+
+# The partial report of a SPIKE_ONLY run; the committed fixture is the full one.
+docs/fixtures/litellm-spike/spike-report-partial.json

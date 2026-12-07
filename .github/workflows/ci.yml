@@ -57,4 +57,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: the usage callback shim's tests
-        run: python3 -m unittest discover -s deploy -p "test_*.py"
+        # Discovery does not recurse into a directory that is not a package,
+        # so the spikes' own test directories are named one by one.
+        run: |
+          python3 -m unittest discover -s deploy -p "test_*.py"
+          python3 -m unittest discover -s deploy/litellm-fit -p "test_*.py"
+          python3 -m unittest discover -s deploy/litellm-spike -p "test_*.py"
