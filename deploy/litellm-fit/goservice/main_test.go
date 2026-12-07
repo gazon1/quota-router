@@ -1,12 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
 
 func fixtureSnapshot(accounts ...account) snapshot {
-	return snapshot{Version: 7, ObservedAt: time.Now().UTC(), Accounts: accounts}
+	return snapshot{ProducerEpoch: "test", Version: 7, ObservedAt: time.Now().UTC(), Accounts: accounts}
 }
 
 func TestDecideWorstWindowAndUnknown(t *testing.T) {
@@ -16,7 +20,7 @@ func TestDecideWorstWindowAndUnknown(t *testing.T) {
 		account{Deployment: "openai/deploy-c", Status: "unknown", Windows: map[string]float64{"5h": 100, "weekly": 100}},
 	)
 	candidates := []string{"openai/deploy-a", "openai/deploy-b", "openai/deploy-c", "openai/not-in-snapshot"}
-	got := decide(snap, "normal", time.Now().UTC(), candidates, "exact", "")
+	got := decide(snap, "normal", time.Now().UTC(), candidates, "exact", "routine")
 	if got.Selected != "openai/deploy-b" {
 		t.Fatalf("selected %q, want deploy-b: %+v", got.Selected, got)
 	}
@@ -43,7 +47,7 @@ func TestDecideFailsClosed(t *testing.T) {
 		), mode: "unavailable", now: now},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := decide(tc.snap, tc.mode, tc.now, []string{"openai/deploy-a"}, "exact", "")
+			got := decide(tc.snap, tc.mode, tc.now, []string{"openai/deploy-a"}, "exact", "routine")
 			if got.Selected != "" || len(got.Eligible) != 0 {
 				t.Fatalf("state was not closed: %+v", got)
 			}
@@ -57,7 +61,7 @@ func TestDecidePoolKeepsAllEligibleAndNeverAdds(t *testing.T) {
 		account{Deployment: "openai/deploy-b", Status: "known", Windows: map[string]float64{"5h": 65, "weekly": 40}},
 		account{Deployment: "openai/deploy-extra", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 100}},
 	)
-	got := decide(snap, "normal", time.Now().UTC(), []string{"openai/deploy-a", "openai/deploy-b"}, "pool", "")
+	got := decide(snap, "normal", time.Now().UTC(), []string{"openai/deploy-a", "openai/deploy-b"}, "pool", "routine")
 	if len(got.Eligible) != 2 || got.Eligible[0] != "openai/deploy-a" || got.Eligible[1] != "openai/deploy-b" {
 		t.Fatalf("eligible %v, want the two candidates only", got.Eligible)
 	}
@@ -71,7 +75,7 @@ func TestDecideUsesPriorityNotCandidateOrder(t *testing.T) {
 		account{Deployment: "openai/deploy-z", Status: "known", Priority: 1, Windows: map[string]float64{"5h": 100, "weekly": 100}},
 		account{Deployment: "openai/deploy-y", Status: "known", Priority: 2, Windows: map[string]float64{"5h": 100, "weekly": 100}},
 	)
-	got := decide(snap, "normal", time.Now().UTC(), []string{"openai/deploy-y", "openai/deploy-z"}, "exact", "")
+	got := decide(snap, "normal", time.Now().UTC(), []string{"openai/deploy-y", "openai/deploy-z"}, "exact", "routine")
 	if got.Selected != "openai/deploy-z" {
 		t.Fatalf("selected %q, want priority deployment z: %+v", got.Selected, got)
 	}
@@ -117,5 +121,68 @@ func TestDecideFullEligibleSetMatchesReserve(t *testing.T) {
 				t.Fatalf("%s eligible %v, want %v", tc.class, got.Eligible, tc.want)
 			}
 		}
+	}
+}
+
+func postState(t *testing.T, s *service, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.handleSetState(rec, httptest.NewRequest(http.MethodPost, "/__state", strings.NewReader(body)))
+	return rec
+}
+
+func stateBody(t *testing.T, snap snapshot) string {
+	t.Helper()
+	raw, err := json.Marshal(state{Mode: "normal", Snapshot: snap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestSetStateRejectsSameEpochRollback(t *testing.T) {
+	s := &service{lastVersion: map[string]int{}}
+	if rec := postState(t, s, stateBody(t, fixtureSnapshot())); rec.Code != http.StatusOK {
+		t.Fatalf("first state status %d: %s", rec.Code, rec.Body)
+	}
+	older := fixtureSnapshot()
+	older.Version = 6
+	if rec := postState(t, s, stateBody(t, older)); rec.Code != http.StatusConflict {
+		t.Fatalf("rollback status %d, want 409", rec.Code)
+	}
+}
+
+func TestSetStateAcceptsNewEpochRestart(t *testing.T) {
+	s := &service{lastVersion: map[string]int{}}
+	old := fixtureSnapshot()
+	old.Version = 900
+	if rec := postState(t, s, stateBody(t, old)); rec.Code != http.StatusOK {
+		t.Fatalf("old epoch status %d: %s", rec.Code, rec.Body)
+	}
+	fresh := fixtureSnapshot()
+	fresh.ProducerEpoch = "restarted"
+	fresh.Version = 1
+	if rec := postState(t, s, stateBody(t, fresh)); rec.Code != http.StatusOK {
+		t.Fatalf("new epoch status %d: %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSetStateRejectsUnknownWindow(t *testing.T) {
+	s := &service{lastVersion: map[string]int{}}
+	snap := fixtureSnapshot(account{Deployment: "d", Status: "known", Windows: map[string]float64{"5h": 1, "weekly": 1, "monthly": 1}})
+	if rec := postState(t, s, stateBody(t, snap)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown window status %d, want 400", rec.Code)
+	}
+}
+
+func TestContentHashIsStableAcrossEncoding(t *testing.T) {
+	a := canonicalize(snapshot{ProducerEpoch: "e", Version: 1, ObservedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Accounts: []account{{Deployment: "d", Status: "known", Priority: 1, Windows: map[string]float64{"5h": 10, "weekly": 20}}}})
+	b := canonicalize(snapshot{ProducerEpoch: "e", Version: 1, ObservedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Accounts: []account{{Deployment: "d", Status: "known", Priority: 1, Windows: map[string]float64{"weekly": 20, "5h": 10}}}})
+	rawA, _ := json.Marshal(a)
+	rawB, _ := json.Marshal(b)
+	if string(rawA) != string(rawB) {
+		t.Fatalf("canonical encoding differs:\n%s\n%s", rawA, rawB)
 	}
 }

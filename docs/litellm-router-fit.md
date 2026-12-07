@@ -27,14 +27,20 @@ Proven on the pinned image:
 
 - the public plugin runs for an ordinary alias and sees real deployment candidates;
 - a background cache reads the Go snapshot, so the request path has no Go or
-  disk I/O;
+  disk I/O; diagnostics are written outside the snapshot lock;
 - the plugin makes the quota decision itself and narrows candidates;
 - UNKNOWN, stale, corrupt and unavailable state fail closed with no upstream call;
 - fallback runs the plugin again and cannot bypass the quota filter;
 - partial content/tool streams surface an SSE error after delivered chunks;
 - concurrent requests saw one immutable cached version;
-- exact and eligible-pool modes both work, and one fixture matches the Go
-  reference decision.
+- exact mode narrows to one candidate and one fixture matches the Go quota
+  reference decision;
+- a same-epoch version rollback and a same-version content change both fail
+  closed, and a new producer epoch may restart version numbering;
+- a producer replaying an older version while the number is still accepted
+  makes the cache unhealthy; requests fail closed until a newer version arrives;
+- a connection reset before any response is surfaced as a provider `500` with
+  exactly one upstream attempt.
 
 Not proven:
 
@@ -43,11 +49,14 @@ Not proven:
 - fail-closed errors are generic `500` routing-plugin errors, not an actionable
   controller vocabulary;
 - parity covers only the quota filter, priority and reserve rule, not the full
-  Go selector corpus;
+  Go selector corpus (the Go side is still a fixture selector, not the
+  production `routing.v1` selector);
 - full selector parity (affinity, performance hysteresis, overrides, manual and
   shadow mode) was not tested.
 - plugin lifecycle under a LiteLLM reload has no supported public hook here;
-  module-level imports and duplicate cache threads are recorded, not solved.
+  module-level imports and duplicate cache threads are recorded, not solved;
+- routing mode and task class are server-owned environment inputs in this
+  spike, not a proven production way to classify an individual request.
 
 Keep the Controller as the durable lease/audit owner for now. Do not enable
 inference retries, cross-model fallbacks, cooldowns or DB-backed model
@@ -73,7 +82,7 @@ The three decisions are separate:
 | Public plugin reach for an ordinary alias | Invoked before deployment selection for `model: fit/pool`; the probe recorded real `openai/fit-upstream-*` candidates and session metadata |
 | Candidate mutation | `RoutingContext.candidate_models` is a list of `litellm_params.model` values; an empty list gives `500 No deployments left after routing-plugin filtering`, with 0 upstream calls |
 | Prompt/metadata exposure | `raw_messages`, `structured_messages` and `metadata` are exposed to the plugin; a production plugin would have to avoid reading or copying them |
-| Plugin with session metadata | `metadata.session_id` reached the plugin; serializing all proxy metadata failed on the non-JSON `UserAPIKeyAuth`, so a plugin must read only named keys. Native session affinity alongside the plugin remains unproven |
+| Plugin with session metadata | `metadata.session_id` reaches the plugin, but this spike takes routing mode and task class from server-owned environment inputs and does not read client metadata. Serializing all proxy metadata failed on the non-JSON `UserAPIKeyAuth`, so any future reader must read only named keys. Native session affinity alongside the plugin remains unproven |
 | Poller outage | A fresh cached snapshot is not used after the refresh fails; the request fails closed immediately. This is stricter than serving last-known-good until TTL expiry |
 | Plugin lifecycle | One module import and one cache instance; `close()` is registered with `atexit`. The pinned Proxy exposes no public reload hook in this probe, so reload duplication is not claimed solved |
 | Request immutability | Provider double received identical `messages` and `tools`; streaming stayed off. Proxy metadata is not forwarded by this provider adapter, so the check is limited to the payload the provider sees |
@@ -81,20 +90,27 @@ The three decisions are separate:
 The quota matrix also runs 20 snapshot versions against concurrent requests. A
 decision is accepted only when it names one version and its chosen deployment
 matches that full snapshot; stale or empty snapshots fail closed. The report
-separates `published_versions` from `observed_versions`; it does not claim that
-every published version was observed. No request saw a mixture of two versions.
+records `published_versions` and whether enough versioned decisions were
+observed to prove no mixed versions; it does not claim every published version
+was observed. No request saw a mixture of two versions.
 
 Reserve is part of both implementations. The parity fixture compares the full
 eligible set for `routine`, `coding` and `reasoning`: both implementations leave
 `a` eligible for routine and exclude its reserved 8% window for coding and
 reasoning. The plugin does not outsource this rule to LiteLLM's pool selector.
+Each task class runs in its own proxy with `FIT_TASK_CLASS` set by the harness;
+the request cannot choose a different class through metadata.
 
 The ordinary-alias plugin probe and the quota-policy matrix are part of the
 committed `probe-report.json`. The failure matrix below deliberately runs without
-a plugin so its failure semantics are those of the production config.
+a plugin so its failure semantics are those of the production config. The
+plugin probe does not enable `session_affinity`: a Routing Plugin replaces the
+shortcut affinity path, so pairing them would not prove lease behaviour.
 
-The quota-policy probe uses this temporary config and the in-memory cache in
-`deploy/litellm-fit/probe.py`:
+The quota-policy probe uses this temporary config. The plugin lives in
+`deploy/litellm-fit/plugin/fit_plugin.py`; the pure validation and eligibility
+functions live in `deploy/litellm-fit/plugin/quota_policy.py` and are unit
+tested without Docker by `deploy/litellm-fit/test_quota_policy.py`:
 
 ```yaml
 router_settings:
@@ -106,14 +122,27 @@ router_settings:
 ```python
 async def run(self, context: RoutingContext) -> RoutingContext:
     snapshot = self.cache.current()      # in-memory; no request-path I/O
-    eligible = self.eligible(snapshot, context.candidate_models, task_class)
-    context.candidate_models = eligible[:1] if exact else eligible
+    eligible = quota_policy.eligible(snapshot, context.candidate_models, TASK_CLASS)
+    context.candidate_models = eligible[:1] if POLICY_MODE == "exact" else eligible
     return context
 ```
 
-The cache is filled by a background thread before requests. The request path
-performs no Go call and no disk read. The full implementation is in
-`deploy/litellm-fit/probe.py` and the report records the outcomes.
+`POLICY_MODE` and `TASK_CLASS` are server-owned environment inputs. The cache is
+filled by a background thread before requests. The request path performs no Go
+call, no disk read and holds the snapshot lock only to read one immutable
+snapshot. `probe.py` mounts every `plugin/*.py` file next to the Proxy config;
+nothing is written into `probe.py` as a string.
+
+The snapshot contract is `producer_epoch + version + content_hash`. Go hashes
+its logical snapshot fields and publishes the hash; the plugin only validates
+that the fields are present and well-formed. Within one epoch, a lower version
+or a changed payload under the same version makes the cache unhealthy and
+requests fail closed. A new epoch is allowed to restart version numbering, which
+is what a producer restart does.
+
+`probe.py` stores only a stable report: volatile headers, timestamps, elapsed
+times and stub call traces are stripped, so re-running the probe diffs only on
+behaviour changes. Full traces stay in the temporary run directory.
 
 The plugin import is a **supported public interface in this release**, not an
 internal monkey-patch. The important limit is not importability: the hook can
@@ -140,6 +169,7 @@ failure.
 | Provider `503` | `503 internal_server_error` | 1 | no |
 | Timeout | `408 invalid_request_error`, message names the timeout | 1 | no |
 | Invalid model alias | `400` | 0 | no |
+| Connection reset before response | `500 internal_server_error` naming a connection error | 1 | no |
 | Truncated non-stream response | `500 internal_server_error` | 1 | no |
 | Stream fails after content | `200` SSE: chunks, then an SSE `error`, then `[DONE]` | 1 | no |
 | Stream fails after a tool-call chunk | `200` SSE: chunks, then an SSE `error`, then `[DONE]` | 1 | no |
