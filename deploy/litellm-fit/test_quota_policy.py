@@ -46,6 +46,12 @@ class ParseSnapshotTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quota_policy.parse_snapshot(raw_snapshot(accounts=bad_status))
 
+    def test_rejects_unknown_window_name(self):
+        accounts = [{"deployment": "a", "status": "known",
+                     "windows": {"5h": 1, "weekly": 1, "monthly": 1}}]
+        with self.assertRaises(ValueError):
+            quota_policy.parse_snapshot(raw_snapshot(accounts=accounts))
+
     def test_requires_content_hash(self):
         raw = raw_snapshot()
         del raw["content_hash"]

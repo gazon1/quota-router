@@ -71,6 +71,8 @@ def parse_snapshot(raw: object) -> dict:
         windows = account.get("windows")
         if not isinstance(windows, dict):
             raise ValueError("windows")
+        if set(windows) != {"5h", "weekly"}:
+            raise ValueError("window")
         values = {}
         for name in ("5h", "weekly"):
             value = windows.get(name)
