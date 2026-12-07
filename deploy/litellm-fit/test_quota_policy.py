@@ -85,6 +85,12 @@ class ParseSnapshotTest(unittest.TestCase):
         self.assertEqual(quota_policy.parse_snapshot(forward)["content_hash"],
                          quota_policy.parse_snapshot(backward)["content_hash"])
 
+    def test_content_identity_normalizes_timestamp_offsets(self):
+        zulu = raw_snapshot(observed_at="2026-12-07T12:00:00Z")
+        offset = raw_snapshot(observed_at="2026-12-07T15:00:00+03:00")
+        self.assertEqual(quota_policy.parse_snapshot(zulu)["content_hash"],
+                         quota_policy.parse_snapshot(offset)["content_hash"])
+
 
 class AcceptTest(unittest.TestCase):
     def snap(self, version, epoch="e1", content_hash=None):
