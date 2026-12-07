@@ -670,8 +670,9 @@
       ],
       "hash_owner": "the plugin recomputes a canonical hash from parsed fields; the producer content_hash is advisory",
       "max_age_seconds": 30,
+      "producer_invariant": "single writer per epoch; a retired epoch cannot return",
       "replacement": "Go publishes one immutable snapshot under a mutex",
-      "rollback_policy": "same epoch rollback or same-version content conflict invalidates the cache",
+      "rollback_policy": "same-epoch rollback, same-version content conflict, or a retired producer epoch invalidates the cache",
       "unknown_or_stale_is_ineligible": true,
       "version_monotonic_per_epoch": true
     }

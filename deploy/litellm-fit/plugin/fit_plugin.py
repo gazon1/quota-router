@@ -48,6 +48,7 @@ class SnapshotCache:
         self.lock = threading.Lock()
         self.snapshot = None
         self.seen = None
+        self.retired_epochs: set[str] = set()
         self.audit = []
         self.stopping = False
         self.healthy = False
@@ -64,8 +65,10 @@ class SnapshotCache:
             try:
                 candidate = self.fetch()
                 with self.lock:
-                    self.snapshot, self.healthy = accept(self.seen, candidate)
-                    if self.healthy:
+                    self.snapshot, self.healthy = accept(self.seen, candidate, self.retired_epochs)
+                    if self.healthy and self.snapshot is not None:
+                        if self.seen is not None and self.snapshot["producer_epoch"] != self.seen["producer_epoch"]:
+                            self.retired_epochs.add(self.seen["producer_epoch"])
                         self.seen = self.snapshot
                     healthy = self.healthy
                 cache_record = {"producer_epoch": candidate["producer_epoch"],

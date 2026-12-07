@@ -139,7 +139,14 @@ producer's own `content_hash` field is advisory and is never trusted for
 same-version conflict detection. Within one epoch, a lower version or a changed
 payload under the same version makes the cache unhealthy and requests fail
 closed, even if the producer reuses its old hash. A new epoch is allowed to
-restart version numbering, which is what a producer restart does.
+restart version numbering, which is what a producer restart does. Once an epoch
+is replaced it is retired: a later snapshot carrying a retired epoch is treated
+as a stale-instance replay and fails closed. This assumes a single writer per
+epoch; multiple producers would need a fencing token rather than an epoch alone.
+
+The snapshot schema is strict: unknown top-level fields, unknown account fields
+and unknown quota-window names are rejected, so a contract change cannot pass
+silently.
 
 `probe.py` stores only a stable report: volatile headers, timestamps, elapsed
 times and stub call traces are stripped, so re-running the probe diffs only on

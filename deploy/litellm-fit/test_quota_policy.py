@@ -52,6 +52,16 @@ class ParseSnapshotTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quota_policy.parse_snapshot(raw_snapshot(accounts=accounts))
 
+    def test_rejects_unknown_snapshot_field(self):
+        with self.assertRaises(ValueError):
+            quota_policy.parse_snapshot(raw_snapshot(extra="surprise"))
+
+    def test_rejects_unknown_account_field(self):
+        accounts = [{"deployment": "a", "status": "known", "priority": 1,
+                     "windows": {"5h": 1, "weekly": 1}, "extra": 1}]
+        with self.assertRaises(ValueError):
+            quota_policy.parse_snapshot(raw_snapshot(accounts=accounts))
+
     def test_requires_content_hash(self):
         raw = raw_snapshot()
         del raw["content_hash"]
@@ -124,6 +134,13 @@ class AcceptTest(unittest.TestCase):
         current = self.snap(900)
         candidate = self.snap(1, epoch="e2")
         self.assertEqual(quota_policy.accept(current, candidate), (candidate, True))
+
+    def test_retired_epoch_cannot_return(self):
+        current = self.snap(1, epoch="e2")
+        stale = self.snap(900, epoch="e1")
+        self.assertEqual(quota_policy.accept(current, stale, {"e1"}), (None, False))
+        self.assertEqual(quota_policy.accept(current, self.snap(2, epoch="e2")),
+                         (self.snap(2, epoch="e2"), True))
 
 
 class EligibleTest(unittest.TestCase):

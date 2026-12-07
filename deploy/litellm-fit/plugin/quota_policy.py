@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 
 MAX_AGE_SECONDS = 30
 TASK_CLASSES = ("routine", "coding", "reasoning")
+SNAPSHOT_FIELDS = {"producer_epoch", "version", "observed_at", "reserve_fraction", "accounts", "content_hash"}
+ACCOUNT_FIELDS = {"deployment", "status", "priority", "windows"}
 
 
 def content_hash(snapshot: dict) -> str:
@@ -33,6 +35,8 @@ def parse_snapshot(raw: object) -> dict:
     """Validate the fixture contract strictly; any malformed field is fatal."""
     if not isinstance(raw, dict):
         raise ValueError("snapshot")
+    if set(raw) - SNAPSHOT_FIELDS:
+        raise ValueError("unknown snapshot field")
     producer_epoch = raw.get("producer_epoch")
     if not isinstance(producer_epoch, str) or not producer_epoch:
         raise ValueError("producer_epoch")
@@ -59,6 +63,8 @@ def parse_snapshot(raw: object) -> dict:
     for account in accounts:
         if not isinstance(account, dict):
             raise ValueError("account")
+        if set(account) - ACCOUNT_FIELDS:
+            raise ValueError("unknown account field")
         deployment = account.get("deployment")
         if not isinstance(deployment, str) or not deployment or deployment in seen:
             raise ValueError("deployment")
@@ -89,7 +95,8 @@ def parse_snapshot(raw: object) -> dict:
     return parsed
 
 
-def accept(seen: dict | None, candidate: dict) -> tuple[dict | None, bool]:
+def accept(seen: dict | None, candidate: dict,
+           retired_epochs: set[str] | frozenset[str] = frozenset()) -> tuple[dict | None, bool]:
     """Return the snapshot to publish and whether it is healthy.
 
     ``seen`` is the last accepted identity, kept even while the cache is
@@ -101,6 +108,10 @@ def accept(seen: dict | None, candidate: dict) -> tuple[dict | None, bool]:
     if seen is None:
         return candidate, True
     if candidate["producer_epoch"] != seen["producer_epoch"]:
+        # A producer epoch that has already been retired must not come back:
+        # that is a split-brain or stale-instance replay, not a restart.
+        if candidate["producer_epoch"] in retired_epochs:
+            return None, False
         return candidate, True
     if candidate["version"] < seen["version"]:
         return None, False
