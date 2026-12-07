@@ -1,0 +1,954 @@
+{
+  "config_acceptance": {
+    "accepted": [
+      "disable_cooldowns",
+      "num_retries",
+      "retry_policy",
+      "allowed_fails",
+      "allowed_fails_policy",
+      "cooldown_time",
+      "fallbacks",
+      "health_check_interval",
+      "health_check_concurrency"
+    ],
+    "not_enabled_in_production": true,
+    "probe_result": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit-model",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "elapsed_ms": 359,
+      "headers": {
+        "Connection": "close",
+        "content-length": "284",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 11:00:42 GMT",
+        "llm_provider-content-length": "278",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 11:00:43 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "1",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-call-id": "e7770365-bf5a-4f12-b944-94382d695bde",
+        "x-litellm-callback-duration-ms": "0.0",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-group": "fit/backup",
+        "x-litellm-model-id": "ee97e261982aea730d7ca59f79fcda62b325127bdc4ee552e13fb5ca81682a96",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-overhead-duration-ms": "294.9591",
+        "x-litellm-response-duration-ms": "344.98095512390137",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    }
+  },
+  "cooldown_auth": {
+    "first": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "elapsed_ms": 499,
+      "headers": {
+        "Connection": "close",
+        "content-length": "259",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 11:00:04 GMT",
+        "llm_provider-content-length": "78",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 11:00:05 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-call-id": "fa8de9f1-70f8-42b9-a821-4ea223dd1c95",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-response-cost": "0",
+        "x-litellm-timeout": "6000.0"
+      },
+      "status": 401
+    },
+    "second": {
+      "body": {
+        "error": {
+          "code": "429",
+          "message": "No deployments available for selected model, Try again in 30 seconds. All deployments for selected model are in cooldown. Passed model=fit/fast. pre-call-checks=False, cooldown_list=['82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256']",
+          "param": null,
+          "type": "all_deployments_in_cooldown"
+        }
+      },
+      "elapsed_ms": 9,
+      "headers": {
+        "Connection": "close",
+        "content-length": "337",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 11:00:04 GMT",
+        "retry-after": "30",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-call-id": "7ee93a8b-b338-4c35-be0c-e1e329a242d2",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-response-cost": "0"
+      },
+      "status": 429
+    },
+    "verdict": "MASKED_AUTH_CAUSE"
+  },
+  "cooldown_disabled": {
+    "first": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "elapsed_ms": 460,
+      "headers": {
+        "Connection": "close",
+        "content-length": "259",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 10:59:45 GMT",
+        "llm_provider-content-length": "78",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 10:59:46 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-call-id": "60ba81b2-c2d7-4e35-ad2d-6b8c8db2a9d6",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-response-cost": "0",
+        "x-litellm-timeout": "6000.0"
+      },
+      "status": 401
+    },
+    "second": {
+      "body": {
+        "error": {
+          "code": "401",
+          "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+          "param": null,
+          "type": "authentication_error"
+        }
+      },
+      "elapsed_ms": 27,
+      "headers": {
+        "Connection": "close",
+        "content-length": "259",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 10:59:45 GMT",
+        "llm_provider-content-length": "78",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 10:59:46 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-call-id": "043f9abf-fbbb-4224-bbee-8dd69211e92f",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-response-cost": "0",
+        "x-litellm-timeout": "6000.0"
+      },
+      "status": 401
+    },
+    "verdict": "ORIGINAL_CAUSE_PRESERVED"
+  },
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "failure_matrix": {
+    "auth_401": {
+      "mode": "auth401",
+      "result": {
+        "body": {
+          "error": {
+            "code": "401",
+            "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid provider key\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "authentication_error"
+          }
+        },
+        "elapsed_ms": 455,
+        "headers": {
+          "Connection": "close",
+          "content-length": "259",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:23 GMT",
+          "llm_provider-content-length": "78",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "10be95fa-f4e9-414c-91bf-dcf91dc1edb4",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 401
+      },
+      "upstream_calls": 1
+    },
+    "chat_completions": {
+      "mode": "ok",
+      "result": {
+        "body": {
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "message": {
+                "content": "pong",
+                "role": "assistant"
+              },
+              "provider_specific_fields": {}
+            }
+          ],
+          "created": 1700000000,
+          "id": "chatcmpl-fit-ok",
+          "model": "fit/fast",
+          "object": "chat.completion",
+          "usage": {
+            "completion_tokens": 1,
+            "prompt_tokens": 3,
+            "total_tokens": 4
+          }
+        },
+        "elapsed_ms": 17,
+        "headers": {
+          "Connection": "close",
+          "content-length": "283",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:27 GMT",
+          "llm_provider-content-length": "278",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:27 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-call-id": "b738ca7e-7e0e-4c11-ab44-22b4b45e5907",
+          "x-litellm-callback-duration-ms": "0.0",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-overhead-duration-ms": "6.4008",
+          "x-litellm-response-duration-ms": "11.725902557373047",
+          "x-litellm-version": "1.110.0"
+        },
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "forbidden_403": {
+      "mode": "forbidden403",
+      "result": {
+        "body": {
+          "error": {
+            "code": "403",
+            "message": "litellm.APIError: APIError: OpenAIException - provider permission denied\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "permission_error"
+          }
+        },
+        "elapsed_ms": 28,
+        "headers": {
+          "Connection": "close",
+          "content-length": "239",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:23 GMT",
+          "llm_provider-content-length": "80",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "a52df435-5628-4793-8544-5e7cd8d16f67",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 403
+      },
+      "upstream_calls": 1
+    },
+    "invalid_alias": {
+      "mode": "n/a",
+      "result": {
+        "body": {
+          "error": {
+            "code": "400",
+            "message": "/chat/completions: Invalid model name passed in model=does/not-exist. Call `/v1/models` to view available models for your key.",
+            "param": null,
+            "provider_specific_fields": {
+              "error": "/chat/completions: Invalid model name passed in model=does/not-exist. Call `/v1/models` to view available models for your key."
+            },
+            "type": "invalid_request_error"
+          }
+        },
+        "elapsed_ms": 7,
+        "headers": {
+          "Connection": "close",
+          "content-length": "373",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:26 GMT",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "106d9902-acc4-401e-a29b-58c6afe1b558",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-response-cost": "0"
+        },
+        "status": 400
+      },
+      "upstream_calls": 0
+    },
+    "minimax_2056": {
+      "mode": "minimax2056",
+      "result": {
+        "body": {
+          "error": {
+            "code": "429",
+            "message": "litellm.RateLimitError: RateLimitError: OpenAIException - Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "throttling_error"
+          }
+        },
+        "elapsed_ms": 25,
+        "headers": {
+          "Connection": "close",
+          "content-length": "323",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-content-length": "189",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:25 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "11a307bd-3099-442e-b912-092ddb1f8ab1",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 429
+      },
+      "upstream_calls": 1
+    },
+    "rate_429": {
+      "mode": "rate429",
+      "result": {
+        "body": {
+          "error": {
+            "code": "429",
+            "message": "litellm.RateLimitError: RateLimitError: OpenAIException - rate limit reached\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "throttling_error"
+          }
+        },
+        "elapsed_ms": 25,
+        "headers": {
+          "Connection": "close",
+          "content-length": "243",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-content-length": "72",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "ba996807-275a-47df-95cb-1404d680fd9a",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 429
+      },
+      "upstream_calls": 1
+    },
+    "server_503": {
+      "mode": "down503",
+      "result": {
+        "body": {
+          "error": {
+            "code": "503",
+            "message": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "internal_server_error"
+          }
+        },
+        "elapsed_ms": 29,
+        "headers": {
+          "Connection": "close",
+          "content-length": "268",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "llm_provider-content-length": "77",
+          "llm_provider-content-type": "application/json",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:25 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "9d6e0577-c917-41d2-a9c9-ac8775786405",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 503
+      },
+      "upstream_calls": 1
+    },
+    "stream_partial": {
+      "mode": "stream_partial",
+      "result": {
+        "bytes": 802,
+        "elapsed_ms": 190,
+        "events": [
+          "chunk",
+          "chunk",
+          "chunk",
+          "error",
+          "[DONE]"
+        ],
+        "headers": {
+          "Connection": "close",
+          "Transfer-Encoding": "chunked",
+          "cache-control": "no-cache",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "text/event-stream; charset=utf-8",
+          "date": "Mon, 07 Dec 2026 10:59:26 GMT",
+          "llm_provider-cache-control": "no-cache",
+          "llm_provider-content-length": "606",
+          "llm_provider-content-type": "text/event-stream",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:27 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-accel-buffering": "no",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-call-id": "b3363e39-b930-4263-888c-57080e67f120",
+          "x-litellm-callback-duration-ms": "0.0",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-overhead-duration-ms": "7.772",
+          "x-litellm-response-cost-discount-amount": "0.0",
+          "x-litellm-response-cost-input": "0.0",
+          "x-litellm-response-cost-margin-amount": "0.0",
+          "x-litellm-response-cost-margin-percent": "0.0",
+          "x-litellm-response-cost-original": "0.0",
+          "x-litellm-response-cost-output": "0.0",
+          "x-litellm-response-cost-tool-usage": "0.0",
+          "x-litellm-response-duration-ms": "9.599924087524414",
+          "x-litellm-version": "1.110.0"
+        },
+        "read_error": "",
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "stream_tool_partial": {
+      "mode": "stream_tool_partial",
+      "result": {
+        "bytes": 757,
+        "elapsed_ms": 134,
+        "events": [
+          "chunk",
+          "chunk",
+          "error",
+          "[DONE]"
+        ],
+        "headers": {
+          "Connection": "close",
+          "Transfer-Encoding": "chunked",
+          "cache-control": "no-cache",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "text/event-stream; charset=utf-8",
+          "date": "Mon, 07 Dec 2026 10:59:26 GMT",
+          "llm_provider-cache-control": "no-cache",
+          "llm_provider-content-length": "539",
+          "llm_provider-content-type": "text/event-stream",
+          "llm_provider-date": "Mon, 07 Dec 2026 10:59:27 GMT",
+          "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+          "x-accel-buffering": "no",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-attempted-fallbacks": "0",
+          "x-litellm-attempted-retries": "0",
+          "x-litellm-call-id": "02cbc4f2-61fc-4cde-8bf0-77148351f00e",
+          "x-litellm-callback-duration-ms": "0.0",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-group": "fit/fast",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-overhead-duration-ms": "6.588",
+          "x-litellm-response-cost-discount-amount": "0.0",
+          "x-litellm-response-cost-input": "0.0",
+          "x-litellm-response-cost-margin-amount": "0.0",
+          "x-litellm-response-cost-margin-percent": "0.0",
+          "x-litellm-response-cost-original": "0.0",
+          "x-litellm-response-cost-output": "0.0",
+          "x-litellm-response-cost-tool-usage": "0.0",
+          "x-litellm-response-duration-ms": "8.358955383300781",
+          "x-litellm-version": "1.110.0"
+        },
+        "read_error": "",
+        "status": 200
+      },
+      "upstream_calls": 1
+    },
+    "timeout": {
+      "mode": "timeout",
+      "result": {
+        "body": {
+          "error": {
+            "code": "408",
+            "message": "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value=1.0, time taken=1.0 seconds\n\nDeployment Info: request_timeout: None\ntimeout: None\nstream_timeout: None\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "invalid_request_error"
+          }
+        },
+        "elapsed_ms": 1034,
+        "headers": {
+          "Connection": "close",
+          "content-length": "378",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:24 GMT",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "caecb689-1c67-4c35-adf5-cf9e04255baf",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 408
+      },
+      "upstream_calls": 1
+    },
+    "truncated_nonstream": {
+      "mode": "truncated",
+      "result": {
+        "body": {
+          "error": {
+            "code": "500",
+            "message": "litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.\n\nLiteLLM: model group 'fit/fast' failed with the error above. No fallback was attempted.",
+            "param": null,
+            "type": "internal_server_error"
+          }
+        },
+        "elapsed_ms": 33,
+        "headers": {
+          "Connection": "close",
+          "content-length": "257",
+          "content-security-policy": "frame-ancestors 'none'",
+          "content-type": "application/json",
+          "date": "Mon, 07 Dec 2026 10:59:26 GMT",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "x-litellm-call-id": "afeef6a4-99bb-4233-bdb8-3310d49964f3",
+          "x-litellm-key-spend": "0.0",
+          "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+          "x-litellm-model-name": "openai/fit-upstream",
+          "x-litellm-response-cost": "0",
+          "x-litellm-timeout": "1.0"
+        },
+        "status": 500
+      },
+      "upstream_calls": 1
+    }
+  },
+  "finished_at": "2026-12-07T11:00:44Z",
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "issue": "gazon1/quota-router#135",
+  "litellm_version": "1.110.0",
+  "plugin_probe": {
+    "candidate_models": [
+      "openai/fit-upstream"
+    ],
+    "empty_candidate_result": {
+      "body": {
+        "error": {
+          "code": "500",
+          "message": "No deployments left after routing-plugin filtering. candidate_models=[]",
+          "param": null,
+          "type": "internal_server_error"
+        }
+      },
+      "elapsed_ms": 45,
+      "headers": {
+        "Connection": "close",
+        "content-length": "152",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 10:59:04 GMT",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-call-id": "028542b0-2891-4649-bbe6-3346b3773bf9",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-response-cost": "0"
+      },
+      "status": 500
+    },
+    "empty_candidate_upstream_calls": 0,
+    "fail_closed": true,
+    "import": "router_settings.plugins -> fit_plugin.plugin",
+    "served": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit/fast",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "elapsed_ms": 306,
+      "headers": {
+        "Connection": "close",
+        "content-length": "283",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 10:59:04 GMT",
+        "llm_provider-content-length": "278",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 10:59:05 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "0",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-call-id": "c61db3eb-eeab-4f7a-8251-42706bec6fea",
+        "x-litellm-callback-duration-ms": "0.0",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+        "x-litellm-model-group": "fit/fast",
+        "x-litellm-model-id": "82f45012f0aa79b080ee0ed60dc25d24311b035faa11bd756ac5022fdc0ff256",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-overhead-duration-ms": "286.7272",
+        "x-litellm-response-duration-ms": "294.47317123413086",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "session_metadata_present": true
+  },
+  "retry_after": {
+    "cooldown_observed": "a then b, then b again",
+    "declared_header": "Retry-After: 1",
+    "first": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit-model",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "elapsed_ms": 379,
+      "headers": {
+        "Connection": "close",
+        "content-length": "284",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 11:00:23 GMT",
+        "llm_provider-content-length": "278",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 11:00:23 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "1",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-call-id": "003b1068-f31d-4b11-bb62-8447a34e5d09",
+        "x-litellm-callback-duration-ms": "0.0",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-group": "fit",
+        "x-litellm-model-id": "18157900a7f951b5ca580714645f38f0763817ed098e5f92ceda3fbd86e912c5",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-overhead-duration-ms": "313.736",
+        "x-litellm-response-duration-ms": "364.17198181152344",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "second": {
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "pong",
+              "role": "assistant"
+            },
+            "provider_specific_fields": {}
+          }
+        ],
+        "created": 1700000000,
+        "id": "chatcmpl-fit-ok",
+        "model": "fit",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 1,
+          "prompt_tokens": 3,
+          "total_tokens": 4
+        }
+      },
+      "elapsed_ms": 58,
+      "headers": {
+        "Connection": "close",
+        "content-length": "278",
+        "content-security-policy": "frame-ancestors 'none'",
+        "content-type": "application/json",
+        "date": "Mon, 07 Dec 2026 11:00:23 GMT",
+        "llm_provider-content-length": "278",
+        "llm_provider-content-type": "application/json",
+        "llm_provider-date": "Mon, 07 Dec 2026 11:00:24 GMT",
+        "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "x-litellm-attempted-fallbacks": "0",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-call-id": "45c8bd8f-751b-43e6-a2de-34a064b3f837",
+        "x-litellm-callback-duration-ms": "0.0",
+        "x-litellm-key-spend": "0.0",
+        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-group": "fit",
+        "x-litellm-model-id": "18157900a7f951b5ca580714645f38f0763817ed098e5f92ceda3fbd86e912c5",
+        "x-litellm-model-name": "openai/fit-upstream",
+        "x-litellm-overhead-duration-ms": "7.6191",
+        "x-litellm-response-duration-ms": "50.58717727661133",
+        "x-litellm-version": "1.110.0"
+      },
+      "status": 200
+    },
+    "verdict": "the first response is the automatic failover answer, not the 429"
+  },
+  "started_at": "2026-12-07T10:58:47Z",
+  "status": "PASS",
+  "stub_calls": [
+    {
+      "lane": "a",
+      "mode": "ok",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "auth401",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "forbidden403",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "rate429",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "minimax2056",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "down503",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "timeout",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "truncated",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "stream_partial",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": true
+    },
+    {
+      "lane": "a",
+      "mode": "stream_tool_partial",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": true
+    },
+    {
+      "lane": "a",
+      "mode": "ok",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "auth401",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "auth401",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "auth401",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "rate429_retry_after",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "a",
+      "mode": "rate429_retry_after",
+      "model": "fit-upstream",
+      "path": "/a/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    }
+  ],
+  "version": ""
+}
