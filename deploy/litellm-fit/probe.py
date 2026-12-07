@@ -46,23 +46,10 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def free_ports(count: int) -> list[int]:
-    sockets = []
-    try:
-        for _ in range(count):
-            probe = socket.socket()
-            probe.bind(("127.0.0.1", 0))
-            sockets.append(probe)
-        return [int(probe.getsockname()[1]) for probe in sockets]
-    finally:
-        for probe in sockets:
-            probe.close()
-
-
-PROXY_PORT, STUB_PORT, GO_PORT = free_ports(3)
-PROXY = f"http://127.0.0.1:{PROXY_PORT}"
-STUB = f"http://127.0.0.1:{STUB_PORT}"
-GO = f"http://127.0.0.1:{GO_PORT}"
+# Set when the stub, Go service and proxy actually bind. Keeping the constants
+# symbolic avoids a time-of-check/time-of-use race between free_port() and bind.
+PROXY_PORT = STUB_PORT = GO_PORT = 0
+PROXY = STUB = GO = ""
 REPO = pathlib.Path(__file__).resolve().parents[2]
 REPORT = REPO / "docs" / "fixtures" / "litellm-fit" / "probe-report.json"
 
@@ -296,7 +283,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def start_stub() -> tuple[ThreadingHTTPServer, threading.Thread]:
-    server = ThreadingHTTPServer(("127.0.0.1", STUB_PORT), Handler)
+    global STUB_PORT, STUB
+    # Bind to port 0 and keep the socket: there is no window where another
+    # process can steal the port after allocation.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    STUB_PORT = int(server.server_address[1])
+    STUB = f"http://127.0.0.1:{STUB_PORT}"
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -444,18 +436,28 @@ class Proxy:
         environment = ["-e", "LITELLM_MASTER_KEY=" + MASTER_KEY]
         for key, value in self.plugin_env.items():
             environment += ["-e", f"{key}={value}"]
-        self.proc = subprocess.Popen([
-            "docker", "run", "--rm", "--name", self.name, "--network", "host",
-            *environment,
-            *mounts, IMAGE,
-            "--config", "/app/config.yaml", "--port", str(PROXY_PORT),
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
-        try:
-            wait_ready(self.proc)
-        except Exception:
-            self.cleanup()
-            raise
-        return self
+        global PROXY_PORT, PROXY
+        last_error: Exception | None = None
+        for attempt in range(3):
+            PROXY_PORT = free_port()
+            PROXY = f"http://127.0.0.1:{PROXY_PORT}"
+            self.proc = subprocess.Popen([
+                "docker", "run", "--rm", "--name", self.name, "--network", "host",
+                *environment,
+                *mounts, IMAGE,
+                "--config", "/app/config.yaml", "--port", str(PROXY_PORT),
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            try:
+                wait_ready(self.proc)
+            except Exception as exc:
+                last_error = exc
+                self.stop()
+                if attempt == 2:
+                    self.cleanup()
+                    raise
+                continue
+            return self
+        raise RuntimeError("proxy did not start") from last_error
 
     def stop(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -552,16 +554,24 @@ def start_go() -> tuple[subprocess.Popen, tempfile.TemporaryDirectory]:
     subprocess.run(
         ["go", "build", "-o", str(binary), "./deploy/litellm-fit/goservice"],
         cwd=REPO, check=True, capture_output=True, text=True)
-    proc = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-                            env={**os.environ, "FIT_GO_ADDR": f"127.0.0.1:{GO_PORT}"})
-    try:
-        wait_go(proc)
-    except Exception:
-        proc.kill()
-        proc.wait(timeout=5)
-        build.cleanup()
-        raise
-    return proc, build
+    global GO_PORT, GO
+    for attempt in range(5):
+        GO_PORT = free_port()
+        GO = f"http://127.0.0.1:{GO_PORT}"
+        proc = subprocess.Popen(
+            [str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+            env={**os.environ, "FIT_GO_ADDR": f"127.0.0.1:{GO_PORT}"})
+        try:
+            wait_go(proc)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+            if attempt == 4:
+                build.cleanup()
+                raise
+            continue
+        return proc, build
+    raise RuntimeError("unreachable")
 
 
 def stop_go(proc: subprocess.Popen, build: tempfile.TemporaryDirectory) -> None:
