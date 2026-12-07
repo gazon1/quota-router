@@ -35,34 +35,47 @@
           "total_tokens": 4
         }
       },
-      "elapsed_ms": 403,
+      "elapsed_ms": 376,
       "headers": {
         "Connection": "close",
         "content-length": "284",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:13:30 GMT",
+        "date": "Mon, 07 Dec 2026 13:00:15 GMT",
         "llm_provider-content-length": "278",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:13:30 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 13:00:16 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "x-litellm-attempted-fallbacks": "1",
         "x-litellm-attempted-retries": "0",
-        "x-litellm-call-id": "f9e089b4-9280-418d-b0d7-fce717250a19",
+        "x-litellm-call-id": "fb975e62-db6e-4ea5-a657-982fd5088fca",
         "x-litellm-callback-duration-ms": "0.0",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
         "x-litellm-model-group": "fit/backup",
-        "x-litellm-model-id": "41cf5df83c068696056fa4ce0ee837ce21e2d1d34b8169c919dd8c069da9d2bc",
+        "x-litellm-model-id": "464fa7f7f143acf704dc072fec843e56703030808fc8d360fefc965e46933c6b",
         "x-litellm-model-name": "openai/fit-upstream-b",
-        "x-litellm-overhead-duration-ms": "338.491",
-        "x-litellm-response-duration-ms": "390.12813568115234",
+        "x-litellm-overhead-duration-ms": "313.7648",
+        "x-litellm-response-duration-ms": "364.1350269317627",
         "x-litellm-version": "1.110.0"
       },
       "status": 200
-    }
+    },
+    "startup_only": [
+      "disable_cooldowns",
+      "retry_policy",
+      "allowed_fails",
+      "allowed_fails_policy",
+      "cooldown_time",
+      "health_check_interval",
+      "health_check_concurrency"
+    ],
+    "verified_behaviors": [
+      "fallbacks",
+      "num_retries=0"
+    ]
   },
   "cooldown_auth": {
     "first": {
@@ -74,22 +87,22 @@
           "type": "authentication_error"
         }
       },
-      "elapsed_ms": 466,
+      "elapsed_ms": 849,
       "headers": {
         "Connection": "close",
         "content-length": "259",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:12:45 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:26 GMT",
         "llm_provider-content-length": "78",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:12:46 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:59:27 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "x-litellm-call-id": "8e60f314-017a-45d1-b9f8-8e4a4397ccf9",
+        "x-litellm-call-id": "bdade7fa-f0b9-42e0-9665-53c823f2c706",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+        "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
         "x-litellm-model-name": "openai/fit-upstream-a",
         "x-litellm-response-cost": "0",
         "x-litellm-timeout": "6000.0"
@@ -100,22 +113,22 @@
       "body": {
         "error": {
           "code": "429",
-          "message": "No deployments available for selected model, Try again in 30 seconds. All deployments for selected model are in cooldown. Passed model=fit/fast. pre-call-checks=False, cooldown_list=['7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8']",
+          "message": "No deployments available for selected model, Try again in 30 seconds. All deployments for selected model are in cooldown. Passed model=fit/fast. pre-call-checks=False, cooldown_list=['9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27']",
           "param": null,
           "type": "all_deployments_in_cooldown"
         }
       },
-      "elapsed_ms": 9,
+      "elapsed_ms": 18,
       "headers": {
         "Connection": "close",
         "content-length": "337",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:12:45 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:27 GMT",
         "retry-after": "30",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "x-litellm-call-id": "d93d01f9-cd56-4e4f-ad6f-dcf332d40cd4",
+        "x-litellm-call-id": "85c5444a-4a36-42cd-9f91-195d2d6500d0",
         "x-litellm-key-spend": "0.0",
         "x-litellm-response-cost": "0"
       },
@@ -133,22 +146,22 @@
           "type": "authentication_error"
         }
       },
-      "elapsed_ms": 451,
+      "elapsed_ms": 714,
       "headers": {
         "Connection": "close",
         "content-length": "259",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:12:25 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:01 GMT",
         "llm_provider-content-length": "78",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:12:26 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:59:02 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "x-litellm-call-id": "dc3e5382-2556-4f9a-b000-b521ff2c1034",
+        "x-litellm-call-id": "1e92ed02-664c-40fd-8069-67cfcdc01343",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+        "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
         "x-litellm-model-name": "openai/fit-upstream-a",
         "x-litellm-response-cost": "0",
         "x-litellm-timeout": "6000.0"
@@ -164,22 +177,22 @@
           "type": "authentication_error"
         }
       },
-      "elapsed_ms": 25,
+      "elapsed_ms": 43,
       "headers": {
         "Connection": "close",
         "content-length": "259",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:12:25 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:01 GMT",
         "llm_provider-content-length": "78",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:12:26 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:59:03 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "x-litellm-call-id": "13a658e5-5e1e-4608-b7f1-70e44587cdb5",
+        "x-litellm-call-id": "8ccc89de-1047-4369-b93d-98fe86db7591",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+        "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
         "x-litellm-model-name": "openai/fit-upstream-a",
         "x-litellm-response-cost": "0",
         "x-litellm-timeout": "6000.0"
@@ -202,22 +215,22 @@
             "type": "authentication_error"
           }
         },
-        "elapsed_ms": 450,
+        "elapsed_ms": 591,
         "headers": {
           "Connection": "close",
           "content-length": "259",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:03 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:30 GMT",
           "llm_provider-content-length": "78",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:30 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "9f6385f5-21cf-49e1-85cb-49bf1c683aa7",
+          "x-litellm-call-id": "92b2841b-1b5c-4c22-a4d9-b80d9c6170e0",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -251,30 +264,30 @@
             "total_tokens": 4
           }
         },
-        "elapsed_ms": 18,
+        "elapsed_ms": 20,
         "headers": {
           "Connection": "close",
           "content-length": "283",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:07 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:33 GMT",
           "llm_provider-content-length": "278",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:07 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:34 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
           "x-litellm-attempted-fallbacks": "0",
           "x-litellm-attempted-retries": "0",
-          "x-litellm-call-id": "d91d541a-2384-4bdc-9bc0-9315730bd74a",
+          "x-litellm-call-id": "2eac17db-2c86-4819-918f-cbec85151f9a",
           "x-litellm-callback-duration-ms": "0.0",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-api-base": "http://127.0.0.1:33453/a/v1",
           "x-litellm-model-group": "fit/fast",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
-          "x-litellm-overhead-duration-ms": "6.525",
-          "x-litellm-response-duration-ms": "12.33220100402832",
+          "x-litellm-overhead-duration-ms": "7.508",
+          "x-litellm-response-duration-ms": "13.689041137695312",
           "x-litellm-version": "1.110.0"
         },
         "status": 200
@@ -292,22 +305,22 @@
             "type": "permission_error"
           }
         },
-        "elapsed_ms": 26,
+        "elapsed_ms": 29,
         "headers": {
           "Connection": "close",
           "content-length": "239",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:30 GMT",
           "llm_provider-content-length": "80",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:30 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "462e4320-6b7b-4c93-bd7e-fc5abd5e8992",
+          "x-litellm-call-id": "b9b13cbd-5681-4dfa-af1f-a85fe31f6f58",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -336,10 +349,10 @@
           "content-length": "373",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:06 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:32 GMT",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "cae1f228-01cf-438a-9ffa-fd02521a6e5b",
+          "x-litellm-call-id": "4ec376c2-8519-4a8a-a6a4-85e36435b049",
           "x-litellm-key-spend": "0.0",
           "x-litellm-response-cost": "0"
         },
@@ -358,22 +371,22 @@
             "type": "throttling_error"
           }
         },
-        "elapsed_ms": 25,
+        "elapsed_ms": 30,
         "headers": {
           "Connection": "close",
           "content-length": "323",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "llm_provider-content-length": "189",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "2bb94dc1-736a-49c4-98c4-5f4988ecc8ca",
+          "x-litellm-call-id": "b83cf18a-6ea7-417e-8ea8-c464f3c2114e",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -399,16 +412,16 @@
           "content-length": "243",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:30 GMT",
           "llm_provider-content-length": "72",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "b385dffa-7f52-4471-a065-1da29a5e08c7",
+          "x-litellm-call-id": "ce8c2723-d522-4b00-a739-9ac8f7bd5ded",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -428,22 +441,22 @@
             "type": "internal_server_error"
           }
         },
-        "elapsed_ms": 26,
+        "elapsed_ms": 33,
         "headers": {
           "Connection": "close",
           "content-length": "268",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:04 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "llm_provider-content-length": "77",
           "llm_provider-content-type": "application/json",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:05 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "c6395803-7a40-44f6-8d16-0ff876857ec0",
+          "x-litellm-call-id": "dcfc5504-b471-4e39-8a96-8e126515911f",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -456,7 +469,7 @@
       "mode": "stream_partial",
       "result": {
         "bytes": 802,
-        "elapsed_ms": 186,
+        "elapsed_ms": 199,
         "events": [
           "chunk",
           "chunk",
@@ -470,25 +483,25 @@
           "cache-control": "no-cache",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "text/event-stream; charset=utf-8",
-          "date": "Mon, 07 Dec 2026 12:12:06 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:33 GMT",
           "llm_provider-cache-control": "no-cache",
           "llm_provider-content-length": "606",
           "llm_provider-content-type": "text/event-stream",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:07 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:33 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-accel-buffering": "no",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
           "x-litellm-attempted-fallbacks": "0",
           "x-litellm-attempted-retries": "0",
-          "x-litellm-call-id": "f52164ad-4fab-40ac-b531-800d890a159c",
+          "x-litellm-call-id": "a008b448-19fc-47da-9fed-b07fbf3671b5",
           "x-litellm-callback-duration-ms": "0.0",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-api-base": "http://127.0.0.1:33453/a/v1",
           "x-litellm-model-group": "fit/fast",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
-          "x-litellm-overhead-duration-ms": "6.659",
+          "x-litellm-overhead-duration-ms": "8.0442",
           "x-litellm-response-cost-discount-amount": "0.0",
           "x-litellm-response-cost-input": "0.0",
           "x-litellm-response-cost-margin-amount": "0.0",
@@ -496,7 +509,7 @@
           "x-litellm-response-cost-original": "0.0",
           "x-litellm-response-cost-output": "0.0",
           "x-litellm-response-cost-tool-usage": "0.0",
-          "x-litellm-response-duration-ms": "8.296012878417969",
+          "x-litellm-response-duration-ms": "9.878158569335938",
           "x-litellm-version": "1.110.0"
         },
         "read_error": "",
@@ -508,7 +521,7 @@
       "mode": "stream_tool_partial",
       "result": {
         "bytes": 757,
-        "elapsed_ms": 131,
+        "elapsed_ms": 135,
         "events": [
           "chunk",
           "chunk",
@@ -521,25 +534,25 @@
           "cache-control": "no-cache",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "text/event-stream; charset=utf-8",
-          "date": "Mon, 07 Dec 2026 12:12:07 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:33 GMT",
           "llm_provider-cache-control": "no-cache",
           "llm_provider-content-length": "539",
           "llm_provider-content-type": "text/event-stream",
-          "llm_provider-date": "Mon, 07 Dec 2026 12:12:07 GMT",
+          "llm_provider-date": "Mon, 07 Dec 2026 12:58:33 GMT",
           "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
           "x-accel-buffering": "no",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
           "x-litellm-attempted-fallbacks": "0",
           "x-litellm-attempted-retries": "0",
-          "x-litellm-call-id": "f6b1c304-a1a9-40e1-afbd-fb7834665ecb",
+          "x-litellm-call-id": "ce9e535b-e618-4ee6-8b9b-69abdd88d2ea",
           "x-litellm-callback-duration-ms": "0.0",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+          "x-litellm-model-api-base": "http://127.0.0.1:33453/a/v1",
           "x-litellm-model-group": "fit/fast",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
-          "x-litellm-overhead-duration-ms": "5.7499",
+          "x-litellm-overhead-duration-ms": "8.368",
           "x-litellm-response-cost-discount-amount": "0.0",
           "x-litellm-response-cost-input": "0.0",
           "x-litellm-response-cost-margin-amount": "0.0",
@@ -547,7 +560,7 @@
           "x-litellm-response-cost-original": "0.0",
           "x-litellm-response-cost-output": "0.0",
           "x-litellm-response-cost-tool-usage": "0.0",
-          "x-litellm-response-duration-ms": "7.421970367431641",
+          "x-litellm-response-duration-ms": "10.64300537109375",
           "x-litellm-version": "1.110.0"
         },
         "read_error": "",
@@ -566,18 +579,18 @@
             "type": "invalid_request_error"
           }
         },
-        "elapsed_ms": 1036,
+        "elapsed_ms": 1041,
         "headers": {
           "Connection": "close",
           "content-length": "378",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:05 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:31 GMT",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "ad7e58c8-140b-44b9-ab01-74c28c10b9b6",
+          "x-litellm-call-id": "62121174-2e68-4f72-9cd8-50c9e3a83fc5",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -597,18 +610,18 @@
             "type": "internal_server_error"
           }
         },
-        "elapsed_ms": 31,
+        "elapsed_ms": 36,
         "headers": {
           "Connection": "close",
           "content-length": "257",
           "content-security-policy": "frame-ancestors 'none'",
           "content-type": "application/json",
-          "date": "Mon, 07 Dec 2026 12:12:06 GMT",
+          "date": "Mon, 07 Dec 2026 12:58:32 GMT",
           "x-content-type-options": "nosniff",
           "x-frame-options": "DENY",
-          "x-litellm-call-id": "32d2786b-4b7f-43d3-8688-ad0763c193c1",
+          "x-litellm-call-id": "ea89f4b4-26a4-427e-b7c4-80f9093fe331",
           "x-litellm-key-spend": "0.0",
-          "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+          "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
           "x-litellm-model-name": "openai/fit-upstream-a",
           "x-litellm-response-cost": "0",
           "x-litellm-timeout": "1.0"
@@ -618,25 +631,23 @@
       "upstream_calls": 1
     }
   },
-  "finished_at": "2026-12-07T12:13:31Z",
+  "finished_at": "2026-12-07T13:00:17Z",
   "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
   "issue": "gazon1/quota-router#135",
   "litellm_version": "1.110.0",
   "plugin_probe": {
     "calls": [
       {
-        "candidates": [
+        "chosen": [
           "openai/fit-upstream-a"
         ],
-        "session_id": "fit-session",
-        "snapshot_version": 42
+        "request": "exact",
+        "version": 600
       },
       {
-        "candidates": [
-          "openai/fit-upstream-a"
-        ],
-        "session_id": "fit-session",
-        "snapshot_version": 43
+        "chosen": [],
+        "request": "pool",
+        "version": 601
       }
     ],
     "empty_candidate_result": {
@@ -648,16 +659,16 @@
           "type": "internal_server_error"
         }
       },
-      "elapsed_ms": 46,
+      "elapsed_ms": 70,
       "headers": {
         "Connection": "close",
         "content-length": "152",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:11:45 GMT",
+        "date": "Mon, 07 Dec 2026 12:58:01 GMT",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "x-litellm-call-id": "cd6838ac-848b-4cf2-9683-8b4a4c2f342b",
+        "x-litellm-call-id": "428ec5ea-4ef0-4866-bc8d-51e3024eaa3d",
         "x-litellm-key-spend": "0.0",
         "x-litellm-response-cost": "0"
       },
@@ -689,30 +700,30 @@
           "total_tokens": 4
         }
       },
-      "elapsed_ms": 318,
+      "elapsed_ms": 516,
       "headers": {
         "Connection": "close",
         "content-length": "283",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:11:44 GMT",
+        "date": "Mon, 07 Dec 2026 12:58:00 GMT",
         "llm_provider-content-length": "278",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:11:45 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:58:01 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "x-litellm-attempted-fallbacks": "0",
         "x-litellm-attempted-retries": "0",
-        "x-litellm-call-id": "3a1fb5d5-a829-4ed0-8459-1749197c91a8",
+        "x-litellm-call-id": "0c53c563-527d-4fe7-a77a-625b4752fcbc",
         "x-litellm-callback-duration-ms": "0.0",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-api-base": "http://127.0.0.1:18990/a/v1",
+        "x-litellm-model-api-base": "http://127.0.0.1:33453/a/v1",
         "x-litellm-model-group": "fit/fast",
-        "x-litellm-model-id": "7f68b0a0433ea8b14943b30281af779e9dc591f9166fcab450fc9b16a507c5a8",
+        "x-litellm-model-id": "9715258fcd439d68d175e36732893adf0feeb0836efc43c06c20d1689f6c2e27",
         "x-litellm-model-name": "openai/fit-upstream-a",
-        "x-litellm-overhead-duration-ms": "297.827",
-        "x-litellm-response-duration-ms": "305.6180477142334",
+        "x-litellm-overhead-duration-ms": "473.5622",
+        "x-litellm-response-duration-ms": "494.124174118042",
         "x-litellm-version": "1.110.0"
       },
       "status": 200
@@ -731,16 +742,16 @@
               "type": "internal_server_error"
             }
           },
-          "elapsed_ms": 54,
+          "elapsed_ms": 64,
           "headers": {
             "Connection": "close",
             "content-length": "152",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:24 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:21 GMT",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "52394f30-b186-4b52-b533-989fa1922870",
+            "x-litellm-call-id": "9ae59d25-4a9b-4e43-82cc-a7a5226c3b17",
             "x-litellm-key-spend": "0.0",
             "x-litellm-response-cost": "0"
           },
@@ -777,30 +788,30 @@
               "total_tokens": 4
             }
           },
-          "elapsed_ms": 15,
+          "elapsed_ms": 17,
           "headers": {
             "Connection": "close",
             "content-length": "283",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:24 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:20 GMT",
             "llm_provider-content-length": "278",
             "llm_provider-content-type": "application/json",
-            "llm_provider-date": "Mon, 07 Dec 2026 12:11:24 GMT",
+            "llm_provider-date": "Mon, 07 Dec 2026 12:57:20 GMT",
             "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
             "x-litellm-attempted-fallbacks": "0",
             "x-litellm-attempted-retries": "0",
-            "x-litellm-call-id": "46b0dd26-9305-41df-b769-6320b7150279",
+            "x-litellm-call-id": "230f24a5-7324-4f07-ae5d-2daafbe85577",
             "x-litellm-callback-duration-ms": "0.0",
             "x-litellm-key-spend": "0.0",
-            "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+            "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
             "x-litellm-model-group": "fit/pool",
-            "x-litellm-model-id": "0fe44bd4e6545c64d5545cfa5114ae5209321bf0505753d467ad5fb5b401e857",
+            "x-litellm-model-id": "8eb71a7811be6c705c41dbfe3973948a7e7dff877148ef17725f77427aeb71e1",
             "x-litellm-model-name": "openai/fit-upstream-b",
-            "x-litellm-overhead-duration-ms": "7.9219",
-            "x-litellm-response-duration-ms": "9.723901748657227",
+            "x-litellm-overhead-duration-ms": "8.5142",
+            "x-litellm-response-duration-ms": "10.834217071533203",
             "x-litellm-version": "1.110.0"
           },
           "status": 200
@@ -817,16 +828,16 @@
               "type": "internal_server_error"
             }
           },
-          "elapsed_ms": 17,
+          "elapsed_ms": 29,
           "headers": {
             "Connection": "close",
             "content-length": "152",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:25 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:24 GMT",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "f6319160-ef34-4d60-941b-3cec790b207e",
+            "x-litellm-call-id": "c6b76a6e-34f2-4ab4-92ad-9b9e9a5fcab4",
             "x-litellm-key-spend": "0.0",
             "x-litellm-response-cost": "0"
           },
@@ -845,22 +856,22 @@
               "type": "throttling_error"
             }
           },
-          "elapsed_ms": 183,
+          "elapsed_ms": 281,
           "headers": {
             "Connection": "close",
             "content-length": "347",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:25 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:28 GMT",
             "llm_provider-content-length": "72",
             "llm_provider-content-type": "application/json",
-            "llm_provider-date": "Mon, 07 Dec 2026 12:11:26 GMT",
+            "llm_provider-date": "Mon, 07 Dec 2026 12:57:29 GMT",
             "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "25113dec-3be8-4332-a665-f5b5bc514024",
+            "x-litellm-call-id": "27a8f449-3bf0-4fb0-82bc-1dca6d864cd6",
             "x-litellm-key-spend": "0.0",
-            "x-litellm-model-id": "0fe44bd4e6545c64d5545cfa5114ae5209321bf0505753d467ad5fb5b401e857",
+            "x-litellm-model-id": "8eb71a7811be6c705c41dbfe3973948a7e7dff877148ef17725f77427aeb71e1",
             "x-litellm-model-name": "openai/fit-upstream-b",
             "x-litellm-response-cost": "0",
             "x-litellm-timeout": "6000.0"
@@ -880,16 +891,16 @@
               "type": "internal_server_error"
             }
           },
-          "elapsed_ms": 15,
+          "elapsed_ms": 33,
           "headers": {
             "Connection": "close",
             "content-length": "152",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:25 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:26 GMT",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "ab2c2c96-9dfe-4209-af43-f04747e83fe1",
+            "x-litellm-call-id": "90443a0f-4a2b-45a2-997c-671063b920da",
             "x-litellm-key-spend": "0.0",
             "x-litellm-response-cost": "0"
           },
@@ -900,7 +911,7 @@
       "partial_stream": {
         "result": {
           "bytes": 802,
-          "elapsed_ms": 188,
+          "elapsed_ms": 245,
           "events": [
             "chunk",
             "chunk",
@@ -914,25 +925,25 @@
             "cache-control": "no-cache",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "text/event-stream; charset=utf-8",
-            "date": "Mon, 07 Dec 2026 12:11:26 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:31 GMT",
             "llm_provider-cache-control": "no-cache",
             "llm_provider-content-length": "606",
             "llm_provider-content-type": "text/event-stream",
-            "llm_provider-date": "Mon, 07 Dec 2026 12:11:26 GMT",
+            "llm_provider-date": "Mon, 07 Dec 2026 12:57:32 GMT",
             "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
             "x-accel-buffering": "no",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
             "x-litellm-attempted-fallbacks": "0",
             "x-litellm-attempted-retries": "0",
-            "x-litellm-call-id": "d67fe9f9-eab4-473c-b0b1-86a59336c1c2",
+            "x-litellm-call-id": "9be1ee8e-f81d-4d77-848f-d1b2da71e525",
             "x-litellm-callback-duration-ms": "0.0",
             "x-litellm-key-spend": "0.0",
-            "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+            "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
             "x-litellm-model-group": "fit/pool",
-            "x-litellm-model-id": "0fe44bd4e6545c64d5545cfa5114ae5209321bf0505753d467ad5fb5b401e857",
+            "x-litellm-model-id": "8eb71a7811be6c705c41dbfe3973948a7e7dff877148ef17725f77427aeb71e1",
             "x-litellm-model-name": "openai/fit-upstream-b",
-            "x-litellm-overhead-duration-ms": "7.3838",
+            "x-litellm-overhead-duration-ms": "20.33",
             "x-litellm-response-cost-discount-amount": "0.0",
             "x-litellm-response-cost-input": "0.0",
             "x-litellm-response-cost-margin-amount": "0.0",
@@ -940,7 +951,7 @@
             "x-litellm-response-cost-original": "0.0",
             "x-litellm-response-cost-output": "0.0",
             "x-litellm-response-cost-tool-usage": "0.0",
-            "x-litellm-response-duration-ms": "8.659839630126953",
+            "x-litellm-response-duration-ms": "23.622989654541016",
             "x-litellm-version": "1.110.0"
           },
           "read_error": "",
@@ -949,9 +960,16 @@
         "upstream_calls": 1
       },
       "same_session_candidates": {
-        "first": "http://127.0.0.1:18990/a/v1",
+        "first": "http://127.0.0.1:33453/a/v1",
         "same_deployment": true,
-        "second": "http://127.0.0.1:18990/a/v1"
+        "second": "http://127.0.0.1:33453/a/v1"
+      },
+      "snapshot_churn": {
+        "fail_closed_requests": 15,
+        "mixed_versions": 0,
+        "requests": 40,
+        "versioned_decisions": 43,
+        "versions": 20
       },
       "snapshot_corrupt": {
         "reason": "snapshot_unavailable",
@@ -964,16 +982,16 @@
               "type": "internal_server_error"
             }
           },
-          "elapsed_ms": 17,
+          "elapsed_ms": 18,
           "headers": {
             "Connection": "close",
             "content-length": "152",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:25 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:23 GMT",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "0af2cd0e-3a51-4e95-bcc1-a3bb7b291be6",
+            "x-litellm-call-id": "0e3d338c-d8a7-4f62-b11c-7d55db8589bc",
             "x-litellm-key-spend": "0.0",
             "x-litellm-response-cost": "0"
           },
@@ -998,10 +1016,10 @@
             "content-length": "152",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:24 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:22 GMT",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
-            "x-litellm-call-id": "af82cc8e-93d5-4caf-8942-635aba8c9680",
+            "x-litellm-call-id": "f51aae0f-4180-4681-8070-dacfab7ff00c",
             "x-litellm-key-spend": "0.0",
             "x-litellm-response-cost": "0"
           },
@@ -1034,30 +1052,30 @@
               "total_tokens": 4
             }
           },
-          "elapsed_ms": 353,
+          "elapsed_ms": 344,
           "headers": {
             "Connection": "close",
             "content-length": "283",
             "content-security-policy": "frame-ancestors 'none'",
             "content-type": "application/json",
-            "date": "Mon, 07 Dec 2026 12:11:23 GMT",
+            "date": "Mon, 07 Dec 2026 12:57:19 GMT",
             "llm_provider-content-length": "278",
             "llm_provider-content-type": "application/json",
-            "llm_provider-date": "Mon, 07 Dec 2026 12:11:24 GMT",
+            "llm_provider-date": "Mon, 07 Dec 2026 12:57:20 GMT",
             "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
             "x-content-type-options": "nosniff",
             "x-frame-options": "DENY",
             "x-litellm-attempted-fallbacks": "0",
             "x-litellm-attempted-retries": "0",
-            "x-litellm-call-id": "e3dd9de8-c6b1-4e40-a51f-8a364b6fb601",
+            "x-litellm-call-id": "062a1ffd-de1e-459f-a75f-d92741fc5f91",
             "x-litellm-callback-duration-ms": "0.0",
             "x-litellm-key-spend": "0.0",
-            "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+            "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
             "x-litellm-model-group": "fit/pool",
-            "x-litellm-model-id": "0fe44bd4e6545c64d5545cfa5114ae5209321bf0505753d467ad5fb5b401e857",
+            "x-litellm-model-id": "8eb71a7811be6c705c41dbfe3973948a7e7dff877148ef17725f77427aeb71e1",
             "x-litellm-model-name": "openai/fit-upstream-b",
-            "x-litellm-overhead-duration-ms": "331.0242",
-            "x-litellm-response-duration-ms": "340.5590057373047",
+            "x-litellm-overhead-duration-ms": "319.1259",
+            "x-litellm-response-duration-ms": "329.1900157928467",
             "x-litellm-version": "1.110.0"
           },
           "status": 200
@@ -1081,15 +1099,17 @@
       "selected": "openai/fit-upstream-b",
       "version": 7
     },
+    "parity": "plugin and Go reference both select b on the same snapshot",
     "snapshot_contract": {
-      "atomic_replacement": true,
       "fields": [
         "version",
         "observed_at",
         "accounts"
       ],
-      "max_age_seconds": 5,
-      "unknown_or_stale_is_ineligible": true
+      "max_age_seconds": 30,
+      "replacement": "Go publishes one immutable snapshot under a mutex",
+      "unknown_or_stale_is_ineligible": true,
+      "version_monotonic": true
     }
   },
   "retry_after": {
@@ -1118,30 +1138,30 @@
           "total_tokens": 4
         }
       },
-      "elapsed_ms": 407,
+      "elapsed_ms": 585,
       "headers": {
         "Connection": "close",
         "content-length": "284",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:13:10 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:54 GMT",
         "llm_provider-content-length": "278",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:13:12 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:59:55 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "x-litellm-attempted-fallbacks": "1",
         "x-litellm-attempted-retries": "0",
-        "x-litellm-call-id": "c0570175-09a3-473a-adcd-b6c7e334f043",
+        "x-litellm-call-id": "7581eb5a-34e3-4507-b718-47e71e40c239",
         "x-litellm-callback-duration-ms": "0.0",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
         "x-litellm-model-group": "fit",
-        "x-litellm-model-id": "71b1ffe44bdbba0fe4a1936951647f8bc07202736db82bb466ed23be3efd2725",
+        "x-litellm-model-id": "68b149ff130a52bd9c12d959e4ad2611a7144467a3b3c7ccd2dd20255578ec1c",
         "x-litellm-model-name": "openai/fit-upstream-b",
-        "x-litellm-overhead-duration-ms": "343.118",
-        "x-litellm-response-duration-ms": "394.4239616394043",
+        "x-litellm-overhead-duration-ms": "497.8538",
+        "x-litellm-response-duration-ms": "559.4298839569092",
         "x-litellm-version": "1.110.0"
       },
       "status": 200
@@ -1169,37 +1189,37 @@
           "total_tokens": 4
         }
       },
-      "elapsed_ms": 58,
+      "elapsed_ms": 32,
       "headers": {
         "Connection": "close",
         "content-length": "278",
         "content-security-policy": "frame-ancestors 'none'",
         "content-type": "application/json",
-        "date": "Mon, 07 Dec 2026 12:13:11 GMT",
+        "date": "Mon, 07 Dec 2026 12:59:55 GMT",
         "llm_provider-content-length": "278",
         "llm_provider-content-type": "application/json",
-        "llm_provider-date": "Mon, 07 Dec 2026 12:13:12 GMT",
+        "llm_provider-date": "Mon, 07 Dec 2026 12:59:55 GMT",
         "llm_provider-server": "BaseHTTP/0.6 Python/3.14.8",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "x-litellm-attempted-fallbacks": "0",
         "x-litellm-attempted-retries": "0",
-        "x-litellm-call-id": "9fa12886-618f-43a2-b280-fe3f5da52eb4",
+        "x-litellm-call-id": "0f88cf66-84ca-4076-8ca2-0801197401e4",
         "x-litellm-callback-duration-ms": "0.0",
         "x-litellm-key-spend": "0.0",
-        "x-litellm-model-api-base": "http://127.0.0.1:18990/b/v1",
+        "x-litellm-model-api-base": "http://127.0.0.1:33453/b/v1",
         "x-litellm-model-group": "fit",
-        "x-litellm-model-id": "71b1ffe44bdbba0fe4a1936951647f8bc07202736db82bb466ed23be3efd2725",
+        "x-litellm-model-id": "68b149ff130a52bd9c12d959e4ad2611a7144467a3b3c7ccd2dd20255578ec1c",
         "x-litellm-model-name": "openai/fit-upstream-b",
-        "x-litellm-overhead-duration-ms": "8.117",
-        "x-litellm-response-duration-ms": "51.84793472290039",
+        "x-litellm-overhead-duration-ms": "17.9288",
+        "x-litellm-response-duration-ms": "23.726940155029297",
         "x-litellm-version": "1.110.0"
       },
       "status": 200
     },
     "verdict": "the first response is the automatic failover answer, not the 429"
   },
-  "started_at": "2026-12-07T12:11:05Z",
+  "started_at": "2026-12-07T12:56:58Z",
   "status": "PASS",
   "stub_calls": [
     {
@@ -1407,6 +1427,181 @@
     },
     {
       "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
+      "mode": "ok",
+      "model": "fit-upstream-b",
+      "path": "/b/v1/chat/completions",
+      "stream": false
+    },
+    {
+      "lane": "b",
       "mode": "stream_partial",
       "model": "fit-upstream-b",
       "path": "/b/v1/chat/completions",
@@ -1533,7 +1728,7 @@
     },
     {
       "lane": "a",
-      "mode": "rate429_retry_after",
+      "mode": "rate429",
       "model": "fit-upstream-a",
       "path": "/a/v1/chat/completions",
       "stream": false

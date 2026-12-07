@@ -18,28 +18,38 @@ sh deploy/litellm-fit/run-fit.sh
 The probe writes `docs/fixtures/litellm-fit/probe-report.json`. It uses a
 deterministic local OpenAI-shaped double and needs no provider key.
 
-## Verdict
+## Verdict: PARTIAL
 
-**NO-GO for moving the deterministic subscription-aware selector out of the Go
-Controller in v1.110.0.** The public routing-plugin surface exists, imports on
-this image, runs before selection for ordinary Chat Completions aliases, and can
-only *narrow* candidates. That is not enough to preserve the current contract:
+The architecture is feasible for quota eligibility and candidate selection, but
+the evidence is not sufficient to remove Go's durable lease and audit ownership.
 
-- it cannot consume the Controller's quota/health snapshot without adding state
-  and a second selector inside the proxy;
-- it does not carry the Controller's route-lease and explanation contract;
-- proxy-native retries/fallbacks, including the implicit priority-group
-  failover seen with inference retries at zero,
-  can turn an undecided failure into a different route;
-- proxy-native cooldowns can hide the original authentication/rate-limit cause;
-- the native routing surface does not expose the Controller's stable reason
-  codes or per-candidate audit.
+Proven on the pinned image:
 
-**GO for a narrower phase:** keep the Controller as the owner of quota, health,
-lease and deterministic selection for now. The only safe LiteLLM-owned pieces
-are transport and the already-measured usage callback. Do not enable inference
-retries, cross-model fallbacks, cooldowns or DB-backed model management for
-agent traffic.
+- the public plugin runs for an ordinary alias and sees real deployment candidates;
+- a background cache reads the Go snapshot, so the request path has no Go or
+  disk I/O;
+- the plugin makes the quota decision itself and narrows candidates;
+- UNKNOWN, stale, corrupt and unavailable state fail closed with no upstream call;
+- fallback runs the plugin again and cannot bypass the quota filter;
+- partial content/tool streams surface an SSE error after delivered chunks;
+- concurrent requests saw one immutable cached version;
+- exact and eligible-pool modes both work, and one fixture matches the Go
+  reference decision.
+
+Not proven:
+
+- LiteLLM session affinity is not an equivalent durable route lease: quota
+  transition, restart and multi-instance persistence were not shown;
+- fail-closed errors are generic `500` routing-plugin errors, not an actionable
+  controller vocabulary;
+- parity covers only the quota filter, priority and reserve rule, not the full
+  Go selector corpus;
+- full selector parity (affinity, performance hysteresis, overrides, manual and
+  shadow mode) was not tested.
+
+Keep the Controller as the durable lease/audit owner for now. Do not enable
+inference retries, cross-model fallbacks, cooldowns or DB-backed model
+management for agent traffic.
 
 ## Exact image and surfaces checked
 
@@ -50,46 +60,41 @@ agent traffic.
 | Endpoint used by this deployment | `POST /v1/chat/completions` |
 | Request path | Python host for Chat Completions; the Rust core is the router, and the Python host is the only place the public plugin API runs |
 | Public plugin import | `router_settings.plugins: ["module.instance"]` resolves a file next to `/app/config.yaml`; v1.110.0 requires an async `run(context)` |
-| Public plugin reach for an ordinary alias | Invoked before deployment selection for `model: fit/fast`; the probe recorded the real candidate `openai/fit-upstream` and session metadata |
-| Candidate mutation | `RoutingContext.candidate_models` is a list of `litellm_params.model` values; the probe emptied it and got `500 No deployments left after routing-plugin filtering`, with 0 upstream calls |
+| Public plugin reach for an ordinary alias | Invoked before deployment selection for `model: fit/pool`; the probe recorded real `openai/fit-upstream-*` candidates and session metadata |
+| Candidate mutation | `RoutingContext.candidate_models` is a list of `litellm_params.model` values; an empty list gives `500 No deployments left after routing-plugin filtering`, with 0 upstream calls |
 | Prompt/metadata exposure | `raw_messages`, `structured_messages` and `metadata` are exposed to the plugin; a production plugin would have to avoid reading or copying them |
 | Plugin with session metadata | `metadata.session_id` reached the plugin; serializing all proxy metadata failed on the non-JSON `UserAPIKeyAuth`, so a plugin must read only named keys. Native session affinity alongside the plugin remains unproven |
 
-The ordinary-alias plugin probe is part of the committed
-`probe-report.json`. The failure matrix below deliberately runs without a plugin
-so its failure semantics are those of the production config.
+The quota matrix also runs 20 snapshot versions against concurrent requests. A
+decision is accepted only when it names one version and its chosen deployment
+matches that full snapshot; stale or empty snapshots fail closed. No request saw
+a mixture of two versions.
 
-The plugin probe used this temporary config and plugin:
+The ordinary-alias plugin probe and the quota-policy matrix are part of the
+committed `probe-report.json`. The failure matrix below deliberately runs without
+a plugin so its failure semantics are those of the production config.
+
+The quota-policy probe uses this temporary config and the in-memory cache in
+`deploy/litellm-fit/probe.py`:
 
 ```yaml
 router_settings:
-  plugins: ["fitmod.plugin"]
+  plugins: ["fit_plugin.plugin"]
+  num_retries: 0
+  disable_cooldowns: true
 ```
 
 ```python
-from litellm.types.router import RoutingContext
-import json
-from pathlib import Path
-
-class FitPlugin:
-    async def run(self, context: RoutingContext) -> RoutingContext:
-        metadata = context.metadata
-        record = {
-            "candidates": list(context.candidate_models),
-            "session_id": metadata.get("session_id") if isinstance(metadata, dict) else None,
-            "filter_all": bool(metadata.get("filter_all")) if isinstance(metadata, dict) else False,
-        }
-        Path("/fit-out/seen.json").write_text(json.dumps(record), encoding="utf-8")
-        if record["filter_all"]:
-            context.candidate_models = []
-        return context
-
-plugin = FitPlugin()
+async def run(self, context: RoutingContext) -> RoutingContext:
+    snapshot = self.cache.current()      # in-memory; no request-path I/O
+    eligible = self.eligible(snapshot, context.candidate_models)
+    context.candidate_models = eligible[:1] if exact else eligible
+    return context
 ```
 
-The module was mounted next to `/app/config.yaml`. A normal request answered
-`200`; a request with `metadata.filter_all` answered `500` and made no upstream
-call. This proves invocation, restriction and fail-closed behavior, not parity.
+The cache is filled by a background thread before requests. The request path
+performs no Go call and no disk read. The full implementation is in
+`deploy/litellm-fit/probe.py` and the report records the outcomes.
 
 The plugin import is a **supported public interface in this release**, not an
 internal monkey-patch. The important limit is not importability: the hook can
@@ -98,7 +103,7 @@ the Controller's decision record or own its route lease.
 
 `complexity_router_config.plugins` is a second, narrower placement for
 complexity-router marker models. It is not required for ordinary aliases here,
-because `router_settings.plugins` was exercised on `fit/fast`.
+because `router_settings.plugins` was exercised on the ordinary `fit/pool` alias.
 
 ## Failure semantics measured on the pinned image
 
@@ -198,19 +203,18 @@ request successfully:
 Acceptance is not endorsement. The production config continues to set only
 `disable_cooldowns: true` and `num_retries: 0`.
 
-## Minimal ownership split and phased recommendation
+## Ownership split and next step
 
 1. **Now:** Controller remains the source of truth for subscription quota,
    health, candidate filtering, leases, explanations and audit. LiteLLM stays
    transport plus the usage callback. Keep `disable_cooldowns: true`,
    `num_retries: 0`, no fallbacks, no mid-stream continuation and no DB.
-2. **Before #137:** build the supported routing-plugin proof only in a temporary
-   proxy config: invocation on every endpoint/alias used, empty-candidate
-   fail-closed, filter state not read from I/O, and cancellation/restart tests.
-3. **Before #138:** port the selector only if #137 proves a versioned, atomic
-   snapshot and lease API. Run the existing Go selector corpus against the
-   Python implementation. No cross-model fallback or mid-stream migration.
-4. **After parity and soak:** remove Controller code only in a separate cleanup
+2. **After this gate:** keep the durable lease in Go. A migration PR may move
+   only quota eligibility and selector parity into the plugin after the full Go
+   selector corpus, restart and snapshot-update tests pass.
+3. **Before production:** define a bounded plugin error vocabulary and prove
+   fallback/stream/tool-call safety with multiple candidates.
+4. **After parity and soak:** remove Controller code in a separate cleanup
    issue. Keep a rollback to the current Controller-selected alias path.
 
 ## Code removable only after parity

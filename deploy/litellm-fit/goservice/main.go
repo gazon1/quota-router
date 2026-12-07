@@ -21,7 +21,7 @@ import (
 
 const (
 	maxBody       = 64 << 10
-	maxAge        = 5 * time.Second
+	maxAge        = 30 * time.Second
 	lowFraction   = 0.1
 	defaultListen = "127.0.0.1:18991"
 )
@@ -30,12 +30,14 @@ type account struct {
 	Deployment string             `json:"deployment"`
 	Status     string             `json:"status"`
 	Windows    map[string]float64 `json:"windows"`
+	Priority   int                `json:"priority"`
 }
 
 type snapshot struct {
-	Version    int       `json:"version"`
-	ObservedAt time.Time `json:"observed_at"`
-	Accounts   []account `json:"accounts"`
+	Version         int       `json:"version"`
+	ObservedAt      time.Time `json:"observed_at"`
+	ReserveFraction float64   `json:"reserve_fraction"`
+	Accounts        []account `json:"accounts"`
 }
 
 type state struct {
@@ -44,8 +46,9 @@ type state struct {
 }
 
 type service struct {
-	mu    sync.RWMutex
-	state state
+	mu          sync.RWMutex
+	state       state
+	lastVersion int
 }
 
 type decision struct {
@@ -106,7 +109,7 @@ func (s *service) handleDecide(w http.ResponseWriter, r *http.Request) {
 	if decisionMode == "" {
 		decisionMode = "exact"
 	}
-	out := decide(snap, mode, time.Now().UTC(), candidates, decisionMode)
+	out := decide(snap, mode, time.Now().UTC(), candidates, decisionMode, r.URL.Query().Get("task_class"))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -137,14 +140,24 @@ func (s *service) handleSetState(w http.ResponseWriter, r *http.Request) {
 	if next.Snapshot.ObservedAt.IsZero() {
 		next.Snapshot.ObservedAt = time.Now().UTC()
 	}
+	if next.Snapshot.ReserveFraction < 0 || next.Snapshot.ReserveFraction > 1 {
+		http.Error(w, "reserve_fraction must be in [0,1]", http.StatusBadRequest)
+		return
+	}
 	s.mu.Lock()
+	if next.Snapshot.Version <= s.lastVersion {
+		s.mu.Unlock()
+		http.Error(w, "snapshot version must increase", http.StatusConflict)
+		return
+	}
+	s.lastVersion = next.Snapshot.Version
 	s.state = next
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(next)
 }
 
-func decide(snap snapshot, mode string, now time.Time, candidates []string, decisionMode string) decision {
+func decide(snap snapshot, mode string, now time.Time, candidates []string, decisionMode, taskClass string) decision {
 	out := decision{Version: snap.Version, Mode: decisionMode, Candidates: candidates, Eligible: []string{}, Reason: "no_eligible_candidate"}
 	if mode != "normal" {
 		out.Reason = "snapshot_unavailable"
@@ -177,6 +190,13 @@ func decide(snap snapshot, mode string, now time.Time, candidates []string, deci
 	for _, c := range candidates {
 		want[c] = true
 	}
+	sort.SliceStable(snap.Accounts, func(i, j int) bool {
+		if snap.Accounts[i].Priority != snap.Accounts[j].Priority {
+			return snap.Accounts[i].Priority < snap.Accounts[j].Priority
+		}
+		return snap.Accounts[i].Deployment < snap.Accounts[j].Deployment
+	})
+	reserve := taskClass == "coding" || taskClass == "reasoning"
 	for _, a := range snap.Accounts {
 		if !want[a.Deployment] {
 			continue
@@ -186,7 +206,7 @@ func decide(snap snapshot, mode string, now time.Time, candidates []string, deci
 			continue
 		}
 		st, _ := snapshot.StateAt(now, maxAge)
-		if st == quota.Available || st == quota.LowQuota {
+		if (st == quota.Available || st == quota.LowQuota) && !(reserve && belowReserve(snapshot, snap.ReserveFraction)) {
 			out.Eligible = append(out.Eligible, a.Deployment)
 		}
 	}
@@ -196,7 +216,6 @@ func decide(snap snapshot, mode string, now time.Time, candidates []string, deci
 		}
 		return out
 	}
-	sort.Strings(out.Eligible)
 	out.Reason = "eligible"
 	if decisionMode == "exact" {
 		out.Selected = out.Eligible[0]
@@ -205,10 +224,25 @@ func decide(snap snapshot, mode string, now time.Time, candidates []string, deci
 	return out
 }
 
+func belowReserve(snapshot quota.Snapshot, reserve float64) bool {
+	if reserve <= 0 {
+		return false
+	}
+	for _, w := range snapshot.Windows {
+		if w.Remaining == nil || w.Limit == nil || *w.Limit <= 0 {
+			continue
+		}
+		if *w.Remaining <= *w.Limit*reserve {
+			return true
+		}
+	}
+	return false
+}
+
 func cloneSnapshot(in snapshot) snapshot {
-	out := snapshot{Version: in.Version, ObservedAt: in.ObservedAt.UTC(), Accounts: make([]account, len(in.Accounts))}
+	out := snapshot{Version: in.Version, ObservedAt: in.ObservedAt.UTC(), ReserveFraction: in.ReserveFraction, Accounts: make([]account, len(in.Accounts))}
 	for i, a := range in.Accounts {
-		out.Accounts[i] = account{Deployment: a.Deployment, Status: a.Status, Windows: make(map[string]float64, len(a.Windows))}
+		out.Accounts[i] = account{Deployment: a.Deployment, Status: a.Status, Priority: a.Priority, Windows: make(map[string]float64, len(a.Windows))}
 		for k, v := range a.Windows {
 			out.Accounts[i].Windows[k] = v
 		}
