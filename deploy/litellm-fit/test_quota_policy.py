@@ -78,6 +78,13 @@ class ParseSnapshotTest(unittest.TestCase):
         two = quota_policy.parse_snapshot(changed)
         self.assertNotEqual(one["content_hash"], two["content_hash"])
 
+    def test_content_identity_ignores_account_order(self):
+        fixed = "2026-12-07T12:00:00Z"
+        forward = raw_snapshot(observed_at=fixed)
+        backward = raw_snapshot(observed_at=fixed, accounts=list(reversed(forward["accounts"])))
+        self.assertEqual(quota_policy.parse_snapshot(forward)["content_hash"],
+                         quota_policy.parse_snapshot(backward)["content_hash"])
+
 
 class AcceptTest(unittest.TestCase):
     def snap(self, version, epoch="e1", content_hash=None):

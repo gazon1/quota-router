@@ -19,6 +19,7 @@ def content_hash(snapshot: dict) -> str:
     body = {key: value for key, value in snapshot.items()
             if key not in ("content_hash", "producer_hash")}
     body["observed_at"] = snapshot["observed_at"].isoformat()
+    body["accounts"] = sorted(snapshot["accounts"], key=lambda account: account["deployment"])
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

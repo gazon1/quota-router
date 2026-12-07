@@ -186,3 +186,13 @@ func TestContentHashIsStableAcrossEncoding(t *testing.T) {
 		t.Fatalf("canonical encoding differs:\n%s\n%s", rawA, rawB)
 	}
 }
+
+func TestCanonicalizeSortsAccounts(t *testing.T) {
+	a := canonicalize(snapshot{ProducerEpoch: "e", Version: 1, ObservedAt: time.Now().UTC(), Accounts: []account{
+		{Deployment: "b", Status: "known", Windows: map[string]float64{"5h": 1, "weekly": 1}},
+		{Deployment: "a", Status: "known", Windows: map[string]float64{"5h": 1, "weekly": 1}},
+	}})
+	if a.Accounts[0].Deployment != "a" || a.Accounts[1].Deployment != "b" {
+		t.Fatalf("accounts not sorted: %+v", a.Accounts)
+	}
+}

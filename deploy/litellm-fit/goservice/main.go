@@ -237,14 +237,16 @@ type canonicalSnapshot struct {
 }
 
 func canonicalize(in snapshot) canonicalSnapshot {
+	accounts := append([]account(nil), in.Accounts...)
+	sort.SliceStable(accounts, func(i, j int) bool { return accounts[i].Deployment < accounts[j].Deployment })
 	out := canonicalSnapshot{
 		ProducerEpoch:   in.ProducerEpoch,
 		Version:         in.Version,
 		ObservedAt:      in.ObservedAt.UTC().Format(time.RFC3339Nano),
 		ReserveFraction: in.ReserveFraction,
-		Accounts:        make([]canonicalAccount, len(in.Accounts)),
+		Accounts:        make([]canonicalAccount, len(accounts)),
 	}
-	for i, a := range in.Accounts {
+	for i, a := range accounts {
 		windows := make(map[string]float64, len(a.Windows))
 		for k, v := range a.Windows {
 			windows[k] = v
