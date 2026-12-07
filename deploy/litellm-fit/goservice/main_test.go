@@ -91,3 +91,31 @@ func TestDecideReserveAppliesToCodingOnly(t *testing.T) {
 		t.Fatalf("coding eligible %v, want only deploy-b: %+v", got.Eligible, got)
 	}
 }
+
+func TestDecideFullEligibleSetMatchesReserve(t *testing.T) {
+	snap := fixtureSnapshot(
+		account{Deployment: "openai/deploy-a", Status: "known", Priority: 1, Windows: map[string]float64{"5h": 8, "weekly": 50}},
+		account{Deployment: "openai/deploy-b", Status: "known", Priority: 2, Windows: map[string]float64{"5h": 50, "weekly": 50}},
+	)
+	snap.ReserveFraction = 0.1
+	candidates := []string{"openai/deploy-b", "openai/deploy-a"}
+	tests := []struct {
+		class string
+		want  []string
+	}{
+		{"routine", []string{"openai/deploy-a", "openai/deploy-b"}},
+		{"coding", []string{"openai/deploy-b"}},
+		{"reasoning", []string{"openai/deploy-b"}},
+	}
+	for _, tc := range tests {
+		got := decide(snap, "normal", time.Now().UTC(), candidates, "pool", tc.class)
+		if len(got.Eligible) != len(tc.want) {
+			t.Fatalf("%s eligible %v, want %v", tc.class, got.Eligible, tc.want)
+		}
+		for i := range tc.want {
+			if got.Eligible[i] != tc.want[i] {
+				t.Fatalf("%s eligible %v, want %v", tc.class, got.Eligible, tc.want)
+			}
+		}
+	}
+}

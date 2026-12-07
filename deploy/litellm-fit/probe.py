@@ -25,7 +25,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,7 +80,7 @@ class StubState:
         with self.lock:
             self.calls.append({"lane": lane, "mode": self.modes.get(lane, "ok"),
                                "path": path, "model": body.get("model"),
-                               "stream": bool(body.get("stream"))})
+                               "stream": bool(body.get("stream")), "body": body})
 
     def count(self, lane: str | None = None) -> int:
         with self.lock:
@@ -406,7 +405,7 @@ class Proxy:
         try:
             wait_ready(self.proc)
         except Exception:
-            self.stop()
+            self.cleanup()
             raise
         return self
 
@@ -424,6 +423,9 @@ class Proxy:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def __exit__(self, *args) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
         self.stop()
         self.dir.cleanup()
         if self.plugin_dir is not None:
@@ -454,15 +456,21 @@ def go_state(**state: object) -> dict:
 
 
 def go_decision(candidates: list[str], mode: str = "exact") -> dict:
+    return go_decision_for(candidates, mode, "routine")
+
+
+def go_decision_for(candidates: list[str], mode: str, task_class: str) -> dict:
     query = urllib.parse.urlencode({"candidates": ",".join(candidates), "mode": mode,
-                                    "task_class": "routine"})
+                                    "task_class": task_class})
     with urllib.request.urlopen(GO + "/v1/quota/decide?" + query, timeout=5) as resp:
         return json.loads(resp.read())
 
 
-def wait_go() -> None:
+def wait_go(proc: subprocess.Popen) -> None:
     deadline = time.time() + 30
     while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Go service exited before readiness with status {proc.returncode}")
         try:
             with urllib.request.urlopen(GO + "/health", timeout=1) as resp:
                 if resp.status == 200:
@@ -482,7 +490,7 @@ def start_go() -> tuple[subprocess.Popen, tempfile.TemporaryDirectory]:
     proc = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
                             env={**os.environ, "FIT_GO_ADDR": f"127.0.0.1:{GO_PORT}"})
     try:
-        wait_go()
+        wait_go(proc)
     except Exception:
         proc.kill()
         proc.wait(timeout=5)
@@ -508,6 +516,7 @@ def single_config(router: dict | None = None, general: dict | None = None,
 
 
 PLUGIN_SOURCE = '''from litellm.types.router import RoutingContext
+import atexit
 import json
 import threading
 import time
@@ -522,6 +531,9 @@ def parse_snapshot(raw):
     if not isinstance(version, int) or isinstance(version, bool) or version <= 0:
         raise ValueError("version")
     observed = datetime.fromisoformat(str(raw.get("observed_at", "")).replace("Z", "+00:00"))
+    reserve_fraction = raw.get("reserve_fraction", 0.0)
+    if not isinstance(reserve_fraction, (int, float)) or isinstance(reserve_fraction, bool) or reserve_fraction < 0 or reserve_fraction > 1:
+        raise ValueError("reserve_fraction")
     accounts = raw.get("accounts")
     if not isinstance(accounts, list):
         raise ValueError("accounts")
@@ -550,7 +562,7 @@ def parse_snapshot(raw):
                 raise ValueError("window")
             values[name] = float(value)
         checked.append({"deployment": deployment, "status": status, "priority": priority, "windows": values})
-    return {"version": version, "observed_at": observed, "accounts": checked}
+    return {"version": version, "observed_at": observed, "reserve_fraction": float(reserve_fraction), "accounts": checked}
 
 class SnapshotCache:
     def __init__(self, url, cache_path, audit_path):
@@ -561,6 +573,7 @@ class SnapshotCache:
         self.snapshot = None
         self.audit = []
         self.stopping = False
+        self.healthy = False
         try:
             self.snapshot = self.fetch()
         except Exception:
@@ -579,9 +592,13 @@ class SnapshotCache:
                 with self.lock:
                     if self.snapshot is None or candidate["version"] > self.snapshot["version"]:
                         self.snapshot = candidate
-                        self.cache_path.write_text(json.dumps({"version": candidate["version"]}), encoding="utf-8")
+                    self.healthy = True
+                    self.cache_path.write_text(json.dumps({"version": candidate["version"], "healthy": True}), encoding="utf-8")
             except Exception:
-                pass
+                with self.lock:
+                    self.healthy = False
+                    self.snapshot = None
+                    self.cache_path.write_text(json.dumps({"healthy": False}), encoding="utf-8")
             with self.lock:
                 pending, self.audit = self.audit, []
             if pending:
@@ -592,28 +609,38 @@ class SnapshotCache:
 
     def current(self):
         with self.lock:
-            return self.snapshot
+            return self.snapshot if self.healthy else None
 
     def remember(self, record):
         with self.lock:
             self.audit.append(record)
 
+    def close(self):
+        self.stopping = True
+        self.thread.join(timeout=2)
+
 class FitPlugin:
     cache = SnapshotCache("__GO__/v1/quota/snapshot", "/fit-out/cache.json", "/fit-out/plugin-calls.jsonl")
 
+    def __init__(self):
+        self.initialised_at = time.time()
+
     @staticmethod
-    def eligible(snapshot, candidates):
+    def eligible(snapshot, candidates, task_class):
         now = datetime.now(timezone.utc)
         age = (now - snapshot["observed_at"]).total_seconds()
         if age < -60 or age > MAX_AGE:
             return []
         by_id = {a["deployment"]: a for a in snapshot["accounts"]}
         out = []
+        reserve = snapshot["reserve_fraction"] if task_class in ("coding", "reasoning") else 0.0
         for deployment in sorted(candidates, key=lambda name: (by_id.get(name, {}).get("priority", 10**9), name)):
             account = by_id.get(deployment)
             if not account or account["status"] != "known":
                 continue
             if any(value <= 0 for value in account["windows"].values()):
+                continue
+            if reserve > 0 and any(0 < value <= 100 * reserve for value in account["windows"].values()):
                 continue
             out.append(deployment)
         return out
@@ -621,20 +648,25 @@ class FitPlugin:
     async def run(self, context: RoutingContext) -> RoutingContext:
         metadata = dict(context.metadata)
         request = metadata.get("quota_request", "exact")
+        task_class = metadata.get("task_class", "routine")
         snapshot = self.cache.current()
         candidates = list(context.candidate_models)
         if snapshot is None:
             eligible = []
             version = 0
         else:
-            eligible = self.eligible(snapshot, candidates)
+            eligible = self.eligible(snapshot, candidates, task_class)
             version = snapshot["version"]
         chosen = eligible[:1] if request == "exact" else eligible
-        self.cache.remember({"version": version, "request": request, "chosen": chosen})
+        self.cache.remember({"version": version, "request": request, "task_class": task_class,
+                             "candidates": candidates, "eligible": eligible, "chosen": chosen,
+                             "initialised_at": self.initialised_at})
         context.candidate_models = chosen
         return context
 
 plugin = FitPlugin()
+atexit.register(plugin.cache.close)
+Path("/fit-out/init.jsonl").open("a", encoding="utf-8").write(json.dumps({"pid": __import__("os").getpid()}) + "\\n")
 '''
 
 
@@ -654,7 +686,7 @@ def run_plugin_probe(report: dict) -> None:
     control(a="ok", b="ok", c="ok")
     with Proxy("litellm-fit-plugin", single_config(router), plugin_source(), out_dir):
         go_state(mode="normal", snapshot={
-            "version": 600,
+            "version": 900,
             "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
                           "windows": {"5h": 100, "weekly": 100}}],
@@ -670,7 +702,7 @@ def run_plugin_probe(report: dict) -> None:
 
         before = call_count_before()
         go_state(mode="normal", snapshot={
-            "version": 601,
+            "version": 901,
             "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
                           "windows": {"5h": 0, "weekly": 0}}],
@@ -897,24 +929,94 @@ def run_quota_plugin_matrix(report: dict) -> None:
     cases: dict[str, dict] = {}
     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="litellm-fit-quota-out-"))
     with Proxy("litellm-fit-quota-policy", config(models, router), plugin_source(), out_dir):
+        def wait_cache(version: int | None = None, healthy: bool | None = None) -> None:
+            path = out_dir / "cache.json"
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    cache = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cache = {}
+                if version is not None and cache.get("version") != version:
+                    time.sleep(0.05)
+                    continue
+                if healthy is not None and cache.get("healthy") is not healthy:
+                    time.sleep(0.05)
+                    continue
+                return
+            raise AssertionError(f"plugin cache did not reach version={version} healthy={healthy}")
+
         now = datetime.now(timezone.utc)
-        fresh = {"version": 7, "observed_at": now.isoformat().replace("+00:00", "Z"), "reserve_fraction": 0.1,
-                 "accounts": snapshot_accounts(now)}
+        observed_at = now.isoformat().replace("+00:00", "Z")
+
+        def with_version(version: int, **overrides: object) -> dict:
+            snap = {"version": version, "observed_at": observed_at,
+                    "reserve_fraction": 0.1, "accounts": snapshot_accounts(now)}
+            snap.update(overrides)
+            return snap
+
+        fresh = with_version(7)
         go_state(mode="normal", snapshot=fresh)
-        time.sleep(1)
+        wait_cache(version=7)
+
+        reserve_accounts = [
+            {"deployment": "openai/fit-upstream-a", "status": "known", "priority": 1, "windows": {"5h": 8, "weekly": 50}},
+            {"deployment": "openai/fit-upstream-b", "status": "known", "priority": 2, "windows": {"5h": 50, "weekly": 50}},
+        ]
+        go_state(mode="normal", snapshot=with_version(10, reserve_fraction=0.1, accounts=reserve_accounts))
+        wait_cache(version=10)
+        reserve_candidates = ["openai/fit-upstream-b", "openai/fit-upstream-a"]
+        parity = {}
+        for task_class in ("routine", "coding", "reasoning"):
+            reference_reserve = go_decision_for(reserve_candidates, "pool", task_class)
+            parity[task_class] = {"go_eligible": reference_reserve["eligible"]}
+            expected = reference_reserve["eligible"]
+            if task_class != "routine" and "openai/fit-upstream-a" in expected:
+                raise AssertionError(f"Go reserve policy did not exclude a for {task_class}: {reference_reserve}")
+            if task_class == "routine" and sorted(expected) != sorted(reserve_candidates):
+                raise AssertionError(f"Go routine policy unexpectedly excluded a deployment: {reference_reserve}")
 
         def ask(name: str, *, quota_request: str = "exact", model_name: str = "fit/pool",
-                before: int | None = None, expect: int = 200, calls: int | None = None) -> dict:
+                before: int | None = None, expect: int = 200, calls: int | None = None,
+                task_class: str = "routine", extra: dict | None = None) -> dict:
+            metadata = {"session_id": "fit-" + name, "quota_request": quota_request,
+                        "task_class": task_class}
+            if extra:
+                metadata.update(extra)
             result = post({
                 "model": model_name,
                 "messages": [{"role": "user", "content": "ping"}],
-                "metadata": {"session_id": "fit-" + name, "quota_request": quota_request},
+                "metadata": metadata,
             })
             if before is not None:
                 assert_status(result, expect, name)
                 want = calls if calls is not None else (1 if expect == 200 else 0)
                 no_replay(before, name, expect=want)
             return result
+
+        for task_class in ("routine", "coding", "reasoning"):
+            before = call_count_before()
+            result = ask("reserve-" + task_class, quota_request="pool", task_class=task_class, before=before)
+            assert_status(result, 200, "reserve " + task_class)
+            chosen = result.get("headers", {}).get("x-litellm-model-api-base", "")
+            allowed = parity[task_class]["go_eligible"]
+            if task_class == "routine" and chosen not in (f"http://127.0.0.1:{STUB_PORT}/a/v1", f"http://127.0.0.1:{STUB_PORT}/b/v1"):
+                raise AssertionError(f"routine request did not preserve both eligible deployments: {result}")
+            if task_class != "routine" and chosen != f"http://127.0.0.1:{STUB_PORT}/b/v1":
+                raise AssertionError(f"{task_class} request bypassed reserve: {result}")
+            parity[task_class]["plugin_served"] = chosen
+            audit = [json.loads(line) for line in
+                     (out_dir / "plugin-calls.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            plugin_decision = next(item for item in reversed(audit)
+                                   if item.get("task_class") == task_class and item.get("request") == "pool")
+            parity[task_class]["plugin_eligible"] = plugin_decision["eligible"]
+            parity[task_class]["match"] = plugin_decision["eligible"] == allowed
+            if not parity[task_class]["match"]:
+                raise AssertionError(f"reserve parity mismatch for {task_class}: {parity[task_class]}")
+
+        fresh = with_version(30)
+        go_state(mode="normal", snapshot=fresh)
+        wait_cache(version=30)
 
         before = call_count_before()
         exact = ask("exact", before=before)
@@ -936,7 +1038,7 @@ def run_quota_plugin_matrix(report: dict) -> None:
 
         for name, state, reason in [
             ("all_exhausted", {"mode": "normal", "snapshot": {
-                "version": 8, "observed_at": fresh["observed_at"],
+                "version": 8, "observed_at": fresh["observed_at"], "reserve_fraction": 0.1,
                 "accounts": [
                     {"deployment": "openai/fit-upstream-a", "status": "known", "windows": {"5h": 0, "weekly": 0}},
                     {"deployment": "openai/fit-upstream-b", "status": "known", "windows": {"5h": 0, "weekly": 0}},
@@ -944,31 +1046,63 @@ def run_quota_plugin_matrix(report: dict) -> None:
                 ]}}, "no_eligible_candidate"),
             ("snapshot_stale", {"mode": "normal", "snapshot": {
                 "version": 9, "observed_at": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "reserve_fraction": 0.1,
                 "accounts": snapshot_accounts(now)}}, "snapshot_unavailable"),
             ("snapshot_corrupt", {"mode": "corrupt", "snapshot": fresh}, "snapshot_unavailable"),
             ("endpoint_unavailable", {"mode": "unavailable", "snapshot": fresh}, "snapshot_unavailable"),
         ]:
-            state["snapshot"]["version"] += len(cases) * 10
+            next_version = 300 + len(cases) * 10
+            snap = with_version(next_version)
+            if name == "all_exhausted":
+                snap["accounts"] = [
+                    {"deployment": "openai/fit-upstream-a", "status": "known", "priority": 1, "windows": {"5h": 0, "weekly": 0}},
+                    {"deployment": "openai/fit-upstream-b", "status": "known", "priority": 2, "windows": {"5h": 0, "weekly": 0}},
+                    {"deployment": "openai/fit-upstream-c", "status": "unknown", "priority": 3, "windows": {"5h": 0, "weekly": 0}},
+                ]
+            elif name == "snapshot_stale":
+                snap["observed_at"] = (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+            state = {"mode": state["mode"], "snapshot": snap}
             go_state(**state)
-            time.sleep(1)
+            if name in ("snapshot_corrupt", "endpoint_unavailable"):
+                wait_cache(healthy=False)
+            else:
+                wait_cache(version=state["snapshot"]["version"])
             before = call_count_before()
             result = ask(name, before=before, expect=500)
             if result.get("status") not in (400, 500) or STATE.count() != before:
                 raise AssertionError(f"{name} did not fail closed: {result}")
             cases[name] = {"result": result, "reason": reason, "upstream_calls": STATE.count() - before}
 
-        fresh = {**fresh, "version": 100}
+        fresh = with_version(500)
         go_state(mode="normal", snapshot=fresh)
-        time.sleep(1)
+        wait_cache(version=500)
         before = call_count_before()
         result = ask("missing_from_snapshot", model_name="fit/extra", before=before, expect=500)
         if result.get("status") not in (400, 500):
             raise AssertionError(f"an unaccounted deployment was routable: {result}")
         cases["missing_from_snapshot"] = {"result": result, "upstream_calls": STATE.count() - before}
 
-        go_state(mode="normal", snapshot={"version": 110, "observed_at": fresh["observed_at"],
-                                           "accounts": available_accounts()})
-        time.sleep(1)
+        go_state(mode="normal", snapshot=with_version(510))
+        wait_cache(version=510)
+        before = call_count_before()
+        lkg_ok = ask("endpoint_last_known_good", before=before)
+        assert_status(lkg_ok, 200, "snapshot before endpoint outage")
+        go_state(mode="unavailable", snapshot=with_version(511))
+        wait_cache(healthy=False)
+        before = call_count_before()
+        lkg_refused = ask("endpoint_last_known_good_after_failure", before=before, expect=500)
+        cases["endpoint_unavailable_last_known_good"] = {
+            "result": lkg_refused,
+            "fresh_before_failure": True,
+            "verdict": "immediate fail closed on failed refresh; last-known-good was not served",
+            "upstream_calls": STATE.count() - before,
+        }
+
+        go_state(mode="normal", snapshot=with_version(512))
+        wait_cache(version=512)
+
+        go_state(mode="normal", snapshot=with_version(520, accounts=available_accounts()))
+        wait_cache(version=520)
         first = ask("lease-1", quota_request="pool")
         second = ask("lease-1", quota_request="pool")
         first_base = first.get("headers", {}).get("x-litellm-model-api-base", "")
@@ -978,9 +1112,8 @@ def run_quota_plugin_matrix(report: dict) -> None:
             "same_deployment": first_base == second_base,
         }
 
-        go_state(mode="normal", snapshot={"version": 120, "observed_at": fresh["observed_at"],
-                                           "accounts": snapshot_accounts(now)})
-        time.sleep(1)
+        go_state(mode="normal", snapshot=with_version(530))
+        wait_cache(version=530)
         control(a="rate429", b="rate429", c="rate429")
         before = call_count_before()
         fallback = ask("fallback", quota_request="exact", before=before, expect=429, calls=1)
@@ -1008,7 +1141,7 @@ def run_quota_plugin_matrix(report: dict) -> None:
 
         def churn() -> None:
             for index in range(20):
-                version = 300 + index
+                version = 700 + index
                 if index % 2:
                     accounts = [
                         {"deployment": "openai/fit-upstream-a", "status": "known", "priority": 1, "windows": {"5h": 0, "weekly": 0}},
@@ -1046,15 +1179,16 @@ def run_quota_plugin_matrix(report: dict) -> None:
             if item.get("chosen") not in ([want], []):
                 raise AssertionError(f"snapshot {item['version']} mixed fields: {item}, want {want} or fail closed")
         cases["snapshot_churn"] = {
-            "versions": len(expected_versions),
+            "published_versions": len(expected_versions),
+            "observed_versions": len({item["version"] for item in checked}),
             "requests": len(churn_results),
             "versioned_decisions": len(checked),
             "fail_closed_requests": sum(1 for r in churn_results if r.get("status") == 500),
             "mixed_versions": 0,
         }
 
-        go_state(mode="normal", snapshot={**fresh, "version": 400})
-        time.sleep(1)
+        go_state(mode="normal", snapshot=with_version(800))
+        wait_cache(version=800)
         control(a="stream_partial", b="stream_partial", c="stream_partial")
         before = call_count_before()
         stream = post({
@@ -1070,16 +1204,57 @@ def run_quota_plugin_matrix(report: dict) -> None:
         cases["partial_stream"] = {"result": stream, "upstream_calls": 1}
         control(a="ok", b="ok", c="ok")
 
+        request_marker = "f1815a24-request-immutability"
+        tool_marker = "read_file"
+        body = {
+            "model": "fit/pool",
+            "messages": [{"role": "system", "content": "keep this prompt"},
+                         {"role": "user", "content": request_marker}],
+            "tools": [{"type": "function", "function": {"name": tool_marker,
+                        "description": "read a file", "parameters": {"type": "object"}}}],
+            "metadata": {"session_id": "fit-immutable", "quota_request": "exact",
+                         "task_class": "routine", "custom_marker": request_marker},
+        }
+        before = call_count_before()
+        immutable = post(body)
+        assert_status(immutable, 200, "request immutability")
+        no_replay(before, "request immutability")
+        observed = next(item for item in reversed(STATE.snapshot()["calls"])
+                        if item.get("mode") == "ok")
+        forwarded = observed["body"]
+        if forwarded.get("messages") != body["messages"] or forwarded.get("tools") != body["tools"]:
+            raise AssertionError(f"plugin changed the user request: {forwarded}")
+        if forwarded.get("stream") is not None:
+            raise AssertionError(f"plugin changed streaming mode: {forwarded}")
+        cases["request_immutability"] = {
+            "messages": True,
+            "tools": True,
+            "stream": True,
+            "metadata": "not forwarded by the pinned provider adapter; metadata read was copy-only in the plugin",
+        }
+
+        starts = (out_dir / "init.jsonl").read_text(encoding="utf-8").splitlines()
+        audit = [json.loads(line) for line in
+                 (out_dir / "plugin-calls.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        threads = sorted({round(item["initialised_at"], 3) for item in audit})
         report["quota_plugin_matrix"] = {
             "snapshot_contract": {"fields": ["version", "observed_at", "accounts"],
                                   "replacement": "Go publishes one immutable snapshot under a mutex",
                                   "version_monotonic": True, "max_age_seconds": 30,
                                   "unknown_or_stale_is_ineligible": True},
             "decision_owner": "Python plugin reads the snapshot and decides; it does not call a Go selector endpoint",
+            "reserve_parity": parity,
             "go_reference": reference,
             "parity": "plugin and Go reference both select b on the same snapshot",
             "exact_selection": "candidate narrowed to the Python decision",
             "eligible_pool": "candidates narrowed to all Python-eligible deployments",
+            "lifecycle": {
+                "module_imports": len(starts),
+                "cache_instances": len(threads),
+                "close_registered": True,
+                "reload_duplicate_threads": len(threads) > 1,
+                "reload_probe": "single module import in this process; no public Proxy reload hook was exercised",
+            },
             "cases": cases,
         }
 

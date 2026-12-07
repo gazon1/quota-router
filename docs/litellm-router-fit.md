@@ -46,10 +46,20 @@ Not proven:
   Go selector corpus;
 - full selector parity (affinity, performance hysteresis, overrides, manual and
   shadow mode) was not tested.
+- plugin lifecycle under a LiteLLM reload has no supported public hook here;
+  module-level imports and duplicate cache threads are recorded, not solved.
 
 Keep the Controller as the durable lease/audit owner for now. Do not enable
 inference retries, cross-model fallbacks, cooldowns or DB-backed model
 management for agent traffic.
+
+The three decisions are separate:
+
+| Area | Verdict | Basis |
+|---|---|---|
+| Quota eligibility through the public plugin | **GO** | ordinary alias, real candidates, reserve parity, fail closed |
+| Python selector as the full Go replacement | **NO-GO for now** | one parity fixture and the reserve rule are not the full selector corpus |
+| Durable route lease and audit | **NO-GO for now** | in-memory affinity is not SQLite lease semantics; restart/multi-instance unproven |
 
 ## Exact image and surfaces checked
 
@@ -64,11 +74,20 @@ management for agent traffic.
 | Candidate mutation | `RoutingContext.candidate_models` is a list of `litellm_params.model` values; an empty list gives `500 No deployments left after routing-plugin filtering`, with 0 upstream calls |
 | Prompt/metadata exposure | `raw_messages`, `structured_messages` and `metadata` are exposed to the plugin; a production plugin would have to avoid reading or copying them |
 | Plugin with session metadata | `metadata.session_id` reached the plugin; serializing all proxy metadata failed on the non-JSON `UserAPIKeyAuth`, so a plugin must read only named keys. Native session affinity alongside the plugin remains unproven |
+| Poller outage | A fresh cached snapshot is not used after the refresh fails; the request fails closed immediately. This is stricter than serving last-known-good until TTL expiry |
+| Plugin lifecycle | One module import and one cache instance; `close()` is registered with `atexit`. The pinned Proxy exposes no public reload hook in this probe, so reload duplication is not claimed solved |
+| Request immutability | Provider double received identical `messages` and `tools`; streaming stayed off. Proxy metadata is not forwarded by this provider adapter, so the check is limited to the payload the provider sees |
 
 The quota matrix also runs 20 snapshot versions against concurrent requests. A
 decision is accepted only when it names one version and its chosen deployment
-matches that full snapshot; stale or empty snapshots fail closed. No request saw
-a mixture of two versions.
+matches that full snapshot; stale or empty snapshots fail closed. The report
+separates `published_versions` from `observed_versions`; it does not claim that
+every published version was observed. No request saw a mixture of two versions.
+
+Reserve is part of both implementations. The parity fixture compares the full
+eligible set for `routine`, `coding` and `reasoning`: both implementations leave
+`a` eligible for routine and exclude its reserved 8% window for coding and
+reasoning. The plugin does not outsource this rule to LiteLLM's pool selector.
 
 The ordinary-alias plugin probe and the quota-policy matrix are part of the
 committed `probe-report.json`. The failure matrix below deliberately runs without
@@ -87,7 +106,7 @@ router_settings:
 ```python
 async def run(self, context: RoutingContext) -> RoutingContext:
     snapshot = self.cache.current()      # in-memory; no request-path I/O
-    eligible = self.eligible(snapshot, context.candidate_models)
+    eligible = self.eligible(snapshot, context.candidate_models, task_class)
     context.candidate_models = eligible[:1] if exact else eligible
     return context
 ```
@@ -190,6 +209,10 @@ Those are new subsystems inside the proxy, not a LiteLLM feature already
 present on the pinned image. #137 should test that specific design, including
 concurrency, process restart and the `session_affinity` interaction, before
 #138 moves policy.
+
+The current evidence is therefore split by area: quota eligibility is **GO**,
+the Python selector is **NO-GO for now** because only the quota/priority/reserve
+fixture has been compared, and durable leases/audit are **NO-GO for now**.
 
 ## Config keys accepted by v1.110.0
 
