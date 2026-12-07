@@ -10,13 +10,11 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import threading
 import time
 import urllib.request
 from pathlib import Path
-
-import os
-import os
 
 from litellm.types.router import RoutingContext
 

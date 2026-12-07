@@ -141,7 +141,7 @@
     },
     "verdict": "ORIGINAL_CAUSE_PRESERVED"
   },
-  "digest": "sha256:<deployment-id>",
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
   "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
   "failure_matrix": {
     "auth_401": {
@@ -463,7 +463,7 @@
       "upstream_calls": 1
     }
   },
-  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:<deployment-id>",
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
   "issue": "gazon1/quota-router#135",
   "litellm_version": "1.110.0",
   "plugin_probe": {
@@ -668,7 +668,7 @@
         "accounts",
         "content_hash"
       ],
-      "hash_owner": "Go hashes logical fields; the plugin validates the supplied hash as opaque",
+      "hash_owner": "the plugin recomputes a canonical hash from parsed fields; the producer content_hash is advisory",
       "max_age_seconds": 30,
       "replacement": "Go publishes one immutable snapshot under a mutex",
       "rollback_policy": "same epoch rollback or same-version content conflict invalidates the cache",

@@ -133,12 +133,13 @@ call, no disk read and holds the snapshot lock only to read one immutable
 snapshot. `probe.py` mounts every `plugin/*.py` file next to the Proxy config;
 nothing is written into `probe.py` as a string.
 
-The snapshot contract is `producer_epoch + version + content_hash`. Go hashes
-its logical snapshot fields and publishes the hash; the plugin only validates
-that the fields are present and well-formed. Within one epoch, a lower version
-or a changed payload under the same version makes the cache unhealthy and
-requests fail closed. A new epoch is allowed to restart version numbering, which
-is what a producer restart does.
+The snapshot contract is `producer_epoch + version + content`. The plugin
+recomputes a canonical hash from the parsed fields and uses that identity; the
+producer's own `content_hash` field is advisory and is never trusted for
+same-version conflict detection. Within one epoch, a lower version or a changed
+payload under the same version makes the cache unhealthy and requests fail
+closed, even if the producer reuses its old hash. A new epoch is allowed to
+restart version numbering, which is what a producer restart does.
 
 `probe.py` stores only a stable report: volatile headers, timestamps, elapsed
 times and stub call traces are stripped, so re-running the probe diffs only on

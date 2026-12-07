@@ -55,7 +55,22 @@ class ParseSnapshotTest(unittest.TestCase):
     def test_accepts_valid_snapshot(self):
         parsed = quota_policy.parse_snapshot(raw_snapshot())
         self.assertEqual(parsed["version"], 7)
-        self.assertEqual(parsed["content_hash"], "h")
+        self.assertTrue(parsed["content_hash"])
+        self.assertEqual(parsed["producer_hash"], "h")
+
+    def test_content_identity_ignores_producer_hash(self):
+        fixed = "2026-12-07T12:00:00Z"
+        one = quota_policy.parse_snapshot(raw_snapshot(content_hash="producer-one", observed_at=fixed))
+        two = quota_policy.parse_snapshot(raw_snapshot(content_hash="producer-two", observed_at=fixed))
+        self.assertEqual(one["content_hash"], two["content_hash"])
+
+    def test_content_identity_changes_with_same_version_payload(self):
+        fixed = "2026-12-07T12:00:00Z"
+        one = quota_policy.parse_snapshot(raw_snapshot(content_hash="same", observed_at=fixed))
+        changed = raw_snapshot(content_hash="same", observed_at=fixed)
+        changed["accounts"][1]["windows"]["weekly"] = 10
+        two = quota_policy.parse_snapshot(changed)
+        self.assertNotEqual(one["content_hash"], two["content_hash"])
 
 
 class AcceptTest(unittest.TestCase):

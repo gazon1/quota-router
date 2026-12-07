@@ -5,11 +5,22 @@ this module directly, and the plugin mounts it next to ``fit_plugin.py``.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from datetime import datetime, timezone
 
 MAX_AGE_SECONDS = 30
 TASK_CLASSES = ("routine", "coding", "reasoning")
+
+
+def content_hash(snapshot: dict) -> str:
+    """Canonical identity of the parsed snapshot, independent of the producer."""
+    body = {key: value for key, value in snapshot.items()
+            if key not in ("content_hash", "producer_hash")}
+    body["observed_at"] = snapshot["observed_at"].isoformat()
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _number(value: object, low: float, high: float) -> bool:
@@ -36,8 +47,8 @@ def parse_snapshot(raw: object) -> dict:
     reserve_fraction = raw.get("reserve_fraction", 0.0)
     if not _number(reserve_fraction, 0, 1):
         raise ValueError("reserve_fraction")
-    content_hash = raw.get("content_hash")
-    if not isinstance(content_hash, str) or not content_hash:
+    producer_hash = raw.get("content_hash")
+    if not isinstance(producer_hash, str) or not producer_hash:
         raise ValueError("content_hash")
     accounts = raw.get("accounts")
     if not isinstance(accounts, list):
@@ -70,7 +81,8 @@ def parse_snapshot(raw: object) -> dict:
                         "priority": priority, "windows": values})
     parsed = {"producer_epoch": producer_epoch, "version": version,
               "observed_at": observed, "reserve_fraction": float(reserve_fraction),
-              "accounts": checked, "content_hash": content_hash}
+              "accounts": checked, "producer_hash": producer_hash}
+    parsed["content_hash"] = content_hash(parsed)
     return parsed
 
 

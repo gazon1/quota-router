@@ -83,8 +83,11 @@ def stable(result: object) -> object:
         result = (result.replace(STUB, "http://stub")
                         .replace(PROXY, "http://proxy")
                         .replace(GO, "http://go"))
-        # Cooldown messages embed a per-run deployment id hash.
-        return re.sub(r"\b[0-9a-f]{40,64}\b", "<deployment-id>", result)
+        # Cooldown messages embed a per-run deployment id hash. Only touch
+        # those messages: image digests are also 64 hex characters.
+        if "cooldown_list" in result:
+            result = re.sub(r"\b[0-9a-f]{40,64}\b", "<deployment-id>", result)
+        return result
     if isinstance(result, dict):
         out = {}
         for key, value in result.items():
@@ -584,7 +587,12 @@ def plugin_audit(out_dir: pathlib.Path) -> list[dict]:
     path = out_dir / "plugin-calls.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if text and not text.endswith("\n"):
+        # The poller may be mid-append; ignore the partial last line.
+        lines = lines[:-1]
+    return [json.loads(line) for line in lines if line.strip()]
 
 
 def plugin_env(mode: str, task_class: str = "routine") -> dict[str, str]:
@@ -620,7 +628,8 @@ def run_plugin_probe(report: dict) -> None:
     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="litellm-fit-plugin-out-"))
     control(a="ok", b="ok", c="ok")
     with Proxy("litellm-fit-plugin", single_config(router), PLUGIN_FILE.parent,
-               {"FIT_GO_URL": GO, "FIT_POLICY_MODE": "exact", "FIT_TASK_CLASS": "routine"}):
+               {"FIT_GO_URL": GO, "FIT_POLICY_MODE": "exact", "FIT_TASK_CLASS": "routine"},
+               out_dir):
         go_state(mode="normal", snapshot={
             "producer_epoch": "fixture-epoch-1",
             "version": 900,
@@ -628,7 +637,7 @@ def run_plugin_probe(report: dict) -> None:
             "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
                           "windows": {"5h": 100, "weekly": 100}}],
         })
-        time.sleep(0.5)
+        wait_cache(out_dir, version=900)
         routable = post({
             "model": "fit/fast",
             "messages": [{"role": "user", "content": "ping"}],
@@ -645,7 +654,7 @@ def run_plugin_probe(report: dict) -> None:
             "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
                           "windows": {"5h": 0, "weekly": 0}}],
         })
-        time.sleep(0.5)
+        wait_cache(out_dir, version=901)
         refused = post({
             "model": "fit/fast",
             "messages": [{"role": "user", "content": "ping"}],
@@ -1148,7 +1157,7 @@ def run_quota_plugin_matrix(report: dict) -> None:
                                   "replacement": "Go publishes one immutable snapshot under a mutex",
                                   "version_monotonic_per_epoch": True,
                                   "rollback_policy": "same epoch rollback or same-version content conflict invalidates the cache",
-                                  "hash_owner": "Go hashes logical fields; the plugin validates the supplied hash as opaque",
+                                  "hash_owner": "the plugin recomputes a canonical hash from parsed fields; the producer content_hash is advisory",
                                   "max_age_seconds": 30,
                                   "unknown_or_stale_is_ineligible": True},
             "decision_owner": "Python plugin reads the snapshot and decides; it does not call a Go selector endpoint",
