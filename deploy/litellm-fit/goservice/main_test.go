@@ -1,0 +1,67 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func fixtureSnapshot(accounts ...account) snapshot {
+	return snapshot{Version: 7, ObservedAt: time.Now().UTC(), Accounts: accounts}
+}
+
+func TestDecideWorstWindowAndUnknown(t *testing.T) {
+	snap := fixtureSnapshot(
+		account{Deployment: "openai/deploy-a", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 0}},
+		account{Deployment: "openai/deploy-b", Status: "known", Windows: map[string]float64{"5h": 65, "weekly": 40}},
+		account{Deployment: "openai/deploy-c", Status: "unknown", Windows: map[string]float64{"5h": 100, "weekly": 100}},
+	)
+	candidates := []string{"openai/deploy-a", "openai/deploy-b", "openai/deploy-c", "openai/not-in-snapshot"}
+	got := decide(snap, "normal", time.Now().UTC(), candidates, "exact")
+	if got.Selected != "openai/deploy-b" {
+		t.Fatalf("selected %q, want deploy-b: %+v", got.Selected, got)
+	}
+	if len(got.Eligible) != 1 || got.Eligible[0] != "openai/deploy-b" {
+		t.Fatalf("eligible %v, want only deploy-b", got.Eligible)
+	}
+}
+
+func TestDecideFailsClosed(t *testing.T) {
+	now := time.Now().UTC()
+	for name, tc := range map[string]struct {
+		snap snapshot
+		mode string
+		now  time.Time
+	}{
+		"all exhausted": {snap: fixtureSnapshot(
+			account{Deployment: "openai/deploy-a", Status: "known", Windows: map[string]float64{"5h": 0, "weekly": 0}},
+		), mode: "normal", now: now},
+		"stale": {snap: snapshot{Version: 7, ObservedAt: now.Add(-time.Minute), Accounts: []account{
+			{Deployment: "openai/deploy-a", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 100}},
+		}}, mode: "normal", now: now},
+		"endpoint unavailable": {snap: fixtureSnapshot(
+			account{Deployment: "openai/deploy-a", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 100}},
+		), mode: "unavailable", now: now},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := decide(tc.snap, tc.mode, tc.now, []string{"openai/deploy-a"}, "exact")
+			if got.Selected != "" || len(got.Eligible) != 0 {
+				t.Fatalf("state was not closed: %+v", got)
+			}
+		})
+	}
+}
+
+func TestDecidePoolKeepsAllEligibleAndNeverAdds(t *testing.T) {
+	snap := fixtureSnapshot(
+		account{Deployment: "openai/deploy-a", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 100}},
+		account{Deployment: "openai/deploy-b", Status: "known", Windows: map[string]float64{"5h": 65, "weekly": 40}},
+		account{Deployment: "openai/deploy-extra", Status: "known", Windows: map[string]float64{"5h": 100, "weekly": 100}},
+	)
+	got := decide(snap, "normal", time.Now().UTC(), []string{"openai/deploy-a", "openai/deploy-b"}, "pool")
+	if len(got.Eligible) != 2 || got.Eligible[0] != "openai/deploy-a" || got.Eligible[1] != "openai/deploy-b" {
+		t.Fatalf("eligible %v, want the two candidates only", got.Eligible)
+	}
+	if got.Selected != "" {
+		t.Fatalf("pool mode selected %q; selection belongs to LiteLLM", got.Selected)
+	}
+}

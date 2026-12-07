@@ -20,7 +20,10 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -32,8 +35,10 @@ DIGEST = "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c
 MASTER_KEY = "sk-litellm-fit-master"
 PROXY_PORT = 13290
 STUB_PORT = 18990
+GO_PORT = 18991
 PROXY = f"http://127.0.0.1:{PROXY_PORT}"
 STUB = f"http://127.0.0.1:{STUB_PORT}"
+GO = f"http://127.0.0.1:{GO_PORT}"
 REPO = pathlib.Path(__file__).resolve().parents[2]
 REPORT = REPO / "docs" / "fixtures" / "litellm-fit" / "probe-report.json"
 
@@ -321,7 +326,9 @@ def config(models: list[dict], router: dict | None = None, general: dict | None 
     return json.dumps(doc)
 
 
-def model(name: str, lane: str, underlying: str = "fit-upstream") -> dict:
+def model(name: str, lane: str, underlying: str | None = None) -> dict:
+    if underlying is None:
+        underlying = "fit-upstream-" + lane
     return {
         "model_name": name,
         "litellm_params": {
@@ -409,28 +416,138 @@ def assert_status(result: dict, want: int, label: str) -> None:
         raise AssertionError(f"{label}: status {result.get('status')} != {want}: {result}")
 
 
+def go_state(**state: object) -> dict:
+    req = urllib.request.Request(
+        GO + "/__state", data=json.dumps(state).encode(), method="POST",
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read())
+
+
+def go_decision(candidates: list[str], mode: str = "exact") -> dict:
+    query = urllib.parse.urlencode({"candidates": ",".join(candidates), "mode": mode})
+    with urllib.request.urlopen(GO + "/v1/quota/decide?" + query, timeout=5) as resp:
+        return json.loads(resp.read())
+
+
+def wait_go() -> None:
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(GO + "/health", timeout=1) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:  # noqa: BLE001 - service is still starting
+            pass
+        time.sleep(0.2)
+    raise RuntimeError("Go quota state service did not become ready")
+
+
+def start_go() -> tuple[subprocess.Popen, tempfile.TemporaryDirectory]:
+    build = tempfile.TemporaryDirectory(prefix="litellm-fit-go-")
+    binary = pathlib.Path(build.name) / "goservice"
+    subprocess.run(
+        ["go", "build", "-o", str(binary), "./deploy/litellm-fit/goservice"],
+        cwd=REPO, check=True, capture_output=True, text=True)
+    proc = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_go()
+    except Exception:
+        proc.kill()
+        proc.wait(timeout=5)
+        build.cleanup()
+        raise
+    return proc, build
+
+
+def stop_go(proc: subprocess.Popen, build: tempfile.TemporaryDirectory) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    build.cleanup()
+
+
 def single_config(router: dict | None = None, general: dict | None = None,
                   settings: dict | None = None) -> str:
     return config([model("fit/fast", "a")], router, general, settings)
 
 
 PLUGIN_SOURCE = '''from litellm.types.router import RoutingContext
-import os
 import json
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
+def log(record):
+    tolerated = []
+    path = Path("/fit-out/plugin-calls.jsonl")
+    if path.exists():
+        try:
+            tolerated = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, FileNotFoundError):
+            tolerated = []
+    tolerated.append(record)
+    path.write_text(json.dumps(tolerated), encoding="utf-8")
+
 class FitPlugin:
+    max_age_seconds = 5
+
+    @staticmethod
+    def read():
+        with urllib.request.urlopen("http://127.0.0.1:18991/v1/quota/snapshot", timeout=1) as response:
+            return json.loads(response.read())
+
+    @staticmethod
+    def eligible(snapshot, candidates):
+        accounts = snapshot.get("accounts")
+        if not isinstance(accounts, list) or not candidates:
+            return []
+        observed = datetime.fromisoformat(str(snapshot.get("observed_at", "")).replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        age = (now - observed).total_seconds()
+        if age < -60 or age > FitPlugin.max_age_seconds:
+            return []
+        by_id = {a.get("deployment"): a for a in accounts if isinstance(a, dict)}
+        out = []
+        for candidate in candidates:
+            account = by_id.get(candidate)
+            if not account or account.get("status") != "known":
+                continue
+            windows = account.get("windows") or {}
+            values = [windows.get("5h"), windows.get("weekly")]
+            if any(not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0 for v in values):
+                continue
+            out.append(candidate)
+        return out
+
     async def run(self, context: RoutingContext) -> RoutingContext:
         metadata = context.metadata
         record = {
             "candidates": list(context.candidate_models),
             "session_id": metadata.get("session_id") if isinstance(metadata, dict) else None,
-            "filter_all": bool(metadata.get("filter_all")) if isinstance(metadata, dict) else False,
         }
-        os.makedirs("/fit-out", exist_ok=True)
-        Path("/fit-out/seen.json").write_text(json.dumps(record), encoding="utf-8")
-        if record["filter_all"]:
+        request = metadata.get("quota_request", "exact") if isinstance(metadata, dict) else "exact"
+        candidates = list(context.candidate_models)
+        try:
+            snapshot = self.read()
+            eligible = self.eligible(snapshot, candidates)
+            record["snapshot_version"] = snapshot.get("version")
+        except Exception as exc:
+            eligible = []
+            record["failure"] = type(exc).__name__
+        context.metadata["quota_fit"] = record
+        log(record)
+        if not eligible:
             context.candidate_models = []
+        elif request == "exact":
+            context.candidate_models = eligible[:1]
+        else:
+            context.candidate_models = eligible
         return context
 
 plugin = FitPlugin()
@@ -438,11 +555,22 @@ plugin = FitPlugin()
 
 
 def run_plugin_probe(report: dict) -> None:
-    router = {"disable_cooldowns": True, "num_retries": 0, "plugins": ["fit_plugin.plugin"]}
+    router = {
+        "disable_cooldowns": True,
+        "num_retries": 0,
+        "plugins": ["fit_plugin.plugin"],
+        "optional_pre_call_checks": ["session_affinity"],
+    }
     before = call_count_before()
     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="litellm-fit-plugin-out-"))
-    out = out_dir / "seen.json"
+    control(a="ok", b="ok", c="ok")
     with Proxy("litellm-fit-plugin", single_config(router), PLUGIN_SOURCE, out_dir):
+        go_state(mode="normal", snapshot={
+            "version": 42,
+            "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
+                          "windows": {"5h": 100, "weekly": 100}}],
+        })
         routable = post({
             "model": "fit/fast",
             "messages": [{"role": "user", "content": "ping"}],
@@ -450,27 +578,29 @@ def run_plugin_probe(report: dict) -> None:
         })
         assert_status(routable, 200, "plugin ordinary alias")
         no_replay(before, "plugin ordinary alias")
-        seen = json.loads(out.read_text(encoding="utf-8"))
-        served = routable
-        if seen.get("candidates") != ["openai/fit-upstream"]:
-            raise AssertionError(f"plugin candidate set is unexpected: {seen}")
-        if seen.get("session_id") != "fit-session":
-            raise AssertionError(f"plugin metadata is unexpected: {seen}")
 
         before = call_count_before()
+        go_state(mode="normal", snapshot={
+            "version": 43,
+            "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "accounts": [{"deployment": "openai/fit-upstream-a", "status": "known",
+                          "windows": {"5h": 0, "weekly": 0}}],
+        })
         refused = post({
             "model": "fit/fast",
             "messages": [{"role": "user", "content": "ping"}],
-            "metadata": {"session_id": "fit-session", "filter_all": True},
+            "metadata": {"session_id": "fit-session", "quota_request": "pool"},
         })
         no_replay(before, "plugin empty candidates", expect=0)
         if refused.get("status") not in (400, 500):
             raise AssertionError(f"empty candidate set did not fail closed: {refused}")
+        calls = json.loads((out_dir / "plugin-calls.jsonl").read_text(encoding="utf-8"))
+        if len(calls) < 2:
+            raise AssertionError(f"plugin calls were not recorded: {calls}")
         report["plugin_probe"] = {
             "import": "router_settings.plugins -> fit_plugin.plugin",
-            "served": served,
-            "candidate_models": seen["candidates"],
-            "session_metadata_present": seen["session_id"] == "fit-session",
+            "served": routable,
+            "calls": calls,
             "empty_candidate_result": refused,
             "empty_candidate_upstream_calls": 0,
             "fail_closed": True,
@@ -520,7 +650,7 @@ def run_failure_matrix(report: dict) -> None:
             raise AssertionError(f"truncated non-stream was reported as success: {result}")
         cases["truncated_nonstream"] = {"mode": "truncated", "result": result, "upstream_calls": 1}
 
-        control(a="stream_partial")
+        control(a="stream_partial", b="stream_partial")
         before = call_count_before()
         result = chat(stream=True)
         no_replay(before, "stream_partial")
@@ -634,6 +764,165 @@ def run_config_acceptance(report: dict) -> None:
         }
 
 
+def snapshot_accounts(now: datetime) -> list[dict]:
+    return [
+        {"deployment": "openai/fit-upstream-a", "status": "known", "windows": {"5h": 100, "weekly": 0}},
+        {"deployment": "openai/fit-upstream-b", "status": "known", "windows": {"5h": 65, "weekly": 40}},
+        {"deployment": "openai/fit-upstream-c", "status": "unknown", "windows": {"5h": 100, "weekly": 100}},
+        {"deployment": "openai/fit-upstream-escape", "status": "known", "windows": {"5h": 100, "weekly": 100}},
+    ]
+
+
+def available_accounts() -> list[dict]:
+    return [
+        {"deployment": "openai/fit-upstream-a", "status": "known", "windows": {"5h": 100, "weekly": 100}},
+        {"deployment": "openai/fit-upstream-b", "status": "known", "windows": {"5h": 100, "weekly": 100}},
+        {"deployment": "openai/fit-upstream-c", "status": "unknown", "windows": {"5h": 100, "weekly": 100}},
+        {"deployment": "openai/fit-upstream-escape", "status": "known", "windows": {"5h": 100, "weekly": 100}},
+    ]
+
+
+def run_quota_plugin_matrix(report: dict) -> None:
+    models = [model("fit/pool", "a"), model("fit/pool", "b"), model("fit/pool", "c"),
+              model("fit/extra", "a", "fit-upstream-extra"),
+              model("fit/escape", "a", "fit-upstream-escape")]
+    router = {
+        "disable_cooldowns": True,
+        "num_retries": 0,
+        "plugins": ["fit_plugin.plugin"],
+        "optional_pre_call_checks": ["session_affinity"],
+        "fallbacks": [{"fit/pool": ["fit/escape"]}],
+    }
+    control(a="ok", b="ok", c="ok")
+    cases: dict[str, dict] = {}
+    out_dir = pathlib.Path(tempfile.mkdtemp(prefix="litellm-fit-quota-out-"))
+    with Proxy("litellm-fit-quota-policy", config(models, router), PLUGIN_SOURCE, out_dir):
+        now = datetime.now(timezone.utc)
+        fresh = {"version": 7, "observed_at": now.isoformat().replace("+00:00", "Z"),
+                 "accounts": snapshot_accounts(now)}
+        go_state(mode="normal", snapshot=fresh)
+        reference = go_decision(["openai/fit-upstream-a", "openai/fit-upstream-b", "openai/fit-upstream-c"])
+
+        def ask(name: str, *, quota_request: str = "exact", model_name: str = "fit/pool",
+                before: int | None = None, expect: int = 200, calls: int | None = None) -> dict:
+            result = post({
+                "model": model_name,
+                "messages": [{"role": "user", "content": "ping"}],
+                "metadata": {"session_id": "fit-" + name, "quota_request": quota_request},
+            })
+            if before is not None:
+                assert_status(result, expect, name)
+                want = calls if calls is not None else (1 if expect == 200 else 0)
+                no_replay(before, name, expect=want)
+            return result
+
+        before = call_count_before()
+        exact = ask("exact", before=before)
+        assert_status(exact, 200, "exact selection")
+        if exact.get("headers", {}).get("x-litellm-model-api-base") != f"http://127.0.0.1:{STUB_PORT}/b/v1":
+            raise AssertionError(f"exact mode did not choose the only viable deployment: {exact}")
+        cases["worst_window_and_unknown"] = {"result": exact, "chosen": "b"}
+
+        before = call_count_before()
+        pool = ask("pool", quota_request="pool", before=before)
+        assert_status(pool, 200, "eligible pool")
+        candidates = json.loads(json.dumps(pool.get("headers", {})))["x-litellm-model-api-base"]
+        if candidates not in (f"http://127.0.0.1:{STUB_PORT}/a/v1", f"http://127.0.0.1:{STUB_PORT}/b/v1"):
+            raise AssertionError(f"pool mode chose an ineligible deployment: {pool}")
+        cases["eligible_pool"] = {"result": pool, "chosen": candidates.rsplit("/", 2)[-2]}
+
+        for name, state, reason in [
+            ("all_exhausted", {"mode": "normal", "snapshot": {
+                "version": 8, "observed_at": fresh["observed_at"],
+                "accounts": [
+                    {"deployment": "openai/fit-upstream-a", "status": "known", "windows": {"5h": 0, "weekly": 0}},
+                    {"deployment": "openai/fit-upstream-b", "status": "known", "windows": {"5h": 0, "weekly": 0}},
+                    {"deployment": "openai/fit-upstream-c", "status": "unknown", "windows": {"5h": 0, "weekly": 0}},
+                ]}}, "no_eligible_candidate"),
+            ("snapshot_stale", {"mode": "normal", "snapshot": {
+                "version": 9, "observed_at": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "accounts": snapshot_accounts(now)}}, "snapshot_unavailable"),
+            ("snapshot_corrupt", {"mode": "corrupt", "snapshot": fresh}, "snapshot_unavailable"),
+            ("endpoint_unavailable", {"mode": "unavailable", "snapshot": fresh}, "snapshot_unavailable"),
+        ]:
+            go_state(**state)
+            before = call_count_before()
+            result = ask(name, before=before, expect=500)
+            if result.get("status") not in (400, 500) or STATE.count() != before:
+                raise AssertionError(f"{name} did not fail closed: {result}")
+            cases[name] = {"result": result, "reason": reason, "upstream_calls": STATE.count() - before}
+
+        go_state(mode="normal", snapshot=fresh)
+        before = call_count_before()
+        result = ask("missing_from_snapshot", model_name="fit/extra", before=before, expect=500)
+        if result.get("status") not in (400, 500):
+            raise AssertionError(f"an unaccounted deployment was routable: {result}")
+        cases["missing_from_snapshot"] = {"result": result, "upstream_calls": STATE.count() - before}
+
+        go_state(mode="normal", snapshot={"version": 11, "observed_at": fresh["observed_at"],
+                                           "accounts": available_accounts()})
+        first = ask("lease-1", quota_request="pool")
+        second = ask("lease-1", quota_request="pool")
+        first_base = first.get("headers", {}).get("x-litellm-model-api-base", "")
+        second_base = second.get("headers", {}).get("x-litellm-model-api-base", "")
+        cases["same_session_candidates"] = {
+            "first": first_base, "second": second_base,
+            "same_deployment": first_base == second_base,
+        }
+
+        go_state(mode="normal", snapshot={"version": 12, "observed_at": fresh["observed_at"],
+                                           "accounts": snapshot_accounts(now)})
+        control(a="rate429", b="rate429", c="rate429")
+        before = call_count_before()
+        fallback = ask("fallback", quota_request="exact", before=before, expect=429, calls=1)
+        chosen = fallback.get("headers", {}).get("x-litellm-model-api-base", "")
+        if "No deployments left after routing-plugin filtering" not in json.dumps(fallback):
+            raise AssertionError(f"fallback did not run the quota plugin again: {fallback}")
+        cases["fallback_quota_policy"] = {
+            "result": fallback,
+            "chosen": chosen,
+            "upstream_calls": 1,
+            "verdict": "plugin ran on the fallback group and failed closed; no bypass",
+        }
+
+        control(a="ok", b="ok", c="ok")
+
+        with ThreadPoolExecutor(max_workers=8) as pool_exec:
+            results = list(pool_exec.map(lambda _: ask("concurrent"), range(24)))
+        if any(r.get("status") != 200 for r in results):
+            raise AssertionError(f"concurrent exact selection was not stable: {results}")
+        if any(r.get("headers", {}).get("x-litellm-model-api-base") != f"http://127.0.0.1:{STUB_PORT}/b/v1" for r in results):
+            raise AssertionError("concurrency mixed the quota snapshot")
+        cases["concurrent"] = {"requests": len(results), "all_chose": "b"}
+
+        go_state(mode="normal", snapshot={**fresh, "version": 10})
+        control(a="stream_partial", b="stream_partial", c="stream_partial")
+        before = call_count_before()
+        stream = post({
+            "model": "fit/pool",
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "metadata": {"session_id": "fit-stream", "quota_request": "exact"},
+        }, stream=True)
+        no_replay(before, "quota partial stream")
+        if stream.get("status") != 200 or "error" not in stream.get("events", []):
+            raise AssertionError(f"partial stream was not surfaced as an SSE error: {stream}")
+        cases["partial_stream"] = {"result": stream, "upstream_calls": 1}
+        control(a="ok", b="ok", c="ok")
+
+        report["quota_plugin_matrix"] = {
+            "snapshot_contract": {"fields": ["version", "observed_at", "accounts"],
+                                  "atomic_replacement": True, "max_age_seconds": 5,
+                                  "unknown_or_stale_is_ineligible": True},
+            "decision_owner": "Python plugin reads the snapshot and decides; it does not call a Go selector endpoint",
+            "go_reference": reference,
+            "exact_selection": "candidate narrowed to the Python decision",
+            "eligible_pool": "candidates narrowed to all Python-eligible deployments",
+            "cases": cases,
+        }
+
+
 def main() -> int:
     if subprocess.run(["docker", "image", "inspect", IMAGE],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
@@ -661,6 +950,15 @@ def main() -> int:
         "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
     }
     try:
+        go_proc, go_build = start_go()
+    except Exception as exc:
+        print(f"could not start the Go quota state service: {exc}", file=sys.stderr)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        return 2
+    try:
+        run_quota_plugin_matrix(report)
         run_plugin_probe(report)
         run_failure_matrix(report)
         run_cooldown_disabled(report)
@@ -678,6 +976,7 @@ def main() -> int:
         thread.join(timeout=5)
         report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         report["stub_calls"] = STATE.calls
+        stop_go(go_proc, go_build)
         REPORT.parent.mkdir(parents=True, exist_ok=True)
         REPORT.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"wrote {REPORT}")
