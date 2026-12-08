@@ -1,0 +1,2037 @@
+{
+  "snapshot_version": 1,
+  "cases": [
+    {
+      "name": "all_eligible",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/MiniMax-M2.7",
+          "openai/glyph-cluster"
+        ],
+        "rejected": {}
+      }
+    },
+    {
+      "name": "quota_exhausted",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "EXHAUSTED",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 0
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "quota_exhausted"
+        }
+      }
+    },
+    {
+      "name": "quota_unknown",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "UNKNOWN",
+              "reason": "TRANSIENT_FETCH_FAILURE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": []
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "quota_unknown"
+        }
+      }
+    },
+    {
+      "name": "quota_not_observed",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "NOT_OBSERVED",
+              "observed_at": "0001-01-01T00:00:00Z",
+              "windows": []
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "quota_not_observed"
+        }
+      }
+    },
+    {
+      "name": "quota_stale",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "UNKNOWN",
+              "reason": "STALE_OBSERVATION",
+              "observed_at": "2026-12-08T08:00:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "quota_unknown"
+        }
+      }
+    },
+    {
+      "name": "unknown_quota_opt_in",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "UNKNOWN",
+              "reason": "UNSUPPORTED_NO_DOCUMENTED_QUOTA_API",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": []
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": true
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/MiniMax-M2.7",
+          "openai/glyph-cluster"
+        ],
+        "rejected": {}
+      }
+    },
+    {
+      "name": "unknown_quota_without_opt_in",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "UNKNOWN",
+              "reason": "UNSUPPORTED_NO_DOCUMENTED_QUOTA_API",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": []
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/MiniMax-M2.7"
+        ],
+        "rejected": {
+          "openai/glyph-cluster": "quota_unknown"
+        }
+      }
+    },
+    {
+      "name": "reserve_blocks_coding",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "LOW_QUOTA",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 5
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "quota_reserved"
+        }
+      }
+    },
+    {
+      "name": "reserve_allows_routine",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "routine",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "LOW_QUOTA",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 5
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [],
+        "rejected": {
+          "openai/MiniMax-M2.7": "capability_mismatch",
+          "openai/glyph-cluster": "capability_mismatch"
+        }
+      }
+    },
+    {
+      "name": "provider_unavailable",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "UNAVAILABLE",
+              "reason": "PROVIDER_ERROR",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "provider_unavailable"
+        }
+      }
+    },
+    {
+      "name": "health_stale",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "STALE",
+              "observed_at": "2026-12-08T08:00:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "health_stale"
+        }
+      }
+    },
+    {
+      "name": "health_unknown",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "UNKNOWN",
+              "reason": "NOT_PROBED",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "health_unknown"
+        }
+      }
+    },
+    {
+      "name": "provider_cooldown",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "cooldown_until": "2026-12-08T11:00:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/glyph-cluster"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.7": "provider_cooldown"
+        }
+      }
+    },
+    {
+      "name": "capability_mismatch",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true,
+          "structured_output": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [],
+        "rejected": {
+          "openai/MiniMax-M2.7": "capability_mismatch",
+          "openai/glyph-cluster": "capability_mismatch"
+        }
+      }
+    },
+    {
+      "name": "structured_output_mismatch",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "structured_output": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.7",
+        "openai/glyph-cluster"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.7",
+            "alias": "minimax/MiniMax-M2.7",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/glyph-cluster",
+            "alias": "commandcode/stealth/glyph-cluster:free",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "coding"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [],
+        "rejected": {
+          "openai/MiniMax-M2.7": "capability_mismatch",
+          "openai/glyph-cluster": "capability_mismatch"
+        }
+      }
+    },
+    {
+      "name": "task_class_mismatch",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "coding",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.5",
+        "openai/free-model"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.5",
+            "alias": "minimax/MiniMax-M2.5",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unavailable": {
+              "timezone": "Europe/Moscow",
+              "windows": [
+                {
+                  "days": [
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday"
+                  ],
+                  "start": "09:00",
+                  "end": "18:00"
+                }
+              ]
+            },
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/free-model",
+            "alias": "commandcode/stealth/free-model",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [],
+        "rejected": {
+          "openai/MiniMax-M2.5": "capability_mismatch",
+          "openai/free-model": "capability_mismatch"
+        }
+      }
+    },
+    {
+      "name": "unavailable_window",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "routine",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.5",
+        "openai/free-model"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.5",
+            "alias": "minimax/MiniMax-M2.5",
+            "provider": "minimax",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unavailable": {
+              "timezone": "Europe/Moscow",
+              "windows": [
+                {
+                  "days": [
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday"
+                  ],
+                  "start": "09:00",
+                  "end": "18:00"
+                }
+              ]
+            },
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/free-model",
+            "alias": "commandcode/stealth/free-model",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/free-model"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.5": "model_unavailable_window"
+        }
+      }
+    },
+    {
+      "name": "no_eligible_candidate",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "routine",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.5",
+        "openai/free-model"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.5",
+            "alias": "minimax/MiniMax-M2.5",
+            "provider": "minimax",
+            "quota": {
+              "state": "EXHAUSTED",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 0
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unavailable": {
+              "timezone": "Europe/Moscow",
+              "windows": [
+                {
+                  "days": [
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday"
+                  ],
+                  "start": "09:00",
+                  "end": "18:00"
+                }
+              ]
+            },
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/free-model",
+            "alias": "commandcode/stealth/free-model",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/free-model"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.5": "model_unavailable_window"
+        }
+      }
+    },
+    {
+      "name": "unavailable_window_before_quota",
+      "now": "2026-12-08T10:00:00Z",
+      "request": {
+        "task_class": "routine",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/MiniMax-M2.5",
+        "openai/free-model"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-08T10:00:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/MiniMax-M2.5",
+            "alias": "minimax/MiniMax-M2.5",
+            "provider": "minimax",
+            "quota": {
+              "state": "EXHAUSTED",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 0
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unavailable": {
+              "timezone": "Europe/Moscow",
+              "windows": [
+                {
+                  "days": [
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday"
+                  ],
+                  "start": "09:00",
+                  "end": "18:00"
+                }
+              ]
+            },
+            "unknown_quota_opt_in": false
+          },
+          {
+            "identity": "openai/free-model",
+            "alias": "commandcode/stealth/free-model",
+            "provider": "commandcode",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-08T09:59:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                },
+                {
+                  "name": "weekly",
+                  "limit": 100,
+                  "remaining": 55
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-08T09:59:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [
+          "openai/free-model"
+        ],
+        "rejected": {
+          "openai/MiniMax-M2.5": "model_unavailable_window"
+        }
+      }
+    },
+    {
+      "name": "unavailable_overnight_window",
+      "now": "2026-12-12T21:30:00Z",
+      "request": {
+        "task_class": "routine",
+        "capabilities": {
+          "streaming": true
+        }
+      },
+      "candidates": [
+        "openai/overnight-model"
+      ],
+      "snapshot": {
+        "snapshot_version": 1,
+        "producer_epoch": "corpus-epoch",
+        "version": 7,
+        "observed_at": "2026-12-12T21:30:00Z",
+        "reserve_fraction": 0.1,
+        "low_quota_threshold": 0.1,
+        "quota_max_age_seconds": 900,
+        "health_max_age_seconds": 900,
+        "deployments": [
+          {
+            "identity": "openai/overnight-model",
+            "alias": "other/overnight-model",
+            "provider": "other",
+            "quota": {
+              "state": "AVAILABLE",
+              "observed_at": "2026-12-12T21:29:00Z",
+              "windows": [
+                {
+                  "name": "5h",
+                  "limit": 100,
+                  "remaining": 42
+                }
+              ]
+            },
+            "health": {
+              "verdict": "HEALTHY",
+              "observed_at": "2026-12-12T21:29:00Z"
+            },
+            "capabilities": {
+              "streaming": "supported",
+              "tool_calling": "supported",
+              "structured_output": ""
+            },
+            "tasks": [
+              "routine"
+            ],
+            "unavailable": {
+              "timezone": "Europe/Moscow",
+              "windows": [
+                {
+                  "days": [
+                    "Saturday"
+                  ],
+                  "start": "23:00",
+                  "end": "02:00"
+                }
+              ]
+            },
+            "unknown_quota_opt_in": false
+          }
+        ]
+      },
+      "expected": {
+        "eligible": [],
+        "rejected": {
+          "openai/overnight-model": "model_unavailable_window"
+        }
+      }
+    }
+  ]
+}

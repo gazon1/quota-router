@@ -1,0 +1,309 @@
+{
+  "issue": 138,
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "generated_at": "2026-12-08T12:36:41.385955Z",
+  "status": "pass",
+  "cases": {
+    "proxy_without_task_class_refused": {
+      "started": false
+    },
+    "eligible_deployment_served": {
+      "status": 200,
+      "upstream_calls": 1,
+      "calls": {
+        "b": 1
+      },
+      "failed_deployment_called": false
+    },
+    "differential_parity": {
+      "oracle": {
+        "eligible": [
+          "openai/filter-upstream-b"
+        ],
+        "rejected": {
+          "openai/filter-upstream-a": "quota_exhausted"
+        }
+      },
+      "plugin": {
+        "kind": "decision",
+        "version": 1,
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "eligible": [
+          "openai/filter-upstream-b"
+        ],
+        "rejected": {
+          "openai/filter-upstream-a": "quota_exhausted"
+        },
+        "task_class": "coding",
+        "started": 1796733443.3351595
+      }
+    },
+    "streaming_and_tools": {
+      "stream": {
+        "status": 200,
+        "events": 3,
+        "done": true,
+        "elapsed_ms": 164
+      },
+      "tools_status": 200
+    },
+    "other_task_class_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "decision",
+        "version": 1,
+        "group": "filter/routine",
+        "candidates": [
+          "openai/filter-upstream-c"
+        ],
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-c": "capability_mismatch"
+        },
+        "task_class": "coding",
+        "started": 1796733443.5774612
+      }
+    },
+    "capability_requirement_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "decision",
+        "version": 1,
+        "group": "filter/caps",
+        "candidates": [
+          "openai/filter-upstream-g"
+        ],
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-g": "capability_mismatch"
+        },
+        "task_class": "coding",
+        "started": 1796733443.9108467
+      }
+    },
+    "direct_deployment_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "decision",
+        "version": 1,
+        "group": "filter/direct",
+        "candidates": [
+          "openai/filter-upstream-f"
+        ],
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-f": "quota_not_observed"
+        },
+        "task_class": "coding",
+        "started": 1796733444.2327347
+      }
+    },
+    "duplicate_identity_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "duplicate_identity",
+        "group": "filter/duplicate",
+        "candidates": [
+          "openai/filter-upstream-dup",
+          "openai/filter-upstream-dup"
+        ],
+        "started": 1796733444.554059
+      }
+    },
+    "excluded_managed_group_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "excluded_group_is_managed",
+        "group": "filter/excluded",
+        "candidates": [
+          "openai/filter-upstream-h"
+        ],
+        "started": 1796733444.8757212
+      }
+    },
+    "provider_error_not_replayed": {
+      "status": 503,
+      "upstream_calls": 1,
+      "replayed_onto_ineligible": false
+    },
+    "empty_eligible_set_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "decision",
+        "version": 2,
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-a": "quota_exhausted",
+          "openai/filter-upstream-b": "quota_exhausted"
+        },
+        "task_class": "coding",
+        "started": 1796733445.3773081
+      }
+    },
+    "fallback_served_while_controller_down": {
+      "fallback_status": 200,
+      "fallback_calls": 1,
+      "managed_status": 500,
+      "managed_calls": 0,
+      "passthrough": {
+        "kind": "passthrough",
+        "group": "filter/fallback",
+        "candidates": [
+          "openai/filter-upstream-d"
+        ],
+        "started": 1796733445.749957
+      },
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733445.766216
+      }
+    },
+    "corrupt_snapshot_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733446.088143
+      }
+    },
+    "bad_schema_snapshot_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733446.408339
+      }
+    },
+    "nonfinite_snapshot_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733446.7811086
+      }
+    },
+    "same_version_changed_content_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733447.4034212
+      }
+    },
+    "completions_endpoint_filtered": {
+      "status": 200,
+      "upstream_calls": 1,
+      "other_class_status": 500
+    },
+    "unavailable_window_refused": {
+      "outside_status": 200,
+      "outside_calls": 1,
+      "inside_status": 500,
+      "inside_calls": 0,
+      "oracle": {
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-i": "model_unavailable_window"
+        }
+      },
+      "plugin": {
+        "kind": "decision",
+        "version": 10,
+        "group": "filter/window",
+        "candidates": [
+          "openai/filter-upstream-i"
+        ],
+        "eligible": [],
+        "rejected": {
+          "openai/filter-upstream-i": "model_unavailable_window"
+        },
+        "task_class": "coding",
+        "started": 1796733448.7745845
+      }
+    },
+    "unknown_timezone_refused": {
+      "status": 500,
+      "upstream_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/window",
+        "candidates": [
+          "openai/filter-upstream-i"
+        ],
+        "started": 1796733449.1975183
+      }
+    },
+    "pinned_image_timezone_database": {
+      "exit_code": 0,
+      "zones": "598",
+      "error": ""
+    },
+    "missing_reserve_fraction_refused": {
+      "reserved_status": 500,
+      "reserved_reasons": {
+        "openai/filter-upstream-a": "quota_exhausted",
+        "openai/filter-upstream-b": "quota_reserved"
+      },
+      "missing_status": 500,
+      "missing_calls": 0,
+      "plugin": {
+        "kind": "refused",
+        "reason": "no_snapshot",
+        "group": "filter/group",
+        "candidates": [
+          "openai/filter-upstream-a",
+          "openai/filter-upstream-b"
+        ],
+        "started": 1796733451.0005226
+      }
+    }
+  }
+}
