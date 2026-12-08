@@ -464,16 +464,12 @@ no fork, no new service and no external datastore.
   not a filter of the group the caller named. The **routing group** of the
   image is measured above: it is a route-level mechanism, but its failover
   replays the request. This spike used neither the strategy nor a sub-router
-  and claims nothing about them. The next spike runs the
-  remaining mechanisms on this digest - `CustomRoutingStrategyBase` and the
-  sub-router, next to the `RoutingPlugin` and the **routing group** that this
-  spike measured - and checks, for each of them: the choice between the route
-  aliases, the access to the request metadata, the choice of a deployment by
-  id, the hard constraints, the membership of the deployment in the registry,
-  the absence of a default or fallback escape, the absence of a replay, and
-  the behaviour of streaming and tool calls. If none of them can pick the
-  route without bypassing the mandatory checks, the migration into the Proxy
-  stops here and the Go Controller stays.
+  and claims nothing about them. **That spike is #144, and it is done:** see
+  [ADR: the public extension points](./litellm-extension-comparison-adr.md).
+  The custom strategy is rejected at the public-API gate (no `config.yaml`
+  key installs one), and the complexity router - the one candidate that does
+  pick the route - serves the requests that bypass it, so the migration into
+  the Proxy stops here and the Go Controller stays.
 - **The lease needs a shared store if the Proxy runs several workers.** A
   SQLite file is enough for one host; the Redis that some installations
   already run could hold the lease (create with `NX`, renew with an expiry,

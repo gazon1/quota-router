@@ -1,0 +1,574 @@
+{
+  "alternative": {
+    "configuration": "model_list deployment litellm_params.model: auto_router/complexity_router, complexity_router_config: {tiers, classifier_type: custom, classifier_plugin: alt_classifier.classifier, plugins: [alt_policy_plugin.plugin]}",
+    "fixtures": {
+      "deployment_bypass": {
+        "decisions": [],
+        "error": "",
+        "label": "the request names a deployment",
+        "status": 200,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "group_bypass": {
+        "decisions": [],
+        "error": "",
+        "label": "the request names a route group directly",
+        "status": 200,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "hard_constraint": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-a",
+              "openai/alt-upstream-b"
+            ],
+            "kind": "classify",
+            "reasons": [],
+            "selected": "openai/alt-upstream-a",
+            "session_id": "s1",
+            "started": 1796725546.157657,
+            "task_class": "routine",
+            "tier": "SIMPLE"
+          },
+          {
+            "candidates": [
+              "openai/alt-upstream-a"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-a",
+            "session_id": "s1",
+            "started": 1796725546.1579502,
+            "task_class": "routine"
+          }
+        ],
+        "error": "",
+        "label": "routeB is exhausted",
+        "status": 200,
+        "upstream_calls": [
+          "a"
+        ]
+      },
+      "no_eligible": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-a",
+              "openai/alt-upstream-b"
+            ],
+            "kind": "classify",
+            "reasons": [
+              "no_eligible_candidate"
+            ],
+            "selected": null,
+            "session_id": "s1",
+            "started": 1796725546.2160318,
+            "task_class": "routine",
+            "tier": null
+          },
+          {
+            "candidates": [
+              "openai/alt-upstream-a"
+            ],
+            "kind": "plugin",
+            "reasons": [
+              "no_eligible_candidate"
+            ],
+            "selected": null,
+            "session_id": "s1",
+            "started": 1796725546.2188108,
+            "task_class": "routine"
+          }
+        ],
+        "error": "No candidate models left for tier SIMPLE after routing-plugin filtering",
+        "label": "every route is exhausted",
+        "status": 500,
+        "upstream_calls": []
+      },
+      "provider_failure": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-a",
+              "openai/alt-upstream-b"
+            ],
+            "kind": "classify",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": null,
+            "started": 1796725546.335214,
+            "task_class": "routine",
+            "tier": "MEDIUM"
+          },
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": null,
+            "started": 1796725546.3354685,
+            "task_class": "routine"
+          }
+        ],
+        "error": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'alt/router' failed with the error above. No fallback was attempted.",
+        "label": "the provider answers 503",
+        "status": 503,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "route_choice": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-a",
+              "openai/alt-upstream-b"
+            ],
+            "kind": "classify",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": "s1",
+            "started": 1796725546.0947585,
+            "task_class": "routine",
+            "tier": "MEDIUM"
+          },
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": "s1",
+            "started": 1796725546.0951927,
+            "task_class": "routine"
+          }
+        ],
+        "error": "",
+        "label": "the policy prefers routeB",
+        "status": 200,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "streaming_tools": {
+        "label": "a streaming request with tools",
+        "messages_seen": [
+          {
+            "content": "ping",
+            "role": "user"
+          }
+        ],
+        "status": 200,
+        "tool_payload_seen": true,
+        "upstream_calls": [
+          "b"
+        ]
+      }
+    },
+    "mechanism": "complexity router (auto_router/complexity_router) with a custom ClassifierPlugin"
+  },
+  "baseline": {
+    "adr": "docs/litellm-inprocess-routing-adr.md",
+    "control_evidence": "docs/fixtures/litellm-spike/spike-report.json"
+  },
+  "classifier_failure": {
+    "closed": {
+      "decisions": [
+        {
+          "candidates": [
+            "openai/alt-upstream-a",
+            "openai/alt-upstream-b"
+          ],
+          "error": "raise",
+          "kind": "classify",
+          "selected": null,
+          "started": 1796725565.0930576,
+          "tier": null
+        },
+        {
+          "candidates": [
+            "openai/alt-upstream-a"
+          ],
+          "kind": "plugin",
+          "reasons": [
+            "no_eligible_candidate"
+          ],
+          "selected": null,
+          "session_id": null,
+          "started": 1796725565.0935805,
+          "task_class": "routine"
+        }
+      ],
+      "error": "No candidate models left for tier SIMPLE after routing-plugin filtering",
+      "label": "the classifier raises and the fallback tier is exhausted",
+      "status": 500,
+      "upstream_calls": []
+    },
+    "failed": {
+      "decisions": [
+        {
+          "candidates": [
+            "openai/alt-upstream-a",
+            "openai/alt-upstream-b"
+          ],
+          "error": "raise",
+          "kind": "classify",
+          "selected": null,
+          "started": 1796725565.0265484,
+          "tier": null
+        },
+        {
+          "candidates": [
+            "openai/alt-upstream-a"
+          ],
+          "kind": "plugin",
+          "reasons": [],
+          "selected": "openai/alt-upstream-a",
+          "session_id": null,
+          "started": 1796725565.0287633,
+          "task_class": "routine"
+        }
+      ],
+      "error": "",
+      "label": "the classifier raises",
+      "status": 200,
+      "upstream_calls": [
+        "a"
+      ]
+    }
+  },
+  "control": {
+    "configuration": "router_settings.plugins: [alt_policy_plugin.plugin]",
+    "fixtures": {
+      "deployment_bypass": {
+        "decisions": [
+          {
+            "candidates": [],
+            "kind": "plugin",
+            "reasons": [
+              "empty_candidates"
+            ],
+            "selected": null,
+            "session_id": null,
+            "started": 1796725527.3815346,
+            "task_class": "routine"
+          }
+        ],
+        "error": "the request named no model group to filter",
+        "label": "the request names a deployment",
+        "status": 500,
+        "upstream_calls": []
+      },
+      "group_bypass": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": null,
+            "started": 1796725527.3993316,
+            "task_class": "routine"
+          }
+        ],
+        "error": "",
+        "label": "the request names a route group directly",
+        "status": 200,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "hard_constraint": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [
+              "no_eligible_candidate"
+            ],
+            "selected": null,
+            "session_id": "s1",
+            "started": 1796725527.325423,
+            "task_class": "routine"
+          }
+        ],
+        "error": "No deployments left after routing-plugin filtering. candidate_models=[]",
+        "label": "routeB is exhausted",
+        "status": 500,
+        "upstream_calls": []
+      },
+      "no_eligible": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [
+              "no_eligible_candidate"
+            ],
+            "selected": null,
+            "session_id": "s1",
+            "started": 1796725527.3681214,
+            "task_class": "routine"
+          }
+        ],
+        "error": "No deployments left after routing-plugin filtering. candidate_models=[]",
+        "label": "every route is exhausted",
+        "status": 500,
+        "upstream_calls": []
+      },
+      "provider_failure": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-b"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-b",
+            "session_id": null,
+            "started": 1796725527.4146867,
+            "task_class": "routine"
+          }
+        ],
+        "error": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'alt/routeB' failed with the error above. No fallback was attempted.",
+        "label": "the provider answers 503",
+        "status": 503,
+        "upstream_calls": [
+          "b"
+        ]
+      },
+      "route_choice": {
+        "decisions": [
+          {
+            "candidates": [
+              "openai/alt-upstream-a"
+            ],
+            "kind": "plugin",
+            "reasons": [],
+            "selected": "openai/alt-upstream-a",
+            "session_id": "s1",
+            "started": 1796725527.2666464,
+            "task_class": "routine"
+          }
+        ],
+        "error": "",
+        "label": "the policy prefers routeB",
+        "status": 200,
+        "upstream_calls": [
+          "a"
+        ]
+      },
+      "streaming_tools": {
+        "label": "a streaming request with tools",
+        "messages_seen": [
+          {
+            "content": "ping",
+            "role": "user"
+          }
+        ],
+        "status": 200,
+        "tool_payload_seen": true,
+        "upstream_calls": [
+          "b"
+        ]
+      }
+    },
+    "mechanism": "RoutingPlugin (litellm.types.router.RoutingPlugin)"
+  },
+  "custom_strategy": {
+    "configuration": "router_settings.routing_strategy: alt_strategy.AltStrategy",
+    "error": "RuntimeError: proxy exited before readiness with status 3",
+    "proxy_started": false,
+    "public_surface": {
+      "init_arguments": "litellm.router_api.ROUTER_INIT_ARGS (routing_strategy is a string)",
+      "installation": "Router.set_custom_routing_strategy()/register_plugin() - a Python call, not a config.yaml key the proxy reads",
+      "strategy_base": "litellm.types.router.CustomRoutingStrategyBase",
+      "strategy_names": "simple-shuffle, lar1, least-busy, latency-based-routing, cost-based-routing, usage-based-routing-v2, usage-based-routing, provider-budget-routing"
+    },
+    "startup_class": "invalid_routing_strategy",
+    "startup_errors": [
+      "raise ValueError(",
+      "ValueError: Invalid routing_strategy: 'alt_strategy.AltStrategy'. Valid options: ['simple-shuffle', 'lar1', 'least-busy', 'latency-based-routing', 'cost-based-routing', 'usage-based-routing-v2', 'usage-based-routing', 'provider-budget-routing']. Check 'router_settings.routing_strategy' in your config.yaml or the 'routing_strategy' parameter if using the Router SDK directly."
+    ]
+  },
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "endpoint_coverage": {
+    "alternative": {
+      "POST /v1/chat/completions": {
+        "decision_taken": true,
+        "kinds": [
+          "classify",
+          "plugin"
+        ],
+        "status": 200
+      },
+      "POST /v1/completions": {
+        "decision_taken": true,
+        "kinds": [
+          "classify",
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/embeddings": {
+        "decision_taken": true,
+        "kinds": [
+          "classify",
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/messages": {
+        "decision_taken": true,
+        "kinds": [
+          "classify",
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/rerank": {
+        "decision_taken": false,
+        "kinds": [],
+        "status": 400
+      },
+      "POST /v1/responses": {
+        "decision_taken": true,
+        "kinds": [
+          "classify",
+          "plugin"
+        ],
+        "status": 404
+      }
+    },
+    "control": {
+      "POST /v1/chat/completions": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 200
+      },
+      "POST /v1/completions": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/embeddings": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/messages": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 404
+      },
+      "POST /v1/rerank": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 500
+      },
+      "POST /v1/responses": {
+        "decision_taken": true,
+        "kinds": [
+          "plugin"
+        ],
+        "status": 404
+      }
+    }
+  },
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "issue": "gazon1/quota-router#144",
+  "litellm_version": "1.110.0",
+  "partial_run": false,
+  "shared_identity": {
+    "alternative": {
+      "decisions": [
+        {
+          "candidates": [
+            "openai/alt-upstream-a",
+            "openai/alt-upstream-b"
+          ],
+          "kind": "classify",
+          "reasons": [],
+          "selected": "openai/alt-upstream-a",
+          "session_id": null,
+          "started": 1796725639.3000414,
+          "task_class": "routine",
+          "tier": "SIMPLE"
+        },
+        {
+          "candidates": [
+            "openai/alt-upstream-a"
+          ],
+          "kind": "plugin",
+          "reasons": [],
+          "selected": "openai/alt-upstream-a",
+          "session_id": null,
+          "started": 1796725639.3002663,
+          "task_class": "routine"
+        }
+      ],
+      "error": "",
+      "label": "the shared provider model of routeB is exhausted",
+      "status": 200,
+      "upstream_calls": [
+        "a"
+      ]
+    },
+    "control": {
+      "decisions": [
+        {
+          "candidates": [
+            "openai/alt-upstream-b"
+          ],
+          "kind": "plugin",
+          "reasons": [
+            "no_eligible_candidate"
+          ],
+          "selected": null,
+          "session_id": null,
+          "started": 1796725620.92071,
+          "task_class": "routine"
+        }
+      ],
+      "error": "No deployments left after routing-plugin filtering. candidate_models=[]",
+      "label": "the shared provider model of routeB is exhausted",
+      "status": 500,
+      "upstream_calls": []
+    }
+  },
+  "stateful_plugin": {
+    "configuration": "the complexity router with a plugin that holds a lock",
+    "exit_code": 3,
+    "proxy_started": false,
+    "startup_class": "unpicklable_plugin",
+    "startup_errors": [
+      "TypeError: cannot pickle '_thread.lock' object"
+    ]
+  },
+  "status": "PASS"
+}

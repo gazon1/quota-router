@@ -65,6 +65,13 @@ session affinity conflicts with a filtering plugin, a request that names a
 deployment bypasses the plugin's decision, and the durable lease of #19 does
 not survive a process restart.
 
+The public extension points were compared later, on the same digest, by
+[ADR: the public extension points](./litellm-extension-comparison-adr.md)
+([#144](https://github.com/gazon1/quota-router/issues/144)): a custom routing
+strategy cannot be configured through a public surface, and the only
+candidate that makes the route-level choice inside the Proxy serves the
+requests that bypass it. The verdict is KEEP RoutingPlugin.
+
 Keep the Controller as the durable lease/audit owner for now. Do not enable
 inference retries, cross-model fallbacks, cooldowns or DB-backed model
 management for agent traffic.
