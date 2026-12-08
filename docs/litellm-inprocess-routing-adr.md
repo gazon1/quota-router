@@ -451,7 +451,8 @@ no fork, no new service and no external datastore.
   alias, the rejected candidates, the reason codes, the override, the affinity,
   the no-route case and the quota, reserve and freshness edges). The spike's
   policy is a reference implementation, not a port of the Go code, and must not
-  become the specification.
+  become the specification. **That narrowed form is now measured**: see
+  [ADR: per-deployment filtering inside the Go-selected alias](./litellm-deployment-filter-adr.md).
 - **The other public extension points are not ruled out, and they are the next
   experiment.** The pinned image also exposes `CustomRoutingStrategyBase`
   (`litellm.types.router`): a strategy receives the request and returns one

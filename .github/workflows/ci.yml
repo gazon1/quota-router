@@ -62,4 +62,36 @@ jobs:
         run: |
           python3 -m unittest discover -s deploy -p "test_*.py"
           python3 -m unittest discover -s deploy/litellm-fit -p "test_*.py"
+          python3 -m unittest discover -s deploy/litellm-filter -p "test_*.py"
           python3 -m unittest discover -s deploy/litellm-spike -p "test_*.py"
+
+  deployment-filter:
+    # The deployment filter (issue #138) runs inside the LiteLLM proxy, so
+    # the integration with the real proxy - the hook, the routing context, the
+    # narrowed candidate list and the upstream call count - is only proven by
+    # the pinned-image probe. The unit tests prove the policy; this job
+    # proves the integration, on every change instead of in a saved report.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The deployment filter against the pinned LiteLLM image
+        # The script pulls the pinned digest and fails when the pull fails:
+        # an image that cannot be fetched is a broken gate, never a silent
+        # pass. The probe fails the job when a case fails.
+        run: sh deploy/litellm-filter/run-filter.sh
+      - name: The probe report
+        # Kept for the diagnosis of a failed run. It is a report of this run,
+        # not the fixture the repository carries.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: litellm-filter-probe-report
+          path: docs/fixtures/litellm-filter/probe-report.json
+          if-no-files-found: warn
