@@ -13,3 +13,4 @@ __pycache__/
 
 # The partial report of a SPIKE_ONLY run; the committed fixture is the full one.
 docs/fixtures/litellm-spike/spike-report-partial.json
+docs/fixtures/litellm-alt/alt-report-partial.json
