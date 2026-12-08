@@ -1,0 +1,339 @@
+{
+  "affinity": {
+    "concurrent_turns": {
+      "lanes": [
+        "b"
+      ],
+      "pinned": "openai/spike-upstream-b",
+      "turns": 8
+    },
+    "durable_transition": {
+      "affinity_dropped": true,
+      "selected": "openai/spike-upstream-a"
+    },
+    "native_session_affinity": {
+      "escaped_to_excluded_route": false,
+      "excluded_route": "openai/spike-upstream-b",
+      "plugin_selected": "openai/spike-upstream-a",
+      "status": 500,
+      "upstream_lanes": []
+    },
+    "restart": {
+      "pin_survived": false,
+      "selected": "openai/spike-upstream-b"
+    },
+    "transient_transition": {
+      "affinity_influenced": true,
+      "selected": "openai/spike-upstream-a"
+    },
+    "unknown_quota_transition": {
+      "affinity_influenced": true,
+      "selected": "openai/spike-upstream-a"
+    }
+  },
+  "bypass_paths": {
+    "guardrail_disabled": {
+      "dispatched": true,
+      "status": 200,
+      "upstream_lanes": [
+        "a"
+      ]
+    },
+    "plugin_refuses_empty_candidates": {
+      "dispatched": false,
+      "status": 500,
+      "upstream_lanes": []
+    }
+  },
+  "coherence": {
+    "decisions": 22,
+    "mixed_snapshot_decisions": 0,
+    "plugin_imports_no_http_client": true,
+    "request_path_file_reads": 0,
+    "state_reads_by_the_poller": 17,
+    "versions_seen": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ]
+  },
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "extension_contract": {
+    "alias_request": {
+      "selected": "openai/spike-upstream-b",
+      "status": 200
+    },
+    "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "endpoint_coverage": {
+      "POST /v1/chat/completions": {
+        "plugin_invoked": true,
+        "status": 200
+      },
+      "POST /v1/chat/completions (deployment id)": {
+        "plugin_invoked": true,
+        "status": 500
+      },
+      "POST /v1/completions": {
+        "plugin_invoked": true,
+        "status": 404
+      },
+      "POST /v1/embeddings": {
+        "plugin_invoked": true,
+        "status": 404
+      },
+      "POST /v1/messages": {
+        "plugin_invoked": true,
+        "status": 404
+      },
+      "POST /v1/rerank": {
+        "plugin_invoked": true,
+        "status": 500
+      },
+      "POST /v1/responses": {
+        "plugin_invoked": true,
+        "status": 404
+      }
+    },
+    "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "public_api": {
+      "candidate_identity": "litellm_params.model of the deployments in the model group",
+      "context_fields": [
+        "raw_messages",
+        "structured_messages",
+        "candidate_models",
+        "metadata",
+        "signals"
+      ],
+      "module": "litellm.types.router",
+      "observed_candidates": [
+        "openai/spike-upstream-a",
+        "openai/spike-upstream-b"
+      ],
+      "plugin_entry_point": "router_settings.plugins: [\"spike_plugin.plugin\"]",
+      "types": [
+        "RoutingContext",
+        "RoutingPlugin"
+      ]
+    }
+  },
+  "fail_closed": {
+    "corrupt_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "missing_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "observation_from_the_future": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "plugin_raised": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "rolled_back_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "stale_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "state_changed_under_the_same_version": {
+      "status": 500,
+      "upstream_calls": 0
+    }
+  },
+  "fallbacks": {
+    "cross_group_fallback": {
+      "candidate_sets": [
+        [
+          "openai/spike-upstream-a"
+        ],
+        [
+          "openai/spike-upstream-b"
+        ]
+      ],
+      "decisions": [
+        "openai/spike-upstream-a",
+        "openai/spike-upstream-b"
+      ],
+      "status": 200,
+      "upstream_lanes": [
+        "a",
+        "b"
+      ]
+    },
+    "fallback_blocked_by_the_decision": {
+      "status": 429,
+      "upstream_lanes": [
+        "a"
+      ]
+    }
+  },
+  "hard_constraints": {
+    "no_eligible_candidate": {
+      "body": "{'error': {'message': 'No deployments left after routing-plugin filtering. candidate_models=[]', 'type': 'internal_server_error', 'param': None, 'code': '500'}}",
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "priority_preference": {
+      "lane": "b",
+      "selected": "openai/spike-upstream-b"
+    },
+    "quota_exhausted_moves_route": {
+      "lane": "a",
+      "selected": "openai/spike-upstream-a"
+    },
+    "unknown_quota_moves_route": {
+      "lane": "b",
+      "selected": "openai/spike-upstream-b"
+    }
+  },
+  "identity": {
+    "an_excluded_identity_takes_out_the_whole_group": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "one_identity_for_two_deployments": {
+      "candidate_entries": 2,
+      "candidate_identities": [
+        "openai/spike-shared"
+      ],
+      "deployments_in_the_group": 2,
+      "distinct_identities": 1,
+      "served_lane": "b"
+    }
+  },
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "inference_safety": {
+    "messages_unchanged": true,
+    "plugin_state_version": 1,
+    "stream_events": [
+      "chunk",
+      "chunk",
+      "chunk",
+      "error",
+      "[DONE]"
+    ],
+    "stream_status": 200,
+    "tools_unchanged": true,
+    "upstream_calls": 1
+  },
+  "issue": "gazon1/quota-router#137",
+  "litellm_version": "1.110.0",
+  "manual_override": {
+    "invalid_override": {
+      "rejected": true,
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "override_conflicts_with_the_lease": {
+      "reasons": [
+        "override_affinity_conflict"
+      ],
+      "rejected": true,
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "valid_override": {
+      "selected": "openai/spike-upstream-a"
+    }
+  },
+  "no_escape": {
+    "default_model": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "num_retries_0": {
+      "escaped_to_the_excluded_route": false,
+      "status": 503,
+      "upstream_lanes": [
+        "a"
+      ]
+    },
+    "num_retries_1": {
+      "escaped_to_the_excluded_route": false,
+      "status": 503,
+      "upstream_lanes": [
+        "a",
+        "a"
+      ]
+    }
+  },
+  "partial_run": false,
+  "priority_groups": {
+    "the_excluded_deployment_stays_out": {
+      "decisions": [
+        "openai/spike-upstream-b",
+        "openai/spike-upstream-b"
+      ],
+      "status": 503,
+      "upstream_lanes": [
+        "b",
+        "b"
+      ]
+    },
+    "the_plugin_decides_the_group_first": {
+      "candidates": [
+        "openai/spike-upstream-a",
+        "openai/spike-upstream-b"
+      ],
+      "model_priorities": {
+        "spike/fast": 1,
+        "spike/other": 2
+      },
+      "selected": "openai/spike-upstream-b",
+      "status": 200,
+      "upstream_lanes": [
+        "b"
+      ]
+    },
+    "the_plugin_decides_the_group_swapped": {
+      "candidates": [
+        "openai/spike-upstream-a",
+        "openai/spike-upstream-b"
+      ],
+      "model_priorities": {
+        "spike/fast": 2,
+        "spike/other": 1
+      },
+      "selected": "openai/spike-upstream-b",
+      "status": 200,
+      "upstream_lanes": [
+        "b"
+      ]
+    },
+    "the_priority_failover_replays_the_request": {
+      "decisions": [
+        "openai/spike-upstream-b",
+        "openai/spike-upstream-b"
+      ],
+      "status": 503,
+      "upstream_lanes": [
+        "b",
+        "b"
+      ]
+    }
+  },
+  "routing_strategies": [
+    "simple-shuffle",
+    "least-busy",
+    "usage-based-routing",
+    "latency-based-routing",
+    "cost-based-routing",
+    "usage-based-routing-v2",
+    "lar1"
+  ],
+  "status": "PASS"
+}

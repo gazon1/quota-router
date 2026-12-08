@@ -58,6 +58,13 @@ Not proven:
 - routing mode and task class are server-owned environment inputs in this
   spike, not a proven production way to classify an individual request.
 
+The questions this gate left open were answered by the later spike
+[ADR: in-process route selection](./litellm-inprocess-routing-adr.md)
+([#137](https://github.com/gazon1/quota-router/issues/137)): the native
+session affinity conflicts with a filtering plugin, a request that names a
+deployment bypasses the plugin's decision, and the durable lease of #19 does
+not survive a process restart.
+
 Keep the Controller as the durable lease/audit owner for now. Do not enable
 inference retries, cross-model fallbacks, cooldowns or DB-backed model
 management for agent traffic.
