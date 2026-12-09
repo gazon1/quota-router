@@ -1,0 +1,140 @@
+{
+  "meta": {
+    "report_kind": "controller-publisher-path-A-e2e",
+    "created_at_utc": "2026-12-09T07:11:00Z",
+    "controller_git_sha": "98542163ac3c8fbd5feb03843df9a137c9c8d479",
+    "repo_worktree": "/home/max/.herdr/worktrees/quota-router/146",
+    "controller_url": "http://127.0.0.1:8080",
+    "alias_go_url": "http://127.0.0.1:8080",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "litellm_num_workers": null,
+    "notes": "Template created in-repo. Fill after running docs/alias-slice-controller-runbook-a.md (variant A). Do not paste secrets."
+  },
+  "preconditions": {
+    "controller_built_from_this_tree": true,
+    "defaults_unchanged": true,
+    "pinned_image_unchanged": true,
+    "get_alias_state_auth": "none (trusted/internal network only)",
+    "controller_restart_clears_publisher": true
+  },
+  "scenarios": [
+    {
+      "id": "no_state_fail_closed",
+      "title": "No published state / fail-closed",
+      "status": "pending",
+      "commands": [],
+      "controller_alias_state_snapshots": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "pending"
+      }
+    },
+    {
+      "id": "baseline",
+      "title": "Baseline: single select then LiteLLM request follows chosen_deployment",
+      "status": "pending",
+      "commands": [],
+      "controller_alias_state_snapshots": [],
+      "litellm_evidence": {
+        "upstream_lanes": [],
+        "notes": ""
+      },
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "retry0_no_escape",
+      "title": "num_retries=0: no cross-alias escape",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "pending",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "retry1_no_escape",
+      "title": "num_retries=1: retries stay in allowed chosen set (no cross-alias escape per slice rules)",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "pending",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "parallel_same_session",
+      "title": "Parallel same session_id (document latest-state semantics)",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "pending",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "parallel_different_sessions",
+      "title": "Parallel different session_id (document latest-state semantics)",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "pending",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "redecision",
+      "title": "Re-decision after state change -> /v1/alias/state updates -> traffic follows",
+      "status": "pending",
+      "commands": [],
+      "controller_alias_state_snapshots": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    },
+    {
+      "id": "controller_restart",
+      "title": "Controller restart: 503/fail-closed until next RouteService.Route()",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "pending"
+      }
+    },
+    {
+      "id": "multi_worker_litellm",
+      "title": "Multi-worker LiteLLM (--num_workers 2) under parallel load: no escape",
+      "status": "pending",
+      "commands": [],
+      "observations": "",
+      "criteria": {
+        "no_cross_alias_escape": "pending",
+        "fail_closed_without_or_invalid_state": "n/a"
+      }
+    }
+  ],
+  "artifacts": {
+    "controller_logs": [],
+    "e2e_logs": [],
+    "plugin_audit_paths": [],
+    "other_files": []
+  },
+  "summary": {
+    "overall": "pending",
+    "no_cross_alias_escape": "pending",
+    "fail_closed_without_or_invalid_state": "pending",
+    "notes": "Template only. Fill via docs/alias-slice-controller-runbook-a.md (variant A)."
+  }
+}

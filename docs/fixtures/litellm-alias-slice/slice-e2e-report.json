@@ -1,0 +1,208 @@
+{
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "go_publisher": {
+    "addr": "127.0.0.1:50417",
+    "decide_endpoint": "http://127.0.0.1:50417/v1/alias/decide",
+    "durable_db": "/tmp/litellm-alias-slice-e2e-fcp8mhrm/go-session-affinity.db",
+    "durable_db_after_restart_scenario": "/tmp/litellm-alias-slice-e2e-fcp8mhrm/go-session-affinity-2.db",
+    "state_endpoint": "http://127.0.0.1:50417/v1/alias/state"
+  },
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "issue": "gazon1/quota-router#146 (e2e: real Go selector decision -> LiteLLM plugin wiring, retry/parallel + multi-worker checks)",
+  "scenarios": {
+    "baseline_real_selector_chose_a": {
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "32704a2e0fee2d47dec3f5d3",
+      "go_selected_reason_code": "selected_by_preference",
+      "plugin_selected": "openai/slice-upstream-a",
+      "state_version": 1,
+      "status": 200,
+      "upstream_lanes": [
+        "a"
+      ]
+    },
+    "durable_lease_affinity_survives_go_restart": {
+      "after_restart": {
+        "go_chosen": "openai/slice-upstream-a",
+        "go_decision_id": "81d6d2c66d5237d2357a216e",
+        "go_reason": "selected_by_affinity",
+        "lanes": [
+          "a"
+        ],
+        "plugin_selected": "openai/slice-upstream-a",
+        "status": 200
+      },
+      "before_restart": {
+        "go_chosen": "openai/slice-upstream-a",
+        "go_decision_id": "ea8d0796a1528f1ce53ff53c",
+        "lanes": [
+          "a"
+        ],
+        "status": 200
+      },
+      "db_path": "/tmp/litellm-alias-slice-e2e-fcp8mhrm/go-session-affinity.db",
+      "note": "Go publisher restarted with same sqlite session_affinity DB; real selector kept pinned alias A (durable lease/affinity) despite B becoming healthy."
+    },
+    "fail_closed_no_go_state": {
+      "current_version": 0,
+      "note": "Go published no state; plugin failed closed; no upstream call.",
+      "plugin_saw_error": "HTTP Error 503: Service Unavailable",
+      "status": 500,
+      "upstream_call_count": 0,
+      "upstream_lanes": []
+    },
+    "multi_worker_litellm_parallel": {
+      "all_to_chosen_alias": true,
+      "client_workers": 8,
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "00c11b8cd29c506c129e1f5c",
+      "litellm_num_workers": 2,
+      "note": "LiteLLM ran with --num_workers 2; all parallel requests across workers enforced the same Go-chosen alias (no escape).",
+      "plugin_records": 16,
+      "plugin_selected_unique": [
+        "openai/slice-upstream-a"
+      ],
+      "requests": 16,
+      "upstream_lanes": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ]
+    },
+    "parallel_different_sessions": {
+      "all_to_chosen_alias": true,
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "bd38ae96f850f5600dcd31c7",
+      "plugin_records": 10,
+      "plugin_selected_unique": [
+        "openai/slice-upstream-a"
+      ],
+      "requests": 10,
+      "upstream_lanes": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ],
+      "workers": 5
+    },
+    "parallel_same_session": {
+      "all_to_chosen_alias": true,
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "aada751449a2403845f70a6e",
+      "plugin_records": 12,
+      "plugin_selected_unique": [
+        "openai/slice-upstream-a"
+      ],
+      "requests": 12,
+      "session_id": "e2e-par-same",
+      "upstream_lanes": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ],
+      "workers": 6
+    },
+    "retry0_no_escape": {
+      "escaped_to_other_alias": false,
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "f9926c6657eac278098651eb",
+      "num_retries": 0,
+      "status": 503,
+      "upstream_call_count": 1,
+      "upstream_lanes": [
+        "a"
+      ]
+    },
+    "retry1_same_alias_no_escape": {
+      "all_calls_to_chosen_alias": true,
+      "escaped_to_other_alias": false,
+      "go_chosen": "openai/slice-upstream-a",
+      "go_decision_id": "b147bd0354065877ea09e286",
+      "note": "Retry happened but stayed on Go-chosen deployment A; no cross-alias replay/fallback.",
+      "num_retries": 1,
+      "status": 503,
+      "upstream_call_count": 2,
+      "upstream_lanes": [
+        "a",
+        "a"
+      ]
+    },
+    "state_change_real_selector_redecision": {
+      "after": {
+        "go_chosen": "openai/slice-upstream-b",
+        "go_decision_id": "505fe4cd904abafc2bf6ee4f",
+        "go_reason": "selected_by_preference",
+        "lanes": [
+          "b"
+        ],
+        "plugin_selected": "openai/slice-upstream-b",
+        "status": 200
+      },
+      "before": {
+        "go_chosen": "openai/slice-upstream-a",
+        "go_decision_id": "c3486b241f28fcb18d3595c8",
+        "go_reason": "selected_by_preference",
+        "lanes": [
+          "a"
+        ],
+        "plugin_selected": "openai/slice-upstream-a",
+        "status": 200
+      },
+      "note": "Selector inputs changed (A became unavailable, B healthy); real Go selector re-decided to B; LiteLLM applied new decision. Go publisher used real routing.Selector and durable sqlite session_affinity store."
+    }
+  },
+  "scope": {
+    "does_not_prove": [
+      "Full distributed multi-host lease (single-host sqlite only)",
+      "Full production RouteService/HTTP server stack wiring (this uses real routing.Selector + durable sqlite session_affinity store, but via harness publisher, not the production HTTP route service)",
+      "Mid-flight in-request alias mutation",
+      "Distributed multi-host lease"
+    ],
+    "go_is_source_of_truth_for_chosen_alias": true,
+    "handoff_contract": "DecisionDoc {version, observed_at, max_age_seconds, chosen_deployment, decision_id, selected_reason_code, no_route_reason_code}",
+    "proves": [
+      "Real Go selector decision is published over HTTP and applied by LiteLLM plugin (wired path)",
+      "retry=0 no cross-alias escape when chosen fails",
+      "retry=1 stays on same Go-chosen alias (no escape, 2 calls to chosen only)",
+      "parallel same-session requests all go to Go-chosen alias",
+      "parallel different-session requests all go to Go-chosen alias",
+      "Go re-decision (A->B) driven by real selector inputs is applied on next requests",
+      "fail-closed when Go has no state yet (zero upstream calls)",
+      "multi-worker LiteLLM (num_workers=2) enforces same Go-chosen alias under parallel load (no escape)",
+      "Durable session_affinity lease survives Go publisher restart (same sqlite DB, real selector kept pin by affinity reason)"
+    ],
+    "real_selector": "Go routing.Selector.Select() computes decision from fixture (quota/health/capabilities/affinity); chosen_deployment is published, not hand-picked by probe. Lease/affinity persisted in real sqlite session_affinity table when ALIAS_GO_DB is set."
+  },
+  "status": "PASS",
+  "wire": "go_http real-selector (POST /v1/alias/decide -> routing.Selector -> GET /v1/alias/state polled by alias_slice_plugin)"
+}

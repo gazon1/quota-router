@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "max_age_seconds": 120,
+  "reserve_fraction": 0.2,
+  "low_quota_threshold": 0.1,
+  "quota_max_age_seconds": 600,
+  "health_max_age_seconds": 600,
+  "aliases": {
+    "fast": {
+      "model": "minimax/MiniMax-M2.7",
+      "capabilities": {
+        "streaming": "supported",
+        "tool_calling": "supported",
+        "structured_output": "supported"
+      },
+      "tasks": [
+        "routine",
+        "coding",
+        "reasoning"
+      ]
+    },
+    "free-coding": {
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "capabilities": {
+        "streaming": "supported",
+        "tool_calling": "supported",
+        "structured_output": "supported"
+      },
+      "tasks": [
+        "coding",
+        "routine"
+      ]
+    }
+  },
+  "deployments": [
+    {
+      "identity": "minimax/MiniMax-M2.7",
+      "alias": "fast"
+    },
+    {
+      "identity": "commandcode/stealth/glyph-cluster:free",
+      "alias": "free-coding"
+    }
+  ],
+  "request": {
+    "session_id": "default",
+    "task_class": "routine",
+    "streaming": false,
+    "tool_calling": false,
+    "structured_output": false,
+    "candidates": [
+      "minimax/MiniMax-M2.7",
+      "commandcode/stealth/glyph-cluster:free"
+    ]
+  }
+}

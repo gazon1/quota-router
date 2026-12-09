@@ -20,6 +20,8 @@ import (
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
+
+	"github.com/gazon1/quota-router/internal/aliasstate"
 )
 
 // DecisionStore persists routing decisions for audit.
@@ -68,6 +70,8 @@ type Server struct {
 	// token is the bearer token the API routes require. Empty disables them:
 	// the health route stays open, every other route refuses.
 	token string
+	// aliasPublisher is the in-memory publisher for /v1/alias/state (opt-in).
+	aliasPublisher *aliasstate.Publisher
 }
 
 // MetricsObserver receives the operational events the server records. It is
@@ -82,14 +86,15 @@ type MetricsObserver interface {
 // the usage route registered but refusing every report. Nil Store/Decisions
 // leave the routing, status and session release routes registered but
 // returning 503: affinity is routing state, so the store that holds it also
-// ends route use. A nil Metrics leaves the observer unset.
+// ends route use. A nil Metrics leaves the observer unset. AliasPublisher is optional.
 type Options struct {
-	Usage     UsageSink
-	AuthToken string
-	Config    config.Config
-	Store     StateStore
-	Decisions DecisionStore
-	Metrics   MetricsObserver
+	Usage          UsageSink
+	AuthToken      string
+	Config         config.Config
+	Store          StateStore
+	Decisions      DecisionStore
+	Metrics        MetricsObserver
+	AliasPublisher *aliasstate.Publisher
 }
 
 // New creates a server with registered routes.
@@ -132,10 +137,15 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.metrics = opts.Metrics
 		s.routes.SetObserver(s.metrics)
 	}
+	if opts.AliasPublisher != nil {
+		s.aliasPublisher = opts.AliasPublisher
+		s.routes.SetAliasPublisher(opts.AliasPublisher)
+	}
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/alias/state", s.handleAliasState)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
@@ -667,13 +677,29 @@ func shadowReportBound(value string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
+
+// handleAliasState returns the latest published alias decision doc (HTTP handoff for LiteLLM plugin).
+// This is opt-in: when no publisher is attached, returns 503.
+func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
+	if s.aliasPublisher == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "alias state publisher unavailable", true)
+		return
+	}
+	doc := s.aliasPublisher.Get()
+	if doc == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "no alias state published", true)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, doc)
+}
+
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)

@@ -2,6 +2,14 @@
 # No database is configured: LiteLLM runs stateless here and reports
 # "db":"Not connected" on /health/readiness, which is intended for one host.
 #
+# Alias-slice (issue #146, path A): alias_slice_plugin enforces the Go-published
+# DecisionDoc (controller GET /v1/alias/state, ALIAS_GO_URL). Go is the source of
+# truth for routing/lease/audit; the plugin only applies the published decision.
+# The plugin fails closed when ALIAS_GO_URL is unset/unreachable or state is
+# missing/invalid/stale (expected degradation, e.g. controller restart until next
+# RouteService.Route()). Safety: num_retries 0, disable_cooldowns true. Do NOT
+# enable native LiteLLM session_affinity in conflict with this plugin (ADR 137).
+#
 # Model IDs were verified against the live providers on 2026-11-26
 # (docs/litellm-provider-compatibility.md). model_name must be exactly
 # "<provider>/<model>": LiteLLM resolves /v1/models and requests by that string,
@@ -69,6 +77,8 @@ model_list:
       api_key: os.environ/COMMAND_CODE_API_KEY
 
 router_settings:
+  plugins:
+    - "alias_slice_plugin.plugin"
   # A provider 401/403 otherwise marks the deployment unhealthy, and the *next*
   # request returns a 429 "no deployments available ... in cooldown" that hides
   # the real cause. Verified on the pinned image: without this, a rejected key

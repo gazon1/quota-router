@@ -1,0 +1,87 @@
+# LiteLLM config (opt-in alias-slice wiring, issue #146).
+# Same as deploy/litellm-config.yaml, plus the alias_slice_plugin that enforces
+# a Go-published DecisionDoc (HTTP). Enable ONLY when a Go decision publisher is
+# reachable at ALIAS_GO_URL; the plugin fails closed otherwise.
+#
+# Required env (set in compose or shell):
+#   ALIAS_GO_URL=http://quota-controller:8080   (or the publisher address)
+# Optional: ALIAS_POLL_SECONDS, ALIAS_AUDIT_FILE, ALIAS_READS_FILE, ALIAS_CURRENT_FILE
+#
+# Safety: keeps num_retries: 0 and disable_cooldowns: true. Do NOT enable native
+# LiteLLM session_affinity in conflict with this plugin (ADR 137).
+
+model_list:
+  # MiniMax Token Plan. openai/ keeps the OpenAI-compatible request path, and the
+  # inference host is api.minimax.io — never the quota host.
+  - model_name: minimax/MiniMax-M2.7
+    litellm_params:
+      model: openai/MiniMax-M2.7
+      api_base: https://api.minimax.io/v1
+      # Token Plan subscription key (sk-cp-...). Not interchangeable with a
+      # pay-as-you-go Open Platform key.
+      api_key: os.environ/MINIMAX_TOKEN_PLAN_KEY
+
+  # The routing alias of that model, as the shipped catalogue names it
+  # (cmd/quota-controller/templates/config.example.yaml). The parameters are
+  # the same: one model, two names.
+  - model_name: fast
+    litellm_params:
+      model: openai/MiniMax-M2.7
+      api_base: https://api.minimax.io/v1
+      api_key: os.environ/MINIMAX_TOKEN_PLAN_KEY
+
+  # Command Code, OpenAI-shaped models: Chat Completions and Responses.
+  # The ":free" suffix keeps the provider's free tier, and the ids carry both a
+  # slash and a colon; LiteLLM routes them as-is, verified. Free-tier models have
+  # a daily request cap (Flint: 1000/day, 429 "You've used all ... requests for
+  # today" with a reset time), so they are not interchangeable with paid models.
+  - model_name: commandcode/recursive/flint-v1.0:free
+    litellm_params:
+      model: openai/recursive/flint-v1.0:free
+      api_base: https://api.commandcode.ai/provider/v1
+      api_key: os.environ/COMMAND_CODE_API_KEY
+
+  - model_name: commandcode/stealth/glyph-cluster:free
+    litellm_params:
+      model: openai/stealth/glyph-cluster:free
+      api_base: https://api.commandcode.ai/provider/v1
+      api_key: os.environ/COMMAND_CODE_API_KEY
+
+  # The routing alias of that model, as the shipped catalogue names it.
+  - model_name: free-coding
+    litellm_params:
+      model: openai/stealth/glyph-cluster:free
+      api_base: https://api.commandcode.ai/provider/v1
+      api_key: os.environ/COMMAND_CODE_API_KEY
+
+  # Command Code, Anthropic-shaped models. LiteLLM's anthropic provider appends
+  # "/v1/messages" to api_base, so it must stop before /v1 or the request goes to
+  # /provider/v1/v1/messages and 404s.
+  - model_name: commandcode/deepseek-v4.1-flash
+    litellm_params:
+      model: anthropic/deepseek/deepseek-v4.1-flash
+      api_base: https://api.commandcode.ai/provider
+      api_key: os.environ/COMMAND_CODE_API_KEY
+
+router_settings:
+  plugins:
+    - "alias_slice_plugin.plugin"
+  # A provider 401/403 otherwise marks the deployment unhealthy, and the *next*
+  # request returns a 429 "no deployments available ... in cooldown" that hides
+  # the real cause. Verified on the pinned image: without this, a rejected key
+  # reads as rate limiting.
+  disable_cooldowns: true
+  # A retry may follow a tool call that already executed, so the client decides;
+  # LiteLLM does not silently repeat inference requests.
+  num_retries: 0
+
+litellm_settings:
+  # The usage callback shim (issue #69). The proxy loads the file next to this
+  # config - custom_callbacks.py, mounted at /app/custom_callbacks.py - and
+  # calls it when an attempt ends, so the attempt reaches the controller's
+  # /v1/usage route. The shim reports only the requests that carry a request
+  # id in their metadata (docs/request-usage.md).
+  callbacks: ["custom_callbacks.quota_router_usage"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -14,6 +14,8 @@ import (
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
+
+	"github.com/gazon1/quota-router/internal/aliasstate"
 )
 
 // StateReader reads the latest persisted poll cycle per provider — snapshot,
@@ -70,6 +72,8 @@ type RouteService struct {
 	// apart and that the live route never comes from the branch.
 	shadowSelect func(req routing.RouteRequest, state routing.SelectState) routing.Decision
 	log          *slog.Logger
+	// aliasPublisher publishes the latest alias decision doc for LiteLLM plugin consumption (HTTP handoff).
+	aliasPublisher *aliasstate.Publisher
 }
 
 // NewRouteService creates a route use-case service.
@@ -149,6 +153,12 @@ func (s *RouteService) SetObserver(o Observer) {
 	s.observer = o
 }
 
+// SetAliasPublisher attaches a publisher for alias decision docs (for LiteLLM alias-slice plugin).
+// Optional: nil disables publishing.
+func (s *RouteService) SetAliasPublisher(p *aliasstate.Publisher) {
+	s.aliasPublisher = p
+}
+
 // errRoutingStateUnavailable is returned when the state snapshot a decision
 // needs could not be obtained. It is a sentinel so the shadow branch can
 // record an unavailable evaluation without inspecting error text.
@@ -214,6 +224,7 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
+	s.publishAliasDecisionDoc(decision, state)
 	return decision, state, nil
 }
 
@@ -587,4 +598,43 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 		st.CooldownUntil = *h.CooldownUntil
 	}
 	return st
+}
+
+// publishAliasDecisionDoc publishes the latest decision as a narrow DecisionDoc
+// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher;
+// it never fails the routing decision.
+func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.SelectState) {
+	if s.aliasPublisher == nil {
+		return
+	}
+	cat := s.cfg.Catalogue()
+	// Build alias -> LiteLLM deployment identity mapping (Model is the deployment identity string).
+	aliasToIdentity := make(map[string]string, len(cat.ModelAliases))
+	for alias, m := range cat.ModelAliases {
+		aliasToIdentity[alias] = m.Model
+	}
+	chosen := ""
+	if d.SelectedAlias != "" {
+		if id, ok := aliasToIdentity[d.SelectedAlias]; ok {
+			chosen = id
+		} else {
+			chosen = d.SelectedAlias
+		}
+	}
+	doc := aliasstate.DecisionDoc{
+		ObservedAt:       time.Now().UTC(),
+		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
+		ChosenDeployment: chosen,
+		DecisionID:       d.DecisionID,
+		SessionID:        d.Request.SessionID,
+		SelectedReason:   string(d.SelectedReasonCode),
+		NoRouteReason:    string(d.NoRouteReasonCode),
+	}
+	if doc.MaxAgeSeconds <= 0 {
+		doc.MaxAgeSeconds = 600
+	}
+	if doc.ChosenDeployment == "" {
+		doc.ChosenDeployment = "__no_route__"
+	}
+	s.aliasPublisher.Publish(doc)
 }

@@ -22,6 +22,8 @@ import (
 	"github.com/gazon1/quota-router/internal/provider/minimax"
 	"github.com/gazon1/quota-router/internal/server"
 	"github.com/gazon1/quota-router/internal/store"
+
+	"github.com/gazon1/quota-router/internal/aliasstate"
 )
 
 func main() {
@@ -141,12 +143,14 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 
 	// The server is closed before the store: the shadow writer it owns drains
 	// its queued evaluations while the database is still open.
+	aliasPub := aliasstate.NewPublisher()
 	srv := server.New(log, server.Options{
-		Usage:     st,
-		AuthToken: string(cfg.Auth.Token),
-		Config:    cfg,
-		Store:     st,
-		Metrics:   obs,
+		Usage:          st,
+		AuthToken:      string(cfg.Auth.Token),
+		Config:         cfg,
+		Store:          st,
+		Metrics:        obs,
+		AliasPublisher: aliasPub,
 	})
 	defer srv.Close()
 
