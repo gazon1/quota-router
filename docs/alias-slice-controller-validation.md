@@ -35,7 +35,7 @@ Then:
 curl -sS http://127.0.0.1:8080/v1/alias/state
 ```
 
-Expect a `DecisionDoc` with `version`, `observed_at`, `max_age_seconds`, `chosen_deployment` (or `__no_route__`), plus optional `decision_id`, `session_id`, reason codes. Note: **after controller restart the publisher is empty** → 503 until another `RouteService.Route()` call publishes state.
+Expect a `DecisionDoc` with `version`, `observed_at`, `max_age_seconds`, `chosen_deployment` (or `__no_route__`), plus optional `decision_id`, `session_id`, reason codes. If `auth.token` is configured, send `Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN` to this route too. Note: **after controller restart the last doc is rehydrated from `controller_state` while it is still fresh**; once it is stale the route returns 503 until another `RouteService.Route()` call publishes state.
 
 ## Step 2 — LiteLLM alias-slice e2e-style matrix (record artifacts)
 
@@ -50,7 +50,7 @@ Scenarios (mirror harness intent):
 5. **Parallel same session**: concurrent requests with same `session_id` (if your client flow sets it) — document expected behavior given **latest-state publisher** semantics.
 6. **Parallel different sessions**: document semantics (latest state is global in-memory latest doc from Route calls).
 7. **Re-decision**: change underlying state (seed new poll/health/quota or call select under different conditions) → call `/v1/routing/select` again → `/v1/alias/state` updates → subsequent LiteLLM traffic follows new `chosen_deployment`.
-8. **Controller restart**: stop/start controller → `/v1/alias/state` 503 until next Route call → plugin fails closed; after re-driving a Route call, state returns.
+8. **Controller restart**: stop/start controller → within `max_age_seconds` of the last publish the rehydrated state is served again; after it goes stale, `/v1/alias/state` 503 until next Route call → plugin fails closed; after re-driving a Route call, state returns.
 9. **Multi-worker LiteLLM**: `--num_workers 2` (or compose equivalent) under parallel load, same criteria (no escape).
 
 Criteria: **no cross-alias escape**, **fail-closed without/with invalid state**.
@@ -62,7 +62,7 @@ Criteria: **no cross-alias escape**, **fail-closed without/with invalid state**.
 
 ## Notes
 
-- `/v1/alias/state` has no bearer auth today: keep on trusted network.
+- `/v1/alias/state` requires bearer auth when `auth.token` is set (`ALIAS_GO_TOKEN` in the plugin must match it), and is open only when no token is configured: keep on trusted network.
 - Do not enable native LiteLLM `session_affinity` conflicting with this plugin (ADR 137).
 
 

@@ -99,6 +99,10 @@ services:
       # GET /v1/alias/state). Plugin fails closed when unreachable/unset or when
       # state is missing/invalid/stale (e.g. controller restart until next Route()).
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
+      # The controller's bearer token, so the plugin polls /v1/alias/state when
+      # the controller requires auth. Empty is the trusted-network deployment:
+      # the endpoint is then open and the plugin sends nothing.
+      ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl

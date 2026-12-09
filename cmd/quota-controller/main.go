@@ -143,7 +143,14 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 
 	// The server is closed before the store: the shadow writer it owns drains
 	// its queued evaluations while the database is still open.
-	aliasPub := aliasstate.NewPublisher()
+	// The published alias decision is persisted through the controller state
+	// table and restored here, so a restart does not empty GET /v1/alias/state
+	// while the doc is still within its max age. A restored doc that is already
+	// stale is kept out of the response by the publisher's freshness check.
+	aliasPub := aliasstate.NewPublisher().WithStore(st)
+	if err := aliasPub.Rehydrate(ctx); err != nil {
+		log.Warn("alias state rehydration failed; starting empty", "error", err)
+	}
 	srv := server.New(log, server.Options{
 		Usage:          st,
 		AuthToken:      string(cfg.Auth.Token),

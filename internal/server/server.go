@@ -679,7 +679,16 @@ func shadowReportBound(value string) (time.Time, error) {
 
 // handleAliasState returns the latest published alias decision doc (HTTP handoff for LiteLLM plugin).
 // This is opt-in: when no publisher is attached, returns 503.
+//
+// The endpoint stays open only while no bearer token is configured, which is
+// the trusted-internal-network deployment the handoff contract documents. Once
+// auth.token is set it requires it like every other API route, so exposing the
+// controller beyond that network does not expose the decision for free.
 func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
+	if s.token != "" && !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
 	if s.aliasPublisher == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "alias state publisher unavailable", true)
 		return

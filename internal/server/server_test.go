@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
@@ -933,6 +934,45 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The alias-state handoff is open only while no token is configured and is
+// behind the bearer token once one is: the decision must not leak for free when
+// the controller is exposed beyond the trusted network.
+func TestAliasStateAuth(t *testing.T) {
+	pub := aliasstate.NewPublisher()
+	pub.Publish(aliasstate.DecisionDoc{ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"})
+
+	for _, tc := range []struct {
+		name  string
+		token string
+		send  string
+		want  int
+	}{
+		{"unconfigured stays open", "", "", http.StatusOK},
+		{"configured refuses missing", testRoutingToken, "", http.StatusUnauthorized},
+		{"configured refuses wrong", testRoutingToken, "wrong", http.StatusUnauthorized},
+		{"configured accepts valid", testRoutingToken, testRoutingToken, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := New(nil, Options{AuthToken: tc.token, AliasPublisher: pub})
+			req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
+			if tc.send != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.send)
+			}
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			assert.Equal(t, tc.want, w.Code, "body=%s", w.Body.String())
+		})
+	}
+}
+
+func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
+	srv := New(nil, Options{})
+	req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
 }
 
 func TestStatusRequiresAuth(t *testing.T) {

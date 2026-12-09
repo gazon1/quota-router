@@ -25,6 +25,9 @@ from alias_slice_policy import evaluate, load_state
 from litellm.types.router import RoutingContext
 
 GO_URL = os.environ.get("ALIAS_GO_URL", "").strip()
+# Bearer token for the controller. Sent only when the controller requires auth;
+# an unauthenticated controller ignores the header.
+GO_TOKEN = os.environ.get("ALIAS_GO_TOKEN", "").strip()
 STATE_FILE = os.environ.get("ALIAS_STATE_FILE", "/slice-out/state.json")
 AUDIT_FILE = os.environ.get("ALIAS_AUDIT_FILE", "/slice-out/audit.jsonl")
 READS_FILE = os.environ.get("ALIAS_READS_FILE", "/slice-out/reads.jsonl")
@@ -61,7 +64,10 @@ class StateStore:
     def fetch(self) -> tuple[str, dict]:
         if self.go_url:
             url = self.go_url.rstrip("/") + "/v1/alias/state"
-            with urllib.request.urlopen(url, timeout=1) as resp:
+            request = urllib.request.Request(url)
+            if GO_TOKEN:
+                request.add_header("Authorization", f"Bearer {GO_TOKEN}")
+            with urllib.request.urlopen(request, timeout=1) as resp:
                 raw = resp.read()
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             candidate = load_state(text)

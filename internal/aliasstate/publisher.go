@@ -1,6 +1,8 @@
 package aliasstate
 
 import (
+	"context"
+	"encoding/json"
 	"sync"
 	"time"
 )
@@ -18,15 +20,60 @@ type DecisionDoc struct {
 	NoRouteReason    string    `json:"no_route_reason_code,omitempty"`
 }
 
-// Publisher holds the latest published DecisionDoc in memory (thread-safe).
+// StateKey is the controller_state key the latest DecisionDoc is persisted under.
+const StateKey = "alias_state"
+
+// Store persists the latest DecisionDoc so a restart does not lose it. It is
+// the controller_state key/value surface of the controller store.
+type Store interface {
+	SaveControllerState(ctx context.Context, key, value string, updatedAt time.Time) error
+	ControllerState(ctx context.Context, key string) (value string, ok bool, err error)
+}
+
+// Publisher holds the latest published DecisionDoc in memory (thread-safe),
+// optionally persisted across restarts.
 type Publisher struct {
 	mu      sync.RWMutex
 	lastVer int
 	state   *DecisionDoc
+	store   Store
+	now     func() time.Time
 }
 
 func NewPublisher() *Publisher {
-	return &Publisher{}
+	return &Publisher{now: time.Now}
+}
+
+// WithStore persists every published doc and allows Rehydrate to restore the
+// last one after a restart.
+func (p *Publisher) WithStore(s Store) *Publisher {
+	p.store = s
+	return p
+}
+
+// Rehydrate restores the last persisted doc after a restart. A doc that is
+// already stale is restored too but is not served (Get applies the freshness
+// bound), so the version keeps increasing while clients stay fail-closed until
+// the next routing decision.
+func (p *Publisher) Rehydrate(ctx context.Context) error {
+	if p.store == nil {
+		return nil
+	}
+	raw, ok, err := p.store.ControllerState(ctx, StateKey)
+	if err != nil || !ok || raw == "" {
+		return err
+	}
+	var doc DecisionDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if doc.Version > p.lastVer {
+		p.lastVer = doc.Version
+	}
+	p.state = &doc
+	return nil
 }
 
 // Publish sets the latest state, enforcing monotonic versioning.
@@ -47,16 +94,45 @@ func (p *Publisher) Publish(doc DecisionDoc) {
 		// same version: allow update (e.g. refresh) only if desired; for now allow overwrite
 	}
 	p.state = &doc
+	if p.store != nil {
+		// Best effort: a failed write leaves the previous doc persisted, and
+		// the routing decision it belongs to has already succeeded.
+		if raw, err := json.Marshal(doc); err == nil {
+			_ = p.store.SaveControllerState(context.Background(), StateKey, string(raw), p.now().UTC())
+		}
+	}
 }
 
-// Get returns the current state, or nil if none published yet.
+// Get returns the current state, or nil if none was published or the state is
+// older than its own max_age_seconds. A stale doc is never served: the plugin
+// would reject it anyway, and serving it as current would misrepresent it.
 func (p *Publisher) Get() *DecisionDoc {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.state == nil {
 		return nil
 	}
+	if !fresh(*p.state, p.now()) {
+		return nil
+	}
 	// return a copy
 	cp := *p.state
 	return &cp
+}
+
+// maxFutureSkew is how far ahead of the clock an observed_at may be before the
+// doc counts as invalid. It matches the plugin's tolerance, so the publisher
+// never serves a doc the plugin would reject as future state.
+const maxFutureSkew = 60 * time.Second
+
+// fresh reports whether doc is within its declared age bound.
+func fresh(doc DecisionDoc, now time.Time) bool {
+	if doc.ObservedAt.IsZero() || doc.MaxAgeSeconds <= 0 {
+		return false
+	}
+	age := now.Sub(doc.ObservedAt)
+	if age < -maxFutureSkew {
+		return false
+	}
+	return age <= time.Duration(doc.MaxAgeSeconds)*time.Second
 }
