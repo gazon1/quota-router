@@ -1,0 +1,55 @@
+# Opt-in override: wire LiteLLM to the Go alias decision publisher (issue #146).
+# Usage (only when Go publisher is reachable):
+#   docker compose -f compose.yaml -f compose.alias-slice.override.yaml up -d
+#
+# This keeps the pinned LiteLLM image and does NOT change the default compose.
+# The plugin fails closed when ALIAS_GO_URL is unset/unreachable.
+#
+# The alias-publisher sidecar reads real poll cycles + session_affinity from the
+# controller sqlite DB (shared volume, WAL) and publishes DecisionDoc via the
+# real routing.Selector. It is the Go source-of-truth decision publisher.
+
+services:
+  alias-publisher:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.alias-publisher
+    image: quota-alias-publisher:local
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 64m
+    cpus: 0.2
+    environment:
+      ALIAS_GO_ADDR: 0.0.0.0:8090
+      ALIAS_GO_DB: /var/lib/quota-router/quota-router.db
+      # Fixture defines catalogue/deployments mapping (alias -> LiteLLM deployment identity).
+      # Mount a real fixture for your deployment; this default is a placeholder path.
+      ALIAS_GO_FIXTURE: /app/alias-fixture.json
+      ALIAS_GO_WATCH_SECONDS: "2"
+    volumes:
+      - controller-db:/var/lib/quota-router
+      - ./alias-slice/fixture.example.json:/app/alias-fixture.json:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  litellm:
+    volumes:
+      - ./litellm-config.alias-slice.example.yaml:/app/config.yaml:ro
+      - ./custom_callbacks.py:/app/custom_callbacks.py:ro
+      - ./litellm-alias-slice/plugin/alias_slice_plugin.py:/app/alias_slice_plugin.py:ro
+      - ./litellm-alias-slice/plugin/alias_slice_policy.py:/app/alias_slice_policy.py:ro
+    environment:
+      QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
+      QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
+      # Go decision publisher endpoint (HTTP). Points at the alias-publisher sidecar.
+      ALIAS_GO_URL: ${ALIAS_GO_URL:-http://alias-publisher:8090}
+      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
+      ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
+      ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
+      ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

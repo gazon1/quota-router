@@ -1,0 +1,1013 @@
+{
+  "meta": {
+    "report_kind": "controller-publisher-path-A-e2e",
+    "created_at_utc": "2026-12-09T09:51:13.998899000Z",
+    "controller_git_sha": "98542163ac3c8fbd5feb03843df9a137c9c8d479",
+    "repo_worktree": "/home/max/.herdr/worktrees/quota-router/146",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "litellm_image_digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "notes": "Controller-publisher path A (RouteService.Route() -> /v1/alias/state). LiteLLM plugin polls controller. No secrets included.",
+    "controller_url": "http://127.0.0.1:60113",
+    "alias_go_url": "http://127.0.0.1:60113",
+    "finished_at_utc": "2026-12-09T09:54:39.142359000Z"
+  },
+  "preconditions": {
+    "controller_built_from_this_tree": true,
+    "defaults_unchanged": true,
+    "pinned_image_unchanged": true,
+    "get_alias_state_auth": "none (trusted/internal network only)",
+    "controller_restart_clears_publisher": true
+  },
+  "scenarios": {
+    "no_state_fail_closed": {
+      "id": "no_state_fail_closed",
+      "title": "No published state / fail-closed",
+      "commands": [],
+      "controller_alias_state_snapshots": [
+        {
+          "when": "before_any_route",
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "unavailable",
+              "message": "no alias state published",
+              "request_id": "ba19103a898dba1838e26cb8ddacfc53",
+              "retryable": true
+            }
+          }
+        }
+      ],
+      "criteria": {
+        "fail_closed_without_or_invalid_state": "PASS",
+        "no_cross_alias_escape": "n/a"
+      },
+      "litellm_evidence": {
+        "upstream_lanes": [],
+        "chat_status": 500,
+        "plugin_current": {
+          "version": 0,
+          "error": "HTTP Error 503: Service Unavailable",
+          "request_file_reads": 0,
+          "source": "go"
+        }
+      },
+      "observations": "Controller returned 503 no alias state published; plugin failed closed; no upstream call.",
+      "status": "PASS"
+    },
+    "baseline": {
+      "id": "baseline",
+      "title": "Baseline: single select then LiteLLM request follows chosen_deployment",
+      "commands": [
+        {
+          "name": "POST /v1/routing/select",
+          "http": 200,
+          "body": {
+            "decision": {
+              "request": {
+                "version": 1,
+                "session_id": "baseline-s1",
+                "capabilities": {},
+                "task_class": "routine"
+              },
+              "selected_alias": "slice-a",
+              "selected_provider": "a",
+              "selected_reason_code": "selected_by_preference",
+              "selected_reason": "selected \"slice-a\" by deterministic stable ordering",
+              "decision_id": "43988484701dc9562e367c03",
+              "policy_version": "routing.v1",
+              "reasons": [
+                "selected by deterministic stable ordering"
+              ],
+              "stages": [
+                {
+                  "stage": "configuration",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "capabilities",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "model_availability",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "provider_health",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "subscription_quota",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "temporary_exclusions",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "session_affinity",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "no affinity stored for this session"
+                },
+                {
+                  "stage": "configured_preference",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "ranked by configured preference"
+                },
+                {
+                  "stage": "performance_preference",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "performance preference is off"
+                },
+                {
+                  "stage": "tie_break",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "stable alias ordering"
+                }
+              ],
+              "candidates": [
+                {
+                  "alias": "slice-a",
+                  "provider": "a",
+                  "ordinal": 1,
+                  "selected": true,
+                  "eligible": true,
+                  "reason_code": "selected_by_preference",
+                  "reason": "selected \"slice-a\" by deterministic stable ordering",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:51:14.207508Z",
+                  "health_state": "HEALTHY",
+                  "health_observed_at": "2026-12-09T09:51:14.207508Z"
+                },
+                {
+                  "alias": "slice-b",
+                  "provider": "b",
+                  "ordinal": 2,
+                  "selected": false,
+                  "eligible": true,
+                  "reason_code": "eligible_not_selected",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:51:14.207508Z",
+                  "health_state": "HEALTHY",
+                  "health_observed_at": "2026-12-09T09:51:14.207508Z"
+                }
+              ],
+              "affinity_influenced": false,
+              "configured_preference_influenced": false,
+              "performance_influenced": false,
+              "override_requested": false,
+              "override_applied": false,
+              "override_rejected": false,
+              "routing_mode": "active"
+            }
+          }
+        }
+      ],
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 1,
+            "observed_at": "2026-12-09T09:51:35.080146337Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "43988484701dc9562e367c03",
+            "session_id": "baseline-s1",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "litellm_evidence": {
+        "upstream_lanes": [
+          "a"
+        ],
+        "chat": {
+          "status": 200,
+          "headers": {
+            "x-litellm-model-api-base": "http://127.0.0.1:45253/a/v1"
+          },
+          "body": {}
+        },
+        "plugin_selected": "a/slice-upstream-a",
+        "plugin_state_version": 1,
+        "plugin_candidates": [
+          "a/slice-upstream-a",
+          "b/slice-upstream-b"
+        ]
+      },
+      "observations": "Real Route() selected alias=None deployment=a/slice-upstream-a; plugin selected=a/slice-upstream-a; lanes=['a']",
+      "status": "PASS"
+    },
+    "retry0_no_escape": {
+      "id": "retry0_no_escape",
+      "title": "num_retries=0: no cross-alias escape",
+      "commands": [],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 2,
+            "observed_at": "2026-12-09T09:51:56.216358139Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "033c57c91efafd5d5ef51b3e",
+            "session_id": "retry0-s1",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "litellm_evidence": {
+        "upstream_lanes": [
+          "a"
+        ],
+        "chat": {
+          "status": 503,
+          "headers": {
+            "x-litellm-response-cost": "0"
+          },
+          "body": {
+            "error": {
+              "message": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'slice/alias' failed with the error above. No fallback was attempted.",
+              "type": "internal_server_error",
+              "param": null,
+              "code": "503"
+            }
+          }
+        },
+        "chosen": "a/slice-upstream-a",
+        "failed_lane": "a"
+      },
+      "observations": "Chosen lane a failed (503); lanes=['a']; no escape to b=True",
+      "status": "PASS"
+    },
+    "retry1_no_escape": {
+      "id": "retry1_no_escape",
+      "title": "num_retries=1: retries stay in allowed chosen set (no cross-alias escape per slice rules)",
+      "commands": [],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 3,
+            "observed_at": "2026-12-09T09:52:18.968712184Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "acf55d15942fff6a4cf2b7b4",
+            "session_id": "retry1-s1",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "litellm_evidence": {
+        "upstream_lanes": [
+          "a",
+          "a"
+        ],
+        "chat": {
+          "status": 503,
+          "headers": {
+            "x-litellm-response-cost": "0"
+          },
+          "body": {
+            "error": {
+              "message": "litellm.ServiceUnavailableError: ServiceUnavailableError: OpenAIException - provider unavailable\n\nLiteLLM: model group 'slice/alias' failed with the error above. No fallback was attempted.",
+              "type": "internal_server_error",
+              "param": null,
+              "code": "503"
+            }
+          }
+        },
+        "chosen": "a/slice-upstream-a",
+        "failed_lane": "a"
+      },
+      "observations": "Chosen lane a failed; num_retries=1; lanes=['a', 'a'] (count=2); retried=True; no escape to b=True",
+      "status": "PASS"
+    },
+    "parallel_same_session": {
+      "id": "parallel_same_session",
+      "title": "Parallel same session_id (document latest-state semantics)",
+      "commands": [],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 4,
+            "observed_at": "2026-12-09T09:52:41.204544439Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "adbbf84538696fe90c3d4705",
+            "session_id": "par-same",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "litellm_evidence": {
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "upstream_lanes": [
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a"
+        ],
+        "plugin_selected_unique": [
+          "a/slice-upstream-a"
+        ],
+        "plugin_records": 12
+      },
+      "observations": "Same session_id=par-same, n=12. All routed to chosen lane=a. Latest-state publisher semantics: controller publishes one latest DecisionDoc; plugin enforces it for all requests (no per-session divergence in publisher).",
+      "status": "PASS"
+    },
+    "parallel_different_sessions": {
+      "id": "parallel_different_sessions",
+      "title": "Parallel different session_id (document latest-state semantics)",
+      "commands": [],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 5,
+            "observed_at": "2026-12-09T09:53:02.56652497Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "4e671ebad739281040dbe4a8",
+            "session_id": "par-diff-ref",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "litellm_evidence": {
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "upstream_lanes": [
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a"
+        ],
+        "plugin_selected_unique": [
+          "a/slice-upstream-a"
+        ],
+        "plugin_records": 10
+      },
+      "observations": "Different session_ids (par-diff-0..9), n=10. All routed to latest published chosen lane=a. Latest-state is global in-memory (not per-session) - documented semantics.",
+      "status": "PASS"
+    },
+    "redecision": {
+      "id": "redecision",
+      "title": "Re-decision after state change -> /v1/alias/state updates -> traffic follows",
+      "commands": [
+        {
+          "name": "seed_db_flip_health",
+          "detail": {
+            "a": [
+              2,
+              3
+            ],
+            "b": [
+              2,
+              4
+            ],
+            "observed_at": "2026-12-09T09:53:24.172317000Z"
+          }
+        },
+        {
+          "name": "POST /v1/routing/select after flip",
+          "http": 200,
+          "body": {
+            "decision": {
+              "request": {
+                "version": 1,
+                "session_id": "redecide-s1",
+                "capabilities": {},
+                "task_class": "routine"
+              },
+              "selected_alias": "slice-b",
+              "selected_provider": "b",
+              "selected_reason_code": "selected_by_preference",
+              "selected_reason": "selected \"slice-b\" by deterministic stable ordering",
+              "decision_id": "8bccb531e74a0c70b83b078a",
+              "policy_version": "routing.v1",
+              "reasons": [
+                "selected by deterministic stable ordering"
+              ],
+              "rejected": [
+                {
+                  "alias": "slice-a",
+                  "provider": "a",
+                  "stage": "provider_health",
+                  "code": "provider_unavailable",
+                  "reason": "provider unavailable: PROVIDER_ERROR"
+                }
+              ],
+              "stages": [
+                {
+                  "stage": "configuration",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "capabilities",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "model_availability",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "provider_health",
+                  "remaining": [
+                    "slice-b"
+                  ],
+                  "eliminated": [
+                    {
+                      "alias": "slice-a",
+                      "reason": "provider unavailable: PROVIDER_ERROR"
+                    }
+                  ]
+                },
+                {
+                  "stage": "subscription_quota",
+                  "remaining": [
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "temporary_exclusions",
+                  "remaining": [
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "session_affinity",
+                  "remaining": [
+                    "slice-b"
+                  ],
+                  "note": "no affinity stored for this session"
+                },
+                {
+                  "stage": "configured_preference",
+                  "remaining": [
+                    "slice-b"
+                  ],
+                  "note": "ranked by configured preference"
+                },
+                {
+                  "stage": "performance_preference",
+                  "remaining": [
+                    "slice-b"
+                  ],
+                  "note": "performance preference is off"
+                },
+                {
+                  "stage": "tie_break",
+                  "remaining": [
+                    "slice-b"
+                  ],
+                  "note": "stable alias ordering"
+                }
+              ],
+              "candidates": [
+                {
+                  "alias": "slice-a",
+                  "provider": "a",
+                  "ordinal": 1,
+                  "selected": false,
+                  "eligible": false,
+                  "eliminated_stage": "provider_health",
+                  "reason_code": "provider_unavailable",
+                  "reason": "provider unavailable: PROVIDER_ERROR",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:53:24.172317Z",
+                  "health_state": "UNAVAILABLE",
+                  "health_reason": "PROVIDER_ERROR",
+                  "health_observed_at": "2026-12-09T09:53:24.172317Z"
+                },
+                {
+                  "alias": "slice-b",
+                  "provider": "b",
+                  "ordinal": 2,
+                  "selected": true,
+                  "eligible": true,
+                  "reason_code": "selected_by_preference",
+                  "reason": "selected \"slice-b\" by deterministic stable ordering",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:53:24.172317Z",
+                  "health_state": "HEALTHY",
+                  "health_observed_at": "2026-12-09T09:53:24.172317Z"
+                }
+              ],
+              "affinity_influenced": false,
+              "configured_preference_influenced": false,
+              "performance_influenced": false,
+              "override_requested": false,
+              "override_applied": false,
+              "override_rejected": false,
+              "routing_mode": "active"
+            }
+          }
+        }
+      ],
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_redecision",
+          "http": 200,
+          "body": {
+            "version": 6,
+            "observed_at": "2026-12-09T09:53:24.174776989Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "b/slice-upstream-b",
+            "decision_id": "8bccb531e74a0c70b83b078a",
+            "session_id": "redecide-s1",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "litellm_evidence": {
+        "upstream_lanes": [
+          "b"
+        ],
+        "chat": {
+          "status": 200,
+          "headers": {
+            "x-litellm-model-api-base": "http://127.0.0.1:45253/b/v1"
+          },
+          "body": {}
+        },
+        "plugin_selected": "b/slice-upstream-b"
+      },
+      "observations": "Flipped health so a/slice-upstream-a became unavailable. Real Route() chose b/slice-upstream-b (expected b/slice-upstream-b). LiteLLM followed to lane ['b'].",
+      "status": "PASS"
+    },
+    "controller_restart": {
+      "id": "controller_restart",
+      "title": "Controller restart: 503/fail-closed until next RouteService.Route()",
+      "commands": [
+        {
+          "name": "stop_controller",
+          "detail": "terminated"
+        },
+        {
+          "name": "POST /v1/routing/select after restart",
+          "http": 200,
+          "body": {
+            "decision": {
+              "request": {
+                "version": 1,
+                "session_id": "restart-recover",
+                "capabilities": {},
+                "task_class": "routine"
+              },
+              "selected_alias": "slice-a",
+              "selected_provider": "a",
+              "selected_reason_code": "selected_by_preference",
+              "selected_reason": "selected \"slice-a\" by deterministic stable ordering",
+              "decision_id": "907834379cac828c6c15a6ca",
+              "policy_version": "routing.v1",
+              "reasons": [
+                "selected by deterministic stable ordering"
+              ],
+              "stages": [
+                {
+                  "stage": "configuration",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "capabilities",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "model_availability",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "provider_health",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "subscription_quota",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "temporary_exclusions",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ]
+                },
+                {
+                  "stage": "session_affinity",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "no affinity stored for this session"
+                },
+                {
+                  "stage": "configured_preference",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "ranked by configured preference"
+                },
+                {
+                  "stage": "performance_preference",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "performance preference is off"
+                },
+                {
+                  "stage": "tie_break",
+                  "remaining": [
+                    "slice-a",
+                    "slice-b"
+                  ],
+                  "note": "stable alias ordering"
+                }
+              ],
+              "candidates": [
+                {
+                  "alias": "slice-a",
+                  "provider": "a",
+                  "ordinal": 1,
+                  "selected": true,
+                  "eligible": true,
+                  "reason_code": "selected_by_preference",
+                  "reason": "selected \"slice-a\" by deterministic stable ordering",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:53:44.24109Z",
+                  "health_state": "HEALTHY",
+                  "health_observed_at": "2026-12-09T09:53:44.24109Z"
+                },
+                {
+                  "alias": "slice-b",
+                  "provider": "b",
+                  "ordinal": 2,
+                  "selected": false,
+                  "eligible": true,
+                  "reason_code": "eligible_not_selected",
+                  "quota_state": "AVAILABLE",
+                  "quota_observed_at": "2026-12-09T09:53:44.24109Z",
+                  "health_state": "HEALTHY",
+                  "health_observed_at": "2026-12-09T09:53:44.24109Z"
+                }
+              ],
+              "affinity_influenced": false,
+              "configured_preference_influenced": false,
+              "performance_influenced": false,
+              "override_requested": false,
+              "override_applied": false,
+              "override_rejected": false,
+              "routing_mode": "active"
+            }
+          }
+        }
+      ],
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_restart_before_route",
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "unavailable",
+              "message": "no alias state published",
+              "request_id": "72b8d9192d389ec1a519e61908289305",
+              "retryable": true
+            }
+          }
+        },
+        {
+          "when": "after_route_post_restart",
+          "http": 200,
+          "body": {
+            "version": 1,
+            "observed_at": "2026-12-09T09:54:05.313525343Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "907834379cac828c6c15a6ca",
+            "session_id": "restart-recover",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "criteria": {
+        "no_cross_alias_escape": "n/a",
+        "fail_closed_without_or_invalid_state": "PASS"
+      },
+      "observations_parts": [
+        "after stop: alias_state probe=conn_error"
+      ],
+      "litellm_evidence_before_route": {
+        "lanes": [],
+        "chat": {
+          "status": 500,
+          "headers": {
+            "x-litellm-response-cost": "0"
+          },
+          "body": {
+            "error": {
+              "message": "No deployments left after routing-plugin filtering. candidate_models=[]",
+              "type": "internal_server_error",
+              "param": null,
+              "code": "500"
+            }
+          }
+        },
+        "plugin_current": {
+          "version": 0,
+          "error": "HTTP Error 503: Service Unavailable",
+          "request_file_reads": 0,
+          "source": "go"
+        }
+      },
+      "litellm_evidence_after_route": {
+        "lanes": [
+          "a"
+        ],
+        "chat": {
+          "status": 200,
+          "headers": {
+            "x-litellm-model-api-base": "http://127.0.0.1:45253/a/v1"
+          },
+          "body": {}
+        },
+        "plugin_audit_tail": [
+          {
+            "candidates": [
+              "a/slice-upstream-a",
+              "b/slice-upstream-b"
+            ],
+            "eligible": [],
+            "finished": 1796810044.262239,
+            "reasons": [
+              "no_state"
+            ],
+            "rejected": {
+              "a/slice-upstream-a": [
+                "no_state"
+              ],
+              "b/slice-upstream-b": [
+                "no_state"
+              ]
+            },
+            "request_file_reads": 0,
+            "selected": null,
+            "session_id": "restart-before-route",
+            "started": 1796810044.2622101,
+            "state_version": 0
+          },
+          {
+            "candidates": [
+              "a/slice-upstream-a",
+              "b/slice-upstream-b"
+            ],
+            "eligible": [
+              "a/slice-upstream-a"
+            ],
+            "finished": 1796810045.4209127,
+            "reasons": [],
+            "rejected": {
+              "b/slice-upstream-b": [
+                "chosen_rejected"
+              ]
+            },
+            "request_file_reads": 0,
+            "selected": "a/slice-upstream-a",
+            "session_id": "restart-recover",
+            "started": 1796810045.4208927,
+            "state_version": 1
+          }
+        ]
+      },
+      "observations": "After restart, /v1/alias/state returned 503 (expected 503). Plugin fail-closed before route: lanes=[], chat_status=500. After real Route() post-restart, state republished (version=1, chosen=a/slice-upstream-a); traffic recovered to lane ['a'].",
+      "status": "PASS"
+    },
+    "multi_worker_litellm": {
+      "id": "multi_worker_litellm",
+      "title": "Multi-worker LiteLLM (--num_workers 2) under parallel load: no escape",
+      "commands": [],
+      "criteria": {
+        "no_cross_alias_escape": "PASS",
+        "fail_closed_without_or_invalid_state": "n/a"
+      },
+      "controller_alias_state_snapshots": [
+        {
+          "when": "after_select",
+          "http": 200,
+          "body": {
+            "version": 2,
+            "observed_at": "2026-12-09T09:54:07.299021971Z",
+            "max_age_seconds": 180,
+            "chosen_deployment": "a/slice-upstream-a",
+            "decision_id": "4d706948e012b14755f89b94",
+            "session_id": "mw-s1",
+            "selected_reason_code": "selected_by_preference"
+          }
+        }
+      ],
+      "litellm_evidence": {
+        "litellm_num_workers": 2,
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "upstream_lanes": [
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a"
+        ],
+        "plugin_selected_unique": [
+          "a/slice-upstream-a"
+        ],
+        "plugin_records": 16,
+        "chosen": "a/slice-upstream-a"
+      },
+      "observations": "LiteLLM --num_workers 2, n=16 parallel requests. All routed to chosen a/slice-upstream-a lane a; no cross-alias escape.",
+      "status": "PASS"
+    }
+  },
+  "artifacts": {
+    "e2e_log": "/home/max/.herdr/worktrees/quota-router/146/build/diagnostics/alias-slice-controller-e2e-20261209-095113.log",
+    "controller_logs": [
+      "/home/max/.herdr/worktrees/quota-router/146/build/diagnostics/alias-slice-controller-e2e-controller-20261209-095113.log",
+      "/home/max/.herdr/worktrees/quota-router/146/build/diagnostics/alias-slice-controller-e2e-controller-restart-20261209-095113.log"
+    ],
+    "plugin_audit_paths": []
+  },
+  "summary": {
+    "overall": "PASS",
+    "no_cross_alias_escape": "PASS",
+    "fail_closed_without_or_invalid_state": "PASS",
+    "scenario_statuses": {
+      "no_state_fail_closed": "PASS",
+      "baseline": "PASS",
+      "retry0_no_escape": "PASS",
+      "retry1_no_escape": "PASS",
+      "parallel_same_session": "PASS",
+      "parallel_different_sessions": "PASS",
+      "redecision": "PASS",
+      "controller_restart": "PASS",
+      "multi_worker_litellm": "PASS"
+    },
+    "no_cross_alias_escape_pass_scenarios": [
+      "baseline",
+      "retry0_no_escape",
+      "retry1_no_escape",
+      "parallel_same_session",
+      "parallel_different_sessions",
+      "multi_worker_litellm"
+    ],
+    "fail_closed_pass_scenarios": [
+      "no_state_fail_closed",
+      "controller_restart"
+    ],
+    "notes": "Controller-publisher path A: real RouteService.Route() -> /v1/alias/state -> LiteLLM alias_slice_plugin. Pinned LiteLLM image unchanged."
+  }
+}

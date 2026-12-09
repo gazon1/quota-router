@@ -1,0 +1,189 @@
+{
+  "baseline": {
+    "rejected": {
+      "openai/slice-upstream-b": [
+        "chosen_rejected"
+      ]
+    },
+    "selected": "openai/slice-upstream-a",
+    "session_id": "s-baseline",
+    "state_version": 1,
+    "status": 200,
+    "upstream_lanes": [
+      "a"
+    ]
+  },
+  "digest": "sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "direct_deployment_bypass_guard": {
+    "direct_model_request": {
+      "blocked": true,
+      "model_requested": "openai/slice-upstream-b",
+      "status": 500,
+      "unchosen_b_called": false,
+      "upstream_lanes": []
+    },
+    "group_request_control": {
+      "status": 200,
+      "upstream_lanes": [
+        "a"
+      ]
+    },
+    "note": "Requests must use alias group name; direct deployment-id/model bypass is not a configured route and must not reach unchosen upstream.",
+    "plugin_records_total": 1
+  },
+  "disclaimer": "Test-only configs; no production config, credential or runtime dependency was changed.",
+  "fail_closed": {
+    "corrupt_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "missing_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "rolled_back_state": {
+      "status": 500,
+      "upstream_calls": 0
+    },
+    "stale_state": {
+      "status": 500,
+      "upstream_calls": 0
+    }
+  },
+  "image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+  "issue": "gazon1/quota-router#146 (vertical slice: retry/workers do not break Go-chosen alias)",
+  "litellm_version": "1.110.0",
+  "parallel_different_sessions": {
+    "all_to_chosen_alias": true,
+    "plugin_selected_unique": [
+      "openai/slice-upstream-a"
+    ],
+    "requests": 10,
+    "statuses": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+    ],
+    "upstream_lanes": [
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a"
+    ],
+    "workers": 5
+  },
+  "parallel_same_session": {
+    "all_to_chosen_alias": true,
+    "plugin_records": 12,
+    "plugin_selected_unique": [
+      "openai/slice-upstream-a"
+    ],
+    "plugin_sessions_unique": [
+      "s-parallel"
+    ],
+    "requests": 12,
+    "session_id": "s-parallel",
+    "statuses": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+    ],
+    "upstream_lanes": [
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a"
+    ],
+    "workers": 6
+  },
+  "partial_run": false,
+  "retry0_no_escape": {
+    "escaped_to_other_alias": false,
+    "num_retries": 0,
+    "status": 503,
+    "upstream_call_count": 1,
+    "upstream_lanes": [
+      "a"
+    ]
+  },
+  "retry1_same_alias_no_escape": {
+    "all_calls_to_chosen_alias": true,
+    "escaped_to_other_alias": false,
+    "note": "Retry happened but stayed on Go-chosen deployment A; no alias change, no cross-alias fallback.",
+    "num_retries": 1,
+    "status": 503,
+    "upstream_call_count": 2,
+    "upstream_lanes": [
+      "a",
+      "a"
+    ]
+  },
+  "scope": {
+    "does_not_prove": [
+      "Go selector/lease/affinity decisions themselves (covered by Go tests/ADRs)",
+      "durable lease storage across LiteLLM workers (covered by #146 storage proof artifacts)",
+      "end-to-end Go->LiteLLM live wiring (no Go endpoint wired in this slice)",
+      "mid-flight in-request alias mutation (not expected; not tested)"
+    ],
+    "go_is_source_of_truth_for_alias_choice": true,
+    "proves": [
+      "plugin enforces Go-chosen deployment on pinned LiteLLM",
+      "retry (num_retries=1) does not escape to other alias (same alias only)",
+      "retry=0 no escape",
+      "parallel workers same session_id see same chosen alias",
+      "parallel workers different session_ids see same chosen alias",
+      "state change (Go re-decision) is applied between requests",
+      "fail-closed on missing/corrupt/stale/rolled-back state",
+      "direct deployment-name request does not reach unchosen upstream"
+    ],
+    "this_slice_simulates_go_decision_via_state_file": true
+  },
+  "state_change_applies_go_decision": {
+    "after": {
+      "lanes": [
+        "b"
+      ],
+      "selected": "openai/slice-upstream-b",
+      "status": 200
+    },
+    "before": {
+      "lanes": [
+        "a"
+      ],
+      "selected": "openai/slice-upstream-a",
+      "status": 200
+    },
+    "note": "Proves adapter follows current Go decision. Not a mid-flight in-request mutation; change happens between requests."
+  },
+  "status": "PASS"
+}

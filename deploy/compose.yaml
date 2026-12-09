@@ -77,6 +77,10 @@ services:
       # callback from the file next to its config, so it is mounted under the
       # name the config names it by.
       - ./custom_callbacks.py:/app/custom_callbacks.py:ro
+      # Alias-slice plugin (issue #146, path A): enforces controller-published
+      # DecisionDoc. Fails closed when ALIAS_GO_URL is unset/unreachable.
+      - ./litellm-alias-slice/plugin/alias_slice_plugin.py:/app/alias_slice_plugin.py:ro
+      - ./litellm-alias-slice/plugin/alias_slice_policy.py:/app/alias_slice_policy.py:ro
     environment:
       # The controller's bearer token, so the shim's reports are accepted.
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
@@ -90,6 +94,15 @@ services:
       # in the agent's configuration, or the agent's attempt is on record
       # twice (docs/request-usage.md).
       QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
+      # Go decision publisher endpoint (HTTP, controller path A, issue #146).
+      # Points at the quota-controller service (real RouteService.Route() ->
+      # GET /v1/alias/state). Plugin fails closed when unreachable/unset or when
+      # state is missing/invalid/stale (e.g. controller restart until next Route()).
+      ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
+      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
+      ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
+      ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
+      ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json
     ports:
       # Localhost only by default. Use "4000:4000" to serve the LAN.
       - "127.0.0.1:4000:4000"

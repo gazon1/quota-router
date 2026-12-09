@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "report_kind": "controller-publisher-path-A-e2e",
+    "created_at_utc": "2026-12-09T09:15:12.865949Z",
+    "error": "wait_current timeout version=None err_contains=None last={'version': 0, 'error': 'HTTP Error 503: Service Unavailable', 'request_file_reads': 0, 'source': 'go'}"
+  },
+  "summary": {
+    "overall": "FAIL",
+    "error": "wait_current timeout version=None err_contains=None last={'version': 0, 'error': 'HTTP Error 503: Service Unavailable', 'request_file_reads': 0, 'source': 'go'}"
+  }
+}

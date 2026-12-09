@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "report_kind": "controller-publisher-path-A-e2e",
+    "created_at_utc": "2026-12-09T09:42:36.099942000Z",
+    "error": "audit count 0 < 1"
+  },
+  "summary": {
+    "overall": "FAIL",
+    "error": "audit count 0 < 1"
+  }
+}
