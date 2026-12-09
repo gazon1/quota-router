@@ -1,12 +1,12 @@
 package main
 
 import (
-	"log/slog"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"sort"
@@ -80,13 +80,13 @@ type providerFixture struct {
 }
 
 type requestFixture struct {
-	SessionID        string   `json:"session_id"`
-	TaskClass        string   `json:"task_class"`
-	Streaming        bool     `json:"streaming"`
-	ToolCalling      bool     `json:"tool_calling"`
-	StructuredOutput bool     `json:"structured_output"`
-	OverrideAlias    string   `json:"override_alias"`
-	OverrideProvider string   `json:"override_provider"`
+	SessionID        string `json:"session_id"`
+	TaskClass        string `json:"task_class"`
+	Streaming        bool   `json:"streaming"`
+	ToolCalling      bool   `json:"tool_calling"`
+	StructuredOutput bool   `json:"structured_output"`
+	OverrideAlias    string `json:"override_alias"`
+	OverrideProvider string `json:"override_provider"`
 	// Candidates are deployment identities in the LiteLLM model group (order matters for tie-break by group order is not used; selector uses catalog order).
 	Candidates []string `json:"candidates"`
 }
@@ -101,19 +101,19 @@ type affinityFixture struct {
 // Go computes the decision using routing.Selector (real path) and publishes
 // the chosen deployment identity as DecisionDoc.
 type Fixture struct {
-	Version             int                          `json:"version"`
-	MaxAgeSeconds       int                          `json:"max_age_seconds"`
-	Now                 *time.Time                   `json:"now"`
-	ReserveFraction     float64                      `json:"reserve_fraction"`
-	LowQuotaThreshold   float64                      `json:"low_quota_threshold"`
-	UnknownQuotaOptIn   []string                     `json:"unknown_quota_opt_in"`
-	QuotaMaxAgeSeconds  int                          `json:"quota_max_age_seconds"`
-	HealthMaxAgeSeconds int                          `json:"health_max_age_seconds"`
-	Aliases             map[string]aliasFixture      `json:"aliases"`
-	Deployments         []deploymentFixture          `json:"deployments"`
-	Providers           map[string]providerFixture   `json:"providers"`
-	Request             requestFixture               `json:"request"`
-	Affinity            *affinityFixture             `json:"affinity"`
+	Version             int                        `json:"version"`
+	MaxAgeSeconds       int                        `json:"max_age_seconds"`
+	Now                 *time.Time                 `json:"now"`
+	ReserveFraction     float64                    `json:"reserve_fraction"`
+	LowQuotaThreshold   float64                    `json:"low_quota_threshold"`
+	UnknownQuotaOptIn   []string                   `json:"unknown_quota_opt_in"`
+	QuotaMaxAgeSeconds  int                        `json:"quota_max_age_seconds"`
+	HealthMaxAgeSeconds int                        `json:"health_max_age_seconds"`
+	Aliases             map[string]aliasFixture    `json:"aliases"`
+	Deployments         []deploymentFixture        `json:"deployments"`
+	Providers           map[string]providerFixture `json:"providers"`
+	Request             requestFixture             `json:"request"`
+	Affinity            *affinityFixture           `json:"affinity"`
 }
 
 type service struct {
@@ -121,7 +121,7 @@ type service struct {
 	lastVer  int
 	state    *DecisionDoc
 	affinity map[string]routing.Affinity // fallback in-memory (used when no durable store configured)
-	st       *store.Store                 // optional durable lease store (real session_affinity table)
+	st       *store.Store                // optional durable lease store (real session_affinity table)
 }
 
 func (s *service) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -237,24 +237,36 @@ func (s *service) buildFromStore(fx Fixture, now time.Time) (settings.Catalogue,
 	cat := settings.Catalogue{ModelAliases: map[string]settings.Model{}, Routing: settings.Routing{LowQuotaThreshold: fx.LowQuotaThreshold, ReserveFraction: fx.ReserveFraction, UnknownQuotaOptIn: fx.UnknownQuotaOptIn}}
 	for alias, entry := range fx.Aliases {
 		model := entry.Model
-		if model == "" { model = alias }
+		if model == "" {
+			model = alias
+		}
 		tasks := entry.Tasks
-		if len(tasks) == 0 { tasks = []string{"routine", "coding", "reasoning"} }
+		if len(tasks) == 0 {
+			tasks = []string{"routine", "coding", "reasoning"}
+		}
 		cat.ModelAliases[alias] = settings.Model{Model: model, Capabilities: settings.Capabilities{Streaming: settings.Capability(entry.Capabilities.Streaming), ToolCalling: settings.Capability(entry.Capabilities.ToolCalling), StructuredOutput: settings.Capability(entry.Capabilities.StructuredOutput)}, Tasks: tasks}
 	}
 	aliasByIdentity := map[string]string{}
 	identityByAlias := map[string]string{}
 	for _, dep := range fx.Deployments {
-		if dep.Identity == "" || dep.Alias == "" { return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("deployment needs identity and alias") }
+		if dep.Identity == "" || dep.Alias == "" {
+			return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("deployment needs identity and alias")
+		}
 		aliasByIdentity[dep.Identity] = dep.Alias
 		identityByAlias[dep.Alias] = dep.Identity
 	}
-	if len(fx.Deployments) == 0 { return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("deployments required") }
+	if len(fx.Deployments) == 0 {
+		return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("deployments required")
+	}
 	freshness := 90 * time.Second
-	if fx.QuotaMaxAgeSeconds > 0 { freshness = time.Duration(fx.QuotaMaxAgeSeconds) * time.Second }
+	if fx.QuotaMaxAgeSeconds > 0 {
+		freshness = time.Duration(fx.QuotaMaxAgeSeconds) * time.Second
+	}
 	state := routing.SelectState{Now: now, Quota: map[string]quota.Snapshot{}, Health: map[string]quota.ProviderState{}, QuotaMaxAge: freshness, HealthMaxAge: freshness}
 	cycles, err := s.st.PollCycles(context.Background())
-	if err != nil { return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("poll cycles: %w", err) }
+	if err != nil {
+		return settings.Catalogue{}, routing.SelectState{}, nil, nil, fmt.Errorf("poll cycles: %w", err)
+	}
 	for provider, cycle := range cycles {
 		state.Quota[provider] = cycleToSnapshot(cycle, now, freshness, fx.LowQuotaThreshold)
 		state.Health[provider] = cycleToHealth(cycle)
@@ -266,7 +278,9 @@ func cycleToSnapshot(c store.PollCycle, now time.Time, maxAge time.Duration, low
 	windows := make([]quota.Window, 0, len(c.Snapshot.Windows))
 	for _, w := range c.Snapshot.Windows {
 		win := quota.Window{Name: w.Window, Limit: w.Limit, Used: w.Used, Remaining: w.Remaining}
-		if w.ResetAt != nil { win.ResetsAt = *w.ResetAt }
+		if w.ResetAt != nil {
+			win.ResetsAt = *w.ResetAt
+		}
 		windows = append(windows, win)
 	}
 	var snap quota.Snapshot
@@ -274,13 +288,20 @@ func cycleToSnapshot(c store.PollCycle, now time.Time, maxAge time.Duration, low
 		reason := quota.StaleObservation
 		if c.Snapshot.UnknownReason != nil {
 			switch *c.Snapshot.UnknownReason {
-			case store.ReasonUnsupported: reason = quota.UnsupportedNoQuotaAPI
-			case store.ReasonFetchFailed: reason = quota.TransientFetchFailure
-			case store.ReasonStale: reason = quota.StaleObservation
-			case store.ReasonMalformed: reason = quota.MalformedResponse
-			case store.ReasonAuth: reason = quota.AuthFailure
-			case store.ReasonNotObserved: reason = quota.NotYetObserved
-			default: reason = quota.MalformedResponse
+			case store.ReasonUnsupported:
+				reason = quota.UnsupportedNoQuotaAPI
+			case store.ReasonFetchFailed:
+				reason = quota.TransientFetchFailure
+			case store.ReasonStale:
+				reason = quota.StaleObservation
+			case store.ReasonMalformed:
+				reason = quota.MalformedResponse
+			case store.ReasonAuth:
+				reason = quota.AuthFailure
+			case store.ReasonNotObserved:
+				reason = quota.NotYetObserved
+			default:
+				reason = quota.MalformedResponse
 			}
 		}
 		snap = quota.Failed(c.Snapshot.Provider, c.Snapshot.Source, c.Snapshot.ObservedAt, reason)
@@ -311,17 +332,27 @@ func cycleToHealth(c store.PollCycle) quota.ProviderState {
 	state := quota.Health(strings.ToUpper(string(h.State)))
 	reason := quota.ReasonNone
 	switch strings.ToUpper(h.Error) {
-	case string(quota.ReasonAuthFailed): reason = quota.ReasonAuthFailed
-	case string(quota.ReasonTimeout): reason = quota.ReasonTimeout
-	case string(quota.ReasonRateLimited): reason = quota.ReasonRateLimited
-	case string(quota.ReasonServerError): reason = quota.ReasonServerError
-	case string(quota.ReasonUnreachable): reason = quota.ReasonUnreachable
-	case string(quota.ReasonNotProbed): reason = quota.ReasonNotProbed
+	case string(quota.ReasonAuthFailed):
+		reason = quota.ReasonAuthFailed
+	case string(quota.ReasonTimeout):
+		reason = quota.ReasonTimeout
+	case string(quota.ReasonRateLimited):
+		reason = quota.ReasonRateLimited
+	case string(quota.ReasonServerError):
+		reason = quota.ReasonServerError
+	case string(quota.ReasonUnreachable):
+		reason = quota.ReasonUnreachable
+	case string(quota.ReasonNotProbed):
+		reason = quota.ReasonNotProbed
 	default:
-		if h.Error != "" { reason = quota.ReasonServerError }
+		if h.Error != "" {
+			reason = quota.ReasonServerError
+		}
 	}
 	st := quota.NewProviderState(h.Provider, state, reason, h.ObservedAt)
-	if h.CooldownUntil != nil { st.CooldownUntil = *h.CooldownUntil }
+	if h.CooldownUntil != nil {
+		st.CooldownUntil = *h.CooldownUntil
+	}
 	return st
 }
 
@@ -605,10 +636,14 @@ func (s *service) handleRelease(w http.ResponseWriter, r *http.Request) {
 func loadFixtureFile(path string) (Fixture, error) {
 	var fx Fixture
 	b, err := os.ReadFile(path)
-	if err != nil { return fx, err }
+	if err != nil {
+		return fx, err
+	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&fx); err != nil { return fx, err }
+	if err := dec.Decode(&fx); err != nil {
+		return fx, err
+	}
 	return fx, nil
 }
 

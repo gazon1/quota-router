@@ -677,7 +677,6 @@ func shadowReportBound(value string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-
 // handleAliasState returns the latest published alias decision doc (HTTP handoff for LiteLLM plugin).
 // This is opt-in: when no publisher is attached, returns 503.
 func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
