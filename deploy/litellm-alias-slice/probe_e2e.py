@@ -17,6 +17,7 @@ This proves the wired path on pinned LiteLLM:
 It does NOT prove durable lease storage across *Go* restarts (store layer covered by deploy/litellm-lease tests/ADR)
 and does not prove mid-flight in-request mutation.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -87,7 +88,10 @@ def new_out_dir() -> pathlib.Path:
 
 class Proxy:
     """Proxy that can optionally run with multiple workers (--num_workers)."""
-    def __init__(self, name: str, cfg: str, out_dir: pathlib.Path, env: dict[str, str], num_workers: int = 1):
+
+    def __init__(
+        self, name: str, cfg: str, out_dir: pathlib.Path, env: dict[str, str], num_workers: int = 1
+    ):
         self.name = f"{name}-{FIT.RUN_ID}"
         self.dir = tempfile.TemporaryDirectory(prefix="litellm-fit-")
         self.path = pathlib.Path(self.dir.name) / "config.yaml"
@@ -112,13 +116,26 @@ class Proxy:
             FIT.PROXY_PORT = FIT.free_port()
             FIT.PROXY = f"http://127.0.0.1:{FIT.PROXY_PORT}"
             cmd = [
-                "docker", "run", "--rm", "--name", self.name, "--network", "host",
-                *environment, *mounts, IMAGE,
-                "--config", "/app/config.yaml", "--port", str(FIT.PROXY_PORT),
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                self.name,
+                "--network",
+                "host",
+                *environment,
+                *mounts,
+                IMAGE,
+                "--config",
+                "/app/config.yaml",
+                "--port",
+                str(FIT.PROXY_PORT),
             ]
             if self.num_workers and self.num_workers > 1:
                 cmd += ["--num_workers", str(self.num_workers)]
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True
+            )
             try:
                 FIT.wait_ready(self.proc)
             except Exception as exc:
@@ -133,15 +150,23 @@ class Proxy:
 
     def stop(self):
         if self.proc is not None and self.proc.poll() is None:
-            subprocess.run(["docker", "stop", "-t", "2", self.name], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ["docker", "stop", "-t", "2", self.name],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if self.proc is not None:
             try:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        subprocess.run(["docker", "rm", "-f", self.name], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["docker", "rm", "-f", self.name],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
     def __exit__(self, *args):
         self.cleanup()
@@ -179,7 +204,13 @@ def read_jsonl(path: pathlib.Path) -> list[dict]:
     return records
 
 
-def wait_current(out_dir: pathlib.Path, *, version: int | None = None, err_contains: str | None = None, deadline: float = 25) -> dict:
+def wait_current(
+    out_dir: pathlib.Path,
+    *,
+    version: int | None = None,
+    err_contains: str | None = None,
+    deadline: float = 25,
+) -> dict:
     limit = time.time() + deadline
     last = {}
     while time.time() < limit:
@@ -198,7 +229,9 @@ def wait_current(out_dir: pathlib.Path, *, version: int | None = None, err_conta
             elif last.get("version") and not last.get("error"):
                 return last
         time.sleep(0.1)
-    raise AssertionError(f"timeout waiting current (want v={version}, err_contains={err_contains}): {last}")
+    raise AssertionError(
+        f"timeout waiting current (want v={version}, err_contains={err_contains}): {last}"
+    )
 
 
 def wait_audit(out_dir: pathlib.Path, count: int, deadline: float = 25) -> list[dict]:
@@ -225,18 +258,46 @@ def base_fixture(version: int, session_id: str = "s1") -> dict:
         "quota_max_age_seconds": 600,
         "health_max_age_seconds": 600,
         "aliases": {
-            "slice/alias/a": {"model": "a/model", "capabilities": {"streaming": "supported", "tool_calling": "supported", "structured_output": "supported"}, "tasks": ["routine", "coding", "reasoning"]},
-            "slice/alias/b": {"model": "b/model", "capabilities": {"streaming": "supported", "tool_calling": "supported", "structured_output": "supported"}, "tasks": ["routine", "coding", "reasoning"]},
+            "slice/alias/a": {
+                "model": "a/model",
+                "capabilities": {
+                    "streaming": "supported",
+                    "tool_calling": "supported",
+                    "structured_output": "supported",
+                },
+                "tasks": ["routine", "coding", "reasoning"],
+            },
+            "slice/alias/b": {
+                "model": "b/model",
+                "capabilities": {
+                    "streaming": "supported",
+                    "tool_calling": "supported",
+                    "structured_output": "supported",
+                },
+                "tasks": ["routine", "coding", "reasoning"],
+            },
         },
         "deployments": [
             {"identity": A, "alias": "slice/alias/a"},
             {"identity": B, "alias": "slice/alias/b"},
         ],
         "providers": {
-            "a": {"quota": {"status": "observed", "observed_at": now, "windows": [{"name": "requests", "limit": 100.0, "remaining": 80.0}]},
-                  "health": {"status": "healthy", "observed_at": now}},
-            "b": {"quota": {"status": "observed", "observed_at": now, "windows": [{"name": "requests", "limit": 100.0, "remaining": 80.0}]},
-                  "health": {"status": "unavailable", "observed_at": now, "reason": "server_error"}},
+            "a": {
+                "quota": {
+                    "status": "observed",
+                    "observed_at": now,
+                    "windows": [{"name": "requests", "limit": 100.0, "remaining": 80.0}],
+                },
+                "health": {"status": "healthy", "observed_at": now},
+            },
+            "b": {
+                "quota": {
+                    "status": "observed",
+                    "observed_at": now,
+                    "windows": [{"name": "requests", "limit": 100.0, "remaining": 80.0}],
+                },
+                "health": {"status": "unavailable", "observed_at": now, "reason": "server_error"},
+            },
         },
         "request": {
             "session_id": session_id,
@@ -373,7 +434,12 @@ def run():
     out_root = new_out_dir()
     db_path = out_root / "go-session-affinity.db"
     go_proc, go_url, go_addr = start_go(out_root, db_path=db_path)
-    report["go_publisher"] = {"addr": go_addr, "state_endpoint": go_url + "/v1/alias/state", "decide_endpoint": go_url + "/v1/alias/decide", "durable_db": str(db_path)}
+    report["go_publisher"] = {
+        "addr": go_addr,
+        "state_endpoint": go_url + "/v1/alias/state",
+        "decide_endpoint": go_url + "/v1/alias/decide",
+        "durable_db": str(db_path),
+    }
     env = {**PLUGIN_ENV_BASE, "ALIAS_GO_URL": go_url}
     try:
         # Scenario 0: fail-closed when Go has no published state yet
@@ -417,7 +483,9 @@ def run():
         d1 = decide(go_url, fx1)
         assert_real_selector(d1, "baseline")
         if d1["chosen_deployment"] != A:
-            raise AssertionError(f"baseline: real selector chose {d1['chosen_deployment']}, expected {A}; reason={d1.get('selected_reason_code')} no_route={d1.get('no_route_reason_code')}")
+            raise AssertionError(
+                f"baseline: real selector chose {d1['chosen_deployment']}, expected {A}; reason={d1.get('selected_reason_code')} no_route={d1.get('no_route_reason_code')}"
+            )
         out1 = out_root / "p1"
         out1.mkdir(parents=True, exist_ok=True)
         FIT.control(a="ok", b="ok")
@@ -521,10 +589,15 @@ def run():
         if any(s != A for s in selected):
             raise AssertionError(f"parallel same session: plugin selected varied: {selected}")
         report["scenarios"]["parallel_same_session"] = {
-            "requests": n, "workers": 6, "session_id": "e2e-par-same",
-            "go_decision_id": d4["decision_id"], "go_chosen": d4["chosen_deployment"],
-            "upstream_lanes": lanes, "all_to_chosen_alias": set(lanes) == {"a"},
-            "plugin_selected_unique": sorted(set(selected)), "plugin_records": len(aud),
+            "requests": n,
+            "workers": 6,
+            "session_id": "e2e-par-same",
+            "go_decision_id": d4["decision_id"],
+            "go_chosen": d4["chosen_deployment"],
+            "upstream_lanes": lanes,
+            "all_to_chosen_alias": set(lanes) == {"a"},
+            "plugin_selected_unique": sorted(set(selected)),
+            "plugin_records": len(aud),
         }
 
         # Scenario 5: parallel different sessions, chosen A
@@ -551,10 +624,14 @@ def run():
         if any(s != A for s in selected):
             raise AssertionError(f"parallel diff sessions: plugin selected varied: {selected}")
         report["scenarios"]["parallel_different_sessions"] = {
-            "requests": n, "workers": 5,
-            "go_decision_id": d5["decision_id"], "go_chosen": d5["chosen_deployment"],
-            "upstream_lanes": lanes, "all_to_chosen_alias": set(lanes) == {"a"},
-            "plugin_selected_unique": sorted(set(selected)), "plugin_records": len(aud),
+            "requests": n,
+            "workers": 5,
+            "go_decision_id": d5["decision_id"],
+            "go_chosen": d5["chosen_deployment"],
+            "upstream_lanes": lanes,
+            "all_to_chosen_alias": set(lanes) == {"a"},
+            "plugin_selected_unique": sorted(set(selected)),
+            "plugin_records": len(aud),
         }
 
         # Scenario 6: Go re-decision A->B driven by REAL selector inputs (A becomes unavailable, B healthy)
@@ -573,12 +650,18 @@ def run():
             lanes1 = upstream_lanes()[before:]
             # Real re-decision: make A unavailable, B healthy -> selector must choose B
             fx7 = base_fixture(7, session_id="e2e-switch-after")
-            fx7["providers"]["a"]["health"] = {"status": "unavailable", "observed_at": fx7["now"], "reason": "server_error"}
+            fx7["providers"]["a"]["health"] = {
+                "status": "unavailable",
+                "observed_at": fx7["now"],
+                "reason": "server_error",
+            }
             fx7["providers"]["b"]["health"] = {"status": "healthy", "observed_at": fx7["now"]}
             d7 = decide(go_url, fx7)
             assert_real_selector(d7, "switch-after")
             if d7["chosen_deployment"] != B:
-                raise AssertionError(f"switch-after: real selector chose {d7['chosen_deployment']}, expected {B}; reason={d7.get('selected_reason_code')} no_route={d7.get('no_route_reason_code')}")
+                raise AssertionError(
+                    f"switch-after: real selector chose {d7['chosen_deployment']}, expected {B}; reason={d7.get('selected_reason_code')} no_route={d7.get('no_route_reason_code')}"
+                )
             wait_current(out6, version=7)
             before2 = FIT.call_count_before()
             r2 = chat(session="e2e-switch-after")
@@ -588,8 +671,22 @@ def run():
         assert_only_lane(lanes1, "a", "before switch")
         assert_only_lane(lanes2, "b", "after switch")
         report["scenarios"]["state_change_real_selector_redecision"] = {
-            "before": {"go_decision_id": d6["decision_id"], "go_chosen": A, "status": r1.get("status"), "lanes": lanes1, "plugin_selected": aud[0]["selected"], "go_reason": d6.get("selected_reason_code")},
-            "after": {"go_decision_id": d7["decision_id"], "go_chosen": B, "status": r2.get("status"), "lanes": lanes2, "plugin_selected": aud[1]["selected"], "go_reason": d7.get("selected_reason_code")},
+            "before": {
+                "go_decision_id": d6["decision_id"],
+                "go_chosen": A,
+                "status": r1.get("status"),
+                "lanes": lanes1,
+                "plugin_selected": aud[0]["selected"],
+                "go_reason": d6.get("selected_reason_code"),
+            },
+            "after": {
+                "go_decision_id": d7["decision_id"],
+                "go_chosen": B,
+                "status": r2.get("status"),
+                "lanes": lanes2,
+                "plugin_selected": aud[1]["selected"],
+                "go_reason": d7.get("selected_reason_code"),
+            },
             "note": "Selector inputs changed (A became unavailable, B healthy); real Go selector re-decided to B; LiteLLM applied new decision. Go publisher used real routing.Selector and durable sqlite session_affinity store.",
         }
 
@@ -598,7 +695,9 @@ def run():
         dR1 = decide(go_url, fxR1)
         assert_real_selector(dR1, "restart-before")
         if dR1["chosen_deployment"] != A:
-            raise AssertionError(f"restart-before: selector chose {dR1['chosen_deployment']}, expected {A}")
+            raise AssertionError(
+                f"restart-before: selector chose {dR1['chosen_deployment']}, expected {A}"
+            )
         outR = out_root / "pR"
         outR.mkdir(parents=True, exist_ok=True)
         FIT.control(a="ok", b="ok")
@@ -612,7 +711,7 @@ def run():
             # Restart Go publisher with SAME durable DB; do NOT re-decide v70.
             stop_go(go_proc)
             go_proc, go_url2, go_addr2 = start_go(out_root / "restart", db_path=db_path)
-            # Update env reference for report only; plugin still points to old go_url host/port? 
+            # Update env reference for report only; plugin still points to old go_url host/port?
             # We must restart on same addr so plugin ALIAS_GO_URL remains valid.
             # (start_go picks a free port; so we cannot keep same addr. Instead we will
             #  restart proxy with new env below in a second phase.)
@@ -631,7 +730,9 @@ def run():
         dR2 = decide(go_urlR, fxR2)
         assert_real_selector(dR2, "restart-after")
         if dR2["chosen_deployment"] != A:
-            raise AssertionError(f"restart-after: expected durable affinity to keep A, got {dR2['chosen_deployment']}; reason={dR2.get('selected_reason_code')} no_route={dR2.get('no_route_reason_code')}")
+            raise AssertionError(
+                f"restart-after: expected durable affinity to keep A, got {dR2['chosen_deployment']}; reason={dR2.get('selected_reason_code')} no_route={dR2.get('no_route_reason_code')}"
+            )
         outR2 = out_root / "pR2"
         outR2.mkdir(parents=True, exist_ok=True)
         with Proxy("litellm-e2e-restart2", config(0), outR2, envR):
@@ -644,8 +745,20 @@ def run():
         assert_only_lane(lanes2, "a", "restart-after (durable affinity)")
         report["scenarios"]["durable_lease_affinity_survives_go_restart"] = {
             "db_path": str(db_path),
-            "before_restart": {"go_decision_id": dR1["decision_id"], "go_chosen": dR1["chosen_deployment"], "lanes": lanes1, "status": r1.get("status")},
-            "after_restart": {"go_decision_id": dR2["decision_id"], "go_chosen": dR2["chosen_deployment"], "lanes": lanes2, "status": r2.get("status"), "plugin_selected": aud2[0]["selected"], "go_reason": dR2.get("selected_reason_code")},
+            "before_restart": {
+                "go_decision_id": dR1["decision_id"],
+                "go_chosen": dR1["chosen_deployment"],
+                "lanes": lanes1,
+                "status": r1.get("status"),
+            },
+            "after_restart": {
+                "go_decision_id": dR2["decision_id"],
+                "go_chosen": dR2["chosen_deployment"],
+                "lanes": lanes2,
+                "status": r2.get("status"),
+                "plugin_selected": aud2[0]["selected"],
+                "go_reason": dR2.get("selected_reason_code"),
+            },
             "note": "Go publisher restarted with same sqlite session_affinity DB; real selector kept pinned alias A (durable lease/affinity) despite B becoming healthy.",
         }
 
@@ -673,7 +786,7 @@ def run():
             wait_current(out8, version=8)
             before = FIT.call_count_before()
             with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = [pool.submit(chat, GROUP, f"e2e-mw-{i%4}") for i in range(n)]
+                futures = [pool.submit(chat, GROUP, f"e2e-mw-{i % 4}") for i in range(n)]
                 results = [f.result() for f in futures]
             time.sleep(1.0)
             lanes = upstream_lanes()[before:]
@@ -688,10 +801,14 @@ def run():
             raise AssertionError(f"multi-worker: plugin selected varied: {selected}")
         report["scenarios"]["multi_worker_litellm_parallel"] = {
             "litellm_num_workers": 2,
-            "requests": n, "client_workers": 8,
-            "go_decision_id": d8["decision_id"], "go_chosen": d8["chosen_deployment"],
-            "upstream_lanes": lanes, "all_to_chosen_alias": set(lanes) == {"a"},
-            "plugin_selected_unique": sorted(set(selected)), "plugin_records": len(aud),
+            "requests": n,
+            "client_workers": 8,
+            "go_decision_id": d8["decision_id"],
+            "go_chosen": d8["chosen_deployment"],
+            "upstream_lanes": lanes,
+            "all_to_chosen_alias": set(lanes) == {"a"},
+            "plugin_selected_unique": sorted(set(selected)),
+            "plugin_records": len(aud),
             "note": "LiteLLM ran with --num_workers 2; all parallel requests across workers enforced the same Go-chosen alias (no escape).",
         }
 
@@ -701,20 +818,30 @@ def run():
 
     report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     REPORT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT.write_text(json.dumps(FIT.stable(report), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    REPORT.write_text(
+        json.dumps(FIT.stable(report), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     print(f"wrote {REPORT}")
     print("status:", report["status"])
     return 0
 
 
 def main() -> int:
-    if subprocess.run(["docker", "image", "inspect", IMAGE],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    if (
+        subprocess.run(
+            ["docker", "image", "inspect", IMAGE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        != 0
+    ):
         print(f"missing pinned image {IMAGE}; pull it first", file=sys.stderr)
         return 2
     inspected = subprocess.run(
         ["docker", "image", "inspect", IMAGE, "--format", "{{json .RepoDigests}}"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     if DIGEST not in inspected:
         print(f"image digest mismatch: {inspected}", file=sys.stderr)
@@ -728,7 +855,9 @@ def main() -> int:
         return 1
     except Exception as e:
         print("ERROR:", type(e).__name__, e, file=sys.stderr)
-        import traceback; traceback.print_exc()
+        import traceback
+
+        traceback.print_exc()
         return 2
     finally:
         server.shutdown()

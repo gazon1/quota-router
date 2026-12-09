@@ -10,6 +10,7 @@ route, never polls quota, never owns a lease—only applies the Go decision.
 Request path reads only the in-memory snapshot published by the poller thread.
 Missing/stale/corrupt/rolled-back state => no usable snapshot => fail closed.
 """
+
 from __future__ import annotations
 
 import atexit
@@ -20,9 +21,8 @@ import threading
 import time
 import urllib.request
 
-from litellm.types.router import RoutingContext
-
 from alias_slice_policy import evaluate, load_state
+from litellm.types.router import RoutingContext
 
 GO_URL = os.environ.get("ALIAS_GO_URL", "").strip()
 STATE_FILE = os.environ.get("ALIAS_STATE_FILE", "/slice-out/state.json")
@@ -163,37 +163,40 @@ class AliasSlicePlugin:
         if FAIL_MODE == "raise":
             raise RuntimeError("alias slice plugin failure mode")
         if REJECT_EMPTY and not candidates:
-            self.store.remember({
-                "started": started,
-                "finished": time.time(),
-                "state_version": 0,
-                "candidates": candidates,
-                "selected": None,
-                "eligible": [],
-                "rejected": {},
-                "reasons": ["empty_candidates"],
-                "session_id": session_id,
-                "request_file_reads": self.store.request_file_reads,
-            })
+            self.store.remember(
+                {
+                    "started": started,
+                    "finished": time.time(),
+                    "state_version": 0,
+                    "candidates": candidates,
+                    "selected": None,
+                    "eligible": [],
+                    "rejected": {},
+                    "reasons": ["empty_candidates"],
+                    "session_id": session_id,
+                    "request_file_reads": self.store.request_file_reads,
+                }
+            )
             raise ValueError("the request named no model group to filter")
         state = self.store.current()
         decision = evaluate(state, candidates)
         context.candidate_models = [decision["selected"]] if decision["selected"] else []
-        self.store.remember({
-            "started": started,
-            "finished": time.time(),
-            "state_version": decision["state_version"],
-            "candidates": candidates,
-            "selected": decision["selected"],
-            "eligible": decision["eligible"],
-            "rejected": decision["rejected"],
-            "reasons": decision["reasons"],
-            "session_id": session_id,
-            "request_file_reads": self.store.request_file_reads,
-        })
+        self.store.remember(
+            {
+                "started": started,
+                "finished": time.time(),
+                "state_version": decision["state_version"],
+                "candidates": candidates,
+                "selected": decision["selected"],
+                "eligible": decision["eligible"],
+                "rejected": decision["rejected"],
+                "reasons": decision["reasons"],
+                "session_id": session_id,
+                "request_file_reads": self.store.request_file_reads,
+            }
+        )
         return context
 
 
 plugin = AliasSlicePlugin()
 atexit.register(plugin.store.close)
-

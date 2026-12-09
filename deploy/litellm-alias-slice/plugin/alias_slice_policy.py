@@ -1,11 +1,11 @@
 """Pure policy for alias-slice proof: the "chosen alias" is injected into state (simulating Go decision),
 so the plugin enforces that only the chosen deployment (for the model group under test) may be used.
 """
+
 from __future__ import annotations
 
 import json
-import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 MAX_FUTURE_SECONDS = 60
 NO_STATE = "no_state"
@@ -23,7 +23,7 @@ def _timestamp(value: object, name: str) -> datetime:
         raise ValueError(name) from exc
     if parsed.tzinfo is None:
         raise ValueError(name)
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def parse_state(raw: object) -> dict:
@@ -63,7 +63,7 @@ def load_state(text: str) -> dict:
 
 def evaluate(state: dict | None, candidates: list[str], now: datetime | None = None) -> dict:
     """Allow only state.chosen_deployment if it is in candidates; else fail closed."""
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     decision = {
         "selected": None,
         "eligible": [],

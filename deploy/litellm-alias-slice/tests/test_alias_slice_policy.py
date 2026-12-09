@@ -1,26 +1,26 @@
-#!/usr/bin/env python3
-"""Unit tests for alias-slice policy; stdlib only, no Docker."""
-import pathlib
-import sys
+"""Unit tests for alias-slice policy; no Docker, no LiteLLM."""
+
+from __future__ import annotations
+
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "plugin"))
+import alias_slice_policy as p
 
-import alias_slice_policy as p  # noqa: E402
-
-NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
 A = "openai/slice-upstream-a"
 B = "openai/slice-upstream-b"
 
 
 def state(chosen=A, version=1, observed_at=NOW, max_age=600):
-    return p.parse_state({
-        "version": version,
-        "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
-        "max_age_seconds": max_age,
-        "chosen_deployment": chosen,
-    })
+    return p.parse_state(
+        {
+            "version": version,
+            "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
+            "max_age_seconds": max_age,
+            "chosen_deployment": chosen,
+        }
+    )
 
 
 class ParseStateTest(unittest.TestCase):
@@ -36,22 +36,42 @@ class ParseStateTest(unittest.TestCase):
     def test_ignores_unknown_fields_forward_compat(self):
         # Go publisher may add diagnostic fields (decision_id, reason codes).
         # Handoff contract requires the 4 core fields; unknown fields are ignored.
-        doc = p.parse_state({"version": 1, "observed_at": NOW.isoformat(), "max_age_seconds": 60,
-                             "chosen_deployment": A, "surprise": 1, "decision_id": "d1",
-                             "selected_reason_code": "stable_order"})
+        doc = p.parse_state(
+            {
+                "version": 1,
+                "observed_at": NOW.isoformat(),
+                "max_age_seconds": 60,
+                "chosen_deployment": A,
+                "surprise": 1,
+                "decision_id": "d1",
+                "selected_reason_code": "stable_order",
+            }
+        )
         self.assertEqual(doc["chosen_deployment"], A)
         self.assertEqual(doc["version"], 1)
 
     def test_rejects_bad_version(self):
         for bad in (0, -1, True, "1"):
             with self.assertRaises(ValueError):
-                p.parse_state({"version": bad, "observed_at": NOW.isoformat(),
-                               "max_age_seconds": 60, "chosen_deployment": A})
+                p.parse_state(
+                    {
+                        "version": bad,
+                        "observed_at": NOW.isoformat(),
+                        "max_age_seconds": 60,
+                        "chosen_deployment": A,
+                    }
+                )
 
     def test_rejects_naive_timestamp(self):
         with self.assertRaises(ValueError):
-            p.parse_state({"version": 1, "observed_at": "2026-12-09T12:00:00",
-                           "max_age_seconds": 60, "chosen_deployment": A})
+            p.parse_state(
+                {
+                    "version": 1,
+                    "observed_at": "2026-12-09T12:00:00",
+                    "max_age_seconds": 60,
+                    "chosen_deployment": A,
+                }
+            )
 
 
 class EvaluateTest(unittest.TestCase):
@@ -97,7 +117,3 @@ class EvaluateTest(unittest.TestCase):
         p.evaluate(s, candidates, now=NOW)
         self.assertEqual(s["chosen_deployment"], before[0]["chosen_deployment"])
         self.assertEqual(candidates, before[1])
-
-
-if __name__ == "__main__":
-    unittest.main()

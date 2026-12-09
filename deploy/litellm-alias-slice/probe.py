@@ -27,6 +27,7 @@ Scenarios (all on pinned image, deterministic provider double):
 
 Run: sh deploy/litellm-alias-slice/run-alias-slice.sh
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -91,8 +92,9 @@ def config(num_retries: int = 0) -> str:
     return FIT.config(models, router(num_retries))
 
 
-def state(version: int, chosen: str, *, observed_at: datetime | None = None,
-          max_age_seconds: int = 600) -> dict:
+def state(
+    version: int, chosen: str, *, observed_at: datetime | None = None, max_age_seconds: int = 600
+) -> dict:
     observed = observed_at or datetime.now(timezone.utc)
     return {
         "version": version,
@@ -283,7 +285,9 @@ def run_retry1_same_alias(report: dict) -> None:
     assert_only_lane(lanes, "a", "retry1 same alias")
     assert_no_lane(lanes, "b", "retry1 same alias")
     if len(lanes) != 2:
-        raise AssertionError(f"retry1 expected exactly 2 upstream calls (1 + 1 retry) to A, got {lanes}")
+        raise AssertionError(
+            f"retry1 expected exactly 2 upstream calls (1 + 1 retry) to A, got {lanes}"
+        )
     report["retry1_same_alias_no_escape"] = {
         "status": res.get("status"),
         "num_retries": 1,
@@ -438,7 +442,9 @@ def run_fail_closed(report: dict) -> None:
     # stale state
     out_dir = new_out_dir()
     st = StateFile(out_dir)
-    st.publish(state(1, A, observed_at=datetime.now(timezone.utc) - timedelta(hours=2), max_age_seconds=60))
+    st.publish(
+        state(1, A, observed_at=datetime.now(timezone.utc) - timedelta(hours=2), max_age_seconds=60)
+    )
     FIT.control(a="ok", b="ok")
     with Proxy("litellm-alias-stale", config(0), out_dir, PLUGIN_ENV):
         time.sleep(1.0)
@@ -507,11 +513,12 @@ def run_direct_deployment_bypass_guard(report: dict) -> None:
     # The direct model name is not a configured model_name in this proxy config,
     # so LiteLLM should reject it (400) without calling upstream B.
     direct_blocked = res_direct.get("status") in (400, 404, 500)
-    no_b_upstream = "b" not in lanes_direct
     if not direct_blocked:
         # If it somehow got served, it must not have gone to B (the non-chosen alias).
         if "b" in lanes_direct:
-            raise AssertionError(f"direct deployment-name request escaped to unchosen B: {res_direct}, lanes={lanes_direct}")
+            raise AssertionError(
+                f"direct deployment-name request escaped to unchosen B: {res_direct}, lanes={lanes_direct}"
+            )
     FIT.assert_status(res_group, 200, "group request after direct attempt")
     assert_only_lane(lanes_group, "a", "group after direct attempt")
 
@@ -549,13 +556,22 @@ def main() -> int:
         print(f"unknown SLICE_ONLY scenario(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
 
-    if subprocess.run(["docker", "image", "inspect", IMAGE],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    if (
+        subprocess.run(
+            ["docker", "image", "inspect", IMAGE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        != 0
+    ):
         print(f"missing pinned image {IMAGE}; pull it first", file=sys.stderr)
         return 2
     inspected = subprocess.run(
         ["docker", "image", "inspect", IMAGE, "--format", "{{json .RepoDigests}}"],
-        check=True, capture_output=True, text=True).stdout.strip()
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     if DIGEST not in inspected:
         print(f"image digest mismatch: {inspected}", file=sys.stderr)
         return 2
@@ -609,11 +625,12 @@ def main() -> int:
         path = PARTIAL_REPORT if only else REPORT
         report["partial_run"] = bool(only)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(FIT.stable(report), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps(FIT.stable(report), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         print(f"wrote {path}")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
