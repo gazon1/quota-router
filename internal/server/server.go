@@ -161,7 +161,6 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("GET /v1/routing/shadow/report", s.handleShadowReport)
 	s.mux.HandleFunc("POST /v1/usage", s.handleUsage)
 	s.mux.HandleFunc("GET /v1/usage", s.handleUsageList)
-	s.mux.HandleFunc("GET /v1/requests", s.handleUsageList)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/release", s.handleRelease)
 	// Catch-all answers requests no registered route owns, so the mux's own
 	// not-found and method-not-allowed replies flow through the same error
