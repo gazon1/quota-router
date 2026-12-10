@@ -21,14 +21,14 @@ A = "openai/slice-upstream-a"
 B = "openai/slice-upstream-b"
 
 
-def state_doc(chosen=A, version=1, observed_at=None, max_age=600):
+def state_doc(chosen=A, version=1, observed_at=None, max_age=600, ticket="t1"):
     observed_at = observed_at or datetime.now(UTC)
     return {
         "version": version,
         "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
         "max_age_seconds": max_age,
         "chosen_deployment": chosen,
-        "ticket": "t1",
+        "ticket": ticket,
     }
 
 
@@ -297,6 +297,28 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             ctx = RoutingContext(
                 candidate_models=[A, B],
                 metadata={"session_id": "s1", "decision_ticket": "wrong"},
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
+
+    def test_parallel_decision_does_not_accept_latest_doc_for_another_ticket(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = make_store(tmp)
+            # Request A carries ticket A, but request B's later decision is the
+            # only published state. A must fail closed instead of accepting B's
+            # chosen deployment as its own.
+            store.state = pol.load_state(
+                json.dumps(state_doc(chosen=B, version=2, ticket="ticket-b"))
+            )
+            plugin = make_plugin(store)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={"session_id": "s1", "decision_ticket": "ticket-a"},
             )
             asyncio.run(plugin.run(ctx))
             self.assertEqual(ctx.candidate_models, [])

@@ -11,6 +11,8 @@ The alias-slice handoff (issue #146) is deliberately narrow: Go decides, LiteLLM
 - The plugin (`deploy/litellm-alias-slice/plugin`) validates freshness/version and keeps only `chosen_deployment` among the request's candidates. Missing/invalid/stale/future/rolled-back state fails closed.
 - Go remains the source of truth for routing, leases, affinity and audit. The plugin never selects, never polls quota, never owns a lease.
 
+The single global "latest" document is not a request-scoped correlation mechanism. With two concurrent decisions A and B, B can replace A before A reaches LiteLLM; A then presents its own ticket against B's document and is correctly rejected. The publisher does not retain A's state. That is acceptable only for a sequential or explicitly serialized flow; request-scoped lookup by unique ticket, bounded TTL and ticket-reuse rules are a separate architectural decision.
+
 Future needs may want more than "the one chosen deployment": per-alias snapshots, filters by task/capability/session, or a list of allowed deployments. This ADR records whether that is worth doing, what shape it would take if so, and the boundary that must not move.
 
 ## Decision

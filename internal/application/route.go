@@ -81,6 +81,10 @@ type RouteService struct {
 	log          *slog.Logger
 	// aliasPublisher publishes the latest alias decision doc for LiteLLM plugin consumption (HTTP handoff).
 	aliasPublisher *aliasstate.Publisher
+	// newTicket issues the decision correlation ticket. It is replaceable in
+	// tests so a CSPRNG failure can be exercised without weakening production
+	// generation.
+	newTicket func() (string, error)
 	// outcome commits the whole routing outcome atomically when the store
 	// supports it. Nil keeps the separate writes.
 	outcome RouteOutcomeCommitter
@@ -106,6 +110,7 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 		state:     state,
 		affinity:  affinity,
 		decisions: decisions,
+		newTicket: newDecisionTicket,
 	}
 	if sw, ok := decisions.(ShadowRecorder); ok && s.mode() == settings.RoutingModeShadow {
 		s.shadow = newShadowWriter(sw, shadowQueueCapacity)
@@ -216,6 +221,17 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
+	if s.aliasPublisher != nil {
+		// Issue the ticket before the audit record and the DecisionDoc are
+		// built, and put it on the decision itself. That one value travels to
+		// the stored payload, the published handoff document and the caller.
+		ticket, err := s.newTicket()
+		if err != nil {
+			s.observeDecision(req, "error", "", "", time.Since(started))
+			return routing.Decision{}, routing.SelectState{}, err
+		}
+		decision.Ticket = ticket
+	}
 	if s.outcome != nil {
 		// One transaction commits the audit row, the pin, the hysteresis and the
 		// alias doc; the alias doc is only installed in memory after that
@@ -244,12 +260,10 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		// The performance hysteresis is separate and best effort here: the
 		// preference is soft, so a failed write must not fail a decided request.
 		s.savePerformanceState(ctx, req.SessionID, decision)
-		ticket, err := s.publishAliasDecisionDoc(ctx, decision, state)
-		if err != nil {
+		if err := s.publishAliasDecisionDoc(ctx, decision); err != nil {
 			s.observeDecision(req, "error", "", "", time.Since(started))
 			return routing.Decision{}, routing.SelectState{}, err
 		}
-		decision.Ticket = ticket
 	}
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
@@ -280,7 +294,7 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 	}
 	outcome.Performance = performanceState(req.SessionID, decision)
 	if s.aliasPublisher != nil {
-		doc, _, err := s.aliasDecisionDoc(decision)
+		doc, err := s.aliasDecisionDoc(decision)
 		if err != nil {
 			return err
 		}
@@ -717,24 +731,23 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 // without a publisher it does nothing. With one, a publication failure is
 // returned, because the decision would otherwise be reported as success while
 // LiteLLM keeps enforcing the previous doc.
-func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) (string, error) {
+func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision) error {
 	if s.aliasPublisher == nil {
-		return "", nil
+		return nil
 	}
-	doc, ticket, err := s.aliasDecisionDoc(d)
+	doc, err := s.aliasDecisionDoc(d)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if err := s.aliasPublisher.Publish(ctx, doc); err != nil {
-		return "", err
-	}
-	return ticket, nil
+	return s.aliasPublisher.Publish(ctx, doc)
 }
 
 // aliasDecisionDoc builds the handoff document for one decision. The chosen
 // deployment is the catalogue model identity of the selected alias.
-func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, string, error) {
-	ticket := newDecisionTicket()
+func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
+	if strings.TrimSpace(d.Ticket) == "" {
+		return aliasstate.DecisionDoc{}, errors.New("decision ticket is empty")
+	}
 	chosen := ""
 	if d.SelectedAlias != "" {
 		if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
@@ -751,7 +764,7 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 		SessionID:        d.Request.SessionID,
 		SelectedReason:   string(d.SelectedReasonCode),
 		NoRouteReason:    string(d.NoRouteReasonCode),
-		Ticket:           ticket,
+		Ticket:           d.Ticket,
 	}
 	if doc.MaxAgeSeconds <= 0 {
 		doc.MaxAgeSeconds = 600
@@ -759,5 +772,5 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 	if doc.ChosenDeployment == "" {
 		doc.ChosenDeployment = "__no_route__"
 	}
-	return doc, ticket, nil
+	return doc, nil
 }

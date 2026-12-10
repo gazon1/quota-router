@@ -1,6 +1,10 @@
 {
   "issue": "gazon1/quota-router#156",
-  "status": "PARTIAL",
+  "verdict": {
+    "compatibility": "PARTIAL_GO",
+    "production_integration": "NO_GO",
+    "scope": "quota-managed CommandCode alias through central LiteLLM; not every Codex Router route"
+  },
   "pinned": {
     "codex_router": {
       "revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
@@ -36,12 +40,37 @@
         "Ollama listener",
         "gateway"
       ]
+    },
+    "quota_managed_commandcode_alias": {
+      "required_services": [
+        "API forwarder",
+        "central LiteLLM gateway"
+      ],
+      "quota_controller_owned": true
     }
   },
+  "controlled_scope": {
+    "quota_managed_alias_via_central_litellm": true,
+    "all_codex_router_routes_controlled": false,
+    "responses_native_bypasses_litellm": true
+  },
   "ticket_propagation": {
+    "go_issues_ticket": true,
+    "decision_doc_carries_ticket": true,
     "quota_router_plugin": "supports decision_ticket metadata keys",
     "codex_router_public_hook": false,
+    "single_latest_publisher_request_scoped": false,
     "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_ticket"
   },
-  "production_config_changed": false
+  "production_integration_blockers": [
+    "no public Codex Router ticket hook",
+    "no request-scoped decision correlation",
+    "no end-to-end Codex Router trace or protocol matrix"
+  ],
+  "production_scope": {
+    "routing_mode": "manual",
+    "routing_mode_changed": false,
+    "provider_selection_default_changed": false,
+    "active_rollout_enabled": false
+  }
 }

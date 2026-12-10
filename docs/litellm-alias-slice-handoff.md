@@ -33,11 +33,15 @@ Required fields (enforced by plugin `parse_state`):
 - `max_age_seconds` (int, >0)
 - `chosen_deployment` (string, non-empty; LiteLLM deployment/model identity = catalogue `Model.Model` for the chosen alias)
 
+Required by the controller-published path and enforced on the request path:
+- `ticket` (non-empty opaque string). Go generates it once per decision and carries the same value in the returned `Decision`, the audit payload and this document. The plugin rejects a request whose `decision_ticket`/`alias_decision_ticket`/`ticket` metadata is missing or differs from the published ticket.
+
 Optional diagnostic fields (ignored by plugin, may be present): `decision_id`, `session_id`, `selected_reason_code`, `no_route_reason_code`. Unknown fields ignored; required set stable.
 
 ## Failure / safety semantics
 
 - Missing/invalid/stale/future/rolled-back/same-version-conflict behavior as enforced by the plugin → **fail closed** (no eligible candidate). No route → publisher emits `chosen_deployment="__no_route__"` (sentinel).
+- **Single latest document, not request-scoped:** the publisher holds one global document. If request B publishes after request A, A's ticket no longer matches the latest document and A fails closed; the publisher does not retain A's state. This is safe but only suitable for sequential or explicitly serialized traffic. Per-request lookup by ticket and bounded TTL is a separate architectural task.
 - Plugin never selects routes, never polls quota, never owns leases; it only enforces the published decision.
 - Native LiteLLM `session_affinity` must not conflict with this plugin (ADR 137).
 - **`GET /v1/alias/state` authentication:** the route requires the same `Authorization: Bearer <token>` as every other API route and answers **401** without it - an unset `auth.token` refuses it too, it is not an implicit trusted-network exemption (the server listens on all interfaces by default). The plugin sends the token from `ALIAS_GO_TOKEN`; point it at the same value as `QUOTA_ROUTER_AUTH__TOKEN`.
