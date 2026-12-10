@@ -290,9 +290,8 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		items = append(items, usageItemFromRecord(rec))
 	}
 	resp := map[string]any{
-		"usage":  items,
-		"limit":  effectiveLimit,
-		"offset": q.Offset,
+		"usage": items,
+		"limit": effectiveLimit,
 	}
 	if hasMore && effectiveLimit > 0 {
 		next := q.Offset + len(records)
@@ -484,56 +483,35 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 	}
 	q.Limit = limit
 
-	offset := 0
 	cursor := strings.TrimSpace(v.Get("cursor"))
-	hasOffsetParam := strings.TrimSpace(v.Get("offset")) != ""
-	if cursor != "" && hasOffsetParam {
-		return q, errors.New("cursor and offset cannot be used together")
-	}
 	if cursor != "" {
-		// Integer cursor: legacy offset pagination.
-		if n, err := strconv.Atoi(cursor); err == nil {
-			if n < 0 {
-				return q, errors.New("cursor must be a non-negative integer")
-			}
-			offset = n
-		} else {
-			// Keyset cursor: base64(observed_at RFC3339Nano|id).
-			decoded, derr := base64Decode(cursor)
-			if derr != nil {
-				return q, errors.New("cursor must be an integer offset or a keyset cursor")
-			}
-			parts := strings.SplitN(strings.TrimSpace(decoded), "|", 2)
-			if len(parts) != 2 {
-				return q, errors.New("cursor must be an integer offset or a keyset cursor")
-			}
-			t, terr := time.Parse(time.RFC3339Nano, parts[0])
-			if terr != nil {
-				t, terr = time.Parse(time.RFC3339, parts[0])
-			}
-			if terr != nil {
-				return q, errors.New("cursor timestamp must be RFC 3339")
-			}
-			if t.IsZero() {
-				return q, errors.New("cursor timestamp must not be zero")
-			}
-			id, ierr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if ierr != nil || id <= 0 {
-				return q, errors.New("cursor id must be a positive integer")
-			}
-			q.CursorObservedAt = t.UTC()
-			q.CursorID = id
-			q.HasCursor = true
+		decoded, derr := base64Decode(cursor)
+		if derr != nil {
+			return q, errors.New("cursor must be a keyset cursor")
 		}
-	}
-	if raw := strings.TrimSpace(v.Get("offset")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			return q, errors.New("offset must be a non-negative integer")
+		parts := strings.SplitN(strings.TrimSpace(decoded), "|", 2)
+		if len(parts) != 2 {
+			return q, errors.New("cursor must be a keyset cursor")
 		}
-		offset = n
+		t, terr := time.Parse(time.RFC3339Nano, parts[0])
+		if terr != nil {
+			t, terr = time.Parse(time.RFC3339, parts[0])
+		}
+		if terr != nil {
+			return q, errors.New("cursor timestamp must be RFC 3339")
+		}
+		if t.IsZero() {
+			return q, errors.New("cursor timestamp must not be zero")
+		}
+		id, ierr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		if ierr != nil || id <= 0 {
+			return q, errors.New("cursor id must be a positive integer")
+		}
+		q.CursorObservedAt = t.UTC()
+		q.CursorID = id
+		q.HasCursor = true
 	}
-	q.Offset = offset
+	q.Offset = 0
 
 	return q, nil
 }
