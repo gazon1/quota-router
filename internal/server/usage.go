@@ -269,35 +269,12 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q.Limit = effectiveLimit
-	var (
-		records []store.UsageRecord
-		hasMore bool
-	)
-	if pageReader, ok := reader.(interface {
-		QueryUsagePage(context.Context, store.UsageQuery) (store.UsagePage, error)
-	}); ok {
-		page, err := pageReader.QueryUsagePage(r.Context(), q)
-		if err != nil {
-			s.writeUsageReadError(w, r, err)
-			return
-		}
-		records = page.Records
-		hasMore = page.HasMore
-	} else {
-		// Keep the narrow UsageReader seam compatible for callers that only
-		// read records. The real store uses QueryUsagePage so the row cap still
-		// applies while the handler needs one lookahead row to set has-more.
-		q.Limit = effectiveLimit + 1
-		records, err = reader.QueryUsageRecords(r.Context(), q)
-		if err != nil {
-			s.writeUsageReadError(w, r, err)
-			return
-		}
-		hasMore = len(records) > effectiveLimit
-		if hasMore {
-			records = records[:effectiveLimit]
-		}
+	page, err := reader.QueryUsagePage(r.Context(), q)
+	if err != nil {
+		s.writeUsageReadError(w, r, err)
+		return
 	}
+	records := page.Records
 	items := make([]usageItem, 0, len(records))
 	for _, rec := range records {
 		items = append(items, usageItemFromRecord(rec))
@@ -306,9 +283,9 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		"usage": items,
 		"limit": effectiveLimit,
 	}
-	if hasMore && len(records) > 0 {
+	if page.HasMore && len(records) > 0 {
 		last := records[len(records)-1]
-		cursor := base64.RawURLEncoding.EncodeToString([]byte(store.UsageTimestamp(last.ObservedAt) + "|" + strconv.FormatInt(last.ID, 10)))
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(last.ObservedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)))
 		resp["next_cursor"] = cursor
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -316,7 +293,7 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 
 type usageItem struct {
 	RequestID          string    `json:"request_id,omitempty"`
-	Attempt            int       `json:"attempt,omitempty"`
+	Attempt            int       `json:"attempt"`
 	EventID            string    `json:"event_id,omitempty"`
 	SchemaVersion      int       `json:"schema_version,omitempty"`
 	Provider           string    `json:"provider"`

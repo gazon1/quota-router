@@ -41,11 +41,6 @@ type UsageQuery struct {
 	HasCursor        bool
 }
 
-// UsageTimestamp formats a usage timestamp in the fixed-width UTC form the
-// usage columns use. Pagination cursors must use the same form or an
-// RFC 3339 comparison can disagree with the stored text.
-func UsageTimestamp(t time.Time) string { return ts(t) }
-
 const (
 	// defaultUsageQueryLimit is what a query without a limit returns.
 	defaultUsageQueryLimit = 100

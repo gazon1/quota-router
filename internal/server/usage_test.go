@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -559,12 +560,21 @@ func TestUsageHistoryRejectsAmbiguousAndInvalidQuery(t *testing.T) {
 	assert.Equal(t, store.MaxUsageQueryLimit, body.Limit)
 }
 
+type pageUsageReader struct {
+	page store.UsagePage
+	err  error
+}
+
+func (r pageUsageReader) QueryUsagePage(context.Context, store.UsageQuery) (store.UsagePage, error) {
+	return r.page, r.err
+}
+
 type failingUsageReader struct {
 	err error
 }
 
-func (f failingUsageReader) QueryUsageRecords(context.Context, store.UsageQuery) ([]store.UsageRecord, error) {
-	return nil, f.err
+func (f failingUsageReader) QueryUsagePage(context.Context, store.UsageQuery) (store.UsagePage, error) {
+	return store.UsagePage{}, f.err
 }
 
 func TestUsageHistoryReadErrors(t *testing.T) {
@@ -608,4 +618,122 @@ func TestUsageHistoryResponseHidesInternalIDAndMissingValues(t *testing.T) {
 	var outcome string
 	require.NoError(t, json.Unmarshal(item["outcome"], &outcome))
 	assert.Equal(t, string(store.OutcomeUnknown), outcome)
+}
+
+func TestUsageHistorySerializesZeroAttempt(t *testing.T) {
+	srv := New(nil, Options{
+		AuthToken: testToken,
+		UsageReader: pageUsageReader{page: store.UsagePage{Records: []store.UsageRecord{{
+			RequestID: "zero-attempt", Provider: "minimax", Source: "agent",
+			Outcome:    store.OutcomeSuccess,
+			ObservedAt: time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC),
+			ReceivedAt: time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC),
+		}}}},
+	})
+
+	w := getUsage(t, srv, testToken, "/v1/usage")
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var envelope struct {
+		Usage []map[string]json.RawMessage `json:"usage"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &envelope), "body: %s", w.Body.String())
+	require.Len(t, envelope.Usage, 1)
+	raw, ok := envelope.Usage[0]["attempt"]
+	require.True(t, ok, "attempt is absent from the response: %s", w.Body.String())
+	var attempt int
+	require.NoError(t, json.Unmarshal(raw, &attempt))
+	assert.Equal(t, 0, attempt, "zero means the first attempt and must survive JSON")
+}
+
+func TestUsageHistoryMaxPageReturnsCursorWithLookahead(t *testing.T) {
+	srv, st := newUsageHistoryServer(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC)
+	for i := 0; i < store.MaxUsageQueryLimit+1; i++ {
+		require.NoError(t, st.SaveUsageRecord(ctx, store.UsageRecord{
+			RequestID: "max-page-" + strconv.Itoa(i), Attempt: 1, Provider: "p", Source: "agent",
+			Outcome: store.OutcomeSuccess, ObservedAt: base,
+		}), "SaveUsageRecord %d", i)
+	}
+
+	first := decodeUsageHistory(t, getUsage(t, srv, testToken, "/v1/usage?limit=1000"))
+	require.Len(t, first.Usage, store.MaxUsageQueryLimit)
+	assert.Equal(t, store.MaxUsageQueryLimit, first.Limit)
+	require.NotEmpty(t, first.NextCursor, "the lookahead row must produce another-page cursor")
+
+	second := decodeUsageHistory(t, getUsage(t, srv, testToken,
+		"/v1/usage?limit=1000&cursor="+url.QueryEscape(first.NextCursor)))
+	assert.Len(t, second.Usage, 1)
+	assert.Empty(t, second.NextCursor)
+
+	seen := make(map[string]bool, store.MaxUsageQueryLimit+1)
+	for _, item := range append(first.Usage, second.Usage...) {
+		require.False(t, seen[item.RequestID], "request %q appeared twice across pages", item.RequestID)
+		seen[item.RequestID] = true
+	}
+	assert.Len(t, seen, store.MaxUsageQueryLimit+1, "the two pages must cover every row once")
+	for i := 0; i < store.MaxUsageQueryLimit+1; i++ {
+		require.True(t, seen["max-page-"+strconv.Itoa(i)], "request max-page-%d was skipped", i)
+	}
+}
+
+func TestUsageHistoryPreservesProvenanceForBothSources(t *testing.T) {
+	srv, _ := newUsageHistoryServer(t)
+	cases := []struct {
+		name                                   string
+		body                                   string
+		requestID                              string
+		source, outcome, inputProv, outputProv string
+		streamState                            string
+		inputTokens, outputTokens              int
+		ttftMS, latencyMS                      int64
+	}{
+		{
+			name:      "agent",
+			requestID: "agent-prov",
+			body: `{"request_id":"agent-prov","attempt":1,"provider":"minimax","source":"agent",` +
+				`"outcome":"SUCCESS","stream_state":"complete","ttft_ms":120,"latency_ms":450,` +
+				`"input_tokens":10,"input_provenance":"provider_reported",` +
+				`"output_tokens":20,"output_provenance":"agent_reported"}`,
+			source: "agent", outcome: "SUCCESS", streamState: "complete",
+			inputProv: "provider_reported", outputProv: "agent_reported",
+			inputTokens: 10, outputTokens: 20, ttftMS: 120, latencyMS: 450,
+		},
+		{
+			name:      "callback",
+			requestID: "callback-prov",
+			body: `{"request_id":"callback-prov","attempt":1,"provider":"minimax",` +
+				`"source":"litellm.callback","outcome":"PARTIAL_STREAM",` +
+				`"stream_state":"interrupted","ttft_ms":250,"latency_ms":1900,"input_tokens":11,` +
+				`"input_provenance":"proxy_reported","output_tokens":12,"output_provenance":"provider_reported"}`,
+			source: "litellm.callback", outcome: "PARTIAL_STREAM", streamState: "interrupted",
+			inputProv: "proxy_reported", outputProv: "provider_reported",
+			inputTokens: 11, outputTokens: 12, ttftMS: 250, latencyMS: 1900,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for delivery := 1; delivery <= 2; delivery++ {
+				w := post(t, srv, testToken, tc.body)
+				require.Equal(t, http.StatusAccepted, w.Code, "delivery %d: %s", delivery, w.Body.String())
+			}
+			body := decodeUsageHistory(t, getUsage(t, srv, testToken,
+				"/v1/usage?request_id="+url.QueryEscape(tc.requestID)))
+			require.Len(t, body.Usage, 1, "duplicate delivery created a second read row")
+			item := body.Usage[0]
+			assert.Equal(t, tc.source, item.Source)
+			assert.Equal(t, tc.outcome, item.Outcome)
+			assert.Equal(t, tc.streamState, item.StreamState)
+			assert.Equal(t, tc.inputProv, item.InputProvenance)
+			assert.Equal(t, tc.outputProv, item.OutputProvenance)
+			require.NotNil(t, item.InputTokens)
+			assert.Equal(t, tc.inputTokens, *item.InputTokens)
+			require.NotNil(t, item.OutputTokens)
+			assert.Equal(t, tc.outputTokens, *item.OutputTokens)
+			require.NotNil(t, item.TTFTMS)
+			assert.Equal(t, tc.ttftMS, *item.TTFTMS)
+			require.NotNil(t, item.LatencyMS)
+			assert.Equal(t, tc.latencyMS, *item.LatencyMS)
+		})
+	}
 }

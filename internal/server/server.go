@@ -31,8 +31,10 @@ type DecisionStore interface {
 }
 
 // UsageReader reads bounded request-attempt history. store.Store implements it.
+// Pagination is part of the contract: a reader must be able to return one
+// bounded page and say whether a further page exists.
 type UsageReader interface {
-	QueryUsageRecords(ctx context.Context, q store.UsageQuery) ([]store.UsageRecord, error)
+	QueryUsagePage(ctx context.Context, q store.UsageQuery) (store.UsagePage, error)
 }
 
 // StateStore reads the latest persisted poll cycle per provider — snapshot, health
@@ -59,12 +61,12 @@ type ShadowStore interface {
 
 // Server wires HTTP routes and handlers.
 type Server struct {
-	log       *slog.Logger
-	mux       *http.ServeMux
-	cfg       config.Config
-	selector  routing.Selector
-	store     StateStore
-	decisions DecisionStore
+	log         *slog.Logger
+	mux         *http.ServeMux
+	cfg         config.Config
+	selector    routing.Selector
+	store       StateStore
+	decisions   DecisionStore
 	usage       UsageSink
 	usageReader UsageReader
 	routes      *application.RouteService
@@ -119,7 +121,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		cfg:         cfg,
 		selector:    routing.Selector{Catalogue: cfg.Catalogue()},
 		usage:       opts.Usage,
-		usageReader:  opts.UsageReader,
+		usageReader: opts.UsageReader,
 		token:       opts.AuthToken,
 	}
 	s.store = opts.Store
