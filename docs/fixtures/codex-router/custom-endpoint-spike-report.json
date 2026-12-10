@@ -1,0 +1,161 @@
+{
+  "issue": "gazon1/quota-router#156",
+  "date_checked": "2026-12-10",
+  "status": "PARTIAL_GO",
+  "pinned": {
+    "codex_router": {
+      "revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
+      "version": "0.6.0"
+    },
+    "codex_client": "0.174.0",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+  },
+  "verdict": {
+    "custom_endpoint_transport": "GO",
+    "streaming": "GO",
+    "tool_calls": "GO",
+    "multi_turn": "GO",
+    "upstream_errors": "GO_WITH_RETRY_CAVEAT",
+    "cancellation": "NO_GO",
+    "reasoning_fields": "PARTIAL",
+    "quota_controller_correlation": "NO_GO",
+    "local_runtime": "NOT_TESTED"
+  },
+  "tested_path": {
+    "codex_cli": "0.174.0",
+    "codex_router_adapter": "openai-chat",
+    "codex_router_translation_gateway": true,
+    "codex_router_api_forwarder": true,
+    "custom_endpoint": "LiteLLM",
+    "custom_endpoint_mode": "openai-chat",
+    "quota_router_alias_plugin": true,
+    "upstream": "synthetic OpenAI-compatible server for transport tests; real CommandCode and MiniMax for direct LiteLLM tests"
+  },
+  "basic_transport": {
+    "result": "PASS",
+    "codex_exit": 0,
+    "assistant_text": "hello from upstream",
+    "upstream_request": {
+      "path": "/v1/chat/completions",
+      "model": "test-alias",
+      "stream": true,
+      "tool_count": 27
+    },
+    "usage": {
+      "input_tokens": 26190,
+      "output_tokens": 3
+    }
+  },
+  "streaming": {
+    "result": "PASS",
+    "upstream_stream": true,
+    "responses_events": [
+      "response.created",
+      "response.output_text.delta",
+      "response.output_text.done",
+      "response.completed"
+    ]
+  },
+  "tool_calls": {
+    "result": "PASS",
+    "upstream_tools_received": true,
+    "translated_output": {
+      "type": "function_call",
+      "call_id": "call_spike_tool",
+      "name": "exec_command"
+    }
+  },
+  "multi_turn": {
+    "result": "PASS",
+    "resume_exit": 0,
+    "request_message_count": 8,
+    "roles": ["system", "system", "system", "system", "user", "user", "assistant", "user"]
+  },
+  "upstream_errors": {
+    "result": "PASS_WITH_RETRY_CAVEAT",
+    "direct_router_http_status": 500,
+    "direct_router_upstream_requests": 1,
+    "codex_retry_attempts_observed": 5,
+    "plugin_rejections_in_full_failure_path": 30
+  },
+  "cancellation": {
+    "result": "NO_GO",
+    "client_timeout_seconds": 1,
+    "client_exit": 28,
+    "upstream_delay_seconds": 10,
+    "upstream_disconnect_observed": false,
+    "litellm_completed_after_client_abort": true
+  },
+  "reasoning": {
+    "result": "PARTIAL",
+    "codex_sent_reasoning_effort": true,
+    "litellm_default": "rejected unsupported reasoning_effort",
+    "with_drop_params": "request succeeded but reasoning_effort was dropped",
+    "upstream_received_reasoning_fields": false
+  },
+  "quota_controller_correlation": {
+    "result": "NO_GO",
+    "controller_route_http_status": 200,
+    "decision_ticket_length": 32,
+    "chosen_deployment": "openai/test-alias",
+    "direct_litellm_with_ticket": {
+      "http_status": 200,
+      "upstream_requests": 1,
+      "plugin_selected": "openai/test-alias"
+    },
+    "full_codex_router_without_ticket": {
+      "codex_exit": 1,
+      "reconnect_attempts": 5,
+      "plugin_audit_entries": 30,
+      "plugin_reason": "invalid_ticket",
+      "upstream_requests": 0
+    },
+    "single_latest_parallel_check": {
+      "ticket_a_against_latest_ticket_b": {
+        "http_status": 500,
+        "upstream_requests": 0,
+        "plugin_reason": "invalid_ticket"
+      },
+      "ticket_b_against_latest_ticket_b": {
+        "http_status": 200,
+        "upstream_requests": 1
+      }
+    }
+  },
+  "real_providers": {
+    "commandcode": {
+      "model": "openai/stealth/glyph-cluster:free",
+      "http_status": 200,
+      "plugin_selected": "openai/stealth/glyph-cluster:free"
+    },
+    "minimax": {
+      "model": "openai/MiniMax-M2.7",
+      "http_status": 200,
+      "plugin_selected": "openai/MiniMax-M2.7"
+    },
+    "note": "Direct LiteLLM + alias plugin tests with short requests; not full Codex Router turns."
+  },
+  "critical_findings": [
+    "openai-chat is a translation route: Codex Router uses its own LiteLLM gateway and API forwarder before the custom endpoint, so targeting another LiteLLM creates a second LiteLLM hop.",
+    "Codex Router exposes no public request-scoped hook for decision_ticket; static provider headers and the global latest DecisionDoc cannot correlate concurrent requests.",
+    "The pinned LiteLLM alias plugin rejects the real Codex Router request with invalid_ticket and the upstream is never called.",
+    "The single-latest publisher correctly fails closed, but request A is not retained after request B publishes.",
+    "Client cancellation did not abort the in-flight upstream request in this chain.",
+    "Reasoning_effort is not preserved by the generic LiteLLM path by default; it is either rejected or dropped.",
+    "The plugin compares chosen_deployment to LiteLLM's candidate model string, including the provider prefix (for example openai/test-alias); catalogue values without that prefix may be rejected as chosen_not_in_candidates."
+  ],
+  "not_tested": [
+    "Full Codex Router E2E against real CommandCode or MiniMax with a request-scoped ticket.",
+    "Streaming, tool calls, reasoning and cancellation against the real providers through the full Codex Router chain.",
+    "Local Ollama or LM Studio through LiteLLM (runtime absent; full chain is already blocked by ticket correlation).",
+    "The direct openai-responses provider path (no Codex Router LiteLLM gateway), which may avoid the second gateway.",
+    "Long-response and explicit upstream-timeout behavior.",
+    "Multi-worker, long-context, retry/failover and protocol-matrix coverage."
+  ],
+  "recommendation": {
+    "custom_endpoint": "Keep the generic openai-chat custom endpoint as a viable transport, but document that it is a double-LiteLLM path when the custom endpoint is LiteLLM.",
+    "correlation": "Design request-scoped ticket lookup with bounded TTL before claiming quota-router integration.",
+    "next_trial": "Try the generic openai-responses provider against quota-router LiteLLM /v1/responses to remove Codex Router's translation gateway, then rerun the functional matrix.",
+    "production": "NO-GO until ticket correlation, cancellation and the full E2E matrix are proven."
+  }
+}

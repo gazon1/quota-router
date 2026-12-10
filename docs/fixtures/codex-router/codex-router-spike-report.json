@@ -65,12 +65,43 @@
   "production_integration_blockers": [
     "no public Codex Router ticket hook",
     "no request-scoped decision correlation",
-    "no end-to-end Codex Router trace or protocol matrix"
+    "no end-to-end Codex Router trace or protocol matrix",
+    "cancellation does not abort the upstream",
+    "local runtime path not tested"
   ],
   "production_scope": {
     "routing_mode": "manual",
     "routing_mode_changed": false,
     "provider_selection_default_changed": false,
     "active_rollout_enabled": false
+  },
+  "candidate_custom_endpoint": {
+    "documented_by_codex_router": true,
+    "candidate_base_url": "http://127.0.0.1:4000/v1",
+    "candidate_adapter": "openai-chat",
+    "documented_protocols": [
+      "Chat Completions",
+      "Responses"
+    ],
+    "model_discovery": "/models",
+    "transport_verified": true,
+    "full_quota_managed_e2e_verified": false,
+    "verified_checks": [
+      "Responses to Chat Completions conversion for generic openai-chat endpoint",
+      "model ID reaches LiteLLM and the upstream without silent renaming",
+      "streaming, tool calls and multi-turn history survive the path"
+    ],
+    "open_checks": [
+      "request-scoped decision ticket reaches LiteLLM without global latest fallback",
+      "client cancellation aborts the upstream request",
+      "reasoning_effort is preserved or intentionally mapped",
+      "local Ollama or LM Studio through LiteLLM"
+    ],
+    "evidence_report": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+  },
+  "local_models": {
+    "direct_ollama_lmstudio_path_documented": true,
+    "same_as_litellm_gateway_path": false,
+    "verified_e2e": false
   }
 }
