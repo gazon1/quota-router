@@ -46,6 +46,7 @@ func TestAliasStateSurvivesRealRestart(t *testing.T) {
 	require.NoError(t, pub.Publish(ctx, doc))
 	first.Close()
 
+	const token = "integration-token"
 	// Second process: the same file, a fresh publisher, the real HTTP route.
 	second, err := store.Open(store.Config{Path: path, BusyTimeout: 5 * time.Second}, log)
 	require.NoError(t, err)
@@ -53,9 +54,10 @@ func TestAliasStateSurvivesRealRestart(t *testing.T) {
 	require.NoError(t, second.Migrate(ctx))
 	restarted := aliasstate.NewPublisher().WithStore(second)
 	require.NoError(t, restarted.Rehydrate(ctx))
-	srv := server.New(log, server.Options{AliasPublisher: restarted})
+	srv := server.New(log, server.Options{AliasPublisher: restarted, AuthToken: token})
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())

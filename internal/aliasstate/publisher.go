@@ -148,6 +148,9 @@ func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 	if doc.Version <= 0 {
 		doc.Version = p.lastVer + 1
 	}
+	if err := doc.Validate(); err != nil {
+		return err
+	}
 	digest, err := canonical(doc)
 	if err != nil {
 		return err

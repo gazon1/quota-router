@@ -936,9 +936,9 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 	}
 }
 
-// The alias-state handoff is open only while no token is configured and is
-// behind the bearer token once one is: the decision must not leak for free when
-// the controller is exposed beyond the trusted network.
+// The alias-state handoff carries routing decisions, so it is behind the
+// bearer token like every API route except /health: an unconfigured token
+// refuses it too, the same as the other routes.
 func TestAliasStateAuth(t *testing.T) {
 	pub := aliasstate.NewPublisher()
 	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"}))
@@ -949,7 +949,7 @@ func TestAliasStateAuth(t *testing.T) {
 		header string
 		want   int
 	}{
-		{"unconfigured stays open", "", "", http.StatusOK},
+		{"unconfigured refuses", "", "", http.StatusUnauthorized},
 		{"configured refuses missing", testRoutingToken, "", http.StatusUnauthorized},
 		{"configured refuses wrong", testRoutingToken, "Bearer wrong", http.StatusUnauthorized},
 		{"configured refuses another scheme", testRoutingToken, "Basic " + testRoutingToken, http.StatusUnauthorized},
@@ -970,8 +970,9 @@ func TestAliasStateAuth(t *testing.T) {
 }
 
 func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
-	srv := New(nil, Options{})
+	srv := New(nil, Options{AuthToken: testRoutingToken})
 	req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
+	req.Header.Set("Authorization", "Bearer "+testRoutingToken)
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())

@@ -9,7 +9,7 @@ This is the recommended path to validate **goal items 1–2** for “real decide
 ## Preconditions
 
 - Controller has live or **controlled seeded** state so `RouteService.loadSelectState` is meaningful (poll cycles in sqlite/store). For deterministic tests you may seed DB rows consistent with `routing.Selector` inputs (providers/aliases as in your config and in LiteLLM model list).
-- `QUOTA_ROUTER_AUTH__TOKEN` set; calls to `/v1/routing/select` require bearer auth. When the token is set, `GET /v1/alias/state` requires it too (the plugin sends it as `ALIAS_GO_TOKEN`); it is unauthenticated only when no token is configured (internal/trusted network).
+- `QUOTA_ROUTER_AUTH__TOKEN` set; calls to `/v1/routing/select` and `GET /v1/alias/state` require bearer auth (the plugin sends it as `ALIAS_GO_TOKEN`). An unset token refuses both.
 - Pinned LiteLLM image unchanged: `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3`.
 - Plugin env (typical): `ALIAS_GO_URL`, `ALIAS_POLL_SECONDS` (e.g. 0.2–1), audit paths optional. Keep `router_settings.num_retries: 0` for strict no-escape checks; test `num_retries: 1` separately (must stay on allowed chosen set).
 
@@ -32,10 +32,10 @@ curl -sS -X POST http://127.0.0.1:8080/v1/routing/select \
 Then:
 
 ```bash
-curl -sS http://127.0.0.1:8080/v1/alias/state
+curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" http://127.0.0.1:8080/v1/alias/state
 ```
 
-Expect a `DecisionDoc` with `version`, `observed_at`, `max_age_seconds`, `chosen_deployment` (or `__no_route__`), plus optional `decision_id`, `session_id`, reason codes. If `auth.token` is configured, send `Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN` to this route too. Note: **after controller restart the last doc is rehydrated from `controller_state` while it is still fresh**; once it is stale the route returns 503 until another `RouteService.Route()` call publishes state.
+Expect a `DecisionDoc` with `version`, `observed_at`, `max_age_seconds`, `chosen_deployment` (or `__no_route__`), plus optional `decision_id`, `session_id`, reason codes. The route requires the bearer token. Note: **after controller restart the last doc is rehydrated from `controller_state` while it is still fresh**; once it is stale the route returns 503 until another `RouteService.Route()` call publishes state.
 
 ## Step 2 — LiteLLM alias-slice e2e-style matrix (record artifacts)
 
@@ -62,7 +62,7 @@ Criteria: **no cross-alias escape**, **fail-closed without/with invalid state**.
 
 ## Notes
 
-- `/v1/alias/state` requires bearer auth when `auth.token` is set (`ALIAS_GO_TOKEN` in the plugin must match it), and is open only when no token is configured: keep on trusted network.
+- `/v1/alias/state` requires bearer auth like every other API route (`ALIAS_GO_TOKEN` in the plugin must match `QUOTA_ROUTER_AUTH__TOKEN`); an unset token refuses it.
 - Do not enable native LiteLLM `session_affinity` conflicting with this plugin (ADR 137).
 
 

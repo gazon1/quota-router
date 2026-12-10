@@ -680,12 +680,13 @@ func shadowReportBound(value string) (time.Time, error) {
 // handleAliasState returns the latest published alias decision doc (HTTP handoff for LiteLLM plugin).
 // This is opt-in: when no publisher is attached, returns 503.
 //
-// The endpoint stays open only while no bearer token is configured, which is
-// the trusted-internal-network deployment the handoff contract documents. Once
-// auth.token is set it requires it like every other API route, so exposing the
-// controller beyond that network does not expose the decision for free.
+// It requires the bearer token like every API route except /health. The
+// endpoint carries the chosen deployment, session and decision ids and reason
+// codes, and the server listens on all interfaces by default, so "no token
+// configured" is not the same as "trusted network". A token-less deployment
+// keeps the endpoint refused, exactly as it refuses the other API routes.
 func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
-	if s.token != "" && !s.authorized(r) {
+	if !s.authorized(r) {
 		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
 		return
 	}

@@ -218,20 +218,21 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	// The performance hysteresis is written last: it describes the route the
 	// session is on, so it must not be stored for a decision that failed.
 	s.savePerformanceState(ctx, req.SessionID, decision)
+	// The published alias state is what LiteLLM enforces, so a decision whose
+	// publication failed is not reported as success: the previous committed doc
+	// stays served and the caller gets the failure. Without a publisher this is
+	// a no-op. The failure is observed once, in place of the success event, so
+	// one attempt is one observer event and no switch is recorded for it.
+	if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
+		return routing.Decision{}, routing.SelectState{}, err
+	}
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
 		outcome = "selected"
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
-	// The published alias state is what LiteLLM enforces, so a decision whose
-	// publication failed is not reported as success: the previous committed doc
-	// stays served and the caller gets the failure. Without a publisher this is
-	// a no-op.
-	if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
-		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, routing.SelectState{}, err
-	}
 	return decision, state, nil
 }
 

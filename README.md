@@ -30,7 +30,7 @@ The server listens on `:8080` by default and exposes:
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /health` | none | Liveness, `{"status":"ok"}` |
-| `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` when set | Latest published alias decision for the LiteLLM alias-slice plugin; open only when no token is configured. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
+| `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest published alias decision for the LiteLLM alias-slice plugin. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
 | `GET /v1/status` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest quota and provider health per provider. See [docs/api.md](./docs/api.md) |
 | `POST /v1/route` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision (the issue-named alias of `POST /v1/routing/select`). |
 | `POST /v1/routing/select` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision: versioned request → decision with explanation. See [docs/routing-request.md](./docs/routing-request.md) |

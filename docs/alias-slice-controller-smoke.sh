@@ -38,7 +38,8 @@ echo "$JSON"
 echo
 echo "=== GET /v1/alias/state ==="
 STATE="$(curl -sS -w "
-__HTTP_CODE__:%{http_code}" "$CONTROLLER_URL/v1/alias/state")"
+__HTTP_CODE__:%{http_code}" "$CONTROLLER_URL/v1/alias/state" \
+  -H "Authorization: Bearer $TOKEN")"
 SCODE="$(echo "$STATE" | sed -n 's/^__HTTP_CODE__://p')"
 SJSON="$(echo "$STATE" | sed '/^__HTTP_CODE__:/d')"
 echo "HTTP $SCODE"
