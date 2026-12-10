@@ -85,6 +85,7 @@ func TestLoadAcceptsFullCatalogueEntry(t *testing.T) {
 	assert.Equal(t, 0, fast.ContextLimit)
 	want := Model{
 		Model:        "commandcode/stealth/glyph-cluster:free",
+		Deployment:   "commandcode/stealth/glyph-cluster:free",
 		Enabled:      ptr(false),
 		ContextLimit: 256000,
 		Capabilities: Capabilities{

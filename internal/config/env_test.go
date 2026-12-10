@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -20,7 +21,34 @@ const (
 // loader sees them, and the process environment is never touched.
 func loadEnvOnly(t *testing.T, vars ...string) (Config, error) {
 	t.Helper()
-	return load(vars, "")
+	return load(withDeploymentEnv(vars), "")
+}
+
+// withDeploymentEnv keeps alias-resolution tests focused on names. The model
+// validation requires an explicit deployment identity, so the helper mirrors
+// each MODEL variable into DEPLOYMENT unless the test supplied one itself.
+// Tests that need to prove the missing-deployment failure call load directly.
+func withDeploymentEnv(vars []string) []string {
+	out := append([]string(nil), vars...)
+	seen := make(map[string]bool, len(vars))
+	for _, entry := range vars {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			seen[key] = true
+		}
+	}
+	for _, entry := range vars {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasSuffix(key, "__MODEL") || !strings.Contains(key, "QUOTA_ROUTER_LITELLM__MODEL_ALIASES__") {
+			continue
+		}
+		deploymentKey := strings.TrimSuffix(key, "__MODEL") + "__DEPLOYMENT"
+		if seen[deploymentKey] {
+			continue
+		}
+		out = append(out, deploymentKey+"="+value)
+		seen[deploymentKey] = true
+	}
+	return out
 }
 
 // TestEnvEncoding covers the ways one name segment can address a hyphenated

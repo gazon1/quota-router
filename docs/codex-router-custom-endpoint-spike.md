@@ -279,6 +279,37 @@ test verifies both against `deploy/litellm-config.yaml`.
 
 Ollama was not installed, `127.0.0.1:11434` was not listening and LM Studio was not running. No local-runtime test was performed. A local runtime through LiteLLM is a separate follow-up from Codex Router's native local-model support, and the full Codex Router chain is already blocked by ticket correlation independently of the local runtime.
 
+## Architecture invariants and remaining production blockers
+
+The responsibility boundary stays as follows:
+
+- **quota-controller / Go** owns route selection, quota, freshness, leases and audit.
+- **Codex Router** is a protocol adapter for managed routes, not a provider selector.
+- **central LiteLLM** is the inference gateway and alias-slice enforcement boundary.
+- Every inference request needs its own Go decision and correlation identity;
+  one Codex turn may contain several inference requests after tool calls.
+- No global latest-decision fallback, independent Codex Router provider failover,
+  or automatic replay after ambiguous dispatch, partial stream or tool side effect.
+
+The spike also exposes production blockers that are not fixed by the custom
+endpoint alone:
+
+- **Retries/failover:** Codex CLI retried a failing turn five times; LiteLLM
+  `num_retries: 0` does not stop Codex-side retries. Retry before dispatch is
+  acceptable only when proven safe; a different provider must not be selected
+  after ambiguous dispatch, a partial stream or a tool side effect.
+- **Cancellation:** a client abort did not cancel the upstream request. The
+  required matrix is cancellation before dispatch, while waiting, during
+  streaming, after partial output, and an A/B isolation check.
+- **Reasoning/parameters:** `reasoning_effort` is rejected or silently dropped
+  by the generic LiteLLM path. Each supported model needs an explicit
+  supported/converted/unsupported/lossy field policy; silent loss is not
+  compatibility.
+- **No-bypass evidence:** a successful Codex answer is not enough. The E2E must
+  also prove that direct provider forwarding is impossible for a managed alias,
+  an unknown alias cannot bypass enforcement, a raw deployment ID cannot be used
+  as an escape, and a missing or wrong decision never calls the upstream.
+
 ## Decision
 
 - **Custom endpoint transport: GO** for the tested `openai-chat` path.

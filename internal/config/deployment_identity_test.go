@@ -100,3 +100,32 @@ func TestLoadRejectsMalformedDeploymentIdentity(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "litellm.model_aliases.fast.deployment")
 }
+
+func TestLoadRejectsEnabledAliasWithoutDeployment(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, `
+litellm:
+  model_aliases:
+    fast:
+      model: minimax/MiniMax-M2.7
+`))
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "litellm.model_aliases.fast.deployment must be set")
+}
+
+func TestLoadAllowsDisabledAliasWithoutDeployment(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, `
+litellm:
+  model_aliases:
+    retired:
+      model: minimax/MiniMax-M2.7
+      enabled: false
+`))
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.LiteLLM.ModelAliases["retired"].Deployment)
+}

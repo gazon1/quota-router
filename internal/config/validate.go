@@ -19,6 +19,7 @@ func (c Config) validate() error {
 	errs := make([]error, 0, 8)
 	collectFieldErrors(getValidator().Struct(c), &errs)
 	errs = append(errs, validateRoutingCatalogue(c)...)
+	errs = append(errs, validateDeploymentIdentity(c)...)
 	errs = append(errs, validateUnknownQuotaOptIn(c)...)
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	if len(errs) > 0 {
@@ -319,7 +320,7 @@ func validateRoutingCatalogue(c Config) []error {
 	byProvider := map[string][]string{}
 	for _, alias := range sortedAliases(c.LiteLLM.ModelAliases) {
 		m := cat.ModelAliases[alias]
-		if !m.IsEnabled() {
+		if m.Enabled != nil && !*m.Enabled {
 			continue
 		}
 		byProvider[m.Provider()] = append(byProvider[m.Provider()], alias)
@@ -370,6 +371,24 @@ func validateRoutingCatalogue(c Config) []error {
 			continue
 		}
 		errs = append(errs, fmt.Errorf("routing.providers is missing provider %q for enabled catalogue aliases %s", provider, strings.Join(aliases, ", ")))
+	}
+	return errs
+}
+
+// validateDeploymentIdentity reports every enabled catalogue alias that cannot
+// name the LiteLLM deployment it routes to. The request-scoped alias handoff
+// compares chosen_deployment with litellm_params.model; a missing value would
+// otherwise fail only at the first real routing request.
+func validateDeploymentIdentity(c Config) []error {
+	var errs []error
+	for _, alias := range sortedAliases(c.LiteLLM.ModelAliases) {
+		m := c.LiteLLM.ModelAliases[alias]
+		if m.Enabled != nil && !*m.Enabled {
+			continue
+		}
+		if strings.TrimSpace(m.Deployment) == "" {
+			errs = append(errs, fmt.Errorf("litellm.model_aliases.%s.deployment must be set for an enabled alias to the LiteLLM deployment's litellm_params.model", alias))
+		}
 	}
 	return errs
 }

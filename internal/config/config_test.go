@@ -146,7 +146,8 @@ func TestLoadEnvSetsProvider(t *testing.T) {
 
 func TestLoadEnvSetsModelAlias(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 
 	cfg, err := Load()
 	require.NoError(t, err)

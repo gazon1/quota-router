@@ -16,6 +16,7 @@ litellm:
   model_aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
+      deployment: openai/stealth/glyph-cluster:free
       context_limit: 256000
       capabilities:
         streaming: supported
@@ -24,6 +25,7 @@ litellm:
       tasks: [coding]
     fast:
       model: minimax/MiniMax-M2.7
+      deployment: openai/MiniMax-M2.7
       capabilities:
         streaming: supported
         tool_calling: supported
@@ -34,11 +36,37 @@ litellm:
 | Field | Meaning |
 |---|---|
 | `model` | LiteLLM's `model_name`, exactly `<provider>/<model>`. Provider = its prefix, alias = the map key, so neither is repeated. |
+| `deployment` | Required for every enabled alias. The selected deployment's `litellm_params.model`, i.e. the identity LiteLLM puts in `RoutingContext.candidate_models`. It may differ from `model` when LiteLLM serves the same deployment under a routing alias. |
 | `enabled` | Default `true`. `false` keeps the entry configured but out of routing. |
 | `context_limit` | Verified input window in tokens. `0` = unverified; a request constraint never relies on it then. |
 | `capabilities.streaming`, `.tool_calling`, `.structured_output` | `supported`, `unsupported`, or absent = unverified. |
 | `tasks` | Task classes this model suits, for example `coding`. |
 | `unavailable` | Optional recurring weekly windows during which routing must not select the model. Absent or empty = no time-based restriction. |
+
+## Migration note: explicit deployment identity
+
+The request-scoped alias-slice plugin compares `chosen_deployment` with
+LiteLLM's `candidate_models`, which are built from each deployment's
+`litellm_params.model`. An enabled catalogue alias now **must** set
+`deployment`; the controller rejects the configuration at startup if it is
+missing. A disabled alias may omit it because it cannot be selected.
+
+This is a deliberate breaking validation change, not a fallback:
+
+```yaml
+litellm:
+  model_aliases:
+    fast:
+      model: minimax/MiniMax-M2.7
+      deployment: openai/MiniMax-M2.7
+```
+
+Do not copy `model` into `deployment` automatically: the public model name,
+routing alias and LiteLLM deployment identity are distinct namespaces. The
+`deployment` value must match the corresponding `model_list[].litellm_params.model`
+in the LiteLLM configuration exactly. The shipped `fast` and
+`free-coding` pairs are checked by `internal/config/deployment_identity_test.go`
+against `deploy/litellm-config.yaml`.
 
 Environments cannot hold a YAML sequence, so `...TASKS=coding,reasoning` is split
 on commas. The variable names are in [README.md](../README.md#environment-variables).

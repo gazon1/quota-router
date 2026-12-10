@@ -716,8 +716,10 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 	return s.aliasPublisher.Publish(ctx, doc)
 }
 
-// aliasDecisionDoc builds the handoff document for one decision. The chosen
-// deployment is the catalogue model identity of the selected alias.
+// aliasDecisionDoc builds the request-scoped handoff document for one decision.
+// chosen_deployment is the selected LiteLLM deployment identity
+// (litellm_params.model), recorded in the decision's SelectedDeployment. It is
+// not the public model ID or the routing alias.
 func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
 	chosen, err := s.selectedDeployment(d)
 	if err != nil {

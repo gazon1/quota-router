@@ -2,8 +2,10 @@ litellm:
   model_aliases:
     free_coding:
       model: commandcode/stealth/glyph-cluster:free
+      deployment: commandcode/stealth/glyph-cluster:free
     free_h_coding:
       model: commandcode/other:free
+      deployment: commandcode/other:free
 routing:
   providers:
     commandcode:

@@ -198,5 +198,20 @@
       "application test asserts aliasDecisionDoc publishes the deployment identity",
       "plugin tests cover header ticket acceptance and mismatch"
     ]
+  },
+  "architecture_invariants": [
+    "quota-controller/Go owns route selection, quota, freshness, leases and audit",
+    "Codex Router is a protocol adapter for managed routes, not a provider selector",
+    "central LiteLLM is the inference gateway and alias-slice enforcement boundary",
+    "every inference request needs its own Go decision and correlation identity; one Codex turn may contain several inference requests",
+    "no global latest-decision fallback",
+    "no independent Codex Router provider failover",
+    "no automatic replay after ambiguous dispatch, partial stream or tool side effect"
+  ],
+  "production_blockers": {
+    "retry_failover": "Codex CLI retried a failing turn five times; LiteLLM num_retries 0 does not stop Codex retries. Retry before dispatch only when proven safe; no provider switch after ambiguous dispatch, partial stream or tool side effect.",
+    "cancellation": "A client abort did not cancel the upstream. Test cancellation before dispatch, while waiting, during streaming, after partial output, and A/B isolation.",
+    "reasoning_parameters": "reasoning_effort is rejected or silently dropped; each model needs an explicit supported/converted/unsupported/lossy field policy.",
+    "no_bypass_evidence": "Must prove direct provider forwarding is impossible for managed aliases, unknown aliases cannot bypass enforcement, raw deployment IDs cannot be used as an escape, and missing/wrong decisions never call upstream."
   }
 }
