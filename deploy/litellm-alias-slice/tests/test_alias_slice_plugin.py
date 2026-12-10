@@ -160,6 +160,38 @@ class StateStoreHTTPTest(unittest.TestCase):
         finally:
             mod.GO_TOKEN = old
 
+    def test_fetch_sends_no_header_without_token(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        seen = {}
+
+        class Response:
+            def read(self):
+                return json.dumps(state_doc(chosen=A, version=1)).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=0):
+            seen["auth"] = request.get_header("Authorization")
+            return Response()
+
+        old = mod.GO_TOKEN
+        try:
+            mod.GO_TOKEN = ""
+            with tempfile.TemporaryDirectory() as td:
+                store = make_store(Path(td), go_url="http://controller:8080")
+                with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    store.poll()
+            self.assertIsNone(seen["auth"])
+        finally:
+            mod.GO_TOKEN = old
+
 
 class AliasSlicePluginRunTest(unittest.TestCase):
     def run_plugin(self, plugin, candidates, session_id="s1"):

@@ -941,24 +941,26 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 // the controller is exposed beyond the trusted network.
 func TestAliasStateAuth(t *testing.T) {
 	pub := aliasstate.NewPublisher()
-	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"}))
+	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"}))
 
 	for _, tc := range []struct {
-		name  string
-		token string
-		send  string
-		want  int
+		name   string
+		token  string
+		header string
+		want   int
 	}{
 		{"unconfigured stays open", "", "", http.StatusOK},
 		{"configured refuses missing", testRoutingToken, "", http.StatusUnauthorized},
-		{"configured refuses wrong", testRoutingToken, "wrong", http.StatusUnauthorized},
-		{"configured accepts valid", testRoutingToken, testRoutingToken, http.StatusOK},
+		{"configured refuses wrong", testRoutingToken, "Bearer wrong", http.StatusUnauthorized},
+		{"configured refuses another scheme", testRoutingToken, "Basic " + testRoutingToken, http.StatusUnauthorized},
+		{"configured accepts surrounding spaces", testRoutingToken, "Bearer  " + testRoutingToken + " ", http.StatusOK},
+		{"configured accepts valid", testRoutingToken, "Bearer " + testRoutingToken, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := New(nil, Options{AuthToken: tc.token, AliasPublisher: pub})
 			req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
-			if tc.send != "" {
-				req.Header.Set("Authorization", "Bearer "+tc.send)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
 			}
 			w := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(w, req)
@@ -973,6 +975,33 @@ func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
+}
+
+// failingAliasStore is a controller_state surface whose writes always fail.
+type failingAliasStore struct{ aliasstate.Store }
+
+func (failingAliasStore) SaveControllerState(context.Context, string, string, time.Time) error {
+	return context.DeadlineExceeded
+}
+
+// When a publisher is attached and its write fails, the routing request fails:
+// the decision would otherwise be reported as success while LiteLLM keeps
+// enforcing the previous doc.
+func TestSelectFailsWhenAliasStateCannotBePublished(t *testing.T) {
+	cfg := testRoutingConfig()
+	st := &fakeStore{
+		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80)},
+		health: []store.HealthRecord{healthRec("commandcode", store.Healthy)},
+		lastAttempt: map[string]time.Time{
+			"commandcode": time.Now().UTC(),
+		},
+	}
+	pub := aliasstate.NewPublisher().WithStore(failingAliasStore{})
+	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: st, Decisions: st, AliasPublisher: pub})
+
+	w := postSelect(t, srv, testRoutingToken, `{"version":1,"session_id":"s1","capabilities":{}}`)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
+	assert.Nil(t, pub.Get(), "a failed publication must not be served")
 }
 
 func TestStatusRequiresAuth(t *testing.T) {

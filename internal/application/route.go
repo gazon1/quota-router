@@ -224,7 +224,14 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
-	s.publishAliasDecisionDoc(ctx, decision, state)
+	// The published alias state is what LiteLLM enforces, so a decision whose
+	// publication failed is not reported as success: the previous committed doc
+	// stays served and the caller gets the failure. Without a publisher this is
+	// a no-op.
+	if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
+		return routing.Decision{}, routing.SelectState{}, err
+	}
 	return decision, state, nil
 }
 
@@ -601,11 +608,13 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 }
 
 // publishAliasDecisionDoc publishes the latest decision as a narrow DecisionDoc
-// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher;
-// it never fails the routing decision.
-func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) {
+// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher:
+// without a publisher it does nothing. With one, a publication failure is
+// returned, because the decision would otherwise be reported as success while
+// LiteLLM keeps enforcing the previous doc.
+func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) error {
 	if s.aliasPublisher == nil {
-		return
+		return nil
 	}
 	cat := s.cfg.Catalogue()
 	// Build alias -> LiteLLM deployment identity mapping (Model is the deployment identity string).
@@ -636,10 +645,5 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 	if doc.ChosenDeployment == "" {
 		doc.ChosenDeployment = "__no_route__"
 	}
-	if err := s.aliasPublisher.Publish(ctx, doc); err != nil {
-		// The routing decision itself has succeeded; only the published copy
-		// is missing. The previous doc (or 503) stays served, which is the
-		// fail-closed outcome, and the error is visible instead of silent.
-		s.warn("publish alias decision doc", err)
-	}
+	return s.aliasPublisher.Publish(ctx, doc)
 }

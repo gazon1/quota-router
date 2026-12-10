@@ -3,6 +3,8 @@ package aliasstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -23,6 +25,11 @@ type DecisionDoc struct {
 // StateKey is the controller_state key the latest DecisionDoc is persisted under.
 const StateKey = "alias_state"
 
+// ErrVersionConflict is returned when a doc reuses the current version with
+// different content, which the plugin rejects as "state changed under the same
+// version", or names an older version, which it rejects as a rollback.
+var ErrVersionConflict = errors.New("alias state version conflict")
+
 // Store persists the latest DecisionDoc so a restart does not lose it. It is
 // the controller_state key/value surface of the controller store.
 type Store interface {
@@ -36,8 +43,11 @@ type Publisher struct {
 	mu      sync.RWMutex
 	lastVer int
 	state   *DecisionDoc
-	store   Store
-	now     func() time.Time
+	// digest is the canonical JSON of state, to tell an idempotent republication
+	// from a conflicting one at the same version.
+	digest string
+	store  Store
+	now    func() time.Time
 }
 
 func NewPublisher() *Publisher {
@@ -55,16 +65,30 @@ func (p *Publisher) WithStore(s Store) *Publisher {
 // already stale is restored too but is not served (Get applies the freshness
 // bound), so the version keeps increasing while clients stay fail-closed until
 // the next routing decision.
+//
+// A stored doc that cannot be read, decoded or validated is an error, never a
+// silent reset: starting with lastVer 0 would republish version 1 and the plugin
+// would reject it as a rollback.
 func (p *Publisher) Rehydrate(ctx context.Context) error {
 	if p.store == nil {
 		return nil
 	}
 	raw, ok, err := p.store.ControllerState(ctx, StateKey)
-	if err != nil || !ok || raw == "" {
+	if err != nil {
 		return err
+	}
+	if !ok || raw == "" {
+		return nil
 	}
 	var doc DecisionDoc
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return fmt.Errorf("alias state: decode persisted doc: %w", err)
+	}
+	if err := doc.Validate(); err != nil {
+		return fmt.Errorf("alias state: invalid persisted doc: %w", err)
+	}
+	digest, err := canonical(doc)
+	if err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -73,43 +97,75 @@ func (p *Publisher) Rehydrate(ctx context.Context) error {
 		p.lastVer = doc.Version
 	}
 	p.state = &doc
+	p.digest = digest
 	return nil
 }
 
-// Publish sets the latest state, enforcing monotonic versioning.
-// If doc.Version is <= 0 it will be auto-assigned as lastVer+1.
+// Validate reports whether doc satisfies the handoff contract the plugin
+// enforces on the required fields.
+func (d DecisionDoc) Validate() error {
+	if d.Version <= 0 {
+		return errors.New("version must be positive")
+	}
+	if d.ObservedAt.IsZero() {
+		return errors.New("observed_at must be set")
+	}
+	if d.MaxAgeSeconds <= 0 {
+		return errors.New("max_age_seconds must be positive")
+	}
+	if d.ChosenDeployment == "" {
+		return errors.New("chosen_deployment must not be empty")
+	}
+	return nil
+}
+
+// canonical is the JSON the version contract compares: same version means the
+// same document, exactly as the plugin hashes what it received.
+func canonical(doc DecisionDoc) (string, error) {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// Publish sets the latest state.
+//
+// Version contract: a doc with Version <= 0 gets lastVer+1; a higher version is
+// published; the same version is idempotent only when the content is identical
+// and otherwise ErrVersionConflict; a lower version is ErrVersionConflict. The
+// plugin rejects rollbacks and same-version changes, so the publisher never
+// hands it either.
 //
 // With a store attached the doc is persisted before it becomes the served
-// state. A failed write returns the error and clears the served state: the
-// endpoint answers 503 instead of continuing to serve an older decision that
-// may contradict the routing decision just returned (fail closed, never
-// stale-but-plausible). The version counter is not advanced, so the next
-// publish reuses the version the failed one would have had.
+// state. A failed write returns the error and keeps the last successfully
+// published doc served - it is the last committed decision - while the caller
+// fails the routing request, so an unpersisted decision is never reported as
+// success.
 func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if doc.Version <= 0 {
 		doc.Version = p.lastVer + 1
-	} else {
-		if doc.Version < p.lastVer {
-			// Do not roll back; keep lastVer as is but we still won't publish older.
-			return nil
+	}
+	digest, err := canonical(doc)
+	if err != nil {
+		return err
+	}
+	if doc.Version <= p.lastVer {
+		if doc.Version == p.lastVer && digest == p.digest {
+			return nil // idempotent republication
 		}
+		return ErrVersionConflict
 	}
 	if p.store != nil {
-		raw, err := json.Marshal(doc)
-		if err != nil {
-			return err
-		}
-		if err := p.store.SaveControllerState(ctx, StateKey, string(raw), p.now().UTC()); err != nil {
-			p.state = nil
+		if err := p.store.SaveControllerState(ctx, StateKey, digest, p.now().UTC()); err != nil {
 			return err
 		}
 	}
-	if doc.Version > p.lastVer {
-		p.lastVer = doc.Version
-	}
+	p.lastVer = doc.Version
 	p.state = &doc
+	p.digest = digest
 	return nil
 }
 

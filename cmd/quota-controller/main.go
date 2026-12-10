@@ -145,11 +145,13 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	// its queued evaluations while the database is still open.
 	// The published alias decision is persisted through the controller state
 	// table and restored here, so a restart does not empty GET /v1/alias/state
-	// while the doc is still within its max age. A restored doc that is already
-	// stale is kept out of the response by the publisher's freshness check.
+	// while the doc is still within its max age. A stored doc that cannot be
+	// read or validated is fatal: starting with a reset version would republish
+	// version 1, which the plugin rejects as a rollback.
 	aliasPub := aliasstate.NewPublisher().WithStore(st)
 	if err := aliasPub.Rehydrate(ctx); err != nil {
-		log.Warn("alias state rehydration failed; starting empty", "error", err)
+		log.Error("alias state rehydration failed", "error", err)
+		return 1
 	}
 	srv := server.New(log, server.Options{
 		Usage:          st,
