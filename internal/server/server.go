@@ -36,6 +36,13 @@ type DecisionReader interface {
 	RoutingDecisionForSession(ctx context.Context, decisionID, sessionID string) (store.RoutingDecisionRecord, bool, error)
 }
 
+// UsageReader reads bounded request-attempt history. store.Store implements it.
+// Pagination is part of the contract: a reader must be able to return one
+// bounded page and say whether a further page exists.
+type UsageReader interface {
+	QueryUsagePage(ctx context.Context, q store.UsageQuery) (store.UsagePage, error)
+}
+
 // StateStore reads the latest persisted poll cycle per provider — snapshot, health
 // and freshness anchor — plus the session-to-route pins. Affinity lives here rather
 // than behind a second seam because it is routing state the selection path reads
@@ -70,6 +77,7 @@ type Server struct {
 	// without it the per-decision endpoint returns 503.
 	decisionReader DecisionReader
 	usage          UsageSink
+	usageReader    UsageReader
 	routes         *application.RouteService
 	// metrics receives the operational events. Nil records nothing.
 	metrics MetricsObserver
@@ -98,6 +106,7 @@ type MetricsObserver interface {
 // ends route use. A nil Metrics leaves the observer unset. AliasPublisher is optional.
 type Options struct {
 	Usage          UsageSink
+	UsageReader    UsageReader
 	AuthToken      string
 	Config         config.Config
 	Store          StateStore
@@ -116,12 +125,13 @@ func New(log *slog.Logger, opts Options) *Server {
 		cfg = config.Default()
 	}
 	s := &Server{
-		log:      log,
-		mux:      http.NewServeMux(),
-		cfg:      cfg,
-		selector: routing.Selector{Catalogue: cfg.Catalogue()},
-		usage:    opts.Usage,
-		token:    opts.AuthToken,
+		log:         log,
+		mux:         http.NewServeMux(),
+		cfg:         cfg,
+		selector:    routing.Selector{Catalogue: cfg.Catalogue()},
+		usage:       opts.Usage,
+		usageReader: opts.UsageReader,
+		token:       opts.AuthToken,
 	}
 	s.store = opts.Store
 	s.decisions = opts.Decisions
@@ -170,6 +180,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("GET /v1/routing/decisions", s.handleDecisions)
 	s.mux.HandleFunc("GET /v1/routing/shadow/report", s.handleShadowReport)
 	s.mux.HandleFunc("POST /v1/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /v1/usage", s.handleUsageList)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/release", s.handleRelease)
 	// Catch-all answers requests no registered route owns, so the mux's own
 	// not-found and method-not-allowed replies flow through the same error
