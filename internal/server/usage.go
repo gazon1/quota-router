@@ -268,11 +268,8 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pageLimit := effectiveLimit
-	if pageLimit < store.MaxUsageQueryLimit {
-		q.Limit = pageLimit + 1
-	} else {
-		q.Limit = pageLimit
-	}
+	q.Limit = pageLimit + 1
+	q.AllowOverfetch = true
 	records, err := reader.QueryUsageRecords(r.Context(), q)
 	if err != nil {
 		if errors.Is(err, store.ErrBusy) {
@@ -400,8 +397,12 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 
 	q.Provider = strings.TrimSpace(v.Get("provider"))
 	model := strings.TrimSpace(v.Get("model"))
+	alias := strings.TrimSpace(v.Get("alias"))
+	if model != "" && alias != "" {
+		return q, errors.New("model and alias cannot be used together")
+	}
 	if model == "" {
-		model = strings.TrimSpace(v.Get("alias"))
+		model = alias
 	}
 	q.Model = model
 	q.TaskClass = strings.TrimSpace(v.Get("task_class"))
@@ -513,9 +514,12 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 			if terr != nil {
 				return q, errors.New("cursor timestamp must be RFC 3339")
 			}
+			if t.IsZero() {
+				return q, errors.New("cursor timestamp must not be zero")
+			}
 			id, ierr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if ierr != nil {
-				return q, errors.New("cursor id must be an integer")
+			if ierr != nil || id <= 0 {
+				return q, errors.New("cursor id must be a positive integer")
 			}
 			q.CursorObservedAt = t.UTC()
 			q.CursorID = id

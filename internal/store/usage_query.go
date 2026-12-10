@@ -40,6 +40,9 @@ type UsageQuery struct {
 	// Offset skips this many rows before returning. Used for bounded
 	// pagination; negative values are treated as zero.
 	Offset int
+	// AllowOverfetch permits one extra row for has-more detection. It is an
+	// internal pagination aid and does not change the public page-size cap.
+	AllowOverfetch bool
 	// CursorObservedAt and CursorID, when HasCursor is true, restrict the
 	// result to rows strictly older than the cursor in the deterministic
 	// (observed_at DESC, id DESC) order.
@@ -134,7 +137,11 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // late describes an earlier moment, and a consumer sorting by insertion order
 // would read it as the newest event.
 func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRecord, error) {
-	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit+1)
+	maxLimit := MaxUsageQueryLimit
+	if q.AllowOverfetch {
+		maxLimit = MaxUsageQueryLimit + 1
+	}
+	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, maxLimit)
 	offset := q.Offset
 	if offset < 0 {
 		offset = 0
