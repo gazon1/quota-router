@@ -1,38 +1,36 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { createBrowserRouter, RouterProvider } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { HashRouter } from "react-router-dom";
 import { MantineProvider } from "@mantine/core";
 import App from "./App";
 
-async function bootstrapAdminToken() {
-  try {
-    const response = await fetch("/admin/runtime-config");
-    if (!response.ok) return;
-    const data = await response.json();
-    if (data && typeof data.token === "string") {
-      window.__ADMIN_TOKEN__ = data.token;
-    }
-  } catch {
-    // The UI can still render read-only; API calls will surface the 403.
-  }
-}
+async function bootstrap() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        // The operator UI polls the management API; it never treats a cached
+        // desired revision as the current one.
+        refetchOnWindowFocus: true,
+      },
+    },
+  });
 
-async function main() {
-  await bootstrapAdminToken();
-  const queryClient = new QueryClient();
+  // The Go server serves the UI under /admin. The router basename keeps the
+  // app's own paths absolute from the root ("/", "/providers", ...) while
+  // the browser address stays under /admin.
+  const router = createBrowserRouter([{ path: "/", element: <App /> }], { basename: "/admin" });
 
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <MantineProvider>
         <QueryClientProvider client={queryClient}>
-          <HashRouter>
-            <App />
-          </HashRouter>
+          <RouterProvider router={router} />
         </QueryClientProvider>
       </MantineProvider>
     </React.StrictMode>
   );
 }
 
-void main();
+void bootstrap();

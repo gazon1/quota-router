@@ -570,6 +570,10 @@ func (s Selector) initialCandidates() ([]candidate, []RejectedCandidate) {
 			elim = append(elim, RejectedCandidate{Alias: alias, Provider: m.Provider(), Stage: "configuration", Code: ReasonModelDisabled, Reason: "model disabled"})
 			continue
 		}
+		if !s.Catalogue.ProviderEnabled(m.Provider()) {
+			elim = append(elim, RejectedCandidate{Alias: alias, Provider: m.Provider(), Stage: "configuration", Code: ReasonProviderDisabled, Reason: "provider disabled"})
+			continue
+		}
 		out = append(out, candidate{Alias: alias, Provider: m.Provider(), Model: m})
 	}
 	return out, elim

@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestCatalogueSkipsModelsForDisabledProvider(t *testing.T) {
+func TestCatalogueKeepsModelsForDisabledProvider(t *testing.T) {
 	cfg := Default()
 	disabled := false
 	cfg.Providers = map[string]Provider{
@@ -20,5 +20,7 @@ func TestCatalogueSkipsModelsForDisabledProvider(t *testing.T) {
 
 	cat := cfg.Catalogue()
 	assert.Contains(t, cat.ModelAliases, "on")
-	assert.NotContains(t, cat.ModelAliases, "off")
+	assert.Contains(t, cat.ModelAliases, "off")
+	assert.False(t, cat.ProviderEnabled("p"))
+	assert.True(t, cat.ProviderEnabled("q"))
 }

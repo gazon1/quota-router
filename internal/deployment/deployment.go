@@ -201,6 +201,12 @@ func Publish(cat settings.Catalogue, state routing.SelectState, deployments []De
 			return Snapshot{}, fmt.Errorf("deployment: alias %q is not in the catalogue", dep.Alias)
 		}
 		provider := model.Provider()
+		if !cat.ProviderEnabled(provider) {
+			// A disabled provider is not routable at all. Publishing its stale
+			// quota/health state would invite a consumer to treat it as a
+			// candidate between observations.
+			continue
+		}
 		quotaSnap, hasQuota := state.Quota[provider]
 		healthState, hasHealth := state.Health[provider]
 		published := Published{
@@ -313,6 +319,8 @@ func Eligible(cat settings.Catalogue, state routing.SelectState, dep Deployment,
 	narrow := settings.Catalogue{
 		ModelAliases: map[string]settings.Model{dep.Alias: model},
 		Routing:      cat.Routing,
+		Performance:  cat.Performance,
+		Providers:    cat.Providers,
 	}
 	narrowState := routing.SelectState{
 		Now:          state.Now,

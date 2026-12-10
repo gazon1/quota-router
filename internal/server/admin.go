@@ -44,7 +44,8 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 type adminRollbackRequest struct {
-	Revision int `json:"revision"`
+	Revision         int  `json:"revision"`
+	ExpectedRevision *int `json:"expected_revision"`
 }
 
 func (s *Server) handleAdminConfigRollback(w http.ResponseWriter, r *http.Request) {
@@ -52,9 +53,13 @@ func (s *Server) handleAdminConfigRollback(w http.ResponseWriter, r *http.Reques
 	if !s.decodeAdminBody(w, r, &req) {
 		return
 	}
-	resp, err := s.admin.Rollback(req.Revision)
+	if req.ExpectedRevision == nil {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "expected_revision is required", false)
+		return
+	}
+	resp, err := s.admin.Rollback(req.Revision, *req.ExpectedRevision)
 	if err != nil {
-		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, err.Error(), false)
+		s.writeAdminMutationError(w, r, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -102,11 +107,7 @@ func (s *Server) handleAdminConfigApply(w http.ResponseWriter, r *http.Request) 
 	expected := *req.ExpectedRevision
 	resp, err := s.admin.Apply(adminPatchToOperator(req), expected)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isRevisionConflict(err) {
-			status = http.StatusConflict
-		}
-		s.writeError(w, r, status, errorCodeInvalidRequest, err.Error(), false)
+		s.writeAdminMutationError(w, r, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -120,7 +121,7 @@ func (s *Server) handleAdminProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]admin.ProviderResponse{}
 	for id, p := range cfg.Config.Providers {
-		out[id] = admin.ProviderResponse{ID: id, Enabled: p.IsEnabled()}
+		out[id] = admin.ProviderResponse{ID: id, Enabled: p.Enabled}
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }
@@ -138,11 +139,7 @@ func (s *Server) handleAdminProviderPatch(w http.ResponseWriter, r *http.Request
 	expected := *req.ExpectedRevision
 	resp, err := s.admin.SetProvider(id, req.Enabled, expected)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isRevisionConflict(err) {
-			status = http.StatusConflict
-		}
-		s.writeError(w, r, status, errorCodeInvalidRequest, err.Error(), false)
+		s.writeAdminMutationError(w, r, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -156,7 +153,7 @@ func (s *Server) handleAdminModels(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]admin.ModelResponse{}
 	for id, m := range cfg.Config.LiteLLM.ModelAliases {
-		out[id] = admin.ModelResponse{ID: id, Enabled: m.Enabled == nil || *m.Enabled}
+		out[id] = admin.ModelResponse{ID: id, Enabled: m.Enabled}
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }
@@ -174,11 +171,7 @@ func (s *Server) handleAdminModelPatch(w http.ResponseWriter, r *http.Request) {
 	expected := *req.ExpectedRevision
 	resp, err := s.admin.SetModel(id, req.Enabled, expected)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isRevisionConflict(err) {
-			status = http.StatusConflict
-		}
-		s.writeError(w, r, status, errorCodeInvalidRequest, err.Error(), false)
+		s.writeAdminMutationError(w, r, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -226,4 +219,20 @@ func (s *Server) decodeAdminBody(w http.ResponseWriter, r *http.Request, dst any
 
 func isRevisionConflict(err error) bool {
 	return errors.Is(err, admin.ErrRevisionConflict)
+}
+
+// writeAdminMutationError maps the store's closed error classes to HTTP
+// statuses: a stale precondition is a conflict, a refused mutation because no
+// durable path exists is unavailable, and anything else is an invalid request.
+func (s *Server) writeAdminMutationError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case isRevisionConflict(err):
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, err.Error(), false)
+	case errors.Is(err, admin.ErrPersistenceRequired):
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, err.Error(), false)
+	case errors.Is(err, admin.ErrPersistenceFailed):
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to persist operator config", false)
+	default:
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, err.Error(), false)
+	}
 }

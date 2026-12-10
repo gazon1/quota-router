@@ -1,11 +1,13 @@
 package admin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,20 +20,29 @@ import (
 // ErrRevisionConflict reports that an operation named a stale expected revision.
 var ErrRevisionConflict = errors.New("revision conflict")
 
+// ErrPersistenceRequired reports that a mutation was attempted without a
+// durable revision path. Memory-only stores are for tests and development;
+// the management surface never pretends an in-memory change survives restart.
+var ErrPersistenceRequired = errors.New("operator config path is not configured; mutations require durable persistence")
+
+// ErrPersistenceFailed reports that writing the candidate revision failed. The
+// current desired revision and the last known-good file are unchanged.
+var ErrPersistenceFailed = errors.New("operator config persistence failed")
+
 // OperatorConfig is the explicit allowlist of operator-owned settings. The
 // zero value means "do not change this setting".
 type OperatorConfig struct {
-	Mode              *string
-	LowQuotaThreshold *float64
-	ReserveFraction   *float64
-	Models            map[string]bool
-	Providers         map[string]bool
+	Mode              *string         `json:"mode,omitempty"`
+	LowQuotaThreshold *float64        `json:"low_quota_threshold,omitempty"`
+	ReserveFraction   *float64        `json:"reserve_fraction,omitempty"`
+	Models            map[string]bool `json:"models,omitempty"`
+	Providers         map[string]bool `json:"providers,omitempty"`
 }
 
 // Revision is one persisted operator revision.
 type Revision struct {
-	Revision int
-	Operator OperatorConfig
+	Revision int            `json:"revision"`
+	Operator OperatorConfig `json:"operator"`
 }
 
 // Store persists operator revisions in one versioned file. The base config
@@ -40,23 +51,21 @@ type Revision struct {
 type Store struct {
 	base      config.Config
 	path      string
+	durable   bool
 	mu        sync.Mutex
 	revisions []Revision
 	current   int
+	active    int
 }
 
-// NewStore creates a store. An empty path keeps revisions in memory only.
-func NewStore(base config.Config, path string) *Store {
-	s := &Store{base: base, path: path}
+// NewStore creates a store. An empty path keeps revisions in memory only and
+// makes mutations fail with ErrPersistenceRequired: a memory-only desired
+// revision would not survive restart.
+func NewStore(base config.Config, path string) (*Store, error) {
+	s := &Store{base: base, path: path, durable: path != ""}
 	if path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			var file struct {
-				Versions []Revision `json:"versions"`
-			}
-			if json.Unmarshal(data, &file) == nil && len(file.Versions) > 0 {
-				s.revisions = file.Versions
-				s.current = len(file.Versions) - 1
-			}
+		if err := s.load(); err != nil {
+			return nil, err
 		}
 	}
 	if len(s.revisions) == 0 {
@@ -64,11 +73,89 @@ func NewStore(base config.Config, path string) *Store {
 		s.revisions = []Revision{{Revision: 0, Operator: op}}
 		s.current = 0
 	}
-	return s
+	// The runtime loaded this revision at startup, so it is also the active
+	// one. Mutations move desired ahead of active until the next restart.
+	s.active = s.current
+	return s, nil
+}
+
+func (s *Store) load() error {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var file struct {
+		Versions []Revision `json:"versions"`
+	}
+	if err := dec.Decode(&file); err != nil {
+		return err
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("admin revision file %s has trailing content", s.path)
+	}
+	if len(file.Versions) == 0 {
+		return fmt.Errorf("admin revision file %s has no versions", s.path)
+	}
+	expected := 0
+	for _, rev := range file.Versions {
+		if rev.Revision != expected {
+			return fmt.Errorf("admin revision file has non-monotonic revision %d", rev.Revision)
+		}
+		if err := s.validateRevision(rev); err != nil {
+			return err
+		}
+		expected++
+	}
+	s.revisions = file.Versions
+	s.current = len(file.Versions) - 1
+	s.active = s.current
+	return nil
+}
+
+func (s *Store) validateRevision(rev Revision) error {
+	if err := s.validateOperator(rev.Operator); err != nil {
+		return err
+	}
+	cfg := s.config(Revision{Revision: rev.Revision, Operator: rev.Operator})
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) effective() Revision {
 	return s.revisions[s.current]
+}
+
+// snapshot returns a consistent desired revision and the revision/config the
+// runtime actually loaded. It is the only way the service reads mutable store
+// state, so a concurrent apply cannot make one response mix two revisions.
+func (s *Store) snapshot() (desired Revision, active int, desiredConfig config.Config, activeConfig config.Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	desired = copyRevision(s.revisions[s.current])
+	active = s.active
+	desiredConfig = s.config(desired)
+	activeConfig = s.config(s.revisions[active])
+	return desired, active, desiredConfig, activeConfig
+}
+
+func (s *Store) desiredRevision() Revision {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyRevision(s.revisions[s.current])
+}
+
+func (s *Store) activeState() (int, config.Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active, s.config(s.revisions[s.active])
 }
 
 func (s *Store) config(rev Revision) config.Config {
@@ -76,9 +163,11 @@ func (s *Store) config(rev Revision) config.Config {
 }
 
 func operatorFromConfig(c config.Config) OperatorConfig {
+	lowQuotaThreshold := c.Routing.LowQuotaThreshold
+	reserveFraction := c.Routing.ReserveFraction
 	op := OperatorConfig{
-		LowQuotaThreshold: &c.Routing.LowQuotaThreshold,
-		ReserveFraction:   &c.Routing.ReserveFraction,
+		LowQuotaThreshold: &lowQuotaThreshold,
+		ReserveFraction:   &reserveFraction,
 		Models:            map[string]bool{},
 		Providers:         map[string]bool{},
 	}
@@ -96,7 +185,7 @@ func operatorFromConfig(c config.Config) OperatorConfig {
 }
 
 func configFromOperator(base config.Config, op OperatorConfig) config.Config {
-	c := base
+	c := cloneConfig(base)
 	c.Providers = copyProviderMap(c.Providers)
 	c.LiteLLM.ModelAliases = copyModelMap(c.LiteLLM.ModelAliases)
 	c.Routing.Providers = copyProviderRoutingMap(c.Routing.Providers)
@@ -151,6 +240,9 @@ func copyProviderRoutingMap(in map[string]config.ProviderRouting) map[string]con
 }
 
 func copyBoolMap(in map[string]bool) map[string]bool {
+	if in == nil {
+		return nil
+	}
 	out := make(map[string]bool, len(in))
 	for k, v := range in {
 		out[k] = v
@@ -158,26 +250,39 @@ func copyBoolMap(in map[string]bool) map[string]bool {
 	return out
 }
 
+func copyOperator(in OperatorConfig) OperatorConfig {
+	out := OperatorConfig{
+		Models:    copyBoolMap(in.Models),
+		Providers: copyBoolMap(in.Providers),
+	}
+	if in.Mode != nil {
+		v := *in.Mode
+		out.Mode = &v
+	}
+	if in.LowQuotaThreshold != nil {
+		v := *in.LowQuotaThreshold
+		out.LowQuotaThreshold = &v
+	}
+	if in.ReserveFraction != nil {
+		v := *in.ReserveFraction
+		out.ReserveFraction = &v
+	}
+	return out
+}
+
 func (s *Store) applyOperator(current OperatorConfig, patch OperatorConfig) OperatorConfig {
-	next := current
-	if next.Models == nil {
-		next.Models = map[string]bool{}
-	} else {
-		next.Models = copyBoolMap(next.Models)
-	}
-	if next.Providers == nil {
-		next.Providers = map[string]bool{}
-	} else {
-		next.Providers = copyBoolMap(next.Providers)
-	}
+	next := copyOperator(current)
 	if patch.Mode != nil {
-		next.Mode = patch.Mode
+		v := *patch.Mode
+		next.Mode = &v
 	}
 	if patch.LowQuotaThreshold != nil {
-		next.LowQuotaThreshold = patch.LowQuotaThreshold
+		v := *patch.LowQuotaThreshold
+		next.LowQuotaThreshold = &v
 	}
 	if patch.ReserveFraction != nil {
-		next.ReserveFraction = patch.ReserveFraction
+		v := *patch.ReserveFraction
+		next.ReserveFraction = &v
 	}
 	for id, enabled := range patch.Models {
 		if next.Models == nil {
@@ -228,6 +333,9 @@ func (s *Store) validateOperator(op OperatorConfig) error {
 func (s *Store) Apply(patch OperatorConfig, expected int) (Revision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.durable {
+		return Revision{}, ErrPersistenceRequired
+	}
 	current := s.effective()
 	if expected != current.Revision {
 		return Revision{}, fmt.Errorf("%w: expected %d, current %d", ErrRevisionConflict, expected, current.Revision)
@@ -240,47 +348,56 @@ func (s *Store) Apply(patch OperatorConfig, expected int) (Revision, error) {
 	if err := cfg.Validate(); err != nil {
 		return Revision{}, err
 	}
-	rev := Revision{Revision: current.Revision + 1, Operator: next}
+	rev := Revision{Revision: current.Revision + 1, Operator: copyOperator(next)}
 	updated := make([]Revision, len(s.revisions))
 	copy(updated, s.revisions)
 	updated = append(updated, rev)
-	if s.path != "" {
-		if err := s.persist(updated); err != nil {
-			return Revision{}, err
-		}
+	if err := s.persist(updated); err != nil {
+		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, err)
 	}
 	s.revisions = updated
 	s.current = rev.Revision
-	return rev, nil
+	return copyRevision(rev), nil
 }
 
-func (s *Store) Rollback(rev int) (Revision, error) {
+func (s *Store) Rollback(rev int, expected int) (Revision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.durable {
+		return Revision{}, ErrPersistenceRequired
+	}
+	current := s.effective()
+	if expected != current.Revision {
+		return Revision{}, fmt.Errorf("%w: expected %d, current %d", ErrRevisionConflict, expected, current.Revision)
+	}
 	if rev < 0 || rev >= len(s.revisions) {
 		return Revision{}, fmt.Errorf("unknown revision %d", rev)
 	}
 	target := s.revisions[rev]
-	next := Revision{Revision: s.current + 1, Operator: target.Operator}
+	next := Revision{Revision: s.current + 1, Operator: copyOperator(target.Operator)}
 	updated := make([]Revision, len(s.revisions))
 	copy(updated, s.revisions)
 	updated = append(updated, next)
-	if s.path != "" {
-		if err := s.persist(updated); err != nil {
-			return Revision{}, err
-		}
+	if err := s.persist(updated); err != nil {
+		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, err)
 	}
 	s.revisions = updated
 	s.current = next.Revision
-	return next, nil
+	return copyRevision(next), nil
 }
 
 func (s *Store) Audit() []Revision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Revision, len(s.revisions))
-	copy(out, s.revisions)
+	for i, rev := range s.revisions {
+		out[i] = copyRevision(rev)
+	}
 	return out
+}
+
+func copyRevision(rev Revision) Revision {
+	return Revision{Revision: rev.Revision, Operator: copyOperator(rev.Operator)}
 }
 
 func (s *Store) persist(revisions []Revision) error {
@@ -292,6 +409,9 @@ func (s *Store) persist(revisions []Revision) error {
 		return err
 	}
 	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(dir, ".quota-router-admin-*")
 	if err != nil {
 		return err
@@ -304,10 +424,27 @@ func (s *Store) persist(revisions []Revision) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.path)
+	if err := os.Rename(tmp.Name(), s.path); err != nil {
+		return err
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		// The rename has already published the file. A directory sync failure
+		// affects crash durability, not the file currently on disk, so it must
+		// not make the caller believe the mutation was rejected while the file
+		// (and every later restart) already carries it.
+		return nil
+	}
+	defer dirFile.Close()
+	_ = dirFile.Sync()
+	return nil
 }
 
 // Service is the in-process facade over Store.
@@ -315,19 +452,25 @@ type Service struct {
 	store *Store
 }
 
-// NewService creates a service. An empty path keeps revisions in memory only.
-func NewService(base config.Config, path string) *Service {
-	return &Service{store: NewStore(base, path)}
+// NewService creates a service. An empty path keeps revision 0 in memory for
+// read-only use; mutations fail with ErrPersistenceRequired.
+func NewService(base config.Config, path string) (*Service, error) {
+	store, err := NewStore(base, path)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{store: store}, nil
 }
 
 // ConfigResponse is the redacted effective typed configuration.
 type ConfigResponse struct {
-	DesiredRevision int               `json:"desired_revision"`
-	ActiveRevision  int               `json:"active_revision"`
-	RestartRequired bool              `json:"restart_required"`
-	Fingerprint     string            `json:"fingerprint"`
-	Provenance      map[string]string `json:"provenance"`
-	Config          config.Config     `json:"config"`
+	DesiredRevision   int               `json:"desired_revision"`
+	ActiveRevision    int               `json:"active_revision"`
+	RestartRequired   bool              `json:"restart_required"`
+	Fingerprint       string            `json:"fingerprint"`
+	ActiveFingerprint string            `json:"active_fingerprint"`
+	Provenance        map[string]string `json:"provenance"`
+	Config            ConfigView        `json:"config"`
 }
 
 // SchemaResponse names the operator allowlist.
@@ -343,9 +486,9 @@ type ValidateResponse struct {
 
 // PreviewResponse validates a proposed config without persisting it.
 type PreviewResponse struct {
-	Valid  bool          `json:"valid"`
-	Config config.Config `json:"config"`
-	Errors []string      `json:"errors"`
+	Valid  bool       `json:"valid"`
+	Config ConfigView `json:"config"`
+	Errors []string   `json:"errors"`
 }
 
 // ApplyResponse is the result of a persisted apply.
@@ -375,23 +518,35 @@ type AuditResponse struct {
 }
 
 func (s *Service) Effective() (ConfigResponse, error) {
-	rev := s.store.effective()
-	return s.responseForRevision(rev)
+	rev, active, _, activeConfig := s.store.snapshot()
+	return s.responseForRevision(rev, active, activeConfig)
 }
 
-func (s *Service) responseForRevision(rev Revision) (ConfigResponse, error) {
+// Config returns the desired typed configuration. Startup uses it to apply the
+// persisted operator overlay before any runtime service is constructed.
+func (s *Service) Config() config.Config {
+	_, _, desiredConfig, _ := s.store.snapshot()
+	return desiredConfig
+}
+
+func (s *Service) responseForRevision(rev Revision, active int, activeConfig config.Config) (ConfigResponse, error) {
 	cfg := s.store.config(rev)
 	fingerprint, err := configFingerprint(cfg)
 	if err != nil {
 		return ConfigResponse{}, err
 	}
+	activeFingerprint, err := configFingerprint(activeConfig)
+	if err != nil {
+		return ConfigResponse{}, err
+	}
 	return ConfigResponse{
-		DesiredRevision: rev.Revision,
-		ActiveRevision:  s.store.current,
-		RestartRequired: rev.Revision != 0,
-		Fingerprint:     fingerprint,
-		Provenance:      configProvenance(s.store.base, cfg),
-		Config:          cfg,
+		DesiredRevision:   rev.Revision,
+		ActiveRevision:    active,
+		RestartRequired:   rev.Revision != active,
+		Fingerprint:       fingerprint,
+		ActiveFingerprint: activeFingerprint,
+		Provenance:        configProvenance(s.store.base, cfg),
+		Config:            configView(cfg),
 	}, nil
 }
 
@@ -405,8 +560,8 @@ func configProvenance(base, current config.Config) map[string]string {
 		"performance":   "base",
 		"shadow":        "base",
 		"sqlite":        "base",
-		"auth":          "base",
 		"observability": "base",
+		"admin":         "base",
 	}
 	if !reflect.DeepEqual(current.Routing, base.Routing) {
 		out["routing"] = "desired"
@@ -448,7 +603,7 @@ func (s *Service) Schema() SchemaResponse {
 }
 
 func (s *Service) merged(patch OperatorConfig) (OperatorConfig, error) {
-	current := s.store.effective()
+	current := s.store.desiredRevision()
 	next := s.store.applyOperator(current.Operator, patch)
 	if err := s.store.validateOperator(next); err != nil {
 		return OperatorConfig{}, err
@@ -464,7 +619,7 @@ func (s *Service) Validate(patch OperatorConfig) (ValidateResponse, error) {
 	if _, err := s.merged(patch); err != nil {
 		return ValidateResponse{Valid: false, Errors: []string{err.Error()}}, nil
 	}
-	return ValidateResponse{Valid: true}, nil
+	return ValidateResponse{Valid: true, Errors: []string{}}, nil
 }
 
 func (s *Service) Preview(patch OperatorConfig) (PreviewResponse, error) {
@@ -472,9 +627,9 @@ func (s *Service) Preview(patch OperatorConfig) (PreviewResponse, error) {
 	if err != nil {
 		return PreviewResponse{Valid: false, Errors: []string{err.Error()}}, nil
 	}
-	current := s.store.effective()
+	current := s.store.desiredRevision()
 	cfg := s.store.config(Revision{Revision: current.Revision, Operator: next})
-	return PreviewResponse{Valid: true, Config: cfg}, nil
+	return PreviewResponse{Valid: true, Config: configView(cfg), Errors: []string{}}, nil
 }
 
 func (s *Service) Apply(patch OperatorConfig, expected int) (ApplyResponse, error) {
@@ -482,15 +637,17 @@ func (s *Service) Apply(patch OperatorConfig, expected int) (ApplyResponse, erro
 	if err != nil {
 		return ApplyResponse{}, err
 	}
-	return s.responseForRevision(rev)
+	active, activeConfig := s.store.activeState()
+	return s.responseForRevision(rev, active, activeConfig)
 }
 
-func (s *Service) Rollback(rev int) (ConfigResponse, error) {
-	target, err := s.store.Rollback(rev)
+func (s *Service) Rollback(rev int, expected int) (ConfigResponse, error) {
+	target, err := s.store.Rollback(rev, expected)
 	if err != nil {
 		return ConfigResponse{}, err
 	}
-	return s.responseForRevision(target)
+	active, activeConfig := s.store.activeState()
+	return s.responseForRevision(target, active, activeConfig)
 }
 
 func (s *Service) SetProvider(id string, enabled bool, expected int) (ApplyResponse, error) {

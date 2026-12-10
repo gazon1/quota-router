@@ -501,6 +501,21 @@ func TestPollingTargetsObserveAProviderWithoutAQuotaAPI(t *testing.T) {
 	assert.Equal(t, quota.HealthUnknown, state.Health)
 }
 
+func TestPollingTargetsSkipsDisabledProviders(t *testing.T) {
+	disabled := false
+	targets, err := pollingTargets(config.Config{Providers: map[string]config.Provider{
+		"minimax": {
+			BaseURL: "https://www.minimax.io/v1",
+			APIKey:  "sk-cp-test",
+			Enabled: &disabled,
+		},
+		"commandcode": {},
+	}})
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "commandcode", targets[0].Name)
+}
+
 // pollState reads the poll bookkeeping through its own connection, so the test
 // sees what was persisted rather than what the controller held.
 func pollState(path, provider string) (attempt, success time.Time, err error) {

@@ -66,6 +66,16 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		return 1
 	}
 	level.Set(cfg.Observability.SlogLevel())
+	// Load the persisted operator overlay before catalogue verification,
+	// polling, routing, metrics, or the HTTP server are constructed: every
+	// consumer must see the same effective configuration as the management API.
+	adminService, err := admin.NewService(cfg, cfg.Admin.ConfigPath)
+	if err != nil {
+		log.Error("operator config load failed", "error", err)
+		return 1
+	}
+	cfg = adminService.Config()
+
 	// One signal-aware context covers the poller and the listener, so a
 	// shutdown stops polling and serving together.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -157,7 +167,7 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	srv := server.New(log, server.Options{
 		Usage:          st,
 		AuthToken:      string(cfg.Auth.Token),
-		Admin:          admin.NewService(cfg, cfg.Admin.ConfigPath),
+		Admin:          adminService,
 		AdminToken:     string(cfg.Admin.Token),
 		AdminPath:      cfg.Admin.ConfigPath,
 		Config:         cfg,

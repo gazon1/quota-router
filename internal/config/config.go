@@ -136,7 +136,9 @@ type Auth struct {
 type Admin struct {
 	// Token is the bearer token for /v1/admin/*. It is distinct from Auth.Token.
 	Token Secret `koanf:"token"`
-	// ConfigPath is the versioned operator config file. Empty keeps revisions in memory.
+	// ConfigPath is the versioned operator config file. Empty keeps revision 0
+	// in memory only and makes mutations fail: a desired change that cannot
+	// survive restart must not be accepted as durable operator configuration.
 	ConfigPath string `koanf:"config_path"`
 }
 

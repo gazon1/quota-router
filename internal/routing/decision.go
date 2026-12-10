@@ -150,6 +150,15 @@ func configFingerprint(cfg settings.Catalogue) string {
 		}
 	}
 
+	providerEnabledKeys := make([]string, 0, len(cfg.Providers))
+	for k := range cfg.Providers {
+		providerEnabledKeys = append(providerEnabledKeys, k)
+	}
+	sort.Strings(providerEnabledKeys)
+	for _, name := range providerEnabledKeys {
+		write("provider_enabled", name, fmt.Sprintf("%t", cfg.ProviderEnabled(name)))
+	}
+
 	providerKeys := make([]string, 0, len(cfg.Routing.Providers))
 	for k := range cfg.Routing.Providers {
 		providerKeys = append(providerKeys, k)

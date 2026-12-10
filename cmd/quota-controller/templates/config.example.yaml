@@ -248,5 +248,10 @@ observability:
   metrics_addr: "127.0.0.1:9100"
 
 admin:
-  # Versioned operator config path for /v1/admin. Empty keeps revisions in memory.
+  # Bearer token for /v1/admin and the operator UI. Keep it in an environment
+  # variable or a mounted secret file, never in this file. When set, the UI
+  # prompts for it at runtime; the token is not part of the built bundle.
+  # token: ${QUOTA_ROUTER_ADMIN__TOKEN}
+  # Versioned operator config path for /v1/admin. Mutations require this path;
+  # empty keeps revision 0 in memory and rejects changes as non-durable.
   # config_path: /var/lib/quota-router/operator-config.json

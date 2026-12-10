@@ -133,6 +133,23 @@ func New(log *slog.Logger, opts Options) *Server {
 	if opts.Config.Polling.Interval == 0 && len(opts.Config.LiteLLM.ModelAliases) == 0 && len(opts.Config.Routing.Providers) == 0 {
 		cfg = config.Default()
 	}
+	// Build the management service before the selector and route service: the
+	// persisted operator overlay must be applied to the configuration every
+	// runtime consumer sees, not only to the admin endpoints.
+	var adminService *admin.Service
+	if opts.Admin != nil {
+		adminService = opts.Admin
+	} else if opts.AdminPath != "" {
+		svc, err := admin.NewService(cfg, opts.AdminPath)
+		if err != nil {
+			log.Error("operator config load failed; management routes disabled", "error", err)
+		} else {
+			adminService = svc
+		}
+	}
+	if adminService != nil {
+		cfg = adminService.Config()
+	}
 	s := &Server{
 		log:         log,
 		mux:         http.NewServeMux(),
@@ -142,6 +159,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		usageReader: opts.UsageReader,
 		token:       opts.AuthToken,
 		adminToken:  opts.AdminToken,
+		admin:       adminService,
 	}
 	s.store = opts.Store
 	s.decisions = opts.Decisions
@@ -178,11 +196,6 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.aliasPublisher = opts.AliasPublisher
 		s.routes.SetAliasPublisher(opts.AliasPublisher)
 	}
-	if opts.Admin == nil && opts.AdminPath != "" {
-		s.admin = admin.NewService(cfg, opts.AdminPath)
-	} else if opts.Admin != nil {
-		s.admin = opts.Admin
-	}
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
@@ -200,6 +213,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	if s.admin != nil {
 		s.mux.Handle("GET /admin", http.HandlerFunc(s.handleStatic))
 		s.mux.Handle("GET /admin/", http.HandlerFunc(s.handleStatic))
+		s.mux.Handle("GET /admin/assets/", http.HandlerFunc(s.handleStatic))
 		s.mux.HandleFunc("GET /admin/runtime-config", s.handleAdminRuntimeConfig)
 		s.mux.HandleFunc("GET /v1/admin/config", s.handleAdminConfig)
 		s.mux.HandleFunc("POST /v1/admin/config/rollback", s.handleAdminConfigRollback)
