@@ -302,6 +302,58 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             self.assertEqual(ctx.candidate_models, [])
             self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
 
+    def test_header_ticket_is_accepted_when_metadata_is_absent(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            store = make_store(Path(td))
+            store.state = pol.load_state(
+                json.dumps(state_doc(chosen=A, version=1, ticket="header-ticket"))
+            )
+            plugin = make_plugin(store)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={"headers": {"X-Decision-Ticket": "header-ticket"}},
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [A])
+
+    def test_header_ticket_mismatch_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            store = make_store(Path(td))
+            store.state = pol.load_state(json.dumps(state_doc(chosen=A, version=1)))
+            plugin = make_plugin(store)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={"headers": {"x-decision-ticket": "wrong"}},
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
+
+    def test_metadata_ticket_takes_precedence_over_header(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            store = make_store(Path(td))
+            store.state = pol.load_state(json.dumps(state_doc(chosen=A, version=1)))
+            plugin = make_plugin(store)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={
+                    "decision_ticket": "wrong",
+                    "headers": {"x-decision-ticket": "t1"},
+                },
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
+
     def test_parallel_decision_does_not_accept_latest_doc_for_another_ticket(self):
         import tempfile
         from pathlib import Path

@@ -33,6 +33,12 @@ type Model struct {
 	// Model is LiteLLM's model_name, exactly "<provider>/<model>" as the proxy
 	// lists and resolves it.
 	Model string
+	// Deployment is the exact LiteLLM deployment identity that appears in
+	// RoutingContext.candidate_models: the deployment's litellm_params.model.
+	// It is distinct from Model when the proxy serves the same deployment under
+	// a routing alias such as "fast" or "free-coding". The alias publisher
+	// rejects an enabled entry whose Deployment is empty.
+	Deployment string
 	// Enabled reports whether routing may use this entry. Absent means enabled,
 	// so listing a model is enough to use it.
 	Enabled *bool

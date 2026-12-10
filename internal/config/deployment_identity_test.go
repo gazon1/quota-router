@@ -1,0 +1,102 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
+)
+
+type controllerCatalogueDoc struct {
+	LiteLLM struct {
+		ModelAliases map[string]struct {
+			Model      string `yaml:"model"`
+			Deployment string `yaml:"deployment"`
+		} `yaml:"model_aliases"`
+	} `yaml:"litellm"`
+}
+
+type liteLLMConfigDoc struct {
+	ModelList []struct {
+		ModelName     string `yaml:"model_name"`
+		LiteLLMParams struct {
+			Model string `yaml:"model"`
+		} `yaml:"litellm_params"`
+	} `yaml:"model_list"`
+}
+
+// The controller and LiteLLM use two namespaces: the controller catalogue names
+// the public model id (and routing alias), while RoutingContext.candidate_models
+// contains the deployment's litellm_params.model. The production files must
+// bridge them explicitly.
+func TestProductionDeploymentIdentityMatchesLiteLLM(t *testing.T) {
+	root := repositoryRoot(t)
+	main := readControllerCatalogue(t, filepath.Join(root, "config.example.yaml"))
+	template := readControllerCatalogue(t, filepath.Join(root, "cmd", "quota-controller", "templates", "config.example.yaml"))
+	liteLLMModels := readLiteLLMDeployments(t, filepath.Join(root, "deploy", "litellm-config.yaml"))
+
+	for _, alias := range []string{"fast", "free-coding"} {
+		t.Run(alias, func(t *testing.T) {
+			entry, ok := main.LiteLLM.ModelAliases[alias]
+			require.True(t, ok, "production catalogue is missing alias %s", alias)
+			require.NotEmpty(t, entry.Deployment, "alias %s has no deployment identity", alias)
+			assert.Equal(t, entry, template.LiteLLM.ModelAliases[alias], "template and root catalogue disagree")
+
+			aliasDeployment, ok := liteLLMModels[alias]
+			require.True(t, ok, "LiteLLM config has no model_name %q", alias)
+			assert.Equal(t, entry.Deployment, aliasDeployment, "alias %s deployment identity does not match litellm_params.model", alias)
+
+			modelDeployment, ok := liteLLMModels[entry.Model]
+			require.True(t, ok, "controller model %q is not served by LiteLLM", entry.Model)
+			assert.Equal(t, entry.Deployment, modelDeployment, "controller model %q and alias %q point at different deployments", entry.Model, alias)
+		})
+	}
+}
+
+func TestDeploymentIdentityIsCopiedToRuntime(t *testing.T) {
+	m := Model{Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7"}
+	assert.Equal(t, "openai/MiniMax-M2.7", m.runtime().Deployment)
+}
+
+func repositoryRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+}
+
+func readControllerCatalogue(t *testing.T, path string) controllerCatalogueDoc {
+	t.Helper()
+	var doc controllerCatalogueDoc
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(body, &doc))
+	return doc
+}
+
+func readLiteLLMDeployments(t *testing.T, path string) map[string]string {
+	t.Helper()
+	var doc liteLLMConfigDoc
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(body, &doc))
+	out := make(map[string]string, len(doc.ModelList))
+	for _, entry := range doc.ModelList {
+		out[entry.ModelName] = entry.LiteLLMParams.Model
+	}
+	return out
+}
+
+func TestLoadRejectsMalformedDeploymentIdentity(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "not-a-deployment")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "litellm.model_aliases.fast.deployment")
+}

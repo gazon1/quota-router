@@ -172,6 +172,37 @@ class StateStore:
         self.flush()
 
 
+_TICKET_METADATA_KEYS = ("decision_ticket", "alias_decision_ticket", "ticket")
+_TICKET_HEADER_KEYS = (
+    "x-decision-ticket",
+    "x-alias-decision-ticket",
+    "x-quota-router-decision-ticket",
+)
+
+
+def request_ticket(metadata: dict) -> str | None:
+    """Return the exact ticket the caller presented.
+
+    Metadata keys are the primary contract. Codex Router can preserve a static
+    generic-provider header but has no public request-scoped metadata hook yet,
+    so LiteLLM's request metadata also exposes the inbound headers under
+    ``metadata["headers"]``. Accept that path only as an exact-match source; a
+    wrong metadata ticket still wins over a matching header and fails closed.
+    """
+    for key in _TICKET_METADATA_KEYS:
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    headers = metadata.get("headers")
+    if isinstance(headers, dict):
+        normalized = {str(key).lower(): value for key, value in headers.items()}
+        for key in _TICKET_HEADER_KEYS:
+            value = normalized.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
 class AliasSlicePlugin:
     def __init__(self) -> None:
         self.store = StateStore(GO_URL, STATE_FILE)
@@ -201,15 +232,10 @@ class AliasSlicePlugin:
             raise ValueError("the request named no model group to filter")
         state = self.store.current()
         metadata = context.metadata if isinstance(context.metadata, dict) else {}
-        request_ticket = None
-        for key in ("decision_ticket", "alias_decision_ticket", "ticket"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value:
-                request_ticket = value
-                break
+        presented_ticket = request_ticket(metadata)
         if state is not None:
             state_ticket = state.get("ticket") if isinstance(state, dict) else ""
-            ticket_mismatch = request_ticket is None or not state_ticket or request_ticket != state_ticket
+            ticket_mismatch = presented_ticket is None or not state_ticket or presented_ticket != state_ticket
         else:
             ticket_mismatch = False
         if ticket_mismatch:

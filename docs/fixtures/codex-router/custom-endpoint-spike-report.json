@@ -18,8 +18,9 @@
     "upstream_errors": "GO_WITH_RETRY_CAVEAT",
     "cancellation": "NO_GO",
     "reasoning_fields": "PARTIAL",
-    "quota_controller_correlation": "NO_GO",
-    "local_runtime": "NOT_TESTED"
+    "quota_controller_correlation": "SINGLE_REQUEST_GO_REQUEST_SCOPED_NO_GO",
+    "local_runtime": "NOT_TESTED",
+    "deployment_identity": "GO"
   },
   "tested_path": {
     "codex_cli": "0.174.0",
@@ -69,7 +70,16 @@
     "result": "PASS",
     "resume_exit": 0,
     "request_message_count": 8,
-    "roles": ["system", "system", "system", "system", "user", "user", "assistant", "user"]
+    "roles": [
+      "system",
+      "system",
+      "system",
+      "system",
+      "user",
+      "user",
+      "assistant",
+      "user"
+    ]
   },
   "upstream_errors": {
     "result": "PASS_WITH_RETRY_CAVEAT",
@@ -94,14 +104,25 @@
     "upstream_received_reasoning_fields": false
   },
   "quota_controller_correlation": {
-    "result": "NO_GO",
+    "result": "SINGLE_REQUEST_GO_REQUEST_SCOPED_NO_GO",
     "controller_route_http_status": 200,
-    "decision_ticket_length": 32,
-    "chosen_deployment": "openai/test-alias",
-    "direct_litellm_with_ticket": {
-      "http_status": 200,
-      "upstream_requests": 1,
-      "plugin_selected": "openai/test-alias"
+    "single_request_e2e": {
+      "codex_cli": "0.174.0",
+      "alias": "fast",
+      "selected_deployment": "openai/MiniMax-M2.7",
+      "codex_exit": 0,
+      "codex_output": "e2e-fast-ok",
+      "ticket_transport": "static X-Decision-Ticket provider header",
+      "plugin_selected": "openai/MiniMax-M2.7",
+      "plugin_rejection": false,
+      "real_upstream": "MiniMax"
+    },
+    "free_coding_check": {
+      "selected_deployment": "openai/stealth/glyph-cluster:free",
+      "plugin_selected": "openai/stealth/glyph-cluster:free",
+      "first_attempt_http_status": 429,
+      "retry_http_status": 200,
+      "real_upstream": "CommandCode"
     },
     "full_codex_router_without_ticket": {
       "codex_exit": 1,
@@ -120,42 +141,73 @@
         "http_status": 200,
         "upstream_requests": 1
       }
-    }
+    },
+    "production_correlation": "NO_GO_UNTIL_REQUEST_SCOPED_HOOK_EXISTS"
   },
   "real_providers": {
     "commandcode": {
+      "alias": "free-coding",
       "model": "openai/stealth/glyph-cluster:free",
-      "http_status": 200,
-      "plugin_selected": "openai/stealth/glyph-cluster:free"
+      "first_attempt_http_status": 429,
+      "retry_http_status": 200,
+      "plugin_selected": "openai/stealth/glyph-cluster:free",
+      "path": "controller -> central LiteLLM -> CommandCode (direct LiteLLM request with the published ticket header)"
     },
     "minimax": {
+      "alias": "fast",
       "model": "openai/MiniMax-M2.7",
       "http_status": 200,
-      "plugin_selected": "openai/MiniMax-M2.7"
+      "plugin_selected": "openai/MiniMax-M2.7",
+      "path": "real Codex CLI -> Codex Router -> central LiteLLM -> controller -> MiniMax (single request with static ticket header)",
+      "codex_output": "e2e-fast-ok"
     },
-    "note": "Direct LiteLLM + alias plugin tests with short requests; not full Codex Router turns."
+    "note": "MiniMax is a full single-request Codex Router E2E; CommandCode is a direct central-LiteLLM check of the same production identity and plugin path. The static ticket header is a test transport, not request-scoped correlation."
   },
   "critical_findings": [
     "openai-chat is a translation route: Codex Router uses its own LiteLLM gateway and API forwarder before the custom endpoint, so targeting another LiteLLM creates a second LiteLLM hop.",
-    "Codex Router exposes no public request-scoped hook for decision_ticket; static provider headers and the global latest DecisionDoc cannot correlate concurrent requests.",
-    "The pinned LiteLLM alias plugin rejects the real Codex Router request with invalid_ticket and the upstream is never called.",
+    "The deployment identity contract is now explicit: chosen_deployment is litellm_params.model, and the controller catalogue carries a deployment field that must be set.",
+    "The publisher fails closed when an enabled alias has no deployment identity, so it cannot silently publish a public model name the plugin will never match.",
+    "A static X-Decision-Ticket provider header can carry the ticket for a single-request E2E; LiteLLM exposes inbound headers in metadata and the plugin accepts an exact match without weakening fail-closed behavior.",
+    "Codex Router still exposes no public request-scoped hook for decision_ticket; a static header and the global latest DecisionDoc cannot correlate concurrent requests.",
+    "Without the static header, the real Codex Router request is rejected with invalid_ticket and the upstream is never called.",
     "The single-latest publisher correctly fails closed, but request A is not retained after request B publishes.",
     "Client cancellation did not abort the in-flight upstream request in this chain.",
-    "Reasoning_effort is not preserved by the generic LiteLLM path by default; it is either rejected or dropped.",
-    "The plugin compares chosen_deployment to LiteLLM's candidate model string, including the provider prefix (for example openai/test-alias); catalogue values without that prefix may be rejected as chosen_not_in_candidates."
+    "Reasoning_effort is not preserved by the generic LiteLLM path by default; it is either rejected or dropped."
   ],
   "not_tested": [
-    "Full Codex Router E2E against real CommandCode or MiniMax with a request-scoped ticket.",
-    "Streaming, tool calls, reasoning and cancellation against the real providers through the full Codex Router chain.",
-    "Local Ollama or LM Studio through LiteLLM (runtime absent; full chain is already blocked by ticket correlation).",
+    "Request-scoped ticket propagation through Codex Router without a static header.",
+    "Streaming, tool calls, reasoning and cancellation against real providers through the full Codex Router chain with a per-request ticket.",
+    "Local Ollama or LM Studio through LiteLLM (runtime absent).",
     "The direct openai-responses provider path (no Codex Router LiteLLM gateway), which may avoid the second gateway.",
     "Long-response and explicit upstream-timeout behavior.",
     "Multi-worker, long-context, retry/failover and protocol-matrix coverage."
   ],
   "recommendation": {
     "custom_endpoint": "Keep the generic openai-chat custom endpoint as a viable transport, but document that it is a double-LiteLLM path when the custom endpoint is LiteLLM.",
-    "correlation": "Design request-scoped ticket lookup with bounded TTL before claiming quota-router integration.",
+    "identity": "Keep the explicit deployment field and the real-config parity test for fast and free-coding.",
+    "correlation": "Replace the static header test transport with a per-request Codex Router ticket hook and a ticket lookup with bounded TTL.",
     "next_trial": "Try the generic openai-responses provider against quota-router LiteLLM /v1/responses to remove Codex Router's translation gateway, then rerun the functional matrix.",
-    "production": "NO-GO until ticket correlation, cancellation and the full E2E matrix are proven."
+    "production": "NO-GO until request-scoped ticket correlation, cancellation and the full E2E matrix are proven."
+  },
+  "deployment_identity_contract": {
+    "result": "GO",
+    "chosen_deployment": "litellm_params.model from the selected deployment",
+    "controller_field": "litellm.model_aliases.<alias>.deployment",
+    "publisher_fails_closed_without_deployment": true,
+    "verified_aliases": {
+      "fast": {
+        "model": "minimax/MiniMax-M2.7",
+        "deployment": "openai/MiniMax-M2.7"
+      },
+      "free-coding": {
+        "model": "commandcode/stealth/glyph-cluster:free",
+        "deployment": "openai/stealth/glyph-cluster:free"
+      }
+    },
+    "tests": [
+      "config test reads config.example.yaml, the controller template and deploy/litellm-config.yaml",
+      "application test asserts aliasDecisionDoc publishes the deployment identity",
+      "plugin tests cover header ticket acceptance and mismatch"
+    ]
   }
 }

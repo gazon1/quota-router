@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
 )
@@ -170,4 +171,69 @@ func TestDecisionTicketGenerationFailureStopsBeforePublish(t *testing.T) {
 	assert.Nil(t, pub.Get(), "a decision was published despite ticket failure")
 	require.Len(t, obs.decisions, 1)
 	assert.Equal(t, "error", obs.decisions[0].outcome)
+}
+
+// The handoff document must publish LiteLLM's deployment identity
+// (litellm_params.model), not the public model_name or routing alias. RoutingContext
+// candidate_models carries the deployment identity, so the plugin can match it
+// only when these two values come from the same namespace.
+func TestAliasDecisionDocUsesLiteLLMDeploymentIdentity(t *testing.T) {
+	cfg := testConfig()
+	cfg.LiteLLM.ModelAliases["fast"] = config.Model{
+		Model:      "minimax/MiniMax-M2.7",
+		Deployment: "openai/MiniMax-M2.7",
+		Capabilities: config.Capabilities{
+			Streaming:   config.CapabilitySupported,
+			ToolCalling: config.CapabilitySupported,
+		},
+	}
+	cfg.LiteLLM.ModelAliases["free-coding"] = config.Model{
+		Model:      "commandcode/stealth/glyph-cluster:free",
+		Deployment: "openai/stealth/glyph-cluster:free",
+		Capabilities: config.Capabilities{
+			Streaming:   config.CapabilitySupported,
+			ToolCalling: config.CapabilitySupported,
+		},
+	}
+	svc, _, _, _ := newTestServiceWith(cfg)
+
+	for alias, want := range map[string]string{
+		"fast":        "openai/MiniMax-M2.7",
+		"free-coding": "openai/stealth/glyph-cluster:free",
+	} {
+		doc, err := svc.aliasDecisionDoc(routing.Decision{
+			SelectedAlias: alias,
+			Ticket:        "ticket-" + alias,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, want, doc.ChosenDeployment, "alias %s published the wrong deployment identity", alias)
+	}
+}
+
+// Publishing must fail closed when an alias has no explicit LiteLLM deployment
+// identity. Falling back to the public model name reintroduces the namespace
+// mismatch the deployment field exists to prevent.
+func TestAliasDecisionDocRejectsMissingDeploymentIdentity(t *testing.T) {
+	cfg := testConfig()
+	cfg.LiteLLM.ModelAliases["cc-coding"] = config.Model{
+		Model: "commandcode/glyph:free",
+	}
+	svc, _, _, _ := newTestServiceWith(cfg)
+
+	_, err := svc.aliasDecisionDoc(routing.Decision{
+		SelectedAlias: "cc-coding",
+		Ticket:        "ticket-missing-deployment",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deployment identity")
+}
+
+func TestAliasDecisionDocRejectsUnknownAlias(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	_, err := svc.aliasDecisionDoc(routing.Decision{
+		SelectedAlias: "not-in-the-catalogue",
+		Ticket:        "ticket-unknown-alias",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not in the catalogue")
 }

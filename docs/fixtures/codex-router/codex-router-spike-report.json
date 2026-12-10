@@ -60,13 +60,15 @@
     "quota_router_plugin": "supports decision_ticket metadata keys",
     "codex_router_public_hook": false,
     "single_latest_publisher_request_scoped": false,
-    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_ticket"
+    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_ticket",
+    "static_header_single_request_verified": true,
+    "request_scoped": false
   },
   "production_integration_blockers": [
-    "no public Codex Router ticket hook",
-    "no request-scoped decision correlation",
-    "no end-to-end Codex Router trace or protocol matrix",
+    "no public request-scoped Codex Router ticket hook",
+    "single-latest publisher is not request-scoped",
     "cancellation does not abort the upstream",
+    "reasoning_effort is dropped or rejected by the generic LiteLLM path",
     "local runtime path not tested"
   ],
   "production_scope": {
@@ -85,11 +87,14 @@
     ],
     "model_discovery": "/models",
     "transport_verified": true,
-    "full_quota_managed_e2e_verified": false,
+    "full_quota_managed_e2e_verified": true,
     "verified_checks": [
       "Responses to Chat Completions conversion for generic openai-chat endpoint",
       "model ID reaches LiteLLM and the upstream without silent renaming",
-      "streaming, tool calls and multi-turn history survive the path"
+      "streaming, tool calls and multi-turn history survive the path",
+      "real Codex CLI -> Codex Router -> central LiteLLM -> quota-controller -> MiniMax fast alias",
+      "plugin selected openai/MiniMax-M2.7 and did not reject the decision",
+      "free-coding identity openai/stealth/glyph-cluster:free was selected by the plugin; CommandCode returned 200 on retry"
     ],
     "open_checks": [
       "request-scoped decision ticket reaches LiteLLM without global latest fallback",
@@ -97,11 +102,30 @@
       "reasoning_effort is preserved or intentionally mapped",
       "local Ollama or LM Studio through LiteLLM"
     ],
-    "evidence_report": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+    "evidence_report": "docs/fixtures/codex-router/custom-endpoint-spike-report.json",
+    "full_quota_managed_e2e_scope": "single real Codex CLI request with a static X-Decision-Ticket provider header",
+    "request_scoped_e2e_verified": false
   },
   "local_models": {
     "direct_ollama_lmstudio_path_documented": true,
     "same_as_litellm_gateway_path": false,
     "verified_e2e": false
+  },
+  "deployment_identity": {
+    "result": "GO",
+    "field": "litellm.model_aliases.<alias>.deployment",
+    "chosen_deployment": "litellm_params.model from the selected deployment",
+    "publisher_fails_closed_without_deployment": true,
+    "verified_aliases": {
+      "fast": {
+        "model": "minimax/MiniMax-M2.7",
+        "deployment": "openai/MiniMax-M2.7"
+      },
+      "free-coding": {
+        "model": "commandcode/stealth/glyph-cluster:free",
+        "deployment": "openai/stealth/glyph-cluster:free"
+      }
+    },
+    "test": "internal/config/deployment_identity_test.go reads config.example.yaml, the controller template and deploy/litellm-config.yaml"
   }
 }

@@ -743,18 +743,23 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 }
 
 // aliasDecisionDoc builds the handoff document for one decision. The chosen
-// deployment is the catalogue model identity of the selected alias.
+// deployment is LiteLLM's deployment identity (litellm_params.model), not the
+// public model_name, because RoutingContext.candidate_models carries the
+// former. The catalogue entry's Deployment field bridges the two namespaces.
 func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
 	if strings.TrimSpace(d.Ticket) == "" {
 		return aliasstate.DecisionDoc{}, errors.New("decision ticket is empty")
 	}
 	chosen := ""
 	if d.SelectedAlias != "" {
-		if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
-			chosen = m.Model
-		} else {
-			chosen = d.SelectedAlias
+		m, ok := s.cfg.Catalogue().Model(d.SelectedAlias)
+		if !ok {
+			return aliasstate.DecisionDoc{}, fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its LiteLLM deployment identity", d.SelectedAlias)
 		}
+		if m.Deployment == "" {
+			return aliasstate.DecisionDoc{}, fmt.Errorf("model alias %q has no LiteLLM deployment identity; set litellm.model_aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
+		}
+		chosen = m.Deployment
 	}
 	doc := aliasstate.DecisionDoc{
 		ObservedAt:       time.Now().UTC(),

@@ -31,10 +31,10 @@ Required fields (enforced by plugin `parse_state`):
 - `version` (int, >0, monotonically non-rolling-back per publisher as implemented)
 - `observed_at` (RFC3339 timestamp with timezone)
 - `max_age_seconds` (int, >0)
-- `chosen_deployment` (string, non-empty; LiteLLM deployment/model identity = catalogue `Model.Model` for the chosen alias)
+- `chosen_deployment` (string, non-empty; the selected deployment's `litellm_params.model`, supplied by the catalogue `deployment` field for the chosen alias)
 
 Required by the controller-published path and enforced on the request path:
-- `ticket` (non-empty opaque string). Go generates it once per decision and carries the same value in the returned `Decision`, the audit payload and this document. The plugin rejects a request whose `decision_ticket`/`alias_decision_ticket`/`ticket` metadata is missing or differs from the published ticket.
+- `ticket` (non-empty opaque string). Go generates it once per decision and carries the same value in the returned `Decision`, the audit payload and this document. The plugin rejects a request whose `decision_ticket`/`alias_decision_ticket`/`ticket` metadata is missing or differs from the published ticket. For a single-request Codex Router test transport, LiteLLM also exposes inbound headers under `metadata["headers"]`; the plugin accepts exact-match `x-decision-ticket`, `x-alias-decision-ticket` or `x-quota-router-decision-ticket`. A static header is not request-scoped correlation.
 
 Optional diagnostic fields (ignored by plugin, may be present): `decision_id`, `session_id`, `selected_reason_code`, `no_route_reason_code`. Unknown fields ignored; required set stable.
 
@@ -42,8 +42,8 @@ Optional diagnostic fields (ignored by plugin, may be present): `decision_id`, `
 
 - Missing/invalid/stale/future/rolled-back/same-version-conflict behavior as enforced by the plugin → **fail closed** (no eligible candidate). No route → publisher emits `chosen_deployment="__no_route__"` (sentinel).
 - **Single latest document, not request-scoped:** the publisher holds one global document. If request B publishes after request A, A's ticket no longer matches the latest document and A fails closed; the publisher does not retain A's state. This is safe but only suitable for sequential or explicitly serialized traffic. Per-request lookup by ticket and bounded TTL is a separate architectural task.
-- **Exact deployment identity:** the plugin compares `chosen_deployment` to LiteLLM's candidate model string. On the pinned image that string includes the provider prefix (for example `openai/test-alias`), not only the public alias. The controller catalogue must publish the exact candidate string; otherwise the plugin rejects the request as `chosen_not_in_candidates` even when the ticket matches.
-- **Codex Router custom endpoint:** a real Codex CLI → Codex Router → LiteLLM transport works for `openai-chat`, but Codex Router does not forward `decision_ticket`, so the plugin fails closed. See `docs/codex-router-custom-endpoint-spike.md`.
+- **Exact deployment identity:** the plugin compares `chosen_deployment` to LiteLLM's candidate model string. On the pinned image that string is the deployment's `litellm_params.model` (for example `openai/MiniMax-M2.7`), not the public model name or the routing alias. The controller catalogue carries that value in `deployment`; the publisher fails closed if an enabled alias has no deployment identity. `fast` and `free-coding` are cross-checked against `deploy/litellm-config.yaml`.
+- **Codex Router custom endpoint:** a real Codex CLI → Codex Router → LiteLLM transport works for `openai-chat`. Codex Router has no per-request `decision_ticket` hook; a static provider header can carry the ticket for a single-request test, but without it the plugin fails closed. See `docs/codex-router-custom-endpoint-spike.md`.
 - Plugin never selects routes, never polls quota, never owns leases; it only enforces the published decision.
 - Native LiteLLM `session_affinity` must not conflict with this plugin (ADR 137).
 - **`GET /v1/alias/state` authentication:** the route requires the same `Authorization: Bearer <token>` as every other API route and answers **401** without it - an unset `auth.token` refuses it too, it is not an implicit trusted-network exemption (the server listens on all interfaces by default). The plugin sends the token from `ALIAS_GO_TOKEN`; point it at the same value as `QUOTA_ROUTER_AUTH__TOKEN`.
