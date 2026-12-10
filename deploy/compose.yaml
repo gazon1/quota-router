@@ -37,8 +37,12 @@ services:
     # read_only stays true because the volume is mounted read-write on its own.
     volumes:
       - controller-db:/var/lib/quota-router
+      # Optional shared token file, mounted only when ALIAS_TOKEN_SECRET is set
+      # (see the top of this file). Both services read the same file.
+      - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      QUOTA_ROUTER_AUTH__TOKEN_FILE: /run/secrets/quota-router-token
       # The routing mode is the explicit switch between "no automatic
       # selection" (manual), "policy selection plus shadow evaluation"
       # (shadow) and "policy selection only" (active). It is named here so
@@ -81,6 +85,8 @@ services:
       # DecisionDoc. Fails closed when ALIAS_GO_URL is unset/unreachable.
       - ./litellm-alias-slice/plugin/alias_slice_plugin.py:/app/alias_slice_plugin.py:ro
       - ./litellm-alias-slice/plugin/alias_slice_policy.py:/app/alias_slice_policy.py:ro
+      # The controller's token file, when a mounted secret is used.
+      - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       # The controller's bearer token, so the shim's reports are accepted.
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
@@ -104,7 +110,9 @@ services:
       # integration needs a token shared by both services. A deployment that
       # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
       ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
-      ALIAS_GO_TOKEN_FILE: ${QUOTA_ROUTER_AUTH__TOKEN_FILE:-}
+      # The same mounted file the controller reads. It is mounted into this
+      # container too (ALIAS_TOKEN_SECRET, see the top of this file).
+      ALIAS_GO_TOKEN_FILE: ${ALIAS_GO_TOKEN_FILE:-}
       ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
