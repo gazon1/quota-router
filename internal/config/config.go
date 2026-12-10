@@ -56,6 +56,7 @@ type Config struct {
 	SQLite        SQLite              `koanf:"sqlite"`
 	Auth          Auth                `koanf:"auth"`
 	Observability Observability       `koanf:"observability"`
+	Admin         Admin               `koanf:"admin"`
 }
 
 // Server configures the controller's own HTTP server.
@@ -73,6 +74,10 @@ type LiteLLM struct {
 	// BaseURL is the proxy root, for example http://127.0.0.1:4000; model
 	// requests go to /v1/... below it.
 	BaseURL string `koanf:"base_url" validate:"required,http_url"`
+	// DashboardURL is an optional browser-facing LiteLLM UI URL. It must be
+	// absolute HTTP(S) without credentials; the management API returns it
+	// only when configured.
+	DashboardURL string `koanf:"dashboard_url" validate:"omitempty,http_url"`
 	// APIKey is the proxy's master key, used only to verify the catalogue
 	// against GET /v1/models. Unset skips that verification.
 	APIKey Secret `koanf:"api_key"`
@@ -89,6 +94,14 @@ type Provider struct {
 	// records that fact needs neither a URL nor a credential.
 	BaseURL string `koanf:"base_url" validate:"omitempty,http_url"`
 	APIKey  Secret `koanf:"api_key"`
+	// Enabled reports whether the provider is polled and exposed. Absent
+	// means enabled, for backward compatibility.
+	Enabled *bool `koanf:"enabled"`
+}
+
+// IsEnabled reports whether the provider is enabled. Absent means enabled.
+func (p Provider) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
 }
 
 // Polling configures the quota polling loop.
@@ -117,6 +130,14 @@ type Retention struct {
 // Auth holds the bearer token for the controller's own HTTP API.
 type Auth struct {
 	Token Secret `koanf:"token"`
+}
+
+// Admin configures the separate operator management surface.
+type Admin struct {
+	// Token is the bearer token for /v1/admin/*. It is distinct from Auth.Token.
+	Token Secret `koanf:"token"`
+	// ConfigPath is the versioned operator config file. Empty keeps revisions in memory.
+	ConfigPath string `koanf:"config_path"`
 }
 
 // Observability configures logging and the Prometheus endpoint.

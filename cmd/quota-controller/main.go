@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/admin"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/metrics"
 	"github.com/gazon1/quota-router/internal/poll"
@@ -156,6 +157,9 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	srv := server.New(log, server.Options{
 		Usage:          st,
 		AuthToken:      string(cfg.Auth.Token),
+		Admin:          admin.NewService(cfg, cfg.Admin.ConfigPath),
+		AdminToken:     string(cfg.Admin.Token),
+		AdminPath:      cfg.Admin.ConfigPath,
 		Config:         cfg,
 		Store:          st,
 		Metrics:        obs,
@@ -203,6 +207,9 @@ func pollingTargets(cfg config.Config) ([]poll.Target, error) {
 	var targets []poll.Target
 	for _, name := range names {
 		p := cfg.Providers[name]
+		if !p.IsEnabled() {
+			continue
+		}
 		switch name {
 		case minimax.Provider:
 			if p.APIKey == "" {

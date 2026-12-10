@@ -29,6 +29,7 @@ server:
 
 litellm:
   base_url: http://127.0.0.1:4000
+  # dashboard_url: https://litellm.example.com
   # model_aliases is the model catalogue: a routing alias to the entry LiteLLM
   # serves under that name. The model id is LiteLLM's model_name, exactly
   # "<provider>/<model>"; the provider is its prefix and the alias is the key, so
@@ -245,3 +246,7 @@ observability:
   # In a container, set 0.0.0.0:9100 and publish the port to the internal
   # network only. See docs/metrics.md.
   metrics_addr: "127.0.0.1:9100"
+
+admin:
+  # Versioned operator config path for /v1/admin. Empty keeps revisions in memory.
+  # config_path: /var/lib/quota-router/operator-config.json

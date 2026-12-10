@@ -14,7 +14,16 @@ import "github.com/gazon1/quota-router/internal/settings"
 func (c Config) Catalogue() settings.Catalogue {
 	models := make(map[string]settings.Model, len(c.LiteLLM.ModelAliases))
 	for alias, m := range c.LiteLLM.ModelAliases {
+		provider := m.runtime().Provider()
+		if !c.providerEnabled(provider) {
+			continue
+		}
 		models[alias] = m.runtime()
 	}
 	return settings.Catalogue{ModelAliases: models, Routing: c.Routing.runtime(), Performance: c.Performance.runtime()}
+}
+
+func (c Config) providerEnabled(name string) bool {
+	p, ok := c.Providers[name]
+	return !ok || p.IsEnabled()
 }

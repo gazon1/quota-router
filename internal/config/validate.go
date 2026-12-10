@@ -13,6 +13,13 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
+// Validate applies the typed configuration validation rules to c. It is the
+// public entry point for callers that construct or edit a Config without the
+// loader, such as the management API's validate and apply operations.
+func (c Config) Validate() error {
+	return c.validate()
+}
+
 // validate reports every broken constraint at once. Messages name the setting
 // and never leak secrets or URL credentials.
 func (c Config) validate() error {
