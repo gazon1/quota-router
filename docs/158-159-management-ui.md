@@ -30,6 +30,7 @@ Operator-owned settings are the explicit allowlist: routing mode, routing thresh
 - Rollback publishes a **new** revision whose contents are copied from the selected historical revision. It does not move the current pointer backwards or reuse a revision id.
 - Revisions contain no secrets; only the allowlisted operator settings are stored.
 - An empty `admin.config_path` keeps revision 0 in memory for tests/development but rejects mutations with `503` and a clear error. The UI never presents such a change as durable desired configuration.
+- `admin.config_path` must not resolve to `sqlite.path` or its `-wal`/`-shm` sidecars. Paths are compared as normalized absolute paths with existing symlinks resolved, and startup fails before either the admin store or SQLite is opened. The revision file is published with `rename`, so a collision would otherwise replace the database with JSON.
 
 The effective response distinguishes **desired** from **active**: after a successful apply, `desired_revision` moves forward while `active_revision` remains the revision the running process loaded at startup. `restart_required` is `desired_revision != active_revision`; `fingerprint` and `active_fingerprint` identify the two configurations.
 

@@ -44,6 +44,18 @@ func TestRunConfigError(t *testing.T) {
 	assert.Equal(t, 1, code)
 }
 
+func TestRunRefusesAdminConfigPathEqualToSQLitePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared-state")
+	t.Setenv("QUOTA_ROUTER_ADMIN__CONFIG_PATH", path)
+	t.Setenv("QUOTA_ROUTER_SQLITE__PATH", path)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	code := run(context.Background(), log, new(slog.LevelVar))
+	assert.Equal(t, 1, code)
+	_, err := os.Stat(path)
+	assert.True(t, os.IsNotExist(err), "startup must reject the collision before SQLite creates the file")
+}
+
 func TestRunAppliesConfiguredLogLevel(t *testing.T) {
 	addr := freeAddr(t)
 	t.Setenv("QUOTA_ROUTER_SERVER__ADDR", addr)

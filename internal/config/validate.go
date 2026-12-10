@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -28,11 +30,69 @@ func (c Config) validate() error {
 	errs = append(errs, validateRoutingCatalogue(c)...)
 	errs = append(errs, validateDeploymentIdentity(c)...)
 	errs = append(errs, validateUnknownQuotaOptIn(c)...)
+	errs = append(errs, validateStoragePathSeparation(c)...)
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
 	}
 	return nil
+}
+
+// validateStoragePathSeparation refuses a revision file that resolves to the
+// SQLite database or one of its sidecars. The admin store renames each new
+// revision over its configured path, so a collision would replace live SQLite
+// data with JSON. The check runs during configuration loading, before the
+// admin store or SQLite is opened.
+func validateStoragePathSeparation(c Config) []error {
+	if c.Admin.ConfigPath == "" || c.SQLite.Path == "" {
+		return nil
+	}
+	adminPath, err := canonicalPath(c.Admin.ConfigPath)
+	if err != nil {
+		return []error{fmt.Errorf("admin.config_path cannot be resolved: %w", err)}
+	}
+	sqlitePath, err := canonicalPath(c.SQLite.Path)
+	if err != nil {
+		return []error{fmt.Errorf("sqlite.path cannot be resolved: %w", err)}
+	}
+	for _, sidecar := range []string{"", "-wal", "-shm"} {
+		collision := sqlitePath + sidecar
+		if adminPath == collision {
+			return []error{fmt.Errorf("admin.config_path %q must not resolve to the SQLite path or sidecar %q: revision persistence would overwrite SQLite data", c.Admin.ConfigPath, collision)}
+		}
+	}
+	return nil
+}
+
+// canonicalPath returns an absolute, cleaned path with symlinks resolved as far
+// as the filesystem allows. Missing trailing components are preserved, so two
+// not-yet-created paths are still compared through their existing parent
+// symlinks.
+func canonicalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	current := filepath.Clean(abs)
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(abs), nil
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
 }
 
 func collectFieldErrors(err error, errs *[]error) {
