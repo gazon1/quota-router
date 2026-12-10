@@ -122,6 +122,7 @@ const (
 	OutcomeUnknown Outcome = "UNKNOWN"
 )
 
+func (o Outcome) Valid() bool { return o.valid() }
 func (o Outcome) valid() bool {
 	switch o {
 	case OutcomeSuccess, OutcomeFailedBeforeFirstToken, OutcomePartialStream, OutcomeCancelled, OutcomeAmbiguous, OutcomeUnknown:
@@ -178,6 +179,7 @@ const (
 	ErrorUnknown        ErrorClass = "unknown"
 )
 
+func (e ErrorClass) Valid() bool { return e.valid() }
 func (e ErrorClass) valid() bool {
 	switch e {
 	case ErrorTimeout, ErrorRateLimited, ErrorAuth, ErrorInvalidRequest, ErrorProvider, ErrorNetwork, ErrorUnknown:

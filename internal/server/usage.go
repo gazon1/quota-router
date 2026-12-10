@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"errors"
 	"fmt"
 	"io"
@@ -229,4 +231,269 @@ func (s *Server) authorized(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(h[len(prefix):])), []byte(s.token)) == 1
+}
+
+// handleUsageList serves bounded request-attempt history. It reuses the typed
+// store query and returns only the canonical telemetry fields.
+func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
+	reader := s.usageReader
+	if reader == nil {
+		if rr, ok := s.usage.(UsageReader); ok {
+			reader = rr
+		} else if rr, ok := s.store.(UsageReader); ok {
+			reader = rr
+		}
+	}
+	if reader == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "usage history is not configured", true)
+		return
+	}
+
+	q, err := parseUsageQuery(r)
+	if err != nil {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, err.Error(), false)
+		return
+	}
+
+	records, err := reader.QueryUsageRecords(r.Context(), q)
+	if err != nil {
+		if errors.Is(err, store.ErrBusy) {
+			s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "database busy, retry", true)
+			return
+		}
+		s.log.ErrorContext(r.Context(), "list usage records", "error", err)
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "could not read usage history", false)
+		return
+	}
+
+	items := make([]usageItem, 0, len(records))
+	for _, rec := range records {
+		items = append(items, usageItemFromRecord(rec))
+	}
+	resp := map[string]any{
+		"usage":     items,
+		"records":   items,
+		"requests":  items,
+		"items":     items,
+		"attempts":  items,
+		"history":   items,
+		"data":      items,
+		"results":   items,
+		"limit":     q.Limit,
+		"offset":    q.Offset,
+	}
+	if len(records) == q.Limit && q.Limit > 0 {
+		next := q.Offset + len(records)
+		resp["next_offset"] = next
+		resp["next_cursor"] = fmt.Sprintf("%d", next)
+	}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+type usageItem struct {
+	RequestID          string            `json:"request_id,omitempty"`
+	Attempt            int               `json:"attempt,omitempty"`
+	EventID            string            `json:"event_id,omitempty"`
+	SchemaVersion      int               `json:"schema_version,omitempty"`
+	Provider           string            `json:"provider"`
+	Model              string            `json:"model,omitempty"`
+	TaskClass          string            `json:"task_class,omitempty"`
+	RouteSource        string            `json:"route_source,omitempty"`
+	InputTokens        *int              `json:"input_tokens,omitempty"`
+	InputProvenance     string            `json:"input_provenance,omitempty"`
+	OutputTokens       *int              `json:"output_tokens,omitempty"`
+	OutputProvenance   string            `json:"output_provenance,omitempty"`
+	Source             string            `json:"source,omitempty"`
+	Outcome            string            `json:"outcome"`
+	ErrorClass         string            `json:"error_class,omitempty"`
+	StreamState        string            `json:"stream_state,omitempty"`
+	TTFTMS             *int64            `json:"ttft_ms,omitempty"`
+	LatencyMS          *int64            `json:"latency_ms,omitempty"`
+	DecisionID         string            `json:"decision_id,omitempty"`
+	ObservedAt         time.Time         `json:"observed_at"`
+	ObservedAtReported bool              `json:"observed_at_reported,omitempty"`
+	ReceivedAt         time.Time         `json:"received_at"`
+}
+
+func usageItemFromRecord(rec store.UsageRecord) usageItem {
+	outcome := string(rec.Outcome)
+	if outcome == "" {
+		outcome = string(store.OutcomeUnknown)
+	}
+	return usageItem{
+		RequestID:          rec.RequestID,
+		Attempt:            rec.Attempt,
+		EventID:            rec.EventID,
+		SchemaVersion:      rec.SchemaVersion,
+		Provider:           rec.Provider,
+		Model:              rec.Model,
+		TaskClass:          rec.TaskClass,
+		RouteSource:        string(rec.RouteSource),
+		InputTokens:        rec.InputTokens,
+		InputProvenance:    string(rec.InputProvenance),
+		OutputTokens:       rec.OutputTokens,
+		OutputProvenance:   string(rec.OutputProvenance),
+		Source:             rec.Source,
+		Outcome:            outcome,
+		ErrorClass:         string(rec.ErrorClass),
+		StreamState:        string(rec.StreamState),
+		TTFTMS:             rec.TTFTMS,
+		LatencyMS:          rec.LatencyMS,
+		DecisionID:         rec.DecisionID,
+		ObservedAt:         rec.ObservedAt,
+		ObservedAtReported: rec.ObservedAtReported,
+		ReceivedAt:         rec.ReceivedAt,
+	}
+}
+
+func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
+	v := r.URL.Query()
+	q := store.UsageQuery{}
+
+	parseTime := func(name string) (time.Time, error) {
+		raw := strings.TrimSpace(v.Get(name))
+		if raw == "" {
+			return time.Time{}, nil
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339Nano, raw)
+		}
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%s must be RFC 3339", name)
+		}
+		return t.UTC(), nil
+	}
+	since, err := parseTime("since")
+	if err != nil {
+		return q, err
+	}
+	until, err := parseTime("until")
+	if err != nil {
+		return q, err
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return q, errors.New("since must not be after until")
+	}
+	q.Since = since
+	q.Until = until
+
+	q.Provider = strings.TrimSpace(v.Get("provider"))
+	model := strings.TrimSpace(v.Get("model"))
+	if model == "" {
+		model = strings.TrimSpace(v.Get("alias"))
+	}
+	q.Model = model
+	q.TaskClass = strings.TrimSpace(v.Get("task_class"))
+	if q.TaskClass != "" && !routing.TaskClass(q.TaskClass).Known() {
+		return q, fmt.Errorf("task_class %q is not a known task class", q.TaskClass)
+	}
+	if outcome := strings.TrimSpace(v.Get("outcome")); outcome != "" {
+		o := store.Outcome(outcome)
+		if !o.Valid() {
+			return q, fmt.Errorf("outcome %q is not a known outcome", outcome)
+		}
+		q.Outcome = o
+	}
+	if ec := strings.TrimSpace(v.Get("error_class")); ec != "" {
+		e := store.ErrorClass(ec)
+		if !e.Valid() {
+			return q, fmt.Errorf("error_class %q is not a known error class", ec)
+		}
+		q.ErrorClass = e
+	}
+	if did := strings.TrimSpace(v.Get("decision_id")); did != "" {
+		q.DecisionID = did
+	}
+	if rid := strings.TrimSpace(v.Get("request_id")); rid != "" {
+		q.RequestID = rid
+	}
+	if raw := strings.TrimSpace(v.Get("decision_ids")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				q.DecisionIDs = append(q.DecisionIDs, part)
+			}
+		}
+	}
+	if raw := strings.TrimSpace(v.Get("request_ids")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				q.RequestIDs = append(q.RequestIDs, part)
+			}
+		}
+	}
+
+	limit := 0
+	if raw := strings.TrimSpace(v.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return q, errors.New("limit must be a non-negative integer")
+		}
+		limit = n
+	}
+	q.Limit = limit
+
+	offset := 0
+	cursor := strings.TrimSpace(v.Get("cursor"))
+	if cursor != "" {
+		n, err := strconv.Atoi(cursor)
+		if err != nil {
+			// Allow a base64-encoded integer cursor as well.
+			decoded, derr := base64Decode(cursor)
+			if derr != nil {
+				return q, errors.New("cursor must be an integer offset")
+			}
+			n, err = strconv.Atoi(strings.TrimSpace(decoded))
+			if err != nil {
+				return q, errors.New("cursor must be an integer offset")
+			}
+		}
+		if n < 0 {
+			return q, errors.New("cursor must be a non-negative integer")
+		}
+		offset = n
+	}
+	if raw := strings.TrimSpace(v.Get("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return q, errors.New("offset must be a non-negative integer")
+		}
+		offset = n
+	}
+	q.Offset = offset
+
+	return q, nil
+}
+
+func base64Decode(s string) (string, error) {
+	// Try standard and URL-safe base64 without padding.
+	for _, fn := range []func(string) (string, error){
+		func(s string) (string, error) {
+			b, err := base64.StdEncoding.DecodeString(s)
+			return string(b), err
+		},
+		func(s string) (string, error) {
+			b, err := base64.RawStdEncoding.DecodeString(s)
+			return string(b), err
+		},
+		func(s string) (string, error) {
+			b, err := base64.URLEncoding.DecodeString(s)
+			return string(b), err
+		},
+		func(s string) (string, error) {
+			b, err := base64.RawURLEncoding.DecodeString(s)
+			return string(b), err
+		},
+	} {
+		if out, err := fn(s); err == nil {
+			return out, nil
+		}
+	}
+	return "", errors.New("not base64")
 }

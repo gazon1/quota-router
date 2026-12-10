@@ -18,6 +18,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | GET | `/v1/routing/decisions` | bearer | Recent decision audit records. |
 | GET | `/v1/routing/shadow/report` | bearer | Bounded shadow evaluation report and its readiness status. |
 | POST | `/v1/usage` | bearer | Record one request attempt (tokens, provenance, outcome). |
+| GET | `/v1/usage` | bearer | Recent request attempts and outcomes (bounded, read-only). |
 | POST | `/v1/sessions/{id}/release` | bearer | End one session's route use (deletes its route pin); safely repeatable. |
 
 `/v1/route` and `/v1/routing/select` are the same handler: the contract names

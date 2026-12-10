@@ -21,12 +21,25 @@ type UsageQuery struct {
 	// Provider, Model and TaskClass narrow the events further. Empty matches
 	// any value.
 	Provider, Model, TaskClass string
+	// Outcome and ErrorClass narrow the events to one normalized result.
+	// Empty matches any value.
+	Outcome    Outcome
+	ErrorClass ErrorClass
 	// DecisionIDs narrows the events to the attempts that were routed by one of
 	// these decisions. Empty matches any decision.
 	DecisionIDs []string
+	// DecisionID is a single-decision convenience form of DecisionIDs.
+	DecisionID string
+	// RequestIDs narrows the events to attempts of these requests.
+	RequestIDs []string
+	// RequestID is a single-request convenience form of RequestIDs.
+	RequestID string
 	// Limit bounds how many events are returned. Zero uses the default, and
 	// the default is capped: a query never reads the whole table.
 	Limit int
+	// Offset skips this many rows before returning. Used for bounded
+	// pagination; negative values are treated as zero.
+	Offset int
 }
 
 const (
@@ -113,6 +126,18 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // would read it as the newest event.
 func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRecord, error) {
 	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	decisionIDs := append([]string{}, q.DecisionIDs...)
+	if q.DecisionID != "" {
+		decisionIDs = append(decisionIDs, q.DecisionID)
+	}
+	requestIDs := append([]string{}, q.RequestIDs...)
+	if q.RequestID != "" {
+		requestIDs = append(requestIDs, q.RequestID)
+	}
 	var (
 		where []string
 		args  []any
@@ -130,9 +155,23 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 		where = append(where, "task_class = ?")
 		args = append(args, q.TaskClass)
 	}
-	if len(q.DecisionIDs) > 0 {
-		where = append(where, "decision_id IN ("+placeholders(len(q.DecisionIDs))+")")
-		for _, id := range q.DecisionIDs {
+	if q.Outcome != "" {
+		where = append(where, "outcome = ?")
+		args = append(args, string(q.Outcome))
+	}
+	if q.ErrorClass != "" {
+		where = append(where, "error_class = ?")
+		args = append(args, string(q.ErrorClass))
+	}
+	if len(decisionIDs) > 0 {
+		where = append(where, "decision_id IN ("+placeholders(len(decisionIDs))+")")
+		for _, id := range decisionIDs {
+			args = append(args, id)
+		}
+	}
+	if len(requestIDs) > 0 {
+		where = append(where, "request_id IN ("+placeholders(len(requestIDs))+")")
+		for _, id := range requestIDs {
 			args = append(args, id)
 		}
 	}
@@ -140,8 +179,8 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY observed_at DESC, id DESC LIMIT ?"
-	args = append(args, limit)
+	query += " ORDER BY observed_at DESC, id DESC LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
