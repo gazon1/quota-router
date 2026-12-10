@@ -259,6 +259,20 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effectiveLimit := q.Limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = store.DefaultUsageQueryLimit
+	}
+	if effectiveLimit > store.MaxUsageQueryLimit {
+		effectiveLimit = store.MaxUsageQueryLimit
+	}
+
+	pageLimit := effectiveLimit
+	if pageLimit < store.MaxUsageQueryLimit {
+		q.Limit = pageLimit + 1
+	} else {
+		q.Limit = pageLimit
+	}
 	records, err := reader.QueryUsageRecords(r.Context(), q)
 	if err != nil {
 		if errors.Is(err, store.ErrBusy) {
@@ -270,14 +284,10 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	effectiveLimit := q.Limit
-	if effectiveLimit <= 0 {
-		effectiveLimit = store.DefaultUsageQueryLimit
+	hasMore := len(records) > pageLimit
+	if hasMore && len(records) > pageLimit {
+		records = records[:pageLimit]
 	}
-	if effectiveLimit > store.MaxUsageQueryLimit {
-		effectiveLimit = store.MaxUsageQueryLimit
-	}
-
 	items := make([]usageItem, 0, len(records))
 	for _, rec := range records {
 		items = append(items, usageItemFromRecord(rec))
@@ -287,7 +297,7 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		"limit":  effectiveLimit,
 		"offset": q.Offset,
 	}
-	if len(records) == effectiveLimit && effectiveLimit > 0 {
+	if hasMore && effectiveLimit > 0 {
 		next := q.Offset + len(records)
 		resp["next_offset"] = next
 		resp["next_cursor"] = fmt.Sprintf("%d", next)
