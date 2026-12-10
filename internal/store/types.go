@@ -122,6 +122,7 @@ const (
 	OutcomeUnknown Outcome = "UNKNOWN"
 )
 
+func (o Outcome) Valid() bool { return o.valid() }
 func (o Outcome) valid() bool {
 	switch o {
 	case OutcomeSuccess, OutcomeFailedBeforeFirstToken, OutcomePartialStream, OutcomeCancelled, OutcomeAmbiguous, OutcomeUnknown:
@@ -178,6 +179,7 @@ const (
 	ErrorUnknown        ErrorClass = "unknown"
 )
 
+func (e ErrorClass) Valid() bool { return e.valid() }
 func (e ErrorClass) valid() bool {
 	switch e {
 	case ErrorTimeout, ErrorRateLimited, ErrorAuth, ErrorInvalidRequest, ErrorProvider, ErrorNetwork, ErrorUnknown:
@@ -254,8 +256,12 @@ type UsageRecord struct {
 	// always stores the current version, and an event stored under another
 	// version is a disagreement rather than a duplicate.
 	SchemaVersion int
-	Provider      string
-	Model         string
+	// ID is the store's row identifier for deterministic ordering and cursor
+	// pagination. It is not part of the canonical telemetry contract and is
+	// not serialized by the HTTP API.
+	ID       int64
+	Provider string
+	Model    string
 	// TaskClass is the bounded class of work the request described, when the
 	// reporter named one. The vocabulary belongs to the routing request
 	// contract, so an unknown value is rejected before it is stored.

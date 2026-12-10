@@ -18,6 +18,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | GET | `/v1/routing/decisions` | bearer | Recent decision audit records. |
 | GET | `/v1/routing/shadow/report` | bearer | Bounded shadow evaluation report and its readiness status. |
 | POST | `/v1/usage` | bearer | Record one request attempt (tokens, provenance, outcome). |
+| GET | `/v1/usage` | bearer | Recent request attempts and outcomes (bounded, read-only). |
 | POST | `/v1/sessions/{id}/release` | bearer | End one session's route use (deletes its route pin); safely repeatable. |
 
 `/v1/route` and `/v1/routing/select` are the same handler: the contract names
@@ -248,6 +249,27 @@ Bounded to 64 KiB. Closed field set (unknown fields rejected, so no prompt or
 context field can slip in). Idempotent on `(request_id, attempt)`: an identical
 redelivery writes nothing and returns `202`; reusing an event id for different
 content returns `409 conflict`.
+
+### `GET /v1/usage`
+
+Auth required. Returns recent request attempts and outcomes, newest observation
+first, with bounded pagination. Query parameters:
+
+- `since`, `until` — RFC 3339 observation-time bounds (inclusive; either may be omitted).
+- `provider`, `model` (or `alias`), `task_class`.
+- `outcome`, `error_class` — normalized enum values; unknown values are rejected.
+- `decision_id` (or comma-separated `decision_ids`), `request_id` (or `request_ids`).
+- `limit` — page size; defaults to 100 and is capped at 1000.
+- `cursor` — opaque keyset token returned by a previous response; pass it back unchanged.
+
+Response: `{"usage":[...], "limit":N}` plus `next_cursor` when another page
+exists. There is no offset pagination and no `next_offset`: the cursor is the
+only continuation mechanism, and it is ordered by `(observed_at DESC, id DESC)`.
+When following `next_cursor`, repeat the same filters as the first request.
+Pagination is keyset-based, so rows inserted between HTTP requests do not shift
+the pages; a page is not a single snapshot, however, and retention may remove
+rows between requests. Missing token counts, decision IDs, timing and error
+classes remain absent rather than fabricated.
 
 ### `POST /v1/sessions/{id}/release`
 

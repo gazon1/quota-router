@@ -141,3 +141,97 @@ func TestPruneReleasesTheWriteLockBetweenBatches(t *testing.T) {
 		t.Fatalf("events = %+v, want the concurrent report kept", events)
 	}
 }
+
+// A usage page is one SELECT, so retention running between batches must never
+// leave the reader with a partially decoded row or make it hang on the write
+// lock. The pruner is held after some batches have committed, and the page read
+// runs while that transaction is still open.
+func TestUsagePageReadsWhilePruneRuns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, _ := openMigrated(t)
+
+	restoreBatch := pruneBatch
+	pruneBatch = 1
+	restoreBatches := maxPruneBatches
+	maxPruneBatches = 10
+	t.Cleanup(func() {
+		pruneBatch = restoreBatch
+		maxPruneBatches = restoreBatches
+	})
+
+	now := time.Now().UTC()
+	old := now.Add(-48 * time.Hour)
+	const rows = 5
+	for i := 0; i < rows; i++ {
+		if err := s.SaveUsageRecord(ctx, UsageRecord{
+			RequestID: "old-" + string(rune('a'+i)), Provider: "p", Source: "agent",
+			Outcome: OutcomeSuccess, ObservedAt: old.Add(time.Duration(i) * time.Nanosecond),
+		}); err != nil {
+			t.Fatalf("save old row: %v", err)
+		}
+		if err := s.SaveUsageRecord(ctx, UsageRecord{
+			RequestID: "fresh-" + string(rune('a'+i)), Provider: "p", Source: "agent",
+			Outcome: OutcomeSuccess, ObservedAt: now,
+		}); err != nil {
+			t.Fatalf("save fresh row: %v", err)
+		}
+	}
+
+	var gated int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(id) FROM usage_records WHERE observed_at < ?`, ts(old.Add(time.Hour))).Scan(&gated); err != nil {
+		t.Fatalf("read the gated row id: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TRIGGER usage_page_read_gate BEFORE DELETE ON usage_records
+		BEGIN
+			SELECT prune_gate(OLD.id);
+		END`); err != nil {
+		t.Fatalf("create the gate trigger: %v", err)
+	}
+	pruneGate.reached = make(chan struct{})
+	pruneGate.release = make(chan struct{})
+	pruneGate.once = sync.Once{}
+	pruneGate.blockID.Store(gated)
+	released := false
+	defer func() {
+		if !released {
+			close(pruneGate.release)
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Prune(ctx, Retention{UsageRecords: 24 * time.Hour}, now)
+		done <- err
+	}()
+	select {
+	case <-pruneGate.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pruner never reached the gated row")
+	}
+
+	page, err := s.QueryUsagePage(ctx, UsageQuery{Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryUsagePage during prune: %v", err)
+	}
+	fresh := 0
+	for _, rec := range page.Records {
+		if rec.ID == 0 || rec.RequestID == "" || rec.Provider != "p" || rec.Source != "agent" || rec.Outcome != OutcomeSuccess {
+			t.Fatalf("page returned a partially decoded row: %+v", rec)
+		}
+		if len(rec.RequestID) >= len("fresh-") && rec.RequestID[:len("fresh-")] == "fresh-" {
+			fresh++
+		}
+	}
+	if fresh != rows {
+		t.Fatalf("fresh rows in page = %d, want %d (page=%+v)", fresh, rows, page.Records)
+	}
+
+	close(pruneGate.release)
+	released = true
+	if err := <-done; err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+}
