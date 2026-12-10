@@ -66,10 +66,10 @@ func TestPublishPersistsAndRehydrates(t *testing.T) {
 	assert.Equal(t, 2, restarted.Get().Version)
 }
 
-// A failed persistence leaves the served state where it was: the endpoint must
-// not expose a version the database does not have, or a restart rolls back
-// under the plugin's version check.
-func TestPublishPersistenceFailureKeepsPreviousState(t *testing.T) {
+// A failed persistence must not leave an older decision served: it could
+// contradict the routing decision that was just returned. The state is
+// dropped (503) and the version counter does not advance.
+func TestPublishPersistenceFailureClearsServedState(t *testing.T) {
 	now := time.Now().UTC()
 	store := &fakeStore{}
 	p := NewPublisher().WithStore(store)
@@ -80,7 +80,7 @@ func TestPublishPersistenceFailureKeepsPreviousState(t *testing.T) {
 	err := p.Publish(context.Background(), doc(0, now, 600))
 	require.Error(t, err, "a failed persistence must be reported")
 
-	assert.Equal(t, 1, p.Get().Version, "the unpersisted version must not be served")
+	assert.Nil(t, p.Get(), "an older decision must not stay served after a failed publish")
 
 	// Once the store recovers the next publish continues from the last durable
 	// version, never from the one that failed.

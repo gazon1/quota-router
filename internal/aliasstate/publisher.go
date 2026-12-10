@@ -80,9 +80,11 @@ func (p *Publisher) Rehydrate(ctx context.Context) error {
 // If doc.Version is <= 0 it will be auto-assigned as lastVer+1.
 //
 // With a store attached the doc is persisted before it becomes the served
-// state: a failed write returns the error and leaves the previous doc in
-// place, so the endpoint never serves a version the database does not have
-// (which a restart would roll back under the plugin's version check).
+// state. A failed write returns the error and clears the served state: the
+// endpoint answers 503 instead of continuing to serve an older decision that
+// may contradict the routing decision just returned (fail closed, never
+// stale-but-plausible). The version counter is not advanced, so the next
+// publish reuses the version the failed one would have had.
 func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -100,6 +102,7 @@ func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 			return err
 		}
 		if err := p.store.SaveControllerState(ctx, StateKey, string(raw), p.now().UTC()); err != nil {
+			p.state = nil
 			return err
 		}
 	}
