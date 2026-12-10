@@ -158,6 +158,7 @@ func TestRehydrateCorruptStateIsAnError(t *testing.T) {
 		store *fakeStore
 	}{
 		{"read error", &fakeStore{readErr: errors.New("database is closed")}},
+		{"empty value", &fakeStore{values: map[string]string{StateKey: ""}}},
 		{"bad json", &fakeStore{values: map[string]string{StateKey: "{"}}},
 		{"invalid doc", &fakeStore{values: map[string]string{StateKey: `{"version":0}`}}},
 	} {

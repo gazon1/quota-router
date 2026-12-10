@@ -77,8 +77,13 @@ func (p *Publisher) Rehydrate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !ok || raw == "" {
+	if !ok {
 		return nil
+	}
+	if raw == "" {
+		// A present but empty value is corruption, not absence: resuming from
+		// version 0 would republish version 1 under the plugin.
+		return errors.New("alias state: persisted doc is empty")
 	}
 	var doc DecisionDoc
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
