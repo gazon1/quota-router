@@ -156,42 +156,91 @@ The generic `openai-chat` transport is viable. Add a public Codex Router hook th
 The hook is defined here as the quota-router side of the contract. The Codex
 Router side remains NO-GO until an upstream public extension point exists; this
 document is the specification that point must satisfy. No fork or standalone
-gateway is built on the basis of this document alone.
+gateway is built on the basis of this document alone. #168 is an architectural
+gate: gateway-specific enforcement details are only finalized after it decides
+LiteLLM vs Bifrost.
+
+### Two contracts, not one
+
+1. **Codex Router adapter contract (gateway-neutral):** pass the Go decision to
+   the exact outbound request of the selected central inference gateway.
+2. **Gateway enforcement contract (gateway-specific):** the gateway accepts the
+   decision identity, validates it, and constrains the actual upstream
+   deployment before any upstream I/O.
+
+Common rules (one decision per inference request, privacy, fail-closed, no
+global latest state) are identical for LiteLLM and Bifrost. The metadata
+transport and enforcement mechanism are implementation-specific and live with
+the chosen gateway.
 
 ### Hook identity
 
-- **Name:** `quota-router decision metadata` (request-scoped).
-- **Version:** `1` (matches `RouteRequestVersionV1` and the alias-slice plugin
-  contract version).
+- **Hook version:** `1` (independent of the routing request schema version and
+  the gateway metadata contract version; changes only on an incompatible change
+  to this hook API).
+- **Routing request schema version:** `RouteRequestVersionV1` (`1`).
+- **Gateway metadata contract version:** `1` (alias-slice plugin contract).
 - **Owner of route selection:** Go controller only. Codex Router is a protocol
   adapter.
 - **Scope:** opt-in, isolated to quota-managed routes (the CommandCode alias
-  routed through central LiteLLM). Non-managed providers are untouched.
+  routed through the selected central gateway). Non-managed providers are
+  untouched.
 
-### Lifecycle
+### Canonical routing endpoint
 
-Before every managed outbound LiteLLM inference request Codex Router must:
+Codex Router obtains a Go decision by calling exactly one canonical endpoint:
+`POST /v1/routing/select`. `POST /v1/route` is a documented backward-compatible
+alias of the same contract and must not be treated as a second, possibly
+different route. Request/response schema is `RouteRequestVersionV1`; unknown
+versions are rejected.
 
-1. Obtain a fresh Go decision by calling `POST /v1/routing/select` (or its
-   alias `POST /v1/route`) with the existing versioned routing request contract:
-   `version`, `session_id`, `capabilities`, optional `task_class`, `preference`,
-   `override`. Prompts, transcripts, tool arguments, reasoning or provider
-   output MUST NOT be sent.
-2. Receive `decision_id`, `session_id`, `selected_alias`, `selected_provider`,
-   `selected_deployment`.
-3. Attach `decision_id` and `session_id` to the exact outbound LiteLLM request
-   metadata (the same keys the alias-slice plugin reads). No other correlation
-   token is introduced.
-4. Preserve the selected alias/deployment through Responses-to-Chat-Completions
-   conversion and any other supported transport path. Codex Router may translate
-   model identifiers but MUST NOT select a different provider/model.
+### Alias / model / deployment binding (P1)
 
-A tool continuation, retry or second inference call in one Codex turn is a new
-managed inference request and therefore requires a new decision (or an explicitly
-documented same-decision continuation rule recorded before reuse). Tool
-execution itself is not a model request and creates no decision correlation.
-Decision correlation is never inherited implicitly from a prior request, a
-conversation object or a session-global "latest" state.
+Go is the sole owner of the managed `selected_alias`, `selected_provider` and
+`selected_deployment`. The contract is strict:
+
+- Codex Router receives the Go decision before dispatch.
+- The outbound `model` MUST equal the Go-selected managed alias. Codex Router
+  may translate model identifiers for protocol shape but MUST NOT choose a
+  different provider/model.
+- If the inbound managed request names an alias that differs from the
+  Go-selected managed alias, the request fails closed before dispatch.
+- The gateway MUST constrain the actual upstream deployment to the
+  Go-selected deployment and reject any mismatch.
+- Verification MUST inspect the actual upstream host/model/deployment and call
+  count, not only the inbound JSON or HTTP status.
+
+`decision_id` + `session_id` are the only correlation identifiers; no second
+ticket abstraction is introduced. `decision_id` identifies a decision, it is
+not by itself an authentication mechanism.
+
+### Decision lifecycle and identity
+
+Reuse the existing #154 contract for expiry, replay, restart and concurrency
+semantics; do not create a new ticket system. In particular:
+
+- One decision per actual outbound inference request. No implicit inheritance
+  from a prior request, conversation object or session-global latest state.
+- A decision's lifetime, expiry, replay and post-restart acceptance are defined
+  by #154 and applied unchanged here.
+- Parallel receipt of the same decision is governed by #154.
+
+Decision identity events:
+
+| Event | Decision |
+|---|---|
+| First inference request | New |
+| Next inference after tool result | New |
+| Second inference in the same turn | New |
+| New independent request | New |
+| Tool execution without a model call | None |
+| Retry before any possible dispatch | Only under a separately proven safe rule |
+| Retry after possible dispatch | Forbidden |
+| Continuation after partial stream | Forbidden |
+
+Same-decision continuation is NOT part of V1. Every managed inference request
+obtains a fresh decision unless a continuation rule is documented and proven
+first.
 
 ### Concurrency
 
@@ -200,34 +249,80 @@ A and B retain A/B correlation under deliberately interleaved route lookup and
 dispatch. There is no global latest-decision fallback and no shared mutable
 request state.
 
+### Retry and failover boundary
+
+- The managed route does not use independent provider/model failover.
+- Retry must never silently change the Go-selected alias.
+- Before dispatch, only a separately proven safe retry is allowed.
+- After a possible dispatch, retry is forbidden.
+- Actual provider call count must be asserted in tests.
+- If Codex Router's public configuration cannot express this, the managed
+  route is NO-GO rather than re-implementing its retry engine.
+
 ### Fail-closed
 
-Missing, malformed, expired, mismatched or unavailable decision correlation
-fails closed before any upstream provider call. No retry or failover occurs
-after ambiguous dispatch, partial stream or tool side effect.
+Missing, malformed, expired, mismatched, replayed or unavailable decision
+correlation fails closed before any upstream provider call. No retry or failover
+occurs after ambiguous dispatch, partial stream or tool side effect.
 
 ### Privacy and logging
 
-Ticket values (`decision_id`, `session_id`) are opaque and bounded (at most 256
-bytes, matching the controller limit). They are never logged in plaintext. No
-prompt, transcript, tool argument, reasoning or provider response reaches the
-Controller.
+Prompts, transcripts, tool arguments, reasoning and provider output MUST NOT
+reach the Controller; the Go request carries only the allowed routing metadata
+(session ID and declared capability/task metadata).
+
+Decision identifiers are opaque and bounded (at most 256 bytes). They are never
+logged in plaintext. Define an allowlist of fields permitted in diagnostics and
+require redaction of decision identifiers in HTTP access logs, debug logs,
+exception messages, tracing and gateway request dumps. No request content may
+appear in diagnostics or test fixtures.
 
 ### Transport
 
-The hook is attached to the actual managed LiteLLM dispatch, after the Go
-decision is resolved. Direct Responses-native forwarding remains disabled for the
-managed route. All managed request paths converge at this hook.
+The hook is attached to the actual managed gateway dispatch, after the Go
+decision is resolved. Direct Responses-native forwarding remains disabled for
+the managed route. All managed request paths converge at this hook. Protocol
+translation (including Responses-to-Chat-Completions) preserves the correlation
+metadata.
 
 ### Gateway neutrality
 
 The hook targets the selected central inference gateway, not LiteLLM forever.
-LiteLLM is the current baseline; if #168 selects Bifrost, the same Go decision
-lifecycle and privacy rules apply and Bifrost must reject invalid correlation
-before upstream I/O.
+LiteLLM is the current baseline until #168 reaches a GO decision. If Bifrost is
+selected, the same Go decision lifecycle and privacy rules apply and Bifrost
+must reject invalid correlation before upstream I/O. Do not finalize
+LiteLLM-specific mechanisms as irreversible public contract; treat them as the
+current implementation.
 
 ### Verification
 
-Pinned integration tests must prove Codex CLI -> Codex Router -> LiteLLM metadata
-preservation and assert actual upstream identity and call count. Existing
-non-managed Codex Router providers continue to work unchanged.
+Pinned integration tests must prove Codex CLI -> Codex Router -> gateway metadata
+preservation and assert actual upstream identity and call count. Required
+checks include:
+
+1. A and B with different decisions, interleaved dispatch.
+2. Two parallel inferences in one session.
+3. Two inferences in one Codex turn.
+4. Tool continuation.
+5. Wrong inbound alias.
+6. Wrong deployment.
+7. Expired/replayed/unknown decision.
+8. Controller unavailable.
+9. Gateway unavailable.
+10. Retry after ambiguous dispatch.
+11. Streaming cancellation.
+12. Non-managed provider unchanged.
+13. Multiple gateway workers where applicable.
+
+For every negative case, assert zero upstream calls, not only HTTP status.
+
+### What not to create
+
+- No second Go routing service.
+- No global decision cache or session-global latest decision.
+- No separate ticket database.
+- No second quota/freshness system.
+- No new Codex protocol gateway.
+- No custom retry/failover engine.
+- No universal plugin framework.
+- No mandatory Bifrost dependency before #168.
