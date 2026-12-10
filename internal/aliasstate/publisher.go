@@ -83,7 +83,7 @@ func (p *Publisher) Rehydrate(ctx context.Context) error {
 // state: a failed write returns the error and leaves the previous doc in
 // place, so the endpoint never serves a version the database does not have
 // (which a restart would roll back under the plugin's version check).
-func (p *Publisher) Publish(doc DecisionDoc) error {
+func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if doc.Version <= 0 {
@@ -99,7 +99,7 @@ func (p *Publisher) Publish(doc DecisionDoc) error {
 		if err != nil {
 			return err
 		}
-		if err := p.store.SaveControllerState(context.Background(), StateKey, string(raw), p.now().UTC()); err != nil {
+		if err := p.store.SaveControllerState(ctx, StateKey, string(raw), p.now().UTC()); err != nil {
 			return err
 		}
 	}

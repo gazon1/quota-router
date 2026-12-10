@@ -68,9 +68,11 @@ Mapping notes:
 - Malformed input and validation failures are `400`; an audit/state failure is
   `503`; a conflicting idempotency key is `409`; a busy database is `503` with
   `retryable: true` (the identity makes the retry safe).
-- Local authentication: every non-`/health` endpoint requires the bearer token
-  from `QUOTA_ROUTER_AUTH__TOKEN`; an unset token refuses every request. The
-  comparison is constant time.
+- Local authentication: every endpoint except `/health` requires the bearer token
+  from `QUOTA_ROUTER_AUTH__TOKEN`; an unset token refuses every request. The one
+  exception is `GET /v1/alias/state`, which stays open when no token is configured
+  (trusted-network deployment) and requires it otherwise. The comparison is
+  constant time.
 - No prompt/context fields are accepted or persisted: request bodies use closed
   field sets with unknown-field rejection.
 

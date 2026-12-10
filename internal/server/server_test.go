@@ -941,7 +941,7 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 // the controller is exposed beyond the trusted network.
 func TestAliasStateAuth(t *testing.T) {
 	pub := aliasstate.NewPublisher()
-	pub.Publish(aliasstate.DecisionDoc{ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"})
+	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"}))
 
 	for _, tc := range []struct {
 		name  string

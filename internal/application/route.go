@@ -224,7 +224,7 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
-	s.publishAliasDecisionDoc(decision, state)
+	s.publishAliasDecisionDoc(ctx, decision, state)
 	return decision, state, nil
 }
 
@@ -603,7 +603,7 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 // publishAliasDecisionDoc publishes the latest decision as a narrow DecisionDoc
 // for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher;
 // it never fails the routing decision.
-func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.SelectState) {
+func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) {
 	if s.aliasPublisher == nil {
 		return
 	}
@@ -636,7 +636,7 @@ func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.Se
 	if doc.ChosenDeployment == "" {
 		doc.ChosenDeployment = "__no_route__"
 	}
-	if err := s.aliasPublisher.Publish(doc); err != nil {
+	if err := s.aliasPublisher.Publish(ctx, doc); err != nil {
 		// The routing decision itself has succeeded; only the published copy
 		// is missing. The previous doc (or 503) stays served, which is the
 		// fail-closed outcome, and the error is visible instead of silent.

@@ -9,7 +9,7 @@ This is the recommended path to validate **goal items 1–2** for “real decide
 ## Preconditions
 
 - Controller has live or **controlled seeded** state so `RouteService.loadSelectState` is meaningful (poll cycles in sqlite/store). For deterministic tests you may seed DB rows consistent with `routing.Selector` inputs (providers/aliases as in your config and in LiteLLM model list).
-- `QUOTA_ROUTER_AUTH__TOKEN` set; calls to `/v1/routing/select` require bearer auth. `GET /v1/alias/state` is **unauthenticated** by current design (internal/trusted network only).
+- `QUOTA_ROUTER_AUTH__TOKEN` set; calls to `/v1/routing/select` require bearer auth. When the token is set, `GET /v1/alias/state` requires it too (the plugin sends it as `ALIAS_GO_TOKEN`); it is unauthenticated only when no token is configured (internal/trusted network).
 - Pinned LiteLLM image unchanged: `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3`.
 - Plugin env (typical): `ALIAS_GO_URL`, `ALIAS_POLL_SECONDS` (e.g. 0.2–1), audit paths optional. Keep `router_settings.num_retries: 0` for strict no-escape checks; test `num_retries: 1` separately (must stay on allowed chosen set).
 
