@@ -41,7 +41,9 @@ The plugin fetches this document on the request path, verifies that the returned
 
 Diagnostics are best-effort. `audit.jsonl` records the decision id, session id
 and outcome of each request and is written under one writer lock. `current.json`
-is only the last completed diagnostic snapshot, not a request history.
+is only the last completed diagnostic snapshot, not a request history. A failed
+audit batch is retained (bounded) for the next flush instead of being silently
+discarded.
 
 ## Why request-scoped
 

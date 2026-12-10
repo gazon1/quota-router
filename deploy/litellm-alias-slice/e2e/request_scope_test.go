@@ -59,7 +59,7 @@ func (s *stub) handler(w http.ResponseWriter, r *http.Request) {
 	s.lanes[lane]++
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"id":"chatcmpl-alias-e2e","object":"chat.completion","created":1700000000,"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-alias-e2e","object":"chat.completion","created":1700000000,"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"pong-%s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, lane)
 }
 
 func (s *stub) count(lane string) int {
@@ -131,7 +131,7 @@ func TestRequestScopedHandoffOnPinnedLiteLLM(t *testing.T) {
 			go func(routed agent.Routed) {
 				defer wg.Done()
 				<-start
-				errs <- proxyCall(ctx, client, routed)
+				errs <- proxyCall(ctx, client, routed, strings.TrimPrefix(routed.Alias, "alias-"))
 			}(routed)
 		}
 	}
@@ -249,12 +249,12 @@ func route(t *testing.T, ctx context.Context, client *agent.Client, session, ali
 
 func assertProxyCall(t *testing.T, ctx context.Context, client *agent.Client, routed agent.Routed, lane string) {
 	t.Helper()
-	if err := proxyCall(ctx, client, routed); err != nil {
+	if err := proxyCall(ctx, client, routed, lane); err != nil {
 		t.Fatalf("pinned LiteLLM alias %s: %v", routed.Alias, err)
 	}
 }
 
-func proxyCall(ctx context.Context, client *agent.Client, routed agent.Routed) error {
+func proxyCall(ctx context.Context, client *agent.Client, routed agent.Routed, lane string) error {
 	req, err := client.ProxyRequest(ctx, routed, []byte(`{"model":"ignored","messages":[{"role":"user","content":"ping"}]}`))
 	if err != nil {
 		return fmt.Errorf("build proxy request: %w", err)
@@ -268,8 +268,9 @@ func proxyCall(ctx context.Context, client *agent.Client, routed agent.Routed) e
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("pinned LiteLLM alias %s = %d: %s", routed.Alias, resp.StatusCode, body)
 	}
-	if !bytes.Contains(body, []byte("pong")) {
-		return fmt.Errorf("pinned LiteLLM alias %s response = %s", routed.Alias, body)
+	want := "pong-" + lane
+	if !bytes.Contains(body, []byte(want)) {
+		return fmt.Errorf("pinned LiteLLM alias %s reached the wrong upstream: got %s, want %q", routed.Alias, body, want)
 	}
 	return nil
 }

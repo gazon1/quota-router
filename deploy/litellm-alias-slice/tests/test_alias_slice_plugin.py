@@ -386,6 +386,24 @@ class AliasSlicePluginRunTest(unittest.TestCase):
                 json.loads((tmp / "current.json").read_text(encoding="utf-8")), dict
             )
 
+    def test_failed_audit_write_is_retried_on_the_next_flush(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            source = make_source(tmp)
+            source.remember({"decision_id": "d-retry", "session_id": "s1", "selected": A})
+            old_audit_file = mod.AUDIT_FILE
+            try:
+                mod.AUDIT_FILE = str(tmp / "missing" / "audit.jsonl")
+                source.flush()
+                self.assertFalse((tmp / "audit.jsonl").exists())
+                self.assertEqual(len(source.audit), 1, "the failed audit batch was discarded")
+                mod.AUDIT_FILE = old_audit_file
+                source.flush()
+            finally:
+                mod.AUDIT_FILE = old_audit_file
+            records = read_audit(tmp)
+            self.assertEqual([rec["decision_id"] for rec in records], ["d-retry"])
+
     def test_concurrent_requests_keep_per_request_audit_results(self):
         docs = {
             "good": state_doc(chosen=A, decision_id="good", session_id="s-good"),

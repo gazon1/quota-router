@@ -64,6 +64,7 @@ def _positive_seconds(value: object, default: float) -> float:
 
 
 GO_TIMEOUT_SECONDS = _positive_seconds(os.environ.get("ALIAS_GO_TIMEOUT_SECONDS", "5"), 5.0)
+AUDIT_BUFFER_LIMIT = 1000
 
 
 class DecisionSource:
@@ -119,25 +120,26 @@ class DecisionSource:
             self.audit.append(record)
 
     def flush(self) -> None:
-        with self.lock:
-            audit = list(self.audit)
-            self.audit.clear()
-            reads = list(self.reads)
-            self.reads.clear()
-            state = self.last
-            error = self.error
-            request_file_reads = self.request_file_reads
         # current.json is best-effort "last completed" diagnostics, never a
         # request history. audit.jsonl carries each request's decision identity
         # and outcome.
         with self.write_lock:
+            with self.lock:
+                audit = list(self.audit)
+                self.audit.clear()
+                reads = list(self.reads)
+                self.reads.clear()
+                state = self.last
+                error = self.error
+                request_file_reads = self.request_file_reads
+            audit_failed = False
             if audit:
                 try:
                     with open(AUDIT_FILE, "a", encoding="utf-8") as handle:
                         for record in audit:
                             handle.write(json.dumps(record, sort_keys=True) + "\n")
                 except OSError:
-                    pass
+                    audit_failed = True
             if reads:
                 try:
                     with open(READS_FILE, "a", encoding="utf-8") as handle:
@@ -160,6 +162,10 @@ class DecisionSource:
                 os.replace(tmp, CURRENT_FILE)
             except OSError:
                 pass
+            if audit_failed:
+                # Keep a bounded failed batch for the next successful flush.
+                with self.lock:
+                    self.audit = (audit + self.audit)[-AUDIT_BUFFER_LIMIT:]
 
     def close(self) -> None:
         self.flush()
