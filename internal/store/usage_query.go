@@ -28,21 +28,11 @@ type UsageQuery struct {
 	// DecisionIDs narrows the events to the attempts that were routed by one of
 	// these decisions. Empty matches any decision.
 	DecisionIDs []string
-	// DecisionID is a single-decision convenience form of DecisionIDs.
-	DecisionID string
 	// RequestIDs narrows the events to attempts of these requests.
 	RequestIDs []string
-	// RequestID is a single-request convenience form of RequestIDs.
-	RequestID string
 	// Limit bounds how many events are returned. Zero uses the default, and
 	// the default is capped: a query never reads the whole table.
 	Limit int
-	// Offset skips this many rows before returning. Used for bounded
-	// pagination; negative values are treated as zero.
-	Offset int
-	// AllowOverfetch permits one extra row for has-more detection. It is an
-	// internal pagination aid and does not change the public page-size cap.
-	AllowOverfetch bool
 	// CursorObservedAt and CursorID, when HasCursor is true, restrict the
 	// result to rows strictly older than the cursor in the deterministic
 	// (observed_at DESC, id DESC) order.
@@ -50,6 +40,11 @@ type UsageQuery struct {
 	CursorID         int64
 	HasCursor        bool
 }
+
+// UsageTimestamp formats a usage timestamp in the fixed-width UTC form the
+// usage columns use. Pagination cursors must use the same form or an
+// RFC 3339 comparison can disagree with the stored text.
+func UsageTimestamp(t time.Time) string { return ts(t) }
 
 const (
 	// defaultUsageQueryLimit is what a query without a limit returns.
@@ -137,23 +132,37 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // late describes an earlier moment, and a consumer sorting by insertion order
 // would read it as the newest event.
 func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRecord, error) {
-	maxLimit := MaxUsageQueryLimit
-	if q.AllowOverfetch {
-		maxLimit = MaxUsageQueryLimit + 1
+	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	return s.queryUsageRecords(ctx, q, limit)
+}
+
+// UsagePage is one bounded page of usage history. HasMore says the caller may
+// request another page; it is determined by reading one row past the page
+// size, so it does not leak the overfetch into the public query shape.
+type UsagePage struct {
+	Records []UsageRecord
+	HasMore bool
+}
+
+// QueryUsagePage returns at most q.Limit records and says whether another page
+// exists. The lookahead row is never returned to the caller.
+func (s *Store) QueryUsagePage(ctx context.Context, q UsageQuery) (UsagePage, error) {
+	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	records, err := s.queryUsageRecords(ctx, q, limit+1)
+	if err != nil {
+		return UsagePage{}, err
 	}
-	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, maxLimit)
-	offset := q.Offset
-	if offset < 0 {
-		offset = 0
+	hasMore := len(records) > limit
+	if hasMore {
+		records = records[:limit]
 	}
-	decisionIDs := append([]string{}, q.DecisionIDs...)
-	if q.DecisionID != "" {
-		decisionIDs = append(decisionIDs, q.DecisionID)
-	}
-	requestIDs := append([]string{}, q.RequestIDs...)
-	if q.RequestID != "" {
-		requestIDs = append(requestIDs, q.RequestID)
-	}
+	return UsagePage{Records: records, HasMore: hasMore}, nil
+}
+
+// queryUsageRecords applies the shared filters and cursor to one bounded read.
+// limit is already capped by the caller; the page read asks for one extra row
+// while the ordinary read asks for exactly its limit.
+func (s *Store) queryUsageRecords(ctx context.Context, q UsageQuery, limit int) ([]UsageRecord, error) {
 	var (
 		where []string
 		args  []any
@@ -179,28 +188,29 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 		where = append(where, "error_class = ?")
 		args = append(args, string(q.ErrorClass))
 	}
-	if len(decisionIDs) > 0 {
-		where = append(where, "decision_id IN ("+placeholders(len(decisionIDs))+")")
-		for _, id := range decisionIDs {
+	if len(q.DecisionIDs) > 0 {
+		where = append(where, "decision_id IN ("+placeholders(len(q.DecisionIDs))+")")
+		for _, id := range q.DecisionIDs {
 			args = append(args, id)
 		}
 	}
-	if len(requestIDs) > 0 {
-		where = append(where, "request_id IN ("+placeholders(len(requestIDs))+")")
-		for _, id := range requestIDs {
+	if len(q.RequestIDs) > 0 {
+		where = append(where, "request_id IN ("+placeholders(len(q.RequestIDs))+")")
+		for _, id := range q.RequestIDs {
 			args = append(args, id)
 		}
 	}
 	if q.HasCursor {
 		where = append(where, "(observed_at < ? OR (observed_at = ? AND id < ?))")
-		args = append(args, q.CursorObservedAt.UTC().Format(time.RFC3339Nano), q.CursorObservedAt.UTC().Format(time.RFC3339Nano), q.CursorID)
+		cursorTime := ts(q.CursorObservedAt)
+		args = append(args, cursorTime, cursorTime, q.CursorID)
 	}
 	query := `SELECT ` + usageColumns + ` FROM usage_records`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY observed_at DESC, id DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
+	query += " ORDER BY observed_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

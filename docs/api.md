@@ -260,12 +260,16 @@ first, with bounded pagination. Query parameters:
 - `outcome`, `error_class` — normalized enum values; unknown values are rejected.
 - `decision_id` (or comma-separated `decision_ids`), `request_id` (or `request_ids`).
 - `limit` — page size; defaults to 100 and is capped at 1000.
-- `offset` — zero-based offset (unstable under concurrent inserts).
 - `cursor` — opaque keyset token returned by a previous response; pass it back unchanged.
 
-Response: `{"usage":[...], "limit":N, "offset":M}` plus `next_offset` and
-`next_cursor` when another full page may exist. Missing token counts, decision
-IDs, timing and error classes remain absent rather than fabricated.
+Response: `{"usage":[...], "limit":N}` plus `next_cursor` when another page
+exists. There is no offset pagination and no `next_offset`: the cursor is the
+only continuation mechanism, and it is ordered by `(observed_at DESC, id DESC)`.
+When following `next_cursor`, repeat the same filters as the first request.
+Pagination is keyset-based, so rows inserted between HTTP requests do not shift
+the pages; a page is not a single snapshot, however, and retention may remove
+rows between requests. Missing token counts, decision IDs, timing and error
+classes remain absent rather than fabricated.
 
 ### `POST /v1/sessions/{id}/release`
 

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -349,4 +350,262 @@ func TestDuplicateUsageReportIsCountedOnce(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, w.Code, "a repeated report is still a success: %s", w.Body)
 
 	assert.Equal(t, 1, obs.count(), "the repeated report was counted twice")
+}
+
+type usageHistoryResponse struct {
+	Usage      []usageItem `json:"usage"`
+	Limit      int         `json:"limit"`
+	NextCursor string      `json:"next_cursor"`
+}
+
+func newUsageHistoryServer(t *testing.T) (*Server, *store.Store) {
+	t.Helper()
+	st, err := store.Open(store.Config{Path: filepath.Join(t.TempDir(), "usage-history.db")},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err, "store.Open")
+	t.Cleanup(func() { st.Close() })
+	require.NoError(t, st.Migrate(context.Background()), "Migrate")
+	return New(nil, Options{Usage: st, AuthToken: testToken}), st
+}
+
+func getUsage(t *testing.T, srv *Server, token, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func decodeUsageHistory(t *testing.T, w *httptest.ResponseRecorder) usageHistoryResponse {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var body usageHistoryResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), "body: %s", w.Body.String())
+	return body
+}
+
+func usageRequestIDs(items []usageItem) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.RequestID)
+	}
+	return out
+}
+
+func TestUsageHistoryRequiresToken(t *testing.T) {
+	srv, _ := newUsageHistoryServer(t)
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"no token", ""},
+		{"wrong token", "wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := getUsage(t, srv, tc.token, "/v1/usage")
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+		})
+	}
+
+	noTokenServer := New(nil, Options{})
+	w := getUsage(t, noTokenServer, testToken, "/v1/usage")
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "an unconfigured token must refuse history too")
+}
+
+func TestUsageHistoryEmptyAndUnavailable(t *testing.T) {
+	srv, _ := newUsageHistoryServer(t)
+	body := decodeUsageHistory(t, getUsage(t, srv, testToken, "/v1/usage"))
+	assert.Empty(t, body.Usage)
+	assert.Equal(t, store.DefaultUsageQueryLimit, body.Limit)
+	assert.Empty(t, body.NextCursor)
+
+	unavailable := New(nil, Options{AuthToken: testToken})
+	w := getUsage(t, unavailable, testToken, "/v1/usage")
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+func TestUsageHistoryFilters(t *testing.T) {
+	srv, st := newUsageHistoryServer(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	records := []store.UsageRecord{
+		{RequestID: "r-1", Attempt: 1, Provider: "minimax", Model: "mm-fast", TaskClass: "coding",
+			Source: "agent", Outcome: store.OutcomeSuccess, DecisionID: "dec-1", ObservedAt: base},
+		{RequestID: "r-2", Attempt: 1, Provider: "commandcode", Model: "cc-fast", TaskClass: "routine",
+			Source: "litellm.callback", Outcome: store.OutcomePartialStream, ErrorClass: store.ErrorNetwork,
+			DecisionID: "dec-2", ObservedAt: base.Add(time.Minute)},
+		{RequestID: "r-3", Attempt: 1, Provider: "minimax", Model: "mm-slow", TaskClass: "coding",
+			Source: "agent", Outcome: store.OutcomeUnknown, ObservedAt: base.Add(2 * time.Minute)},
+	}
+	for _, rec := range records {
+		require.NoError(t, st.SaveUsageRecord(ctx, rec), "SaveUsageRecord %s", rec.RequestID)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		want []string
+	}{
+		{"provider", "/v1/usage?provider=minimax", []string{"r-3", "r-1"}},
+		{"model", "/v1/usage?model=mm-fast", []string{"r-1"}},
+		{"alias", "/v1/usage?alias=cc-fast", []string{"r-2"}},
+		{"task class", "/v1/usage?task_class=coding", []string{"r-3", "r-1"}},
+		{"outcome", "/v1/usage?outcome=PARTIAL_STREAM", []string{"r-2"}},
+		{"error class", "/v1/usage?error_class=network", []string{"r-2"}},
+		{"decision id", "/v1/usage?decision_id=dec-1", []string{"r-1"}},
+		{"decision ids", "/v1/usage?decision_ids=dec-1%2Cdec-2", []string{"r-2", "r-1"}},
+		{"request id", "/v1/usage?request_id=r-1", []string{"r-1"}},
+		{"request ids", "/v1/usage?request_ids=r-2%2Cr-3", []string{"r-3", "r-2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := decodeUsageHistory(t, getUsage(t, srv, testToken, tc.path))
+			assert.Equal(t, tc.want, usageRequestIDs(body.Usage))
+		})
+	}
+
+	since := base.Add(time.Minute).Format(time.RFC3339)
+	until := base.Add(2 * time.Minute).Format(time.RFC3339)
+	body := decodeUsageHistory(t, getUsage(t, srv, testToken,
+		"/v1/usage?since="+url.QueryEscape(since)+"&until="+url.QueryEscape(until)))
+	assert.Equal(t, []string{"r-3", "r-2"}, usageRequestIDs(body.Usage), "inclusive time window")
+}
+
+func TestUsageHistoryPaginationWithEqualTimestamps(t *testing.T) {
+	srv, st := newUsageHistoryServer(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 13, 0, 0, 0, time.UTC)
+	records := []store.UsageRecord{
+		{RequestID: "same-1", Attempt: 1, Provider: "p", Source: "agent", Outcome: store.OutcomeSuccess, ObservedAt: base},
+		{RequestID: "same-2", Attempt: 1, Provider: "p", Source: "agent", Outcome: store.OutcomeSuccess, ObservedAt: base},
+		{RequestID: "same-3", Attempt: 1, Provider: "p", Source: "agent", Outcome: store.OutcomeSuccess, ObservedAt: base},
+		{RequestID: "fraction-1", Attempt: 1, Provider: "p", Source: "agent", Outcome: store.OutcomeSuccess, ObservedAt: base.Add(123 * time.Millisecond)},
+		{RequestID: "fraction-2", Attempt: 1, Provider: "p", Source: "agent", Outcome: store.OutcomeSuccess, ObservedAt: base.Add(123*time.Millisecond + 456*time.Nanosecond)},
+	}
+	for _, rec := range records {
+		require.NoError(t, st.SaveUsageRecord(ctx, rec), "SaveUsageRecord %s", rec.RequestID)
+	}
+
+	var (
+		seen     []string
+		cursor   string
+		first    = true
+		want     = []string{"fraction-2", "fraction-1", "same-3", "same-2", "same-1"}
+		inserted = false
+	)
+	for {
+		path := "/v1/usage?limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		body := decodeUsageHistory(t, getUsage(t, srv, testToken, path))
+		seen = append(seen, usageRequestIDs(body.Usage)...)
+		if first {
+			// A row inserted after page one must not shift or duplicate the
+			// already-read page; the cursor establishes the page boundary.
+			require.NoError(t, st.SaveUsageRecord(ctx, store.UsageRecord{
+				RequestID: "inserted-later", Attempt: 1, Provider: "p", Source: "agent",
+				Outcome: store.OutcomeSuccess, ObservedAt: base.Add(time.Hour),
+			}), "insert between pages")
+			inserted = true
+			first = false
+		}
+		if body.NextCursor == "" {
+			break
+		}
+		cursor = body.NextCursor
+	}
+	assert.True(t, inserted)
+	assert.Equal(t, want, seen, "each keyset page must be disjoint and complete")
+
+	// The newest row omitted from the first cursor walk is visible in a fresh
+	// first page, proving the key belongs to pagination rather than the filter.
+	body := decodeUsageHistory(t, getUsage(t, srv, testToken, "/v1/usage?limit=1"))
+	assert.Equal(t, []string{"inserted-later"}, usageRequestIDs(body.Usage))
+}
+
+func TestUsageHistoryRejectsAmbiguousAndInvalidQuery(t *testing.T) {
+	srv, _ := newUsageHistoryServer(t)
+	paths := []string{
+		"/v1/usage?offset=1",
+		"/v1/usage?unknown=value",
+		"/v1/usage?limit=1&limit=2",
+		"/v1/usage?limit=not-a-number",
+		"/v1/usage?limit=-1",
+		"/v1/usage?since=not-a-time",
+		"/v1/usage?since=2026-12-10T12%3A00%3A00Z&until=2026-12-10T11%3A00%3A00Z",
+		"/v1/usage?outcome=BOGUS",
+		"/v1/usage?task_class=teleportation",
+		"/v1/usage?error_class=weird",
+		"/v1/usage?model=mm&alias=mm",
+		"/v1/usage?decision_id=dec-1&decision_ids=dec-2",
+		"/v1/usage?request_id=req-1&request_ids=req-2",
+		"/v1/usage?cursor=not-base64",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			w := getUsage(t, srv, testToken, path)
+			assert.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+			var body errorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, errorCodeInvalidRequest, body.Error.Code)
+		})
+	}
+
+	body := decodeUsageHistory(t, getUsage(t, srv, testToken, "/v1/usage?limit=5000"))
+	assert.Equal(t, store.MaxUsageQueryLimit, body.Limit)
+}
+
+type failingUsageReader struct {
+	err error
+}
+
+func (f failingUsageReader) QueryUsageRecords(context.Context, store.UsageQuery) ([]store.UsageRecord, error) {
+	return nil, f.err
+}
+
+func TestUsageHistoryReadErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"busy", fmt.Errorf("read: %w", store.ErrBusy), http.StatusServiceUnavailable},
+		{"internal", errors.New("boom"), http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := New(nil, Options{UsageReader: failingUsageReader{err: tc.err}, AuthToken: testToken})
+			w := getUsage(t, srv, testToken, "/v1/usage")
+			assert.Equal(t, tc.want, w.Code)
+			assert.NotContains(t, w.Body.String(), "boom", "internal error leaked: %s", w.Body.String())
+		})
+	}
+}
+
+func TestUsageHistoryResponseHidesInternalIDAndMissingValues(t *testing.T) {
+	srv, st := newUsageHistoryServer(t)
+	require.NoError(t, st.SaveUsageRecord(context.Background(), store.UsageRecord{
+		RequestID: "req-null", Attempt: 1, Provider: "minimax", Source: "litellm.callback",
+		Outcome: store.OutcomeUnknown, ObservedAt: time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC),
+	}), "SaveUsageRecord")
+
+	w := getUsage(t, srv, testToken, "/v1/usage")
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var envelope struct {
+		Usage []map[string]json.RawMessage `json:"usage"`
+		Limit int                          `json:"limit"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &envelope), "body: %s", w.Body.String())
+	require.Len(t, envelope.Usage, 1)
+	item := envelope.Usage[0]
+	assert.NotContains(t, item, "id", "the internal row id must not be exposed")
+	for _, key := range []string{"input_tokens", "input_provenance", "output_tokens", "output_provenance", "decision_id", "error_class"} {
+		assert.NotContains(t, item, key, "missing %s must stay absent", key)
+	}
+	var outcome string
+	require.NoError(t, json.Unmarshal(item["outcome"], &outcome))
+	assert.Equal(t, string(store.OutcomeUnknown), outcome)
 }

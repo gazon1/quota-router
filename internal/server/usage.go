@@ -13,11 +13,12 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	"strconv"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -267,23 +268,35 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		effectiveLimit = store.MaxUsageQueryLimit
 	}
 
-	pageLimit := effectiveLimit
-	q.Limit = pageLimit + 1
-	q.AllowOverfetch = true
-	records, err := reader.QueryUsageRecords(r.Context(), q)
-	if err != nil {
-		if errors.Is(err, store.ErrBusy) {
-			s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "database busy, retry", true)
+	q.Limit = effectiveLimit
+	var (
+		records []store.UsageRecord
+		hasMore bool
+	)
+	if pageReader, ok := reader.(interface {
+		QueryUsagePage(context.Context, store.UsageQuery) (store.UsagePage, error)
+	}); ok {
+		page, err := pageReader.QueryUsagePage(r.Context(), q)
+		if err != nil {
+			s.writeUsageReadError(w, r, err)
 			return
 		}
-		s.log.ErrorContext(r.Context(), "list usage records", "error", err)
-		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "could not read usage history", false)
-		return
-	}
-
-	hasMore := len(records) > pageLimit
-	if hasMore && len(records) > pageLimit {
-		records = records[:pageLimit]
+		records = page.Records
+		hasMore = page.HasMore
+	} else {
+		// Keep the narrow UsageReader seam compatible for callers that only
+		// read records. The real store uses QueryUsagePage so the row cap still
+		// applies while the handler needs one lookahead row to set has-more.
+		q.Limit = effectiveLimit + 1
+		records, err = reader.QueryUsageRecords(r.Context(), q)
+		if err != nil {
+			s.writeUsageReadError(w, r, err)
+			return
+		}
+		hasMore = len(records) > effectiveLimit
+		if hasMore {
+			records = records[:effectiveLimit]
+		}
 	}
 	items := make([]usageItem, 0, len(records))
 	for _, rec := range records {
@@ -293,42 +306,37 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		"usage": items,
 		"limit": effectiveLimit,
 	}
-	if hasMore && effectiveLimit > 0 {
-		next := q.Offset + len(records)
-		resp["next_offset"] = next
-		resp["next_cursor"] = fmt.Sprintf("%d", next)
-		if len(records) > 0 {
-			last := records[len(records)-1]
-			cursor := base64.RawURLEncoding.EncodeToString([]byte(last.ObservedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)))
-			resp["next_cursor"] = cursor
-		}
+	if hasMore && len(records) > 0 {
+		last := records[len(records)-1]
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(store.UsageTimestamp(last.ObservedAt) + "|" + strconv.FormatInt(last.ID, 10)))
+		resp["next_cursor"] = cursor
 	}
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
 type usageItem struct {
-	RequestID          string            `json:"request_id,omitempty"`
-	Attempt            int               `json:"attempt,omitempty"`
-	EventID            string            `json:"event_id,omitempty"`
-	SchemaVersion      int               `json:"schema_version,omitempty"`
-	Provider           string            `json:"provider"`
-	Model              string            `json:"model,omitempty"`
-	TaskClass          string            `json:"task_class,omitempty"`
-	RouteSource        string            `json:"route_source,omitempty"`
-	InputTokens        *int              `json:"input_tokens,omitempty"`
-	InputProvenance     string            `json:"input_provenance,omitempty"`
-	OutputTokens       *int              `json:"output_tokens,omitempty"`
-	OutputProvenance   string            `json:"output_provenance,omitempty"`
-	Source             string            `json:"source,omitempty"`
-	Outcome            string            `json:"outcome"`
-	ErrorClass         string            `json:"error_class,omitempty"`
-	StreamState        string            `json:"stream_state,omitempty"`
-	TTFTMS             *int64            `json:"ttft_ms,omitempty"`
-	LatencyMS          *int64            `json:"latency_ms,omitempty"`
-	DecisionID         string            `json:"decision_id,omitempty"`
-	ObservedAt         time.Time         `json:"observed_at"`
-	ObservedAtReported bool              `json:"observed_at_reported,omitempty"`
-	ReceivedAt         time.Time         `json:"received_at"`
+	RequestID          string    `json:"request_id,omitempty"`
+	Attempt            int       `json:"attempt,omitempty"`
+	EventID            string    `json:"event_id,omitempty"`
+	SchemaVersion      int       `json:"schema_version,omitempty"`
+	Provider           string    `json:"provider"`
+	Model              string    `json:"model,omitempty"`
+	TaskClass          string    `json:"task_class,omitempty"`
+	RouteSource        string    `json:"route_source,omitempty"`
+	InputTokens        *int      `json:"input_tokens,omitempty"`
+	InputProvenance    string    `json:"input_provenance,omitempty"`
+	OutputTokens       *int      `json:"output_tokens,omitempty"`
+	OutputProvenance   string    `json:"output_provenance,omitempty"`
+	Source             string    `json:"source,omitempty"`
+	Outcome            string    `json:"outcome"`
+	ErrorClass         string    `json:"error_class,omitempty"`
+	StreamState        string    `json:"stream_state,omitempty"`
+	TTFTMS             *int64    `json:"ttft_ms,omitempty"`
+	LatencyMS          *int64    `json:"latency_ms,omitempty"`
+	DecisionID         string    `json:"decision_id,omitempty"`
+	ObservedAt         time.Time `json:"observed_at"`
+	ObservedAtReported bool      `json:"observed_at_reported,omitempty"`
+	ReceivedAt         time.Time `json:"received_at"`
 }
 
 func usageItemFromRecord(rec store.UsageRecord) usageItem {
@@ -362,8 +370,34 @@ func usageItemFromRecord(rec store.UsageRecord) usageItem {
 	}
 }
 
+func (s *Server) writeUsageReadError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrBusy) {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "database busy, retry", true)
+		return
+	}
+	s.log.ErrorContext(r.Context(), "list usage records", "error", err)
+	s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "could not read usage history", false)
+}
+
 func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
-	v := r.URL.Query()
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return store.UsageQuery{}, errors.New("invalid query string")
+	}
+	allowed := map[string]bool{
+		"since": true, "until": true, "provider": true, "model": true, "alias": true,
+		"task_class": true, "outcome": true, "error_class": true,
+		"decision_id": true, "decision_ids": true, "request_id": true, "request_ids": true,
+		"limit": true, "cursor": true,
+	}
+	for name, values := range v {
+		if !allowed[name] {
+			return store.UsageQuery{}, fmt.Errorf("unknown query parameter %q", name)
+		}
+		if len(values) != 1 {
+			return store.UsageQuery{}, fmt.Errorf("query parameter %q must be specified once", name)
+		}
+	}
 	q := store.UsageQuery{}
 
 	parseTime := func(name string) (time.Time, error) {
@@ -426,13 +460,13 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 		if strings.TrimSpace(v.Get("decision_ids")) != "" {
 			return q, errors.New("decision_id and decision_ids cannot be used together")
 		}
-		q.DecisionID = did
+		q.DecisionIDs = []string{did}
 	}
 	if rid := strings.TrimSpace(v.Get("request_id")); rid != "" {
 		if strings.TrimSpace(v.Get("request_ids")) != "" {
 			return q, errors.New("request_id and request_ids cannot be used together")
 		}
-		q.RequestID = rid
+		q.RequestIDs = []string{rid}
 	}
 	if raw := strings.TrimSpace(v.Get("decision_ids")); raw != "" {
 		parts := strings.Split(raw, ",")
@@ -511,8 +545,6 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 		q.CursorID = id
 		q.HasCursor = true
 	}
-	q.Offset = 0
-
 	return q, nil
 }
 
