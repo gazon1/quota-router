@@ -293,7 +293,7 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		resp["next_cursor"] = fmt.Sprintf("%d", next)
 		if len(records) > 0 {
 			last := records[len(records)-1]
-			cursor := base64.StdEncoding.EncodeToString([]byte(last.ObservedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)))
+			cursor := base64.RawURLEncoding.EncodeToString([]byte(last.ObservedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)))
 			resp["next_cursor"] = cursor
 		}
 	}
@@ -469,6 +469,10 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 
 	offset := 0
 	cursor := strings.TrimSpace(v.Get("cursor"))
+	hasOffsetParam := strings.TrimSpace(v.Get("offset")) != ""
+	if cursor != "" && hasOffsetParam {
+		return q, errors.New("cursor and offset cannot be used together")
+	}
 	if cursor != "" {
 		// Integer cursor: legacy offset pagination.
 		if n, err := strconv.Atoi(cursor); err == nil {
