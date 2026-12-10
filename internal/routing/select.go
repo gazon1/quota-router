@@ -38,9 +38,6 @@ type Decision struct {
 	// DecisionID is a stable identifier derived from the decision inputs and
 	// outcome. Identical inputs, state, and policy version produce the same ID.
 	DecisionID string `json:"decision_id"`
-	// Ticket is an opaque, bounded-lifetime correlation handle for the exact
-	// request decision. LiteLLM must present it to narrow candidates.
-	Ticket string `json:"ticket,omitempty"`
 	// PolicyVersion identifies the selection policy that produced this decision.
 	PolicyVersion string `json:"policy_version"`
 	// Reasons describes why the selected candidate was chosen.
