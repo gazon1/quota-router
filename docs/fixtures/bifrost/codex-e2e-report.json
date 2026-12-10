@@ -1,0 +1,26 @@
+{
+  "issue": 168,
+  "date": "2026-12-11",
+  "codex_cli": "0.174.0",
+  "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7)",
+  "gateway": "static Bifrost transports/v2.9.0 with embedded quota-decision hook",
+  "controller": "actual quota-controller with a seeded manual free-coding alias",
+  "decision": {
+    "decision_id": "fe075495fcf4489b885e5aca",
+    "session_id": "sess-e2e",
+    "selected_alias": "free-coding",
+    "selected_provider": "commandcode-account-a",
+    "chosen_deployment": "commandcode-account-a/stealth/glyph-cluster:free"
+  },
+  "transport": {
+    "headers": ["x-qr-did", "x-qr-sid"],
+    "note": "The decision was pre-issued by the Go controller and attached to the Codex Router generic provider as static headers for this single-dispatch proof."
+  },
+  "result": {
+    "gateway_status": 200,
+    "gateway_user_agent": "codex-router/0.6.0",
+    "response_marker": "codex-bifrost-e2e-ok"
+  },
+  "caveat": "Codex Router does not yet acquire a fresh decision per inference dispatch. The #165 dynamic decision-acquisition hook remains open; this proof covers the full CLI -> Router -> Bifrost -> CommandCode transport and enforcement path with a pre-issued decision.",
+  "content_policy": "No prompt, transcript, tool payload, reasoning text, credential or provider response content is stored."
+}

@@ -1,0 +1,20 @@
+{
+  "issue": 168,
+  "date": "2026-12-11",
+  "provider": "commandcode-account-a",
+  "real_provider": true,
+  "fault_injection": "transparent HTTP CONNECT proxy cut the upstream TLS stream after 4096 bytes",
+  "proxy": {
+    "connections": 3,
+    "server_bytes": 4922,
+    "cut": true
+  },
+  "gateway_result": {
+    "http_status": 502,
+    "error_type": "provider_connection_failed",
+    "message": "provider closed the stream before sending a completion marker (upstream connection ended mid-stream)",
+    "stream_truncated": true,
+    "retry_observed": false
+  },
+  "content_policy": "No prompt or provider response content is stored."
+}

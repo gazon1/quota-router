@@ -1,0 +1,35 @@
+{
+  "issue": 168,
+  "date": "2026-12-11",
+  "codex_cli": "0.174.0",
+  "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7)",
+  "reference_patch": "deploy/bifrost-spike/codex-router-dynamic-hook.patch",
+  "flow": "Codex CLI -> Codex Router per-dispatch hook -> static Bifrost -> real CommandCode",
+  "decision": {
+    "decision_id": "6c88380a5add6690fc65cc5c",
+    "session_id": "sess-dyn-e2e",
+    "selected_alias": "free-coding",
+    "selected_provider": "commandcode-account-a",
+    "chosen_deployment": "commandcode-account-a/stealth/glyph-cluster:free"
+  },
+  "router": {
+    "status": 200,
+    "total_ms": 10353,
+    "upstream_ms": 10068,
+    "out_tokens": 8
+  },
+  "usage": {
+    "request_id": "26c72d2f-9632-42a1-ae93-da215ae8e727",
+    "attempt": 1,
+    "provider": "commandcode-account-a",
+    "model": "stealth/glyph-cluster:free",
+    "input_tokens": 12383,
+    "output_tokens": 63,
+    "source": "bifrost.quota_decision",
+    "outcome": "SUCCESS",
+    "stream_state": "complete"
+  },
+  "decision_acquisition": "The reference hook called POST /v1/routing/select for the outbound dispatch, then read the chosen deployment from the decision endpoint and attached x-qr-did/x-qr-sid to the Bifrost request. No pre-issued decision header was used.",
+  "later_requests": "After the free-tier budget was exhausted, later dispatches received the real CommandCode 429; the hook still issued a fresh Go decision per outbound request.",
+  "content_policy": "No prompt, transcript, tool payload, reasoning text, credential or provider response content is stored."
+}

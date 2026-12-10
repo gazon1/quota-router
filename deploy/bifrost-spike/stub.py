@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Controller + two-instance upstream double for the Bifrost #168 spike.
+
+Each upstream instance has its own path (/a, /b), credential and recorded call
+list. The controller returns instance-qualified deployment identities. Only
+routing metadata and call counts are recorded; prompts are never stored.
+"""
+import json
+import os
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOCK = threading.Lock()
+STATE = {
+    "calls": [],
+    "controller": [],
+    "disconnects": 0,
+    "complete": 0,
+    "usage": [],
+    "behavior": {
+        "a": {"status": 0, "mode": "ok"},
+        "b": {"status": 0, "mode": "ok"},
+    },
+}
+
+
+def decision_for(decision_id, session_id):
+    now = time.time()
+    doc = {
+        "version": 1,
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "max_age_seconds": 600,
+        "chosen_deployment": "stub-account-a/anything",
+        "decision_id": decision_id,
+        "session_id": session_id,
+    }
+    if decision_id == "dec-a" and session_id == "sess-a":
+        return 200, doc
+    if decision_id == "dec-b" and session_id == "sess-b":
+        doc["chosen_deployment"] = "stub-account-b/anything"
+        return 200, doc
+    if decision_id == "dec-real" and session_id == "sess-real":
+        doc["chosen_deployment"] = "commandcode-account-a/stealth/glyph-cluster:free"
+        return 200, doc
+    if decision_id == "dec-expired" and session_id == "sess-a":
+        doc["observed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1200))
+        return 200, doc
+    if decision_id == "dec-mismatch" and session_id == "sess-a":
+        doc["decision_id"] = "dec-other"
+        return 200, doc
+    return 404, {"error": "not found"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        return
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length)
+
+    def _json(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/state":
+            with LOCK:
+                data = json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/v1/alias/decisions/"):
+            decision_id = parsed.path.rsplit("/", 1)[-1]
+            session_id = urllib.parse.parse_qs(parsed.query).get("session_id", [""])[0]
+            with LOCK:
+                STATE["controller"].append({"id": decision_id, "session": session_id})
+            self._json(*decision_for(decision_id, session_id))
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path == "/reset":
+            with LOCK:
+                STATE["calls"].clear()
+                STATE["controller"].clear()
+                STATE["disconnects"] = 0
+                STATE["complete"] = 0
+                STATE["usage"].clear()
+                STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
+            self._json(200, {"ok": True})
+            return
+        if self.path == "/control":
+            try:
+                control = json.loads(self._body() or b"{}")
+            except Exception:
+                control = {}
+            instance = control.get("instance")
+            if instance not in ("a", "b"):
+                self._json(400, {"error": "instance must be a or b"})
+                return
+            with LOCK:
+                STATE["behavior"][instance] = {
+                    "status": int(control.get("status", 0)),
+                    "mode": control.get("mode", "ok"),
+                }
+            self._json(200, {"ok": True, "behavior": STATE["behavior"]})
+            return
+
+        body = self._body()
+        try:
+            request = json.loads(body)
+        except Exception:
+            request = {}
+        if self.path == "/v1/usage":
+            with LOCK:
+                STATE["usage"].append(request)
+            self._json(202, {"ok": True})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
+        auth = self.headers.get("Authorization", "")
+        with LOCK:
+            STATE["calls"].append({
+                "instance": instance,
+                "path": self.path,
+                "model": request.get("model"),
+                "stream": bool(request.get("stream")),
+                "auth": auth[:32],
+                "fallbacks": request.get("fallbacks"),
+            })
+            behavior = dict(STATE["behavior"].get(instance, {"status": 0, "mode": "ok"}))
+
+        if behavior["mode"] == "timeout":
+            time.sleep(10)
+        if behavior["status"]:
+            self._json(behavior["status"], {"error": {"type": "stub_error", "message": "stub returned an error"}})
+            return
+
+        if request.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            limit = 3 if behavior["mode"] in ("stream_error", "partial") else 40
+            try:
+                for index in range(limit):
+                    payload = json.dumps({
+                        "id": "stub",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": request.get("model"),
+                        "choices": [{"index": 0, "delta": {"content": f"{index} "}, "finish_reason": None}],
+                    })
+                    chunk = ("data: " + payload + "\n\n").encode()
+                    self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                if behavior["mode"] in ("stream_error", "partial"):
+                    self.close_connection = True
+                    return
+                usage = json.dumps({"id":"stub","object":"chat.completion.chunk","created":1,"model":request.get("model"),"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+                chunk = ("data: "+usage+"\n\n").encode()
+                self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
+                self.wfile.flush()
+                done = b"data: [DONE]\n\n"
+                self.wfile.write(("%x\r\n" % len(done)).encode() + done + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+                with LOCK:
+                    STATE["complete"] += 1
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                with LOCK:
+                    STATE["disconnects"] += 1
+            return
+
+        self._json(200, {
+            "id": "stub",
+            "object": "chat.completion",
+            "created": 1,
+            "model": request.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("STUB_PORT", "19090"))
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

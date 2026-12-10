@@ -1,0 +1,109 @@
+{
+  "issue": 168,
+  "date": "2026-12-10",
+  "gateway": "static Bifrost transports/v2.9.0 with embedded quota-decision hook",
+  "provider": "commandcode-account-a",
+  "base_provider_type": "openai",
+  "base_url": "https://api.commandcode.ai/provider",
+  "model": "commandcode-account-a/stealth/glyph-cluster:free",
+  "operations": [
+    {
+      "operation": "chat_completion",
+      "status": 200,
+      "elapsed_ms": 2947,
+      "streaming": false,
+      "usage_present": true,
+      "finish_reason": "length"
+    },
+    {
+      "operation": "chat_completion_stream",
+      "status": 200,
+      "elapsed_ms": 3148,
+      "streaming": true,
+      "sse_incremental": true,
+      "done_marker": true,
+      "usage_present": true
+    },
+    {
+      "operation": "chat_completion_tool_call",
+      "status": 200,
+      "elapsed_ms": 3899,
+      "streaming": false,
+      "tool_call_present": true,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "operation": "parallel_tool_calls",
+      "status": 200,
+      "elapsed_ms": 4530,
+      "streaming": false,
+      "tool_calls": 2,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "operation": "streaming_tool_arguments",
+      "status": 200,
+      "elapsed_ms": 3620,
+      "streaming": true,
+      "chunks": 10,
+      "tool_call_deltas": 7,
+      "argument_fragments": 5,
+      "done_marker": true
+    },
+    {
+      "operation": "responses",
+      "status": 200,
+      "elapsed_ms": 3526,
+      "streaming": false,
+      "object": "response",
+      "reasoning_output_present": true
+    },
+    {
+      "operation": "responses_stream",
+      "status": 200,
+      "elapsed_ms": 3846,
+      "streaming": true,
+      "sse_incremental": true,
+      "events_observed": [
+        "response.created",
+        "response.in_progress",
+        "response.reasoning.delta"
+      ]
+    },
+    {
+      "operation": "long_request",
+      "status": 200,
+      "elapsed_ms": 2950,
+      "streaming": false,
+      "prompt_repetitions": 500
+    },
+    {
+      "operation": "provider_timeout",
+      "status": 504,
+      "elapsed_ms": 1128,
+      "streaming": false,
+      "configured_timeout_seconds": 1,
+      "error_class": "request_timed_out"
+    },
+    {
+      "operation": "client_cancellation",
+      "status": 499,
+      "streaming": true,
+      "gateway_logged_499": true
+    }
+  ],
+  "not_measured": [
+    "real CommandCode 429 was not re-triggered; existing baseline fixture is used",
+    "real provider partial-stream failure; local stream-error matrix passed",
+    "Anthropic Messages through a separate anthropic-based custom provider",
+    "real Codex Router to Bifrost request-scoped identity propagation"
+  ],
+  "content_policy": "No prompts, tool payloads, reasoning text, credentials or provider response content are stored.",
+  "real_429_baseline": {
+    "fixture": "docs/fixtures/smoke/commandcode_chat_second.json",
+    "status": 429,
+    "type": "rate_limit_error",
+    "code": "RATE_LIMITED",
+    "observed": "existing LiteLLM baseline; not re-triggered"
+  }
+}

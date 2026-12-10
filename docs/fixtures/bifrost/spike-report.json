@@ -1,0 +1,277 @@
+{
+  "issue": 168,
+  "bifrost_transports": "transports/v2.9.0 (0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e)",
+  "bifrost_core": "core/v1.19.0 (9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1)",
+  "go": "1.27.4",
+  "static_binary_check": "/lib/ld-musl-x86_64.so.1: /app/main: Not a valid dynamic program",
+  "embedded_plugin": true,
+  "real_ui": true,
+  "valid_a": {
+    "status": 200,
+    "calls": [
+      {
+        "instance": "a",
+        "model": "anything",
+        "auth": "Bearer stub-secret-a",
+        "stream": false,
+        "fallbacks": null
+      }
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "not_streamed"
+      }
+    ]
+  },
+  "valid_b": {
+    "status": 200,
+    "calls": [
+      {
+        "instance": "b",
+        "model": "anything",
+        "auth": "Bearer stub-secret-b",
+        "stream": false,
+        "fallbacks": null
+      }
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-b",
+        "model": "anything",
+        "decision_id": "dec-b",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "not_streamed"
+      }
+    ]
+  },
+  "fail_closed": {
+    "missing": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "unknown": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "expired": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "mismatch": {
+      "status": 403,
+      "upstream_calls": 0
+    }
+  },
+  "concurrent_ab": {
+    "requests": 20,
+    "statuses": [
+      200
+    ],
+    "instances": {
+      "a": 10,
+      "b": 10
+    },
+    "models": [
+      "anything"
+    ]
+  },
+  "same_session": {
+    "requests": 10,
+    "statuses": [
+      200
+    ],
+    "instances": {
+      "a": 10,
+      "b": 0
+    }
+  },
+  "decision_reuse": {
+    "first_status": 200,
+    "second_status": 200,
+    "controller_lookups": 2,
+    "upstream_calls": 2,
+    "semantics": "two separate client dispatches; not a hidden gateway retry"
+  },
+  "error_dispatch": {
+    "401": {
+      "status": 401,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "402": {
+      "status": 402,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "403": {
+      "status": 403,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "429": {
+      "status": 429,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "500": {
+      "status": 500,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "timeout": {
+      "status": 504,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "AMBIGUOUS",
+          "stream_state": "not_streamed"
+        }
+      ]
+    }
+  },
+  "successful_stream": {
+    "status": 200,
+    "has_done": true,
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "complete"
+      }
+    ]
+  },
+  "stream_error": {
+    "status": 200,
+    "body_has_error": true,
+    "upstream_calls": 1,
+    "instances": [
+      "a"
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": null,
+        "output_tokens": null,
+        "outcome": "PARTIAL_STREAM",
+        "stream_state": "interrupted"
+      }
+    ]
+  },
+  "fallback": {
+    "status": 500,
+    "upstream_calls": 1,
+    "instances": [
+      "a"
+    ],
+    "fallbacks_seen_by_upstream": [
+      null
+    ]
+  }
+}

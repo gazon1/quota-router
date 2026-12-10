@@ -1,0 +1,36 @@
+{
+  "issue": 168,
+  "date": "2026-12-11",
+  "writer": "bifrost.quota_decision",
+  "single_writer_rule": "Gateway writer for the Codex Router path; the Go agent path must not enable the gateway writer for the same attempt.",
+  "controller_ingestion": true,
+  "non_stream_success": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "not_streamed",
+    "input_tokens": 1,
+    "output_tokens": 1,
+    "input_provenance": "provider_reported",
+    "output_provenance": "provider_reported"
+  },
+  "error_outcomes": {
+    "401": "FAILED_BEFORE_FIRST_TOKEN",
+    "402": "FAILED_BEFORE_FIRST_TOKEN",
+    "403": "FAILED_BEFORE_FIRST_TOKEN",
+    "429": "FAILED_BEFORE_FIRST_TOKEN",
+    "500": "FAILED_BEFORE_FIRST_TOKEN",
+    "timeout": "AMBIGUOUS",
+    "stream_error": "PARTIAL_STREAM"
+  },
+  "stream_success": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "complete"
+  },
+  "duplicate_report": {
+    "status": 409,
+    "rows": 1,
+    "meaning": "same request_id+attempt with different content is a conflict, never a second row"
+  },
+  "content_policy": "No prompt, transcript, reasoning, tool payload or provider response content is stored."
+}
