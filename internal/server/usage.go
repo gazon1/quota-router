@@ -423,9 +423,15 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 		q.ErrorClass = e
 	}
 	if did := strings.TrimSpace(v.Get("decision_id")); did != "" {
+		if strings.TrimSpace(v.Get("decision_ids")) != "" {
+			return q, errors.New("decision_id and decision_ids cannot be used together")
+		}
 		q.DecisionID = did
 	}
 	if rid := strings.TrimSpace(v.Get("request_id")); rid != "" {
+		if strings.TrimSpace(v.Get("request_ids")) != "" {
+			return q, errors.New("request_id and request_ids cannot be used together")
+		}
 		q.RequestID = rid
 	}
 	if raw := strings.TrimSpace(v.Get("decision_ids")); raw != "" {

@@ -260,7 +260,8 @@ first, with bounded pagination. Query parameters:
 - `outcome`, `error_class` — normalized enum values; unknown values are rejected.
 - `decision_id` (or comma-separated `decision_ids`), `request_id` (or `request_ids`).
 - `limit` — page size; defaults to 100 and is capped at 1000.
-- `offset` or `cursor` — zero-based offset into the ordered result.
+- `offset` — zero-based offset (unstable under concurrent inserts).
+- `cursor` — opaque keyset token returned by a previous response; pass it back unchanged.
 
 Response: `{"usage":[...], "limit":N, "offset":M}` plus `next_offset` and
 `next_cursor` when another full page may exist. Missing token counts, decision

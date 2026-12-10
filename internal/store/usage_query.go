@@ -134,7 +134,7 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // late describes an earlier moment, and a consumer sorting by insertion order
 // would read it as the newest event.
 func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRecord, error) {
-	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit+1)
 	offset := q.Offset
 	if offset < 0 {
 		offset = 0
