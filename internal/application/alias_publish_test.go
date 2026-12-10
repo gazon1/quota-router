@@ -2,7 +2,11 @@ package application
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -104,6 +109,16 @@ type togglableOutcome struct {
 	calls   int
 }
 
+type countingOutcome struct {
+	inner RouteOutcomeCommitter
+	calls int
+}
+
+func (c *countingOutcome) CommitRouteOutcome(ctx context.Context, o store.RouteOutcome) error {
+	c.calls++
+	return c.inner.CommitRouteOutcome(ctx, o)
+}
+
 func (t *togglableOutcome) CommitRouteOutcome(context.Context, store.RouteOutcome) error {
 	t.calls++
 	if t.failing {
@@ -141,4 +156,95 @@ func TestRouteOutcomeRollbackKeepsPublisherAndRetryAdvancesOnce(t *testing.T) {
 	_, err = svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
 	assert.Equal(t, before.Version+1, pub.Get().Version, "the retry must advance exactly one version")
+}
+
+// The transactional path with the real SQLite store, real publisher and real
+// RouteService. A trigger aborts the candidate insert after the decision row,
+// proving that every part of the outcome rolls back and that the retry commits
+// one complete outcome and one publisher version.
+func TestRouteOutcomeIsAtomicThroughRealStoreAndPublisher(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "outcome.db")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := store.Open(store.Config{Path: path, BusyTimeout: 5 * time.Second}, log)
+	require.NoError(t, err)
+	defer st.Close()
+	require.NoError(t, st.Migrate(ctx))
+
+	cfg := testConfig()
+	cfg.Performance.Enabled = true
+	cfg.Performance.Metric = "total_latency"
+	cfg.Performance.Window = time.Hour
+	cfg.Performance.MaxAge = time.Hour
+	cfg.Performance.MinSamples = 1
+	cfg.Performance.SustainedWindow = time.Minute
+	cfg.Performance.Cooldown = time.Minute
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), st, st)
+	pub := aliasstate.NewPublisher().WithStore(st)
+	svc.SetAliasPublisher(pub)
+	outcome := &countingOutcome{inner: st}
+	svc.WithPerformance(st).WithRouteOutcome(outcome)
+
+	_, err = svc.Route(ctx, routeReq("initial"))
+	require.NoError(t, err)
+	before := pub.Get()
+	require.NotNil(t, before)
+	rawBefore, ok, err := st.ControllerState(ctx, aliasstate.StateKey)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// The trigger fails after the decision row and before the alias state write,
+	// which is the middle of the real transaction.
+	faultDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	require.NoError(t, err)
+	defer faultDB.Close()
+	_, err = faultDB.ExecContext(ctx, `
+		CREATE TRIGGER fail_outcome
+		BEFORE INSERT ON routing_decision_candidates
+		WHEN NEW.alias = 'cc-coding'
+		BEGIN SELECT RAISE(ABORT, 'forced outcome failure'); END;`)
+	require.NoError(t, err)
+
+	_, err = svc.Route(ctx, routeReq("failed-session"))
+	require.Error(t, err, "the forced transaction failure was reported as success")
+	assert.Equal(t, 2, outcome.calls, "a failed outcome was retried instead of returning the transaction error")
+	afterFailure := pub.Get()
+	require.NotNil(t, afterFailure)
+	assert.Equal(t, before.Version, afterFailure.Version, "a failed commit moved the publisher")
+	rawAfterFailure, ok, err := st.ControllerState(ctx, aliasstate.StateKey)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, rawBefore, rawAfterFailure, "a failed commit changed the alias state")
+
+	decisions, err := st.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err)
+	assert.Len(t, decisions, 1, "the failed decision was persisted")
+	_, ok, err = st.SessionAffinity(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "the failed outcome persisted affinity")
+	_, ok, err = st.PerformanceSession(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "the failed outcome persisted performance state")
+
+	_, err = faultDB.ExecContext(ctx, `DROP TRIGGER fail_outcome`)
+	require.NoError(t, err)
+	decision, err := svc.Route(ctx, routeReq("failed-session"))
+	require.NoError(t, err)
+	require.NotEmpty(t, decision.DecisionID)
+	assert.Equal(t, before.Version+1, pub.Get().Version, "the retry did not advance exactly one version")
+
+	pin, ok, err := st.SessionAffinity(ctx, "failed-session")
+	require.NoError(t, err)
+	require.True(t, ok, "the retry did not persist affinity")
+	assert.Equal(t, decision.SelectedAlias, pin.Alias)
+	_, ok, err = st.PerformanceSession(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.True(t, ok, "the retry did not persist performance state")
+	decisions, err = st.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, decisions, 2)
+	model, ok := cfg.Catalogue().Model(decision.SelectedAlias)
+	require.True(t, ok)
+	assert.Equal(t, model.Model, pub.Get().ChosenDeployment)
+	assert.Equal(t, decision.DecisionID, pub.Get().DecisionID, "the retry's alias state names another decision")
 }

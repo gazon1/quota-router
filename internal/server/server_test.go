@@ -258,6 +258,18 @@ func (f *fakeStore) LatestRoutingDecisions(_ context.Context, limit int) ([]stor
 	return out, nil
 }
 
+func (f *fakeStore) RoutingDecisionForSession(_ context.Context, decisionID, sessionID string) (store.RoutingDecisionRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.decisions) - 1; i >= 0; i-- {
+		rec := f.decisions[i]
+		if rec.DecisionID == decisionID && rec.SessionID == sessionID {
+			return rec, true, nil
+		}
+	}
+	return store.RoutingDecisionRecord{}, false, nil
+}
+
 func testRoutingConfig() config.Config {
 	cfg := config.Default()
 	on := true
@@ -976,6 +988,41 @@ func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
+}
+
+func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
+	now := time.Now().UTC()
+	st := &fakeStore{decisions: []store.RoutingDecisionRecord{
+		{ID: 1, DecisionID: "dec-a", SessionID: "session-a", SelectedAlias: "mm-fast", SelectedDeployment: "minimax/MiniMax-M2.7", CreatedAt: now},
+		{ID: 2, DecisionID: "dec-b", SessionID: "session-b", SelectedAlias: "cc-coding", SelectedDeployment: "commandcode/glyph:free", CreatedAt: now},
+	}}
+	srv := New(nil, Options{Config: testRoutingConfig(), AuthToken: testRoutingToken, Decisions: st})
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testRoutingToken)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	w := get("/v1/alias/decisions/dec-a?session_id=session-a")
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	var doc aliasstate.DecisionDoc
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+	assert.Equal(t, "dec-a", doc.DecisionID)
+	assert.Equal(t, "session-a", doc.SessionID)
+	assert.Equal(t, "minimax/MiniMax-M2.7", doc.ChosenDeployment)
+
+	// The same decision id with another session is absent, not merely filtered
+	// by the plugin after it was returned.
+	w = get("/v1/alias/decisions/dec-a?session_id=session-b")
+	assert.Equal(t, http.StatusNotFound, w.Code, "body=%s", w.Body.String())
+
+	w = get("/v1/alias/decisions/dec-b?session_id=session-b")
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+	assert.Equal(t, "commandcode/glyph:free", doc.ChosenDeployment)
 }
 
 // failingAliasStore is a controller_state surface whose writes always fail.

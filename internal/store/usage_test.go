@@ -327,6 +327,7 @@ func TestUsageMigrationDownKeepsFirstAttempts(t *testing.T) {
 		"0010_shadow_decisions.sql",
 		"0011_performance_sessions.sql",
 		"0012_shadow_override_marker.sql",
+		"0013_routing_selected_deployment.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}

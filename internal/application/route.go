@@ -285,26 +285,11 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 		_, err = s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
 			outcome.AliasState = canonical
 			outcome.AliasUpdatedAt = d.ObservedAt
-			return s.commitOrRetrySoft(ctx, outcome)
+			return s.outcome.CommitRouteOutcome(ctx, outcome)
 		})
 		return err
 	}
-	return s.commitOrRetrySoft(ctx, outcome)
-}
-
-// commitOrRetrySoft commits the outcome once. The performance hysteresis is a
-// soft preference - the selector works without it - so it must not turn a
-// decided route into a failure: if the whole commit fails and the outcome
-// carries hysteresis, it is retried without it and the drop is logged, exactly
-// like the best-effort write of the non-transactional path.
-func (s *RouteService) commitOrRetrySoft(ctx context.Context, o store.RouteOutcome) error {
-	err := s.outcome.CommitRouteOutcome(ctx, o)
-	if err == nil || o.Performance == nil {
-		return err
-	}
-	s.warn("commit routing outcome with performance state, retrying without it", err)
-	o.Performance = nil
-	return s.outcome.CommitRouteOutcome(ctx, o)
+	return s.outcome.CommitRouteOutcome(ctx, outcome)
 }
 
 // observeDecision reports one decision to the observer, if there is one.
@@ -524,12 +509,13 @@ func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecision
 		// The task class and whether the route was an explicit override are the
 		// route-side facts a consumer of the event contract needs, without
 		// parsing the payload JSON.
-		TaskClass:         string(d.Request.TaskClass),
-		Explicit:          d.OverrideApplied,
-		RequestedAlias:    requestedAlias(d.Request),
-		RequestedProvider: requestedProvider(d.Request),
-		SelectedAlias:     d.SelectedAlias,
-		SelectedProvider:  d.SelectedProvider,
+		TaskClass:          string(d.Request.TaskClass),
+		Explicit:           d.OverrideApplied,
+		RequestedAlias:     requestedAlias(d.Request),
+		RequestedProvider:  requestedProvider(d.Request),
+		SelectedAlias:      d.SelectedAlias,
+		SelectedProvider:   d.SelectedProvider,
+		SelectedDeployment: s.selectedDeployment(d),
 		// The reason of the selected route, not the decision's first reason:
 		// a rejected override explains the request, not the route that won.
 		SelectedReasonCode: string(d.SelectedReasonCode),
@@ -729,14 +715,7 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 // aliasDecisionDoc builds the handoff document for one decision. The chosen
 // deployment is the catalogue model identity of the selected alias.
 func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
-	chosen := ""
-	if d.SelectedAlias != "" {
-		if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
-			chosen = m.Model
-		} else {
-			chosen = d.SelectedAlias
-		}
-	}
+	chosen := s.selectedDeployment(d)
 	doc := aliasstate.DecisionDoc{
 		ObservedAt:       time.Now().UTC(),
 		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
@@ -753,4 +732,17 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 		doc.ChosenDeployment = "__no_route__"
 	}
 	return doc, nil
+}
+
+// selectedDeployment resolves the deployment identity chosen for one decision.
+// It is captured in the decision record so the request-scoped handoff keeps
+// enforcing that deployment even if the catalogue is edited before it expires.
+func (s *RouteService) selectedDeployment(d routing.Decision) string {
+	if d.SelectedAlias == "" {
+		return ""
+	}
+	if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
+		return m.Model
+	}
+	return d.SelectedAlias
 }

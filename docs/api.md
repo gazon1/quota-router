@@ -12,7 +12,8 @@ library `net/http` and `http.ServeMux` — no web framework.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/health` | none | Liveness. Returns `{"status":"ok"}`. |
-| GET | `/v1/alias/state` | bearer | Latest published alias decision (`DecisionDoc`) for the LiteLLM alias-slice plugin; 503 when none is published or it is stale. |
+| GET | `/v1/alias/decisions/{decision_id}?session_id=...` | bearer | Request-scoped alias decision (`DecisionDoc`) for the LiteLLM alias-slice plugin. 404 when the id does not belong to the session. |
+| GET | `/v1/alias/state` | bearer | Diagnostic latest published alias decision (`DecisionDoc`); not an enforcement source. 503 when none is published or it is stale. |
 | GET | `/v1/status` | bearer | Latest quota and provider health per provider. |
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
 | POST | `/v1/routing/select` | bearer | Route decision: versioned request → decision with explanation. |
@@ -24,6 +25,11 @@ library `net/http` and `http.ServeMux` — no web framework.
 `/v1/route` and `/v1/routing/select` are the same handler: the contract names
 the decision boundary `/v1/route`, the repository documents it as
 `/v1/routing/select`.
+
+The alias-slice plugin must call the request-scoped endpoint with the
+`decision_id` and `session_id` carried in LiteLLM request metadata. It never
+falls back to `/v1/alias/state`: that endpoint remains diagnostic so concurrent
+sessions cannot inherit another session's last decision.
 
 ## Error response shape
 

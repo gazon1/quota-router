@@ -48,6 +48,7 @@ func TestAgentContract(t *testing.T) {
 	assert.Equal(t, "commandcode", got.Provider)
 	assert.NotEmpty(t, got.DecisionID, "correlation ids missing")
 	assert.NotEmpty(t, got.RequestID, "correlation ids missing")
+	assert.Equal(t, "session-1", got.SessionID, "session id missing from the routed decision")
 	// The controller persisted that exact decision, so the ids join up.
 	assert.Equal(t, got.DecisionID, h.decisionID(t), "persisted decision id")
 
@@ -60,6 +61,8 @@ func TestAgentContract(t *testing.T) {
 	// controller never saw the prompt.
 	call := h.proxy.last()
 	assert.Equal(t, "cc-coding", call.model, "want the routed alias cc-coding")
+	assert.Equal(t, got.DecisionID, call.metadata["decision_id"], "the proxy request does not name the decision")
+	assert.Equal(t, "session-1", call.metadata["session_id"], "the proxy request does not name the session")
 	// This asserts what ProxyRequest sets, not that LiteLLM honours the header:
 	// on the pinned image it neither echoes nor forwards X-Request-Id, which is
 	// why correlation relies on request_id/attempt rather than this header.
@@ -316,6 +319,27 @@ func TestProxyRequestDeclaresThatTheAgentReportsTheAttempt(t *testing.T) {
 		"the proxy is not told that this client reports the attempt itself")
 }
 
+func TestProxyRequestAddsTheRequestScopedHandoffMetadata(t *testing.T) {
+	h := newHarness(t)
+	routed := agent.Routed{
+		Alias: "cc-coding", Provider: "commandcode", SessionID: "session-1", DecisionID: "dec-1",
+	}
+	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{"metadata":{"trace":"keep"}}`))
+	require.NoError(t, err)
+	body, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	var payload struct {
+		Metadata map[string]string `json:"metadata"`
+	}
+	require.NoError(t, json.Unmarshal(body, &payload))
+	assert.Equal(t, "keep", payload.Metadata["trace"])
+	assert.Equal(t, "dec-1", payload.Metadata["decision_id"])
+	assert.Equal(t, "session-1", payload.Metadata["session_id"])
+
+	_, err = h.client.ProxyRequest(context.Background(), routed, []byte(`{"metadata":[]}`))
+	assert.Error(t, err, "non-object metadata must not be silently replaced")
+}
+
 // A client without the deployment's credential must not claim the attempt:
 // the header is a claim, and the proxy believes it only when it names the
 // secret it holds.
@@ -428,6 +452,7 @@ type proxyCall struct {
 	model     string
 	requestID string
 	prompt    string
+	metadata  map[string]any
 }
 
 func (p *proxyStub) last() proxyCall {
@@ -525,7 +550,8 @@ func contractConfig() config.Config {
 func (p *proxyStub) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	var req struct {
-		Model    string `json:"model"`
+		Model    string         `json:"model"`
+		Metadata map[string]any `json:"metadata"`
 		Messages []struct {
 			Content string `json:"content"`
 		} `json:"messages"`
@@ -536,7 +562,9 @@ func (p *proxyStub) handle(w http.ResponseWriter, r *http.Request) {
 		prompt = req.Messages[0].Content
 	}
 	p.mu.Lock()
-	p.calls = append(p.calls, proxyCall{model: req.Model, requestID: r.Header.Get("X-Request-Id"), prompt: prompt})
+	p.calls = append(p.calls, proxyCall{
+		model: req.Model, requestID: r.Header.Get("X-Request-Id"), prompt: prompt, metadata: req.Metadata,
+	})
 	p.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")

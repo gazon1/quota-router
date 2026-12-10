@@ -30,6 +30,7 @@ One row per completed decision, immutable once written.
 | `task_class` | The agent-supplied task class, NULL when the request carried none |
 | `requested_alias` / `requested_provider` | What the request asked for (override first, then preference); NULL when it named neither |
 | `selected_alias` / `selected_provider` | The route that was chosen; NULL when no candidate was eligible |
+| `selected_deployment` | The catalogue model identity captured for the request-scoped alias handoff; NULL for a no-route decision or a legacy row |
 | `selected_reason_code` | The stable code of the policy result that chose the route |
 | `selected_reason` | The prose beside the code, for a human reader; it always describes the route that won |
 | `affinity_expires_at` | When the session's route lease expires, when the decision was made under a pin; NULL otherwise |

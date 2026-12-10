@@ -47,9 +47,9 @@ services:
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
       QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
-      # Go decision publisher endpoint (HTTP). Points at the alias-publisher sidecar.
+      # Go decision publisher endpoint (HTTP). The plugin reads the decision
+      # named by request metadata from the alias-publisher sidecar.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://alias-publisher:8090}
-      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

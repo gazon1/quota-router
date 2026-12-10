@@ -1,27 +1,31 @@
-"""Routing plugin for alias-slice: enforces Go-chosen deployment.
+"""Routing plugin for alias-slice: enforces the Go decision for this request.
 
-Wiring (end-to-end): Go is the source of truth for which deployment (alias identity)
-is chosen. Go publishes the decision via ALIAS_GO_URL (HTTP GET returning JSON with
-version, observed_at, max_age_seconds, chosen_deployment) OR, for offline/local
-slices, via a file at ALIAS_STATE_FILE. This plugin polls the source in the
-background and applies it on the request path (fail-closed). It never chooses a
-route, never polls quota, never owns a lease—only applies the Go decision.
-
-Request path reads only the in-memory snapshot published by the poller thread.
-Missing/stale/corrupt/rolled-back state => no usable snapshot => fail closed.
+Go is the source of truth for which deployment is chosen. The agent puts the
+route's ``decision_id`` and ``session_id`` in the LiteLLM request metadata; the
+plugin fetches exactly that decision from the controller and narrows the
+candidate set to its ``chosen_deployment``. There is no latest-state fallback:
+a missing, unknown, stale, or cross-session decision fails closed.
 """
 
 from __future__ import annotations
 
+import asyncio
 import atexit
-import hashlib
 import json
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 
-from alias_slice_policy import evaluate, load_state
+from alias_slice_policy import (
+    DECISION_UNAVAILABLE,
+    NO_DECISION_ID,
+    NO_SESSION_ID,
+    evaluate,
+    fail_closed,
+    load_state,
+)
 from litellm.types.router import RoutingContext
 
 GO_URL = os.environ.get("ALIAS_GO_URL", "").strip()
@@ -47,83 +51,54 @@ STATE_FILE = os.environ.get("ALIAS_STATE_FILE", "/slice-out/state.json")
 AUDIT_FILE = os.environ.get("ALIAS_AUDIT_FILE", "/slice-out/audit.jsonl")
 READS_FILE = os.environ.get("ALIAS_READS_FILE", "/slice-out/reads.jsonl")
 CURRENT_FILE = os.environ.get("ALIAS_CURRENT_FILE", "/slice-out/current.json")
-POLL_SECONDS = float(os.environ.get("ALIAS_POLL_SECONDS", "0.2"))
 REJECT_EMPTY = os.environ.get("ALIAS_REJECT_EMPTY", "1") == "1"
 FAIL_MODE = os.environ.get("ALIAS_FAIL_MODE", "fail_closed")
 
 
-class StateStore:
-    """Publishes the newest valid state from Go (HTTP) or file; request path reads memory only."""
+class DecisionSource:
+    """Fetches one request-scoped decision and records the plugin's audit trail."""
 
     def __init__(self, go_url: str, state_file: str) -> None:
         self.go_url = go_url
         self.state_file = state_file
         self.lock = threading.Lock()
-        self.state = None
-        self.version = 0
-        self.digest = ""
+        self.last = None
         self.error = ""
         self.reads: list[float] = []
-        self.request_file_reads = 0  # for diagnostics parity
+        self.request_file_reads = 0
         self.audit: list[dict] = []
-        self.stopping = False
-        self.thread = threading.Thread(target=self.loop, daemon=True)
-        self.thread.start()
 
-    def loop(self) -> None:
-        while not self.stopping:
-            self.poll()
-            self.flush()
-            time.sleep(POLL_SECONDS)
-
-    def fetch(self) -> tuple[str, dict]:
+    def fetch(self, decision_id: str, session_id: str) -> dict:
         if self.go_url:
-            url = self.go_url.rstrip("/") + "/v1/alias/state"
+            url = (
+                self.go_url.rstrip("/")
+                + "/v1/alias/decisions/"
+                + urllib.parse.quote(decision_id, safe="")
+                + "?session_id="
+                + urllib.parse.quote(session_id, safe="")
+            )
             request = urllib.request.Request(url)
             if GO_TOKEN:
                 request.add_header("Authorization", f"Bearer {GO_TOKEN}")
             with urllib.request.urlopen(request, timeout=1) as resp:
                 raw = resp.read()
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-            candidate = load_state(text)
-            return text, candidate
-        # file mode
-        if threading.current_thread() is not self.thread:
+        else:
             with self.lock:
                 self.request_file_reads += 1
-        with open(self.state_file, encoding="utf-8") as handle:
-            text = handle.read()
+            with open(self.state_file, encoding="utf-8") as handle:
+                text = handle.read()
+
         candidate = load_state(text)
-        return text, candidate
-
-    def poll(self) -> None:
-        try:
-            text, candidate = self.fetch()
-            stamp = time.time()
-        except Exception as exc:  # noqa: BLE001
-            with self.lock:
-                self.state = None
-                self.error = str(exc)[:200]
-            return
-        digest = hashlib.sha256(text.encode()).hexdigest()
+        if candidate.get("decision_id") != decision_id:
+            raise ValueError("decision id does not match the request")
+        if candidate.get("session_id") != session_id:
+            raise ValueError("decision session does not match the request")
         with self.lock:
-            if candidate["version"] < self.version:
-                self.state = None
-                self.error = f"rollback: seen {self.version}, got {candidate['version']}"
-                return
-            if candidate["version"] == self.version and digest != self.digest:
-                self.state = None
-                self.error = "state changed under the same version"
-                return
-            self.state = candidate
-            self.version = candidate["version"]
-            self.digest = digest
+            self.last = candidate
             self.error = ""
-            self.reads.append(stamp)
-
-    def current(self):
-        with self.lock:
-            return self.state
+            self.reads.append(time.time())
+        return candidate
 
     def remember(self, record: dict) -> None:
         with self.lock:
@@ -135,7 +110,7 @@ class StateStore:
             self.audit.clear()
             reads = list(self.reads)
             self.reads.clear()
-            state = self.state
+            state = self.last
             error = self.error
             request_file_reads = self.request_file_reads
         if audit:
@@ -154,6 +129,8 @@ class StateStore:
                 pass
         current = {
             "version": state["version"] if state else 0,
+            "decision_id": state.get("decision_id") if state else None,
+            "session_id": state.get("session_id") if state else None,
             "error": error,
             "request_file_reads": request_file_reads,
             "source": "go" if self.go_url else "file",
@@ -167,20 +144,23 @@ class StateStore:
             pass
 
     def close(self) -> None:
-        self.stopping = True
-        self.thread.join(timeout=2)
         self.flush()
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
 
 
 class AliasSlicePlugin:
     def __init__(self) -> None:
-        self.store = StateStore(GO_URL, STATE_FILE)
+        self.store = DecisionSource(GO_URL, STATE_FILE)
 
     async def run(self, context: RoutingContext) -> RoutingContext:
         started = time.time()
         candidates = list(context.candidate_models)
-        session_id = context.metadata.get("session_id") if context.metadata else None
-        session_id = session_id if isinstance(session_id, str) else None
+        metadata = context.metadata if isinstance(context.metadata, dict) else {}
+        session_id = _text(metadata.get("session_id"))
+        decision_id = _text(metadata.get("decision_id"))
         if FAIL_MODE == "raise":
             raise RuntimeError("alias slice plugin failure mode")
         if REJECT_EMPTY and not candidates:
@@ -189,33 +169,55 @@ class AliasSlicePlugin:
                     "started": started,
                     "finished": time.time(),
                     "state_version": 0,
+                    "decision_id": decision_id or None,
+                    "session_id": session_id or None,
                     "candidates": candidates,
                     "selected": None,
                     "eligible": [],
                     "rejected": {},
                     "reasons": ["empty_candidates"],
-                    "session_id": session_id,
                     "request_file_reads": self.store.request_file_reads,
                 }
             )
+            self.store.flush()
             raise ValueError("the request named no model group to filter")
-        state = self.store.current()
-        decision = evaluate(state, candidates)
+
+        error = ""
+        state = None
+        if not decision_id:
+            decision = fail_closed(candidates, NO_DECISION_ID)
+            error = "request metadata has no decision_id"
+        elif not session_id:
+            decision = fail_closed(candidates, NO_SESSION_ID)
+            error = "request metadata has no session_id"
+        else:
+            try:
+                state = await asyncio.to_thread(self.store.fetch, decision_id, session_id)
+                decision = evaluate(state, candidates)
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)[:200]
+                with self.store.lock:
+                    self.store.error = error
+                decision = fail_closed(candidates, DECISION_UNAVAILABLE)
+
         context.candidate_models = [decision["selected"]] if decision["selected"] else []
-        self.store.remember(
-            {
-                "started": started,
-                "finished": time.time(),
-                "state_version": decision["state_version"],
-                "candidates": candidates,
-                "selected": decision["selected"],
-                "eligible": decision["eligible"],
-                "rejected": decision["rejected"],
-                "reasons": decision["reasons"],
-                "session_id": session_id,
-                "request_file_reads": self.store.request_file_reads,
-            }
-        )
+        audit = {
+            "started": started,
+            "finished": time.time(),
+            "state_version": decision["state_version"],
+            "decision_id": decision_id or None,
+            "session_id": session_id or None,
+            "candidates": candidates,
+            "selected": decision["selected"],
+            "eligible": decision["eligible"],
+            "rejected": decision["rejected"],
+            "reasons": decision["reasons"],
+            "request_file_reads": self.store.request_file_reads,
+        }
+        if error:
+            audit["error"] = error
+        self.store.remember(audit)
+        self.store.flush()
         return context
 
 

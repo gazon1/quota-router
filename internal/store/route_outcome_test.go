@@ -13,12 +13,13 @@ func outcomeFixture() RouteOutcome {
 	now := time.Now().UTC()
 	return RouteOutcome{
 		Decision: RoutingDecisionRecord{
-			DecisionID:    "d-1",
-			PolicyVersion: "1",
-			SessionID:     "s1",
-			SelectedAlias: "cc-coding",
-			Payload:       `{"x":1}`,
-			CreatedAt:     now,
+			DecisionID:         "d-1",
+			PolicyVersion:      "1",
+			SessionID:          "s1",
+			SelectedAlias:      "cc-coding",
+			SelectedDeployment: "commandcode/glyph:free",
+			Payload:            `{"x":1}`,
+			CreatedAt:          now,
 		},
 		Affinity: &SessionAffinity{
 			SessionID: "s1", Alias: "cc-coding",
@@ -42,6 +43,16 @@ func TestCommitRouteOutcomeWritesEverything(t *testing.T) {
 	decisions, err := s.LatestRoutingDecisions(ctx, 10)
 	require.NoError(t, err)
 	assert.Len(t, decisions, 1)
+	assert.Equal(t, "commandcode/glyph:free", decisions[0].SelectedDeployment)
+
+	rec, ok, err := s.RoutingDecisionForSession(ctx, "d-1", "s1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, decisions[0].ID, rec.ID)
+	assert.Equal(t, "commandcode/glyph:free", rec.SelectedDeployment)
+	_, ok, err = s.RoutingDecisionForSession(ctx, "d-1", "other-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "a decision id was readable through another session")
 
 	pin, ok, err := s.SessionAffinity(ctx, "s1")
 	require.NoError(t, err)

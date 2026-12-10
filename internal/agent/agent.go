@@ -147,6 +147,9 @@ type Routed struct {
 	Alias string
 	// Provider is the provider that alias belongs to.
 	Provider string
+	// SessionID is the agent session the decision belongs to. It travels with
+	// the proxy request so the alias plugin can fetch that session's decision.
+	SessionID string
 	// DecisionID is the controller's routing decision. Empty for a manual route.
 	DecisionID string
 	// RequestID is minted here, sent to the controller and the proxy as
@@ -295,6 +298,7 @@ func (c *Client) Route(ctx context.Context, req routing.RouteRequest) (Routed, e
 		return Routed{
 			Alias:      d.SelectedAlias,
 			Provider:   d.SelectedProvider,
+			SessionID:  req.SessionID,
 			DecisionID: d.DecisionID,
 			RequestID:  id,
 			TaskClass:  string(req.TaskClass),
@@ -338,6 +342,11 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 		return nil, fmt.Errorf("agent: encode alias: %w", err)
 	}
 	fields["model"] = alias
+	if routed.DecisionID != "" && routed.SessionID != "" {
+		if err := addHandoffMetadata(fields, routed.DecisionID, routed.SessionID); err != nil {
+			return nil, err
+		}
+	}
 	out, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("agent: encode chat body: %w", err)
@@ -361,6 +370,34 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 	}
 	c.authorize(req, c.ProxyKey)
 	return req, nil
+}
+
+// addHandoffMetadata puts the decision and session ids where the LiteLLM
+// routing plugin reads them. Existing metadata is preserved; these two keys are
+// overwritten from the verified route the agent is about to use.
+func addHandoffMetadata(fields map[string]json.RawMessage, decisionID, sessionID string) error {
+	metadata := map[string]json.RawMessage{}
+	if raw, ok := fields["metadata"]; ok {
+		if err := json.Unmarshal(raw, &metadata); err != nil {
+			return fmt.Errorf("agent: chat metadata must be a JSON object: %w", err)
+		}
+		if metadata == nil {
+			metadata = map[string]json.RawMessage{}
+		}
+	}
+	var err error
+	if metadata["decision_id"], err = json.Marshal(decisionID); err != nil {
+		return err
+	}
+	if metadata["session_id"], err = json.Marshal(sessionID); err != nil {
+		return err
+	}
+	out, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	fields["metadata"] = out
+	return nil
 }
 
 // Chat performs one non-streaming model call through the proxy. A streaming
