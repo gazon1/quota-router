@@ -305,6 +305,11 @@ Controller. Two lifecycles must stay separate:
 The atomic operation acts on the time-bounded correlation record, not on the
 durable history:
 
+- Issuance consistency: the durable routing decision and its time-bounded
+  correlation record are created in one store transaction, or the decision is
+  not returned to the caller until both writes have succeeded. A failure between
+  the two writes must not leave a consumable decision without a correlation
+  record.
 - Operation: given `decision_id` + `session_id`, validate existence, session
   binding, freshness and deployment identity against the durable decision, then
   atomically transition the correlation record from `issued` to `consumed`.
@@ -354,16 +359,11 @@ Prompts, transcripts, tool arguments, reasoning and provider output MUST NOT
 reach the Controller; the Go request carries only the allowed routing metadata
 (session ID and declared capability/task metadata).
 
-`decision_id` and `session_id` are non-secret correlation identifiers, not
-bearer tickets or credentials. They MAY be stored in the durable routing
-decision history and audit records in plaintext, and may be used for lookup and
-correlation. The "never logged in plaintext" restriction applies to credentials
-and other secrets (for example the controller bearer token and proxy keys), not
-to decision identifiers.
-
-If `decision_id` were instead treated as a secret ticket, the durable storage
-and audit API of #154 would have to change (for example to store a digest for
-lookup). That is a contract change to #154, not a local wording change here.
+Ticket values are opaque, bounded and never logged in plaintext (#165). Storage,
+audit visibility and lookup semantics for decision identifiers are governed by
+#154 and are not redefined here. #169 keeps the single existing correlation
+mechanism and does not introduce a second ticket abstraction or alter #154's
+privacy and storage contract.
 
 ### Transport
 
