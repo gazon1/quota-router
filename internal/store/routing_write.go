@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/gazon1/quota-router/internal/store/sqlc"
 	"time"
 )
 
@@ -57,10 +58,11 @@ func (s *Store) CommitRouteOutcome(ctx context.Context, o RouteOutcome) error {
 			}
 		}
 		if o.AliasState != "" {
-			_, err := tx.ExecContext(ctx,
-				`INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, ?)
-				 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-				"alias_state", o.AliasState, ts(o.AliasUpdatedAt))
+			err := s.q.WithTx(tx).UpsertControllerState(ctx, sqlc.UpsertControllerStateParams{
+				Key:       "alias_state",
+				Value:     o.AliasState,
+				UpdatedAt: ts(o.AliasUpdatedAt),
+			})
 			if err != nil {
 				return classify(err)
 			}

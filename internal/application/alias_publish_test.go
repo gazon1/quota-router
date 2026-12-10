@@ -96,3 +96,49 @@ func (r *recordingOutcome) CommitRouteOutcome(_ context.Context, o store.RouteOu
 	r.last = o
 	return nil
 }
+
+// togglableOutcome fails while failing is set, like a store whose transaction
+// cannot commit.
+type togglableOutcome struct {
+	failing bool
+	calls   int
+}
+
+func (t *togglableOutcome) CommitRouteOutcome(context.Context, store.RouteOutcome) error {
+	t.calls++
+	if t.failing {
+		return errors.New("commit failed")
+	}
+	return nil
+}
+
+// A failed transactional commit must not move the publisher: it keeps serving
+// the last committed doc, and a retry after recovery advances the version by
+// exactly one.
+func TestRouteOutcomeRollbackKeepsPublisherAndRetryAdvancesOnce(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	pub := aliasstate.NewPublisher()
+	svc.SetAliasPublisher(pub)
+	outcome := &togglableOutcome{}
+	svc.WithRouteOutcome(outcome)
+
+	committed := aliasstate.DecisionDoc{
+		ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "openai/old",
+	}
+	require.NoError(t, pub.Publish(context.Background(), committed))
+	before := pub.Get()
+
+	outcome.failing = true
+	_, err := svc.Route(context.Background(), routeReq("s1"))
+	require.Error(t, err)
+
+	after := pub.Get()
+	require.NotNil(t, after)
+	assert.Equal(t, before.Version, after.Version, "a failed commit must not advance the version")
+	assert.Equal(t, "openai/old", after.ChosenDeployment)
+
+	outcome.failing = false
+	_, err = svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Equal(t, before.Version+1, pub.Get().Version, "the retry must advance exactly one version")
+}
