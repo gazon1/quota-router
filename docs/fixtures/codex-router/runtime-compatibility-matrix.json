@@ -1,0 +1,55 @@
+{
+  "issue": "gazon1/quota-router#167",
+  "date_checked": "2026-12-10",
+  "status": "CONTRACT_LOCKED_RUNTIME_NO_GO",
+  "pinned": {
+    "codex_router_revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
+    "codex_router_version": "0.6.0",
+    "codex_client_version": "0.174.0",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+  },
+  "architecture": {
+    "accepted_path": "Codex CLI -> Codex Router (Codex protocol adapter) -> central quota-router LiteLLM -> CommandCode Provider API",
+    "route_owner": "go-controller",
+    "protocol_adapter": "codex-router",
+    "inference_gateway": "central-litellm",
+    "request_scoped_identity": ["decision_id", "session_id"],
+    "global_latest_decision_fallback": false,
+    "direct_provider_bypass_allowed": false
+  },
+  "models": [
+    {
+      "alias": "fast",
+      "provider": "minimax",
+      "model": "minimax/MiniMax-M2.7",
+      "deployment": "openai/MiniMax-M2.7",
+      "base_url": "https://api.minimax.io/v1",
+      "protocol_family": "openai-compatible"
+    },
+    {
+      "alias": "free-coding",
+      "provider": "commandcode",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "deployment": "openai/stealth/glyph-cluster:free",
+      "base_url": "https://api.commandcode.ai/provider/v1",
+      "protocol_family": "openai-compatible"
+    }
+  ],
+  "features": [
+    {"feature": "responses_to_chat_translation", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "multi_turn_history", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "streaming_text", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "tool_call_translation", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "tool_lifecycle_continuation_managed_path", "fast": "blocked", "free-coding": "blocked", "evidence": "issues #165 #166"},
+    {"feature": "reasoning_fields", "fast": "lossy", "free-coding": "lossy", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "cancellation_propagation", "fast": "unsupported", "free-coding": "unsupported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
+    {"feature": "request_scoped_metadata_propagation_via_codex_router", "fast": "blocked", "free-coding": "blocked", "evidence": "docs/fixtures/codex-router/codex-router-spike-report.json"},
+    {"feature": "alias_slice_fail_closed_enforcement", "fast": "supported", "free-coding": "supported", "evidence": "deploy/litellm-alias-slice/e2e/request_scope_test.go"}
+  ],
+  "blockers": [
+    {"issue": 165, "reason": "Codex Router has no public request-scoped decision_id/session_id metadata hook"},
+    {"issue": 166, "reason": "No concurrent/cancellation end-to-end proof for full managed Codex path"},
+    {"issue": 164, "reason": "Native LiteLLM Responses path is only an optional comparison, not baseline"},
+    {"issue": 168, "reason": "Bifrost gateway replacement remains a separate GO/NO-GO decision"}
+  ]
+}
