@@ -88,7 +88,11 @@ The merged quota-router alias-slice contract is request-scoped:
 - the controller returns no decision for an unknown id, a stale decision, or a cross-session id;
 - missing or mismatched metadata fails closed.
 
-The external Codex Router revision exposes no public hook that forwards those identifiers. A search of the pinned revision found no `decision_id`, `session_id`, `decision_ticket`, or quota-router metadata path for the routed turn. The smallest upstream change is a public Codex Router to LiteLLM request metadata/header path that forwards the caller-supplied decision identity.
+The external Codex Router revision exposes no public hook that forwards those identifiers. A search of the pinned revision found no `decision_id`, `session_id`, or quota-router metadata path for the routed turn. The smallest upstream change is a public Codex Router to LiteLLM metadata path that forwards the caller-supplied `decision_id` and `session_id` on **every outbound inference request** for the managed route.
+
+The pre-merge static `X-Decision-Ticket` experiment is **not** part of this contract and must not be implemented in #165. It was a single-request test against an earlier plugin and does not solve concurrent inference requests. Do not introduce a second opaque-ticket abstraction unless a concrete requirement defines its format, issuer, lifetime, validation, propagation and logging policy.
+
+The extension must be exercised with a concurrency test: request A and request B must carry different decision identities, and A must fail closed rather than consume B's decision.
 
 ## Diagnostic latest state
 
@@ -121,8 +125,8 @@ These controls are configuration-level, not proof that no retry occurs after dis
 | 9 | No loss/duplication of request fields in Responses ↔ Chat Completions translation is confirmed | **NO-GO** | No translation matrix was run |
 | 10 | Provider credentials are held by the intended component and are not duplicated unnecessarily | **NO-GO** | No credential topology test was run for the Codex Router path |
 | 11 | Tests assert upstream identity and call count, not only successful HTTP status | **NO-GO** | No such assertions were collected for the Codex Router path |
-| 12 | Any required public extension/configuration hook is documented as NO-GO with the smallest upstream change | **PASS** | Ticket hook is documented as NO-GO; smallest change is a public Codex Router → LiteLLM metadata/header path for `decision_ticket` |
-| 13 | No production routing mode, provider-selection policy or active rollout is changed | **PASS** | `routing.mode` remains `manual`; the spike adds compatibility evidence and ticket plumbing, not a routing-default change |
+| 12 | Any required public extension/configuration hook is documented as NO-GO with the smallest upstream change | **PASS** | The hook is documented as NO-GO: a public Codex Router → LiteLLM metadata path must forward `decision_id` and `session_id` on every outbound inference request. It is the same contract as criterion 4; no ticket abstraction is introduced. |
+| 13 | No production routing mode, provider-selection policy or active rollout is changed | **PASS** | `routing.mode` remains `manual`; the spike adds compatibility evidence and deployment/request-identity plumbing, not a routing-default change |
 | 14 | A generic custom OpenAI-compatible endpoint reaches LiteLLM with protocol and model ID preserved | **PASS** | Real Codex CLI → Codex Router → LiteLLM → upstream turn returned an answer; upstream received `POST /v1/chat/completions`. |
 | 15 | Streaming, tool calls, multi-turn, reasoning and cancellation survive the path | **PARTIAL** | Streaming, tool calls and multi-turn passed; reasoning was dropped or rejected; cancellation did not abort the upstream. |
 | 16 | A local Ollama or LM Studio runtime works through the same Codex Router → LiteLLM chain | **NO-GO** | Neither runtime was installed or listening; not tested. |
@@ -131,12 +135,12 @@ These controls are configuration-level, not proof that no retry occurs after dis
 
 ## What is not proven here
 
-- A single trace from Codex through the full router, quota decision and a real provider with a valid request-scoped ticket.
-- Request-scoped correlation for more than one in-flight request; the publisher exposes only the latest global document.
+- A single trace from Codex through the full router, quota decision and a real provider with a valid `decision_id` + `session_id`.
+- A/B concurrency through Codex Router: request A must not consume request B's decision. The metadata is not propagated yet, so this test has not run.
 - Cancellation propagation through the full chain; a client abort did not cancel the upstream.
 - Reasoning preservation through the generic LiteLLM path; `reasoning_effort` was rejected or dropped by default.
 - Local Ollama or LM Studio through LiteLLM; neither runtime was available.
-- Codex Router propagation of the exact decision ticket.
+- Codex Router propagation of the exact request-scoped decision identity (`decision_id` + `session_id`).
 - Responses-native bypass absence for every Codex Router route class.
 - Full protocol/error/stream semantics for every required case.
 - Controller outage and LiteLLM outage behaviour for the Codex Router path.

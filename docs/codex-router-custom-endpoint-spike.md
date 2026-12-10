@@ -19,7 +19,7 @@ This spike tested the existing capability only. No production routing, provider-
 | Cancellation | **NO-GO** | A client abort after 1s did not cancel the upstream; the upstream completed after a 10s delay and no disconnect was observed. |
 | Reasoning fields | **PARTIAL** | Codex sent `reasoning_effort`; the generic LiteLLM path rejected it unless `drop_params` was enabled, after which it was dropped. |
 | Deployment identity contract | **GO** | Controller publishes the `litellm_params.model` deployment identity; tests assert real `fast` and `free-coding` pairs from the production files. |
-| quota-controller ticket correlation | **SINGLE-REQUEST GO / REQUEST-SCOPED NO-GO** | A static provider header carried the ticket for a real single-request Codex CLI E2E; the plugin accepted it. Request-scoped correlation is still absent. |
+| quota-controller request-scoped correlation | **NO-GO** | The merged plugin requires `decision_id` + `session_id` in LiteLLM metadata; Codex Router does not forward them. The pre-merge static ticket experiment is superseded and is not part of the contract. |
 | Local Ollama/LM Studio | **NOT TESTED** | Neither runtime was installed or listening in this environment. |
 
 ## What was actually run
@@ -130,23 +130,12 @@ free-coding:
   deployment: openai/stealth/glyph-cluster:free
 ```
 
-The Codex Router generic provider was pointed at the central LiteLLM and, for
-the single-request E2E, carried the ticket in a static header:
-
-```json
-{
-  "id": "quota-router",
-  "baseUrl": "http://127.0.0.1:14010/v1",
-  "adapter": "openai-chat",
-  "headers": {
-    "X-Decision-Ticket": "<published controller ticket>"
-  }
-}
-```
-
-The plugin reads LiteLLM's inbound headers from `metadata["headers"]` and
-accepts an exact match. This is a test transport, not request-scoped
-correlation.
+The Codex Router generic provider was pointed at the central LiteLLM. The
+pre-merge spike also tried a static `X-Decision-Ticket` header against an
+earlier ticket-based plugin. That experiment is **superseded** and is not part
+of the merged contract. The merged plugin requires `decision_id` and
+`session_id` in the request metadata on every outbound inference request; a
+static header must not be used as a substitute.
 
 ## Basic transport
 
@@ -277,7 +266,7 @@ test verifies both against `deploy/litellm-config.yaml`.
 
 ## Local models
 
-Ollama was not installed, `127.0.0.1:11434` was not listening and LM Studio was not running. No local-runtime test was performed. A local runtime through LiteLLM is a separate follow-up from Codex Router's native local-model support, and the full Codex Router chain is already blocked by ticket correlation independently of the local runtime.
+Ollama was not installed, `127.0.0.1:11434` was not listening and LM Studio was not running. No local-runtime test was performed. A local runtime through LiteLLM is a separate follow-up from Codex Router's native local-model support, and the full Codex Router chain is already blocked by missing request-scoped decision metadata independently of the local runtime.
 
 ## Architecture invariants and remaining production blockers
 
@@ -315,7 +304,7 @@ endpoint alone:
 - **Custom endpoint transport: GO** for the tested `openai-chat` path.
 - **Deployment identity contract: GO** for the real `fast` and `free-coding` deployments.
 - **Streaming/tools/multi-turn: GO**.
-- **Single-request quota-controller E2E through Codex Router: NO-GO** because the merged plugin requires `decision_id`/`session_id` metadata that Codex Router does not forward.
+- **Single-request quota-controller E2E through Codex Router: NO-GO** because the merged plugin requires `decision_id`/`session_id` metadata that Codex Router does not forward; a static ticket header is not an acceptable substitute.
 - **Cancellation: NO-GO** until abort propagation is verified across all hops.
 - **Identity contract: GO** for the real `fast` and `free-coding` deployments.
 - **Local models: NOT TESTED**.

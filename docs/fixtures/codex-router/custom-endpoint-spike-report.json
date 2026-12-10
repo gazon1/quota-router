@@ -164,8 +164,8 @@
     "Reasoning_effort is not preserved by the generic LiteLLM path by default; it is either rejected or dropped."
   ],
   "not_tested": [
-    "Request-scoped ticket propagation through Codex Router without a static header.",
-    "Streaming, tool calls, reasoning and cancellation against real providers through the full Codex Router chain with a per-request ticket.",
+    "Request-scoped decision identity propagation (decision_id + session_id) through Codex Router without a static header.",
+    "Streaming, tool calls, reasoning and cancellation against real providers through the full Codex Router chain with per-request decision_id/session_id.",
     "Local Ollama or LM Studio through LiteLLM (runtime absent).",
     "The direct openai-responses provider path (no Codex Router LiteLLM gateway), which may avoid the second gateway.",
     "Long-response and explicit upstream-timeout behavior.",
@@ -196,7 +196,7 @@
     "tests": [
       "config test reads config.example.yaml, the controller template and deploy/litellm-config.yaml",
       "application test asserts aliasDecisionDoc publishes the deployment identity",
-      "plugin tests cover header ticket acceptance and mismatch"
+      "tests cover real deployment identities and request-scoped decision enforcement"
     ]
   },
   "architecture_invariants": [
