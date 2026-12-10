@@ -2,6 +2,7 @@ package aliasstate
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -11,10 +12,14 @@ import (
 
 // fakeStore is the controller_state surface, in memory.
 type fakeStore struct {
-	values map[string]string
+	values  map[string]string
+	saveErr error
 }
 
 func (f *fakeStore) SaveControllerState(_ context.Context, key, value string, _ time.Time) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
 	if f.values == nil {
 		f.values = map[string]string{}
 	}
@@ -42,7 +47,7 @@ func TestPublishPersistsAndRehydrates(t *testing.T) {
 	p := NewPublisher().WithStore(store)
 	p.now = func() time.Time { return now }
 
-	p.Publish(doc(0, now, 600))
+	require.NoError(t, p.Publish(doc(0, now, 600)))
 	require.NotNil(t, p.Get())
 	assert.Contains(t, store.values, StateKey, "published doc was not persisted")
 
@@ -57,8 +62,31 @@ func TestPublishPersistsAndRehydrates(t *testing.T) {
 
 	// The version continues from the persisted one instead of restarting at 1,
 	// which the plugin would reject as a rollback.
-	restarted.Publish(doc(0, now, 600))
+	require.NoError(t, restarted.Publish(doc(0, now, 600)))
 	assert.Equal(t, 2, restarted.Get().Version)
+}
+
+// A failed persistence leaves the served state where it was: the endpoint must
+// not expose a version the database does not have, or a restart rolls back
+// under the plugin's version check.
+func TestPublishPersistenceFailureKeepsPreviousState(t *testing.T) {
+	now := time.Now().UTC()
+	store := &fakeStore{}
+	p := NewPublisher().WithStore(store)
+	p.now = func() time.Time { return now }
+	require.NoError(t, p.Publish(doc(0, now, 600)))
+
+	store.saveErr = errors.New("disk I/O error")
+	err := p.Publish(doc(0, now, 600))
+	require.Error(t, err, "a failed persistence must be reported")
+
+	assert.Equal(t, 1, p.Get().Version, "the unpersisted version must not be served")
+
+	// Once the store recovers the next publish continues from the last durable
+	// version, never from the one that failed.
+	store.saveErr = nil
+	require.NoError(t, p.Publish(doc(0, now, 600)))
+	assert.Equal(t, 2, p.Get().Version)
 }
 
 func TestRehydrateStaleDocIsNotServed(t *testing.T) {
@@ -66,7 +94,7 @@ func TestRehydrateStaleDocIsNotServed(t *testing.T) {
 	store := &fakeStore{}
 	p := NewPublisher().WithStore(store)
 	p.now = func() time.Time { return now }
-	p.Publish(doc(0, now.Add(-time.Hour), 60))
+	require.NoError(t, p.Publish(doc(0, now.Add(-time.Hour), 60)))
 
 	restarted := NewPublisher().WithStore(store)
 	restarted.now = func() time.Time { return now }
@@ -74,7 +102,7 @@ func TestRehydrateStaleDocIsNotServed(t *testing.T) {
 
 	assert.Nil(t, restarted.Get(), "a stale persisted doc must not be served")
 	// The version is still restored, so the next publish cannot roll back.
-	restarted.Publish(doc(0, now, 600))
+	require.NoError(t, restarted.Publish(doc(0, now, 600)))
 	assert.Equal(t, 2, restarted.Get().Version)
 }
 
@@ -98,7 +126,7 @@ func TestGetRejectsStaleAndFutureDocs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := NewPublisher()
 			p.now = func() time.Time { return now }
-			p.Publish(doc(0, tc.observedAt, 60))
+			require.NoError(t, p.Publish(doc(0, tc.observedAt, 60)))
 			if tc.wantServed {
 				assert.NotNil(t, p.Get())
 			} else {

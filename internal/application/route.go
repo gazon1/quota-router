@@ -636,5 +636,10 @@ func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.Se
 	if doc.ChosenDeployment == "" {
 		doc.ChosenDeployment = "__no_route__"
 	}
-	s.aliasPublisher.Publish(doc)
+	if err := s.aliasPublisher.Publish(doc); err != nil {
+		// The routing decision itself has succeeded; only the published copy
+		// is missing. The previous doc (or 503) stays served, which is the
+		// fail-closed outcome, and the error is visible instead of silent.
+		s.warn("publish alias decision doc", err)
+	}
 }

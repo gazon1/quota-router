@@ -12,6 +12,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/health` | none | Liveness. Returns `{"status":"ok"}`. |
+| GET | `/v1/alias/state` | bearer when `auth.token` is set | Latest published alias decision (`DecisionDoc`) for the LiteLLM alias-slice plugin; 503 when none is published or it is stale. Unauthenticated only on a trusted-network deployment with no token configured. |
 | GET | `/v1/status` | bearer | Latest quota and provider health per provider. |
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
 | POST | `/v1/routing/select` | bearer | Route decision: versioned request → decision with explanation. |

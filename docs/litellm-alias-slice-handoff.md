@@ -60,7 +60,7 @@ See `docs/fixtures/litellm-alias-slice/slice-e2e-report.json` (PASS in that harn
 - That every production LLM request path automatically calls `RouteService.Route()` unless you wired that call site (controller API publisher mode depends on it).
 - Distributed multi-host lease beyond referenced single-host/sqlite assumptions.
 - Mid-flight in-request alias mutation.
-- Durability of the controller in-memory publisher across restarts.
+- Production end-to-end verification of the restart/rehydration path (the persisted doc is restored by unit tests, not yet by a recorded controller-restart e2e).
 - Full end-to-end proof of item 2 of the current goal until checks run against the chosen production/controller decide path with recorded artifacts.
 
 ## Validation checklist (items 1–2 of current goal)

@@ -78,29 +78,36 @@ func (p *Publisher) Rehydrate(ctx context.Context) error {
 
 // Publish sets the latest state, enforcing monotonic versioning.
 // If doc.Version is <= 0 it will be auto-assigned as lastVer+1.
-func (p *Publisher) Publish(doc DecisionDoc) {
+//
+// With a store attached the doc is persisted before it becomes the served
+// state: a failed write returns the error and leaves the previous doc in
+// place, so the endpoint never serves a version the database does not have
+// (which a restart would roll back under the plugin's version check).
+func (p *Publisher) Publish(doc DecisionDoc) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if doc.Version <= 0 {
-		p.lastVer++
-		doc.Version = p.lastVer
+		doc.Version = p.lastVer + 1
 	} else {
-		if doc.Version > p.lastVer {
-			p.lastVer = doc.Version
-		} else if doc.Version < p.lastVer {
+		if doc.Version < p.lastVer {
 			// Do not roll back; keep lastVer as is but we still won't publish older.
-			return
+			return nil
 		}
-		// same version: allow update (e.g. refresh) only if desired; for now allow overwrite
+	}
+	if p.store != nil {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		if err := p.store.SaveControllerState(context.Background(), StateKey, string(raw), p.now().UTC()); err != nil {
+			return err
+		}
+	}
+	if doc.Version > p.lastVer {
+		p.lastVer = doc.Version
 	}
 	p.state = &doc
-	if p.store != nil {
-		// Best effort: a failed write leaves the previous doc persisted, and
-		// the routing decision it belongs to has already succeeded.
-		if raw, err := json.Marshal(doc); err == nil {
-			_ = p.store.SaveControllerState(context.Background(), StateKey, string(raw), p.now().UTC())
-		}
-	}
+	return nil
 }
 
 // Get returns the current state, or nil if none was published or the state is
