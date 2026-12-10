@@ -51,6 +51,7 @@ services:
       # Go decision publisher endpoint (HTTP). The plugin reads the decision
       # named by request metadata from the alias-publisher sidecar.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://alias-publisher:8090}
+      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

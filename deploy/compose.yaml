@@ -116,6 +116,9 @@ services:
       ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       # The same mounted file the controller reads, so both use one source.
       ALIAS_GO_TOKEN_FILE: /run/secrets/quota-router-token
+      # Per-request controller timeout. Bounded, with no automatic retries:
+      # a controller that does not answer makes the request fail closed.
+      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

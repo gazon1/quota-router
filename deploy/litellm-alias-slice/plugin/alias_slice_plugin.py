@@ -55,6 +55,17 @@ REJECT_EMPTY = os.environ.get("ALIAS_REJECT_EMPTY", "1") == "1"
 FAIL_MODE = os.environ.get("ALIAS_FAIL_MODE", "fail_closed")
 
 
+def _positive_seconds(value: object, default: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+GO_TIMEOUT_SECONDS = _positive_seconds(os.environ.get("ALIAS_GO_TIMEOUT_SECONDS", "5"), 5.0)
+
+
 class DecisionSource:
     """Fetches one request-scoped decision and records the plugin's audit trail."""
 
@@ -62,6 +73,9 @@ class DecisionSource:
         self.go_url = go_url
         self.state_file = state_file
         self.lock = threading.Lock()
+        # One writer at a time: audit, reads and current.json share file paths,
+        # and current.json uses one temporary name.
+        self.write_lock = threading.Lock()
         self.last = None
         self.error = ""
         self.reads: list[float] = []
@@ -80,7 +94,7 @@ class DecisionSource:
             request = urllib.request.Request(url)
             if GO_TOKEN:
                 request.add_header("Authorization", f"Bearer {GO_TOKEN}")
-            with urllib.request.urlopen(request, timeout=1) as resp:
+            with urllib.request.urlopen(request, timeout=GO_TIMEOUT_SECONDS) as resp:
                 raw = resp.read()
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
         else:
@@ -113,35 +127,39 @@ class DecisionSource:
             state = self.last
             error = self.error
             request_file_reads = self.request_file_reads
-        if audit:
+        # current.json is best-effort "last completed" diagnostics, never a
+        # request history. audit.jsonl carries each request's decision identity
+        # and outcome.
+        with self.write_lock:
+            if audit:
+                try:
+                    with open(AUDIT_FILE, "a", encoding="utf-8") as handle:
+                        for record in audit:
+                            handle.write(json.dumps(record, sort_keys=True) + "\n")
+                except OSError:
+                    pass
+            if reads:
+                try:
+                    with open(READS_FILE, "a", encoding="utf-8") as handle:
+                        for stamp in reads:
+                            handle.write(json.dumps({"read_at": stamp}) + "\n")
+                except OSError:
+                    pass
+            current = {
+                "version": state["version"] if state else 0,
+                "decision_id": state.get("decision_id") if state else None,
+                "session_id": state.get("session_id") if state else None,
+                "error": error,
+                "request_file_reads": request_file_reads,
+                "source": "go" if self.go_url else "file",
+            }
             try:
-                with open(AUDIT_FILE, "a", encoding="utf-8") as handle:
-                    for record in audit:
-                        handle.write(json.dumps(record, sort_keys=True) + "\n")
+                tmp = CURRENT_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(current, handle)
+                os.replace(tmp, CURRENT_FILE)
             except OSError:
                 pass
-        if reads:
-            try:
-                with open(READS_FILE, "a", encoding="utf-8") as handle:
-                    for stamp in reads:
-                        handle.write(json.dumps({"read_at": stamp}) + "\n")
-            except OSError:
-                pass
-        current = {
-            "version": state["version"] if state else 0,
-            "decision_id": state.get("decision_id") if state else None,
-            "session_id": state.get("session_id") if state else None,
-            "error": error,
-            "request_file_reads": request_file_reads,
-            "source": "go" if self.go_url else "file",
-        }
-        try:
-            tmp = CURRENT_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(current, handle)
-            os.replace(tmp, CURRENT_FILE)
-        except OSError:
-            pass
 
     def close(self) -> None:
         self.flush()

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
@@ -145,6 +147,31 @@ class DecisionSourceHTTPTest(unittest.TestCase):
         env = {"ALIAS_GO_TOKEN": "", "ALIAS_GO_TOKEN_FILE": "/nonexistent/token"}
         with mock.patch.dict(mod.os.environ, env, clear=False):
             self.assertEqual(mod._go_token(), "")
+
+    def test_fetch_uses_the_configured_bounded_timeout(self):
+        seen = {}
+
+        def fake_urlopen(request, timeout=0):
+            seen["timeout"] = timeout
+            return Response(
+                json.dumps(state_doc(decision_id="dec-timeout", session_id="session-timeout"))
+            )
+
+        old = mod.GO_TIMEOUT_SECONDS
+        try:
+            mod.GO_TIMEOUT_SECONDS = 2.5
+            with tempfile.TemporaryDirectory() as td:
+                source = make_source(Path(td), go_url="http://controller:8080")
+                with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    source.fetch("dec-timeout", "session-timeout")
+            self.assertEqual(seen["timeout"], 2.5)
+        finally:
+            mod.GO_TIMEOUT_SECONDS = old
+
+    def test_timeout_setting_rejects_non_positive_values(self):
+        self.assertEqual(mod._positive_seconds("7", 5), 7.0)
+        self.assertEqual(mod._positive_seconds("0", 5), 5.0)
+        self.assertEqual(mod._positive_seconds("not-a-number", 5), 5.0)
 
 
 class AliasSlicePluginRunTest(unittest.TestCase):
@@ -323,6 +350,80 @@ class AliasSlicePluginRunTest(unittest.TestCase):
 
             self.assertGreater(asyncio.run(scenario()), 5,
                                "file diagnostics blocked the event loop")
+
+    def test_concurrent_flush_serializes_the_shared_temp_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            source = make_source(tmp)
+            source.last = pol.load_state(
+                json.dumps(state_doc(decision_id="d1", session_id="s1"))
+            )
+            for i in range(20):
+                source.remember({"decision_id": f"d-{i}", "session_id": "s1", "selected": A})
+
+            real_replace = mod.os.replace
+            state_lock = threading.Lock()
+            active = 0
+            max_active = 0
+
+            def observed_replace(src, dst):
+                nonlocal active, max_active
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.02)
+                real_replace(src, dst)
+                with state_lock:
+                    active -= 1
+
+            with mock.patch.object(mod.os, "replace", observed_replace):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(lambda _: source.flush(), range(8)))
+
+            self.assertEqual(max_active, 1, "concurrent flushes replaced current.json together")
+            self.assertEqual(len(read_audit(tmp)), 20, "concurrent flush lost audit records")
+            self.assertIsInstance(
+                json.loads((tmp / "current.json").read_text(encoding="utf-8")), dict
+            )
+
+    def test_concurrent_requests_keep_per_request_audit_results(self):
+        docs = {
+            "good": state_doc(chosen=A, decision_id="good", session_id="s-good"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            source = make_source(tmp, go_url="http://controller:8080")
+
+            def fake_fetch(decision_id, session_id):
+                time.sleep(0.05)
+                if decision_id not in docs:
+                    raise ValueError("decision unavailable")
+                return pol.load_state(json.dumps(docs[decision_id]))
+
+            source.fetch = fake_fetch
+            plugin = make_plugin(source)
+
+            async def scenario():
+                await asyncio.gather(
+                    plugin.run(
+                        RoutingContext(
+                            candidate_models=[A, B],
+                            metadata={"decision_id": "good", "session_id": "s-good"},
+                        )
+                    ),
+                    plugin.run(
+                        RoutingContext(
+                            candidate_models=[A, B],
+                            metadata={"decision_id": "bad", "session_id": "s-bad"},
+                        )
+                    ),
+                )
+
+            asyncio.run(scenario())
+            records = {rec["decision_id"]: rec for rec in read_audit(tmp)}
+            self.assertEqual(records["good"]["selected"], A)
+            self.assertEqual(records["bad"]["reasons"], ["decision_unavailable"])
+            self.assertEqual(records["bad"]["session_id"], "s-bad")
 
 
 class PolicyIdentityTest(unittest.TestCase):

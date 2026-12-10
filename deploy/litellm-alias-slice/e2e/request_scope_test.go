@@ -93,7 +93,7 @@ func TestRequestScopedHandoffOnPinnedLiteLLM(t *testing.T) {
 	providerServer := httptest.NewServer(http.HandlerFunc(provider.handler))
 	defer providerServer.Close()
 
-	controllerURL := startController(t)
+	controllerURL, stopController := startController(t)
 	proxyURL, stopProxy := startProxy(t, controllerURL, providerServer.URL)
 	defer stopProxy()
 
@@ -119,10 +119,46 @@ func TestRequestScopedHandoffOnPinnedLiteLLM(t *testing.T) {
 		t.Fatalf("upstream calls after valid requests = %+v, want a=1 b=1", calls)
 	}
 
+	// Both sessions hit the proxy at the same time. The plugin must resolve
+	// each request independently; no ordering may send A to B or B to A.
+	const concurrent = 4
+	start := make(chan struct{})
+	errs := make(chan error, concurrent*2)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrent; i++ {
+		for _, routed := range []agent.Routed{routedA, routedB} {
+			wg.Add(1)
+			go func(routed agent.Routed) {
+				defer wg.Done()
+				<-start
+				errs <- proxyCall(ctx, client, routed)
+			}(routed)
+		}
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent proxy request: %v", err)
+		}
+	}
+	calls = provider.snapshot()
+	if calls["a"] != 1+concurrent || calls["b"] != 1+concurrent {
+		t.Fatalf("upstream calls after concurrent requests = %+v, want a=%d b=%d", calls, 1+concurrent, 1+concurrent)
+	}
+
 	// A request without metadata must fail closed: the plugin has no decision
 	// to fetch and calls no upstream.
 	assertProxyFailure(t, ctx, proxyURL, "alias-a", nil)
 	assertNoNewCalls(t, provider, calls, "missing metadata")
+
+	// An id that names no stored decision fails closed too.
+	assertProxyFailure(t, ctx, proxyURL, "alias-a", map[string]any{
+		"decision_id": "dec-unknown",
+		"session_id":  "session-a",
+	})
+	assertNoNewCalls(t, provider, calls, "unknown decision")
 
 	// A decision id from session A cannot be used with session B.
 	assertProxyFailure(t, ctx, proxyURL, "alias-b", map[string]any{
@@ -139,15 +175,18 @@ func TestRequestScopedHandoffOnPinnedLiteLLM(t *testing.T) {
 	})
 	assertNoNewCalls(t, provider, calls, "wrong alias")
 
-	// The valid path still works after the failed requests.
-	assertProxyCall(t, ctx, client, routedA, "a")
-	if got := provider.count("a"); got != 2 {
-		t.Fatalf("upstream a calls = %d, want 2", got)
-	}
+	// A controller failure also fails closed: the plugin cannot fall back to
+	// any state it saw earlier.
+	stopController()
+	assertProxyFailure(t, ctx, proxyURL, "alias-a", map[string]any{
+		"decision_id": routedA.DecisionID,
+		"session_id":  "session-a",
+	})
+	assertNoNewCalls(t, provider, calls, "controller unavailable")
 
 }
 
-func startController(t *testing.T) string {
+func startController(t *testing.T) (string, func()) {
 	t.Helper()
 	s, _ := store.Open(store.Config{Path: filepath.Join(t.TempDir(), "alias-e2e.db"), BusyTimeout: 5 * time.Second}, slog.Default())
 	t.Cleanup(func() { s.Close() })
@@ -185,8 +224,10 @@ func startController(t *testing.T) string {
 	srv := server.New(nil, opts)
 	t.Cleanup(srv.Close)
 	httpServer := httptest.NewServer(srv.Handler())
-	t.Cleanup(httpServer.Close)
-	return httpServer.URL
+	var once sync.Once
+	stop := func() { once.Do(httpServer.Close) }
+	t.Cleanup(stop)
+	return httpServer.URL, stop
 }
 
 func route(t *testing.T, ctx context.Context, client *agent.Client, session, alias string) agent.Routed {
@@ -208,22 +249,29 @@ func route(t *testing.T, ctx context.Context, client *agent.Client, session, ali
 
 func assertProxyCall(t *testing.T, ctx context.Context, client *agent.Client, routed agent.Routed, lane string) {
 	t.Helper()
+	if err := proxyCall(ctx, client, routed); err != nil {
+		t.Fatalf("pinned LiteLLM alias %s: %v", routed.Alias, err)
+	}
+}
+
+func proxyCall(ctx context.Context, client *agent.Client, routed agent.Routed) error {
 	req, err := client.ProxyRequest(ctx, routed, []byte(`{"model":"ignored","messages":[{"role":"user","content":"ping"}]}`))
 	if err != nil {
-		t.Fatalf("build proxy request: %v", err)
+		return fmt.Errorf("build proxy request: %w", err)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("call pinned LiteLLM: %v", err)
+		return fmt.Errorf("call pinned LiteLLM: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("pinned LiteLLM alias %s = %d: %s", routed.Alias, resp.StatusCode, body)
+		return fmt.Errorf("pinned LiteLLM alias %s = %d: %s", routed.Alias, resp.StatusCode, body)
 	}
 	if !bytes.Contains(body, []byte("pong")) {
-		t.Fatalf("pinned LiteLLM alias %s response = %s", routed.Alias, body)
+		return fmt.Errorf("pinned LiteLLM alias %s response = %s", routed.Alias, body)
 	}
+	return nil
 }
 
 func assertProxyFailure(t *testing.T, ctx context.Context, proxyURL, model string, metadata map[string]any) {

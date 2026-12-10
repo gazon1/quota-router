@@ -39,6 +39,10 @@ The shipped Go agent does this automatically in `ProxyRequest`: it copies the ve
 
 The plugin fetches this document on the request path, verifies that the returned ids equal the request metadata, then narrows `candidate_models` to exactly `chosen_deployment`. It never chooses a route, polls quota, or owns a lease.
 
+Diagnostics are best-effort. `audit.jsonl` records the decision id, session id
+and outcome of each request and is written under one writer lock. `current.json`
+is only the last completed diagnostic snapshot, not a request history.
+
 ## Why request-scoped
 
 Routing decisions and affinity are per session. A single global "last decision" cannot isolate concurrent sessions: session A's request could be filtered by session B's later decision. The decision endpoint therefore requires both ids and matches the session in SQLite. Polling or caching one global document is not the enforcement source.
@@ -66,6 +70,10 @@ The request-scoped decision is durable in `routing_decisions`. The controller do
 `GET /v1/alias/decisions/{id}` requires the same bearer token as the rest of the controller API. The plugin sends `ALIAS_GO_TOKEN` or the value read from `ALIAS_GO_TOKEN_FILE`; the file is used only when the environment token is empty.
 
 The token is read once at plugin startup. Rotating it requires restarting both the controller and LiteLLM. There is intentionally no file watcher or hot-rotation path.
+
+The controller read is bounded by `ALIAS_GO_TIMEOUT_SECONDS` (default 5s).
+There are no automatic retries: a timeout fails the request closed and is
+reported in that request's audit record.
 
 The offline `ALIAS_STATE_FILE` mode remains a local test fallback. Its document
 must also carry the requested `decision_id` and `session_id`; the plugin applies
