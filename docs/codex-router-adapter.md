@@ -289,6 +289,27 @@ If the architecture genuinely requires reusable decisions, that must be a
 separate review of #154, #166 and #168 and their acceptance criteria; it is not
 something #169 can change by wording alone.
 
+### Atomic consumption
+
+No-replay requires an authoritative consumption mechanism owned by the Go
+Controller over storage it owns (the persisted routing decision record). It is
+not per-worker or in-memory state.
+
+- Operation: given `decision_id` + `session_id`, validate existence, session
+  binding, freshness and deployment identity, then atomically transition the
+  decision from `issued` to `consumed`.
+- Concurrency: exactly one presenter succeeds; every other presentation fails
+  closed before any upstream I/O.
+- Restart: the consumed state is persisted, so a Controller or gateway restart
+  cannot resurrect a consumed decision.
+- Post-consumption failure: if an error occurs after consumption but before
+  actual upstream dispatch, the decision remains consumed. The caller must
+  obtain a new decision rather than retry the same one; partial or ambiguous
+  reuse is never allowed.
+- If the gateway performs the consumption check at its enforcement boundary, it
+  must call the Controller's atomic consumption operation; checking locally in
+  the plugin does not provide atomicity.
+
 ### Concurrency
 
 Each outbound request carries exactly one decision identity. Concurrent requests
@@ -357,12 +378,12 @@ checks include:
 6. Wrong deployment.
 7. Expired/unknown decision.
 8. Replayed or concurrently presented decision (fail closed, zero upstream calls).
-8. Controller unavailable.
-9. Gateway unavailable.
-10. Retry after ambiguous dispatch.
-11. Streaming cancellation.
-12. Non-managed provider unchanged.
-13. Multiple gateway workers where applicable.
+9. Controller unavailable.
+10. Gateway unavailable.
+11. Retry after ambiguous dispatch.
+12. Streaming cancellation.
+13. Non-managed provider unchanged.
+14. Multiple gateway workers where applicable.
 
 For every negative case, assert zero upstream calls, not only HTTP status.
 
