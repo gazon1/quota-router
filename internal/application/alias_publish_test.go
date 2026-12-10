@@ -24,28 +24,6 @@ func (failingAliasStore) ControllerState(context.Context, string) (string, bool,
 	return "", false, nil
 }
 
-// switchableAliasStore behaves like the real store until failing is set.
-type switchableAliasStore struct {
-	failing bool
-	values  map[string]string
-}
-
-func (s *switchableAliasStore) SaveControllerState(_ context.Context, key, value string, _ time.Time) error {
-	if s.failing {
-		return errors.New("disk I/O error")
-	}
-	if s.values == nil {
-		s.values = map[string]string{}
-	}
-	s.values[key] = value
-	return nil
-}
-
-func (s *switchableAliasStore) ControllerState(_ context.Context, key string) (string, bool, error) {
-	v, ok := s.values[key]
-	return v, ok, nil
-}
-
 // failingOutcome is a committer that fails every commit, standing in for a
 // store transaction that cannot be committed.
 type failingOutcome struct{ calls int }

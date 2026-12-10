@@ -42,6 +42,9 @@ services:
       - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # File mode only: the plain token above wins when it is set, so this reads
+      # the mounted secret only when QUOTA_ROUTER_AUTH__TOKEN is empty. Without
+      # ALIAS_TOKEN_SECRET the mount is /dev/null and the file is empty.
       QUOTA_ROUTER_AUTH__TOKEN_FILE: /run/secrets/quota-router-token
       # The routing mode is the explicit switch between "no automatic
       # selection" (manual), "policy selection plus shadow evaluation"

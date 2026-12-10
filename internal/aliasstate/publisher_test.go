@@ -171,6 +171,30 @@ func TestRehydrateCorruptStateIsAnError(t *testing.T) {
 	}
 }
 
+// An identical republish is idempotent, but persist still runs: a caller may
+// use it as the transaction that commits the rest of the outcome.
+func TestPublishWithIdempotentStillPersists(t *testing.T) {
+	now := time.Now().UTC()
+	p := NewPublisher()
+	p.now = func() time.Time { return now }
+	doc := doc(0, "a", now, 600)
+
+	var persisted []string
+	persist := func(_ DecisionDoc, canonical string) error {
+		persisted = append(persisted, canonical)
+		return nil
+	}
+	first, err := p.PublishWith(context.Background(), doc, persist)
+	require.NoError(t, err)
+	require.Len(t, persisted, 1)
+
+	again, err := p.PublishWith(context.Background(), first, persist)
+	require.NoError(t, err)
+	assert.Equal(t, first.Version, again.Version)
+	assert.Len(t, persisted, 2, "persist must run again for an idempotent doc")
+	assert.Equal(t, persisted[0], persisted[1])
+}
+
 func TestGetRejectsStaleAndFutureDocs(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {

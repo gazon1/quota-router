@@ -267,7 +267,7 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 	}
 	rec.AffinityExpiresAt = sessionExpiry(req.SessionID, decision, state.Now)
 	outcome := store.RouteOutcome{Decision: rec}
-	if decision.SelectedAlias != "" {
+	if req.SessionID != "" && decision.SelectedAlias != "" {
 		outcome.Affinity = &store.SessionAffinity{
 			SessionID: req.SessionID,
 			Alias:     decision.SelectedAlias,
@@ -282,16 +282,29 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 		if err != nil {
 			return err
 		}
-		if _, err := s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
+		_, err = s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
 			outcome.AliasState = canonical
 			outcome.AliasUpdatedAt = d.ObservedAt
-			return s.outcome.CommitRouteOutcome(ctx, outcome)
-		}); err != nil {
-			return err
-		}
-		return nil
+			return s.commitOrRetrySoft(ctx, outcome)
+		})
+		return err
 	}
-	return s.outcome.CommitRouteOutcome(ctx, outcome)
+	return s.commitOrRetrySoft(ctx, outcome)
+}
+
+// commitOrRetrySoft commits the outcome once. The performance hysteresis is a
+// soft preference - the selector works without it - so it must not turn a
+// decided route into a failure: if the whole commit fails and the outcome
+// carries hysteresis, it is retried without it and the drop is logged, exactly
+// like the best-effort write of the non-transactional path.
+func (s *RouteService) commitOrRetrySoft(ctx context.Context, o store.RouteOutcome) error {
+	err := s.outcome.CommitRouteOutcome(ctx, o)
+	if err == nil || o.Performance == nil {
+		return err
+	}
+	s.warn("commit routing outcome with performance state, retrying without it", err)
+	o.Performance = nil
+	return s.outcome.CommitRouteOutcome(ctx, o)
 }
 
 // observeDecision reports one decision to the observer, if there is one.

@@ -165,8 +165,9 @@ func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
 // outcome, instead of a second, separately-committed write.
 //
 // The returned doc carries the assigned version. On error nothing is installed
-// in memory, and an unchanged doc (idempotent) calls persist again - the caller
-// relies on its upserts being idempotent.
+// in memory. An unchanged doc (idempotent) still calls persist - the caller may
+// rely on it as the transaction of the whole outcome - so its upserts must be
+// idempotent.
 func (p *Publisher) PublishWith(ctx context.Context, doc DecisionDoc, persist func(DecisionDoc, string) error) (DecisionDoc, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -182,7 +183,16 @@ func (p *Publisher) PublishWith(ctx context.Context, doc DecisionDoc, persist fu
 	}
 	if doc.Version <= p.lastVer {
 		if doc.Version == p.lastVer && digest == p.digest {
-			return *p.state, nil // idempotent republication
+			// Idempotent republication. persist still runs: the caller may be
+			// using it as the transaction that commits the rest of the outcome,
+			// so skipping it would silently drop that write. Its upserts are
+			// idempotent, so writing the same doc twice is harmless.
+			if persist != nil {
+				if err := persist(doc, digest); err != nil {
+					return DecisionDoc{}, err
+				}
+			}
+			return *p.state, nil
 		}
 		return DecisionDoc{}, ErrVersionConflict
 	}
