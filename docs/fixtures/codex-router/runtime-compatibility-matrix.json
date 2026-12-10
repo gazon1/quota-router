@@ -1,7 +1,7 @@
 {
   "issue": "gazon1/quota-router#167",
   "date_checked": "2026-12-10",
-  "status": "CONTRACT_LOCKED_RUNTIME_NO_GO",
+  "status": "INVESTIGATION_LOCKED_ADAPTER_AND_GATEWAY_TBD",
   "pinned": {
     "codex_router_revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
     "codex_router_version": "0.6.0",
@@ -9,11 +9,14 @@
     "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
   },
   "architecture": {
-    "accepted_path": "Codex CLI -> Codex Router (Codex protocol adapter) -> central quota-router LiteLLM -> CommandCode Provider API",
+    "target_path": "Codex CLI -> Codex-compatible adapter (TBD) -> Go Controller -> Selected inference gateway (TBD) -> Provider",
     "route_owner": "go-controller",
-    "protocol_adapter": "codex-router",
-    "inference_gateway": "central-litellm",
-    "request_scoped_identity": ["decision_id", "session_id"],
+    "gateway_owner": "tbd",
+    "adapter_owner": "tbd",
+    "request_scoped_identity": [
+      "decision_id",
+      "session_id"
+    ],
     "global_latest_decision_fallback": false,
     "direct_provider_bypass_allowed": false
   },
@@ -36,20 +39,271 @@
     }
   ],
   "features": [
-    {"feature": "responses_to_chat_translation", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "multi_turn_history", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "streaming_text", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "tool_call_translation", "fast": "supported", "free-coding": "supported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "tool_lifecycle_continuation_managed_path", "fast": "blocked", "free-coding": "blocked", "evidence": "issues #165 #166"},
-    {"feature": "reasoning_fields", "fast": "lossy", "free-coding": "lossy", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "cancellation_propagation", "fast": "unsupported", "free-coding": "unsupported", "evidence": "docs/fixtures/codex-router/custom-endpoint-spike-report.json"},
-    {"feature": "request_scoped_metadata_propagation_via_codex_router", "fast": "blocked", "free-coding": "blocked", "evidence": "docs/fixtures/codex-router/codex-router-spike-report.json"},
-    {"feature": "alias_slice_fail_closed_enforcement", "fast": "supported", "free-coding": "supported", "evidence": "deploy/litellm-alias-slice/e2e/request_scope_test.go"}
+    {
+      "id": "proto_responses_to_chat",
+      "class": "protocol",
+      "feature": "responses_to_chat_translation",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_multi_turn_history",
+      "class": "protocol",
+      "feature": "multi_turn_history",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_stream_text",
+      "class": "protocol",
+      "feature": "streaming_text_terminal_events",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_tool_call_translation",
+      "class": "protocol",
+      "feature": "tool_declaration_call_translation",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_tool_lifecycle_managed",
+      "class": "protocol",
+      "feature": "full_tool_lifecycle_managed_path",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "#165",
+        "#166"
+      ]
+    },
+    {
+      "id": "proto_reasoning_fields",
+      "class": "protocol",
+      "feature": "reasoning_fields_preservation",
+      "fast": "lossy",
+      "free-coding": "lossy",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_cancellation",
+      "class": "protocol",
+      "feature": "cancellation_propagation",
+      "fast": "unsupported",
+      "free-coding": "unsupported",
+      "upstream": "synthetic",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "proto_parallel_tool_calls",
+      "class": "protocol",
+      "feature": "parallel_tool_calls",
+      "fast": "unknown",
+      "free-coding": "unknown",
+      "upstream": "none",
+      "evidence": [
+        "docs/codex-commandcode-runtime-compatibility-contract.md"
+      ]
+    },
+    {
+      "id": "proto_json_schema",
+      "class": "protocol",
+      "feature": "json_schema_refs_composition",
+      "fast": "unknown",
+      "free-coding": "unknown",
+      "upstream": "none",
+      "evidence": [
+        "docs/codex-commandcode-runtime-compatibility-contract.md"
+      ]
+    },
+    {
+      "id": "proto_multimodal",
+      "class": "protocol",
+      "feature": "multimodal_input",
+      "fast": "unknown",
+      "free-coding": "unknown",
+      "upstream": "none",
+      "evidence": [
+        "docs/codex-commandcode-runtime-compatibility-contract.md"
+      ]
+    },
+    {
+      "id": "provider_fast_chat_transport",
+      "class": "provider_model",
+      "feature": "minimax_fast_transport_through_central_litellm",
+      "fast": "partial",
+      "free-coding": "unknown",
+      "upstream": "real",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "provider_freecoding_chat_transport",
+      "class": "provider_model",
+      "feature": "commandcode_free_coding_transport_through_central_litellm",
+      "fast": "unknown",
+      "free-coding": "partial",
+      "upstream": "real",
+      "evidence": [
+        "docs/fixtures/codex-router/custom-endpoint-spike-report.json"
+      ]
+    },
+    {
+      "id": "provider_deployment_identity",
+      "class": "provider_model",
+      "feature": "deployment_identity_matches_litellm_candidate",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "config_test",
+      "evidence": [
+        "internal/config/deployment_identity_test.go",
+        "config.example.yaml",
+        "deploy/litellm-config.yaml"
+      ]
+    },
+    {
+      "id": "provider_model_catalogue",
+      "class": "provider_model",
+      "feature": "model_ids_endpoints_selected",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "config_docs",
+      "evidence": [
+        "config.example.yaml",
+        "docs/litellm-provider-compatibility.md"
+      ]
+    },
+    {
+      "id": "go_decision_request_scoped",
+      "class": "go_integration",
+      "feature": "go_issues_request_scoped_decision_id_session_id",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "local_tests",
+      "evidence": [
+        "internal/agent/agent.go",
+        "deploy/litellm-alias-slice/e2e/request_scope_test.go",
+        "docs/litellm-alias-slice-handoff.md"
+      ]
+    },
+    {
+      "id": "go_alias_slice_fail_closed",
+      "class": "go_integration",
+      "feature": "gateway_enforces_fail_closed_decision_correlation",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "local_tests",
+      "evidence": [
+        "deploy/litellm-alias-slice/plugin/alias_slice_plugin.py",
+        "deploy/litellm-alias-slice/e2e/request_scope_test.go"
+      ]
+    },
+    {
+      "id": "go_codex_router_metadata_propagation",
+      "class": "go_integration",
+      "feature": "codex_router_propagates_decision_id_session_id",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "docs/fixtures/codex-router/codex-router-spike-report.json",
+        "#165"
+      ]
+    },
+    {
+      "id": "go_no_global_latest_fallback",
+      "class": "go_integration",
+      "feature": "no_global_latest_or_session_only_fallback",
+      "fast": "supported",
+      "free-coding": "supported",
+      "upstream": "code_tests",
+      "evidence": [
+        "deploy/litellm-alias-slice/plugin/alias_slice_plugin.py",
+        "docs/litellm-alias-slice-handoff.md"
+      ]
+    },
+    {
+      "id": "full_codex_managed_path",
+      "class": "full_managed_path",
+      "feature": "codex_cli_adapter_go_gateway_provider",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "#165",
+        "#166"
+      ]
+    },
+    {
+      "id": "full_no_direct_bypass",
+      "class": "full_managed_path",
+      "feature": "no_direct_provider_or_raw_deployment_bypass",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "#166"
+      ]
+    },
+    {
+      "id": "full_concurrency_isolation",
+      "class": "full_managed_path",
+      "feature": "concurrent_requests_keep_isolated_decisions",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "#166"
+      ]
+    },
+    {
+      "id": "full_cancel_no_unsafe_replay",
+      "class": "full_managed_path",
+      "feature": "cancellation_and_no_unsafe_replay",
+      "fast": "blocked",
+      "free-coding": "blocked",
+      "upstream": "none",
+      "evidence": [
+        "#166"
+      ]
+    }
   ],
   "blockers": [
-    {"issue": 165, "reason": "Codex Router has no public request-scoped decision_id/session_id metadata hook"},
-    {"issue": 166, "reason": "No concurrent/cancellation end-to-end proof for full managed Codex path"},
-    {"issue": 164, "reason": "Native LiteLLM Responses path is only an optional comparison, not baseline"},
-    {"issue": 168, "reason": "Bifrost gateway replacement remains a separate GO/NO-GO decision"}
+    {
+      "issue": 165,
+      "reason": "No proven adapter hook propagates request-scoped decision_id/session_id to selected gateway on every managed inference dispatch"
+    },
+    {
+      "issue": 166,
+      "reason": "No concurrent/cancellation/no-bypass/no-replay end-to-end proof for full managed path"
+    },
+    {
+      "issue": 168,
+      "reason": "Gateway decision (LiteLLM vs Bifrost vs keep current) is not made"
+    }
   ]
 }

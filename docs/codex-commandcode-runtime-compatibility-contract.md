@@ -1,152 +1,194 @@
-# Codex-to-CommandCode runtime compatibility contract
+# Codex-to-CommandCode runtime compatibility investigation
 
 Issue: [gazon1/quota-router#167](https://github.com/gazon1/quota-router/issues/167)
 Date checked: **2026-12-10**
-Status: **Contract locked; full runtime path NO-GO until #165/#166**
+Status: **Investigation / contract locked; adapter and gateway decisions TBD; production NO-GO**
 
-This locks the architecture boundary and the evidence-backed compatibility contract for running Codex CLI against CommandCode models through quota-router. It does not implement a protocol gateway, does not change routing defaults, and does not authorize production Codex traffic.
+This PR closes the #167 investigation: it records compatibility evidence, locks architecture invariants, and defines the decision gates for what to implement next. It does **not** select Codex Router as the target adapter, does **not** implement a gateway/protocol adapter, and does **not** authorize production Codex traffic.
+
+## Questions this investigation answers
+
+1. **Can a ready adapter be used without changing its internal architecture?** No ready adapter is proven compatible with the full Go-controller integration contract. Codex Router is the only candidate with measured protocol evidence here, and it is blocked by request-scoped decision propagation.
+2. **If not, what existing libraries/components allow a minimal own adapter?** No implementation choice is made in #167. The evidence shows the missing piece is request-scoped decision propagation / gateway enforcement integration, not missing protocol-translation libraries alone; a minimal own adapter is justified only if no candidate passes the full integration contract.
+3. **How to guarantee compatibility with Go Controller and the selected inference gateway without a second routing system?** By keeping Go as the only route/quota/lease/audit owner, making each real provider inference dispatch carry the existing `decision_id + session_id` contract, and requiring the selected gateway to fail closed before upstream dispatch.
 
 ## Pinned components
 
 | Component | Pinned value | Evidence |
 |---|---|---|
 | Codex Router revision | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, 2026-12-02T04:44:41Z) | `docs/fixtures/codex-router/codex-router-spike-report.json` |
-| Codex client | `0.174.0` | spike report / custom-endpoint report |
+| Codex client | `0.174.0` | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | LiteLLM image | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` | `deploy/compose.yaml`, spike reports |
 | quota-router baseline | `main` @ `510ae0dff1f01539316881aba76b8d34783b80c9` (audit snapshot in #168) | issue #168 audit snapshot; local evidence is this repo state |
 | Controller config / catalogue | `config.example.yaml`, `cmd/quota-controller/templates/config.example.yaml` | repo files |
 | LiteLLM deployment config | `deploy/litellm-config.yaml` | repo file |
 
-Selected managed CommandCode/MiniMax models (the only aliases this contract covers):
+Selected managed models (the only models this matrix covers):
 
 | Alias | Provider | Public model ID | LiteLLM deployment identity (`litellm_params.model`) | Upstream base URL / protocol | Evidence |
 |---|---|---|---|---|---|
-| `fast` | `minimax` | `minimax/MiniMax-M2.7` | `openai/MiniMax-M2.7` | `https://api.minimax.io/v1` (OpenAI-compatible Chat Completions path via LiteLLM `openai/`) | `config.example.yaml`, `deploy/litellm-config.yaml`, `internal/config/deployment_identity_test.go` |
-| `free-coding` | `commandcode` | `commandcode/stealth/glyph-cluster:free` | `openai/stealth/glyph-cluster:free` | `https://api.commandcode.ai/provider/v1` (OpenAI-compatible Chat Completions/Responses-capable model, exercised through LiteLLM `openai/`) | same + `docs/litellm-provider-compatibility.md` |
+| `fast` | `minimax` | `minimax/MiniMax-M2.7` | `openai/MiniMax-M2.7` | `https://api.minimax.io/v1` (OpenAI-compatible path via LiteLLM `openai/`) | `config.example.yaml`, `deploy/litellm-config.yaml`, `internal/config/deployment_identity_test.go` |
+| `free-coding` | `commandcode` | `commandcode/stealth/glyph-cluster:free` | `openai/stealth/glyph-cluster:free` | `https://api.commandcode.ai/provider/v1` (OpenAI-compatible path via LiteLLM `openai/`) | same + `docs/litellm-provider-compatibility.md` |
 
-Not covered by this contract: Anthropic-shaped CommandCode routes (`/v1/messages`), Coding Plan `/alpha/generate`, Ollama/LM Studio local runtimes, and any model not listed above.
+Not covered: Anthropic-shaped CommandCode routes (`/v1/messages`), Coding Plan `/alpha/generate`, Ollama/LM Studio local runtimes, and any model not listed above.
 
-## Architecture boundary (accepted)
-
-Preferred path:
+## Gateway-neutral target architecture (TBD choices)
 
 ```text
-Codex CLI -> Codex Router (Codex protocol adapter) -> central quota-router LiteLLM -> CommandCode Provider API
+Codex CLI
+    |
+Codex-compatible adapter (TBD)
+    |
+Go Controller
+    |
+Selected inference gateway (TBD)
+    |
+Provider
 ```
 
-This boundary is **accepted as the target architecture**, with evidence for the adapter/transport pieces and explicit NO-GO gaps for request-scoped correlation.
+Go Controller is **not** required to proxy the full inference payload. It owns the routing decision; the adapter obtains that decision and passes exact decision correlation to the selected gateway. The gateway enforces the Go-selected deployment before any upstream provider call.
 
-| Responsibility | Owner | Must not do |
-|---|---|---|
-| Route/quota/freshness/lease/audit decision | Go quota-controller (`internal/routing`, `internal/quota`, `internal/store`, `internal/application`) | No protocol translation; no provider prompt/output handling. |
-| Protocol adaptation (Responses/Chat translation, tool/reasoning/history/stream shaping) | Codex Router | No managed provider/model selection, no quota/failover truth, no direct provider bypass for managed aliases. |
-| Inference gateway + deployment narrowing | Central LiteLLM + alias-slice plugin | No route selection, no quota ownership, no global latest-decision fallback. |
-| Provider transport | LiteLLM provider deployment (`litellm_params`) | No undocumented quota inference. |
+## Request lifecycle (required)
 
-Rejected for now:
+For each actual provider inference dispatch (not once per Codex turn, and not once per session):
 
-- A new Go Codex protocol gateway or copied Codex Router internals. No evidence of a gap that requires it; the gap is request correlation propagation (#165), not protocol translation.
-- Moving routing/quota/lease/model selection into LiteLLM or Codex Router.
-- Direct Codex Router -> provider bypass for managed aliases.
-- Replacing the current Go agent integration.
+1. Adapter receives the request and extracts only routing metadata allowed by the existing contract (session/capability/task metadata needed by Go; no prompt, transcript, tool args, reasoning, or provider output).
+2. Adapter obtains a Go decision using the existing versioned routing contract.
+3. Adapter stores the decision identity in the context of **that** inference request.
+4. Adapter forwards the request to the selected gateway with exact decision correlation.
+5. Gateway verifies the decision and narrows/validates the deployment to the Go-selected one.
+6. Gateway rejects missing/unknown/expired/malformed/cross-session/mismatched correlation before contacting the provider.
 
-The Bifrost gateway decision (#168) is separate. It may replace LiteLLM under Codex Router only after its own GO decision; it does not change Codex Router's role as protocol adapter and does not make the Bifrost Go SDK a substitute for an HTTP gateway.
+The existing request-scoped correlation contract remains `decision_id` + `session_id` (#154) unless a separate versioned contract change is approved. Do not add a second ticket format, a second decision store, or a new identifier system.
 
-## Evidence (reused, not re-run)
+Required semantics:
 
-| Area | Result | Evidence | Gap |
+| Case | Required behavior |
+|---|---|
+| Multiple inference requests in one Codex turn | Each dispatch gets an explicit decision/correlation rule; no implicit reuse. |
+| Tool-result continuation | Treated as a new provider inference dispatch unless an explicit, audited reuse rule is defined; never "latest decision" fallback. |
+| Retries | No retry/failover after ambiguous dispatch, partial stream, or tool side effect. Pre-dispatch retry only with explicit proof. |
+| Concurrent requests | A/B requests keep A/B correlation under interleaving. |
+| Cancellation | Propagates to owned upstream request where supported; never causes unsafe replay. |
+| Stale/expired decision | Fail closed before upstream call. |
+| Missing decision correlation | Fail closed before upstream call. |
+
+## Two independent decisions
+
+| Decision | Question | Current status | Why independent |
 |---|---|---|---|
-| Codex Router route classes / adapter role | PASS (doc-level) | `docs/codex-router-adapter.md` route table; pinned Codex Router docs/source map | Must be rechecked when Codex Router revision changes. |
-| Responses -> Chat Completions transport through custom `openai-chat` endpoint | GO | `docs/codex-router-custom-endpoint-spike.md`, `docs/fixtures/codex-router/custom-endpoint-spike-report.json` (`basic_transport.result=PASS`) | Double LiteLLM hop (Codex Router translation gateway + central LiteLLM). |
-| Streaming text / SSE translation | GO | custom-endpoint spike (`streaming.result=PASS`) | Only synthetic upstream + limited real transport evidence; no full Codex semantic matrix. |
-| Tool calls (declaration/call translation) | GO | custom-endpoint spike (`tool_calls.result=PASS`) | No full tool lifecycle with Codex tool execution continuation across managed request-scoped path. |
-| Multi-turn history | GO | custom-endpoint spike (`multi_turn.result=PASS`) | No reasoning/tool-result continuation matrix per model. |
-| Upstream errors | GO with retry caveat | custom-endpoint spike (`upstream_errors.result=PASS_WITH_RETRY_CAVEAT`); Codex retried 5 times in full CLI failure path | Retry ownership is unsafe until #165/#166 define/verify no-replay rules. |
-| Cancellation propagation | NO-GO | custom-endpoint spike (`cancellation.result=NO_GO`) | Client abort did not cancel upstream after 10s delay. |
-| Reasoning fields | PARTIAL / lossy | custom-endpoint spike (`reasoning.result=PARTIAL`, `reasoning_effort` rejected or dropped) | Per-model/field policy required; no silent loss. |
-| Deployment identity (`chosen_deployment` == LiteLLM candidate) | GO | `docs/codex-router-adapter.md`, `internal/config/deployment_identity_test.go`, spike report | Keep parity test on config changes. |
-| Request-scoped decision correlation (`decision_id` + `session_id`) in Go/LiteLLM | GO | `internal/agent/agent.go`, `internal/server/*alias*`, `deploy/litellm-alias-slice/plugin/*`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` | Codex Router does not forward metadata. |
-| Codex Router -> LiteLLM request-scoped metadata propagation | NO-GO | #156 spike, `docs/fixtures/codex-router/codex-router-spike-report.json` (`decision_identity.codex_router_public_hook=false`) | Blocker #165. |
-| Full Codex CLI -> Codex Router -> request-scoped LiteLLM -> CommandCode managed path | NO-GO | spike reports: transport/provider legs verified, request-scoped plugin acceptance path blocked | Blocker #165, then #166. |
-| Direct provider bypass impossible | PARTIAL | architecture/config require central LiteLLM; no Codex-managed E2E proof | #166 must assert actual upstream identity/call count and no bypass. |
+| Codex adapter | Which component translates Codex protocol and can carry Go decision correlation per inference dispatch? | TBD | A gateway can be good while the adapter is incompatible, and vice versa. |
+| Inference gateway | Which gateway can enforce Go-selected deployment, expose request hooks/identity, and preserve streaming/cancellation/usage safely? | TBD (#168) | Gateway choice does not prove Codex protocol compatibility. |
 
-## Feature compatibility matrix (selected models)
+Common contract: Go owns route/quota/lease/audit; one managed inference gateway; request-scoped `decision_id + session_id`; no direct provider bypass; no silent semantic loss; no unsafe replay.
 
-Statuses: `supported` = exercised with evidence for this path; `partial` = works with caveat; `lossy` = accepted but semantics/fields lost; `unsupported` = known not supported; `unknown` = not measured; `blocked` = cannot be proven because #165/#166 gate is open.
+## Adapter candidates (evaluated / to evaluate)
 
-| Feature | `fast` (MiniMax M2.7, OpenAI-compatible) | `free-coding` (CommandCode glyph-cluster:free, OpenAI-compatible) | Evidence / note |
+| Candidate | Protocol translation evidence | Go decision integration | Decision propagation hook | Cancellation/retry control | Upstream shape | Status | Notes |
+|---|---|---|---|---|---|---|---|
+| Codex Router (`openai-chat` custom endpoint) | Partial: Responses->Chat, streaming, tool call translation, multi-turn observed on synthetic upstream | Not proven | No public request-scoped `decision_id/session_id` hook found | Cancellation NO-GO; Codex-side retries observed | Extra translation hop (Codex Router LiteLLM gateway + API forwarder) before central gateway | **Evaluated: NO-GO as-is** | Keep as evaluated candidate only. Do not call reusable/selected. |
+| LiteLLM native `/v1/responses` path | Not evaluated in this contract | Not evaluated | Depends on LiteLLM/gateway path; #164 only if LiteLLM remains candidate | Not evaluated | Could remove Codex Router translation hop | Not evaluated (conditional on gateway decision) | #164 only if LiteLLM is selected. |
+| Bifrost HTTP gateway as Codex-facing endpoint | Not evaluated | Not evaluated | Unknown; Bifrost gateway/plugin hooks are #168 scope | Not evaluated | Would still need Codex protocol compatibility proof | Not evaluated | Gateway candidate != Codex adapter. |
+| OpenAI Agents SDK | Not evaluated | Not evaluated | Not evaluated | Not evaluated | SDK/runtime for building agents, not a drop-in proxy for existing Codex CLI | **Not a candidate for drop-in adapter** | May be useful for other tooling, but does not solve existing Codex CLI compatibility. |
+| Minimal own thin adapter | Not implemented/evaluated | Design target only | Design target only | Design target only | Could be smallest path if it reuses existing protocol libs and keeps Go/gateway contracts | Not evaluated (fallback if no ready candidate passes) | Only after decision gate; no implementation in #167. |
+
+Codex Router evidence details (pinned):
+
+- Protocol translation: partially confirmed (`custom-endpoint-spike-report.json`: transport/streaming/tool/multi-turn GO).
+- Go Controller integration: not confirmed for managed path.
+- Request-scoped decision propagation: blocker (`codex-router-spike-report.json`: no public hook; request-scoped plugin fails closed without metadata).
+- Production suitability: NO-GO given current evidence.
+
+## Compatibility matrix (separated evidence classes)
+
+Statuses are per evidence class. Do not read a protocol result as provider/go-path/production readiness.
+
+### 1. Protocol compatibility
+
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
+|---|---|---|---|---|---|---|
+| `proto_responses_to_chat` | Responses -> Chat Completions translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Same synthetic adapter path; no per-provider semantic diff beyond transport shape. |
+| `proto_multi_turn_history` | Multi-turn history | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No long/complex tool-history matrix. |
+| `proto_stream_text` | Streaming text / terminal events | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No reasoning-delta/tool-arg delta matrix. |
+| `proto_tool_call_translation` | Tool declaration/call translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No full tool execution continuation on managed path. |
+| `proto_tool_lifecycle_managed` | Full tool lifecycle on managed path | blocked | blocked | none | `#165`, `#166` | Needs request correlation + E2E. |
+| `proto_reasoning_fields` | Reasoning/thinking fields | lossy | lossy | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | `reasoning_effort` rejected/dropped by generic LiteLLM path. |
+| `proto_cancellation` | Cancellation propagation | unsupported | unsupported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Client abort did not cancel upstream. |
+| `proto_parallel_tool_calls` | Parallel tool calls | unknown | unknown | none | none | Not measured. |
+| `proto_json_schema` | JSON schema / refs / composition | unknown | unknown | none | none | Not measured. |
+| `proto_multimodal` | Images/multimodal input | unknown | unknown | none | none | Not measured; do not infer. |
+
+### 2. Provider/model compatibility
+
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
+|---|---|---|---|---|---|---|
+| `provider_fast_chat_transport` | MiniMax fast alias transport through central LiteLLM | partial | unknown | real provider | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Transport leg verified before request-scoped plugin merge; not full managed Codex path. |
+| `provider_freecoding_chat_transport` | CommandCode free-coding alias transport through central LiteLLM | unknown | partial | real provider | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | First attempt 429, retry 200; provider-leg only; not managed Codex path. |
+| `provider_deployment_identity` | Deployment identity mapping (`chosen_deployment` == LiteLLM candidate) | supported | supported | config/test | `internal/config/deployment_identity_test.go`, `config.example.yaml`, `deploy/litellm-config.yaml` | Re-verify on config/model changes. |
+| `provider_model_catalogue` | Model IDs / endpoints selected for contract | supported | supported | config/docs | `config.example.yaml`, `docs/litellm-provider-compatibility.md` | Only these two aliases covered. |
+
+### 3. Go decision integration
+
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
+|---|---|---|---|---|---|---|
+| `go_decision_request_scoped` | Go issues request-scoped `decision_id + session_id` and serves exact decision | supported | supported | local tests/e2e | `internal/agent/agent.go`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` | Proves Go/LiteLLM path, not Codex Router propagation. |
+| `go_alias_slice_fail_closed` | LiteLLM alias-slice fails closed on missing/mismatched decision | supported | supported | local tests/e2e | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` | No Codex Router-managed E2E. |
+| `go_codex_router_metadata_propagation` | Codex Router propagates `decision_id + session_id` to gateway | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#165` | Missing public hook; no full managed path. |
+| `go_no_global_latest_fallback` | No global latest/session-only mutable fallback | supported | supported | code/tests | `docs/litellm-alias-slice-handoff.md`, alias-slice plugin/tests | Must remain true in adapter integration. |
+
+### 4. Full managed-path compatibility
+
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
+|---|---|---|---|---|---|---|
+| `full_codex_managed_path` | Codex CLI -> adapter -> Go decision -> gateway -> provider | blocked | blocked | none | `#165`, `#166` | No end-to-end request-scoped proof. |
+| `full_no_direct_bypass` | No direct provider bypass / raw deployment escape | blocked | blocked | none | `#166` | Needs negative E2E with upstream identity/call count. |
+| `full_concurrency_isolation` | A/B concurrent requests keep isolated decisions | blocked | blocked | none | `#166` | Needs interleaved dispatch test. |
+| `full_cancel_no_unsafe_replay` | Cancellation/no unsafe replay on managed path | blocked | blocked | none | `#166` | Current cancellation evidence is NO-GO at protocol layer. |
+
+## Invariants (locked)
+
+1. Go is the only route/quota/lease/audit owner.
+2. One managed inference gateway per request; no direct provider bypass.
+3. Request-scoped correlation uses existing `decision_id + session_id` per actual inference dispatch unless separately versioned.
+4. No global latest/session-only mutable fallback.
+5. No unsafe retry/failover after ambiguous dispatch, partial output, or tool side effects.
+6. Codex executes tools; adapter/gateway only translate/enforce.
+7. No silent semantic loss.
+8. No content leakage to controller/log fixtures.
+9. No second routing/quota/model registry authority.
+
+## Dependency graph (fixed)
+
+| Issue | Role | Depends on | Notes |
 |---|---|---|---|
-| Responses request -> Chat Completions translation (Codex Router adapter) | supported | supported | #156 custom-endpoint spike used synthetic upstream; transport shape is adapter-owned. |
-| Multi-turn history | supported | supported | custom-endpoint spike. |
-| Streaming text deltas / terminal completion | supported | supported | custom-endpoint spike. |
-| Tool declaration/call translation | supported | supported | custom-endpoint spike. |
-| Tool result continuation / full tool lifecycle across managed path | blocked | blocked | Needs #165 + #166 real multi-turn tool-cycle E2E. |
-| Parallel tool calls | unknown | unknown | No Codex matrix run. |
-| Namespace/deferred tools / tool search / collisions | unknown | unknown | Codex Router owns behavior; not exercised against managed CommandCode route. |
-| JSON schema / root+recursive refs / composition | unknown | unknown | No matrix run. |
-| Reasoning/thinking fields | lossy | lossy | `reasoning_effort` rejected or dropped in generic LiteLLM path. |
-| Reasoning replay on follow-up turns | unknown | unknown | No matrix run. |
-| Streaming tool-call argument deltas | unknown | unknown | No matrix run. |
-| Streaming reasoning deltas | unknown | unknown | No matrix run. |
-| Cancellation before dispatch | unknown | unknown | #166 required. |
-| Cancellation during upstream wait/stream | unsupported (current path) | unsupported (current path) | custom-endpoint spike: abort did not cancel upstream. |
-| Error propagation | partial | partial | 500 propagated; Codex-side retries observed. |
-| Timeout propagation | unknown | unknown | No matrix run. |
-| Usage propagation | partial | partial | usage seen in basic transport; no full per-model/per-path accounting proof. |
-| Images/multimodal input | unknown | unknown | No evidence; do not infer from endpoint acceptance. |
-| Request-scoped decision metadata (`decision_id`,`session_id`) preserved by Codex Router | blocked | blocked | Missing Codex Router hook (#165). |
-| Central LiteLLM alias-slice fail-closed enforcement | supported (direct/proxy path) / blocked (Codex Router path) | supported (direct/proxy path) / blocked (Codex Router path) | plugin/request-scope tests pass; Codex Router cannot supply metadata. |
-| Direct provider bypass prevented on managed Codex path | blocked | blocked | Needs #166 E2E negative assertions. |
+| #167 | Compatibility contract / investigation (this PR) | existing evidence (#145/#154/#156/#168 context) | No implementation. |
+| #168 | Gateway decision (LiteLLM vs Bifrost vs keep current) | #145, #154, #156, #157, #167 evidence | **Not** blocked by #165/#166. #165/#166 are follow-up validations after a decision. |
+| Adapter decision (new issue or extension of #165) | Select ready adapter or minimal own thin adapter | #167, #168 | Must pass full integration contract, not only protocol smoke. |
+| #164 | LiteLLM native Responses comparison | #167 and LiteLLM selected | Conditional only; skip/close as not-planned if LiteLLM not selected. |
+| #165 | Adapter integration: request-scoped decision propagation | adapter decision, #154, #145 | Implement hook/propagation; no routing move. |
+| #166 | Final E2E gate (concurrency/cancel/no-bypass/no-replay) | #165, selected gateway decision, #167 matrix | Production-readiness gate. |
 
-Conservative rule: `unknown` stays unknown. A provider/model must not be marked supported from endpoint acceptance, a 200 response, or LiteLLM param acceptance.
+## What this PR does not do
 
-## Invariants (must remain true)
+- No runtime dependencies.
+- No new HTTP gateway.
+- No Codex Router fork.
+- No existing Go agent rewrite.
+- No changes to `internal/routing`, `internal/quota`, `internal/store`.
+- No routing decisions moved into LiteLLM or Bifrost.
+- No new decision ticket model.
+- No new model registry.
+- No production Compose/credential changes.
+- No Responses-to-Chat Completions implementation.
 
-1. **One route owner.** Go selects alias/deployment; Codex Router/LiteLLM never select a different managed route.
-2. **One inference gateway.** Managed inference goes through central LiteLLM and alias-slice enforcement.
-3. **Request-scoped correlation.** Every managed inference request carries the exact `decision_id` + `session_id` issued for that request; no global latest/session-only mutable fallback.
-4. **No unsafe replay.** No automatic retry/failover after ambiguous dispatch, partial streaming, or tool side effects.
-5. **Tools are data, not adapter actions.** Codex executes tools; adapter translates declarations/calls/results only.
-6. **No silent semantic loss.** Unsupported/lossy features are rejected or explicitly marked per model.
-7. **Streaming remains streaming.** No full-response buffering for convenience; cancellation must propagate.
-8. **No content leakage.** Controller correlation/logs carry bounded metadata only, never prompt/transcript/reasoning/tool payload/credential/account identity.
-9. **Conservative capability claims.** Unknown != supported.
+## Definition of done
 
-## No-bypass / safety checklist for follow-up implementation
+After this PR we can answer without guessing:
 
-The implementation issues must prove these negative cases with actual upstream identity and call count:
-
-- missing `decision_id` or `session_id` metadata => no upstream call;
-- unknown/expired/malformed/cross-session decision identity => no upstream call;
-- wrong alias/deployment for a valid decision => no upstream call;
-- unknown alias / raw deployment ID escape attempt => no upstream call;
-- direct Codex Router/provider path disabled for managed alias;
-- A/B concurrent requests keep A/B decision identities and never cross-consume;
-- cancellation before dispatch/while waiting/during stream/after partial output does not replay unsafely;
-- no retry after ambiguous dispatch, partial output, or tool side effect.
-
-## Follow-up implementation issues (concrete)
-
-| Issue | Scope | Depends on | Exit criteria |
-|---|---|---|---|
-| [#165](https://github.com/gazon1/quota-router/issues/165) | Add a public, versioned Codex Router hook that propagates exact per-request `decision_id` + `session_id` metadata to LiteLLM on every managed inference dispatch. | #145 #154 #156 #167 | Metadata present on every outbound managed request; A/B concurrency proven; no prompt/tool leakage. |
-| [#164](https://github.com/gazon1/quota-router/issues/164) | Optional LiteLLM native `/v1/responses` comparison. | #156 #167 #165 #154 #145 | Explicit GO/NO-GO with same behavior/correlation/no-bypass matrix; default remains unchanged. |
-| [#166](https://github.com/gazon1/quota-router/issues/166) | Final concurrent/cancellation E2E gate with real Codex CLI and pinned components. | #145 #154 #156 #165 #167 #164 | Proves no bypass/cross-request leakage/unsafe replay; per-model matrix completed; explicit GO/NO-GO. |
-| [#168](https://github.com/gazon1/quota-router/issues/168) | Evaluate Bifrost as LiteLLM replacement under same invariants. | #145 #154 #156 #157 #165 #166 #167 #164 | Separate ADR; no production change; only GO with full enforcement/compat evidence. |
-
-## Acceptance criteria status
-
-- [x] Exact component versions/digests and model IDs are recorded and reproducible.
-- [x] Architecture boundary accepted with evidence; blocked gaps are explicit (no Codex Router hook, no cancellation propagation proof, no full E2E).
-- [ ] Every quota-managed Codex inference request is proven to traverse the central LiteLLM instance; no direct CommandCode/provider bypass exists. **Blocked by #165/#166.**
-- [x] Go remains the only route-level decision, quota-state, freshness, lease and audit owner.
-- [x] Codex Router must not silently fail over or change Go-selected managed alias; retry semantics are explicit and currently unsafe/unproven (blocker).
-- [x] Compatibility matrix distinguishes supported/partial/lossy/unsupported/unknown/blocked per model and feature.
-- [x] Existing spike fixtures/tests cover transport translation/tool/multi-turn/streaming/error evidence; this contract adds a machine-readable matrix fixture and invariant test. Full lifecycle/cancellation/concurrency remains #166.
-- [x] Tests assert actual upstream identity and call count where executed (existing request-scope E2E / spike evidence). #166 extends this to full Codex path.
-- [x] Fixtures/logs contain no prompt, transcript, reasoning content, tool payload, credential or account identity (sanitized fixtures only).
-- [x] Existing Go -> LiteLLM alias-slice request-scoped enforcement remains unchanged and fail-closed.
-- [x] No new protocol gateway, model registry, quota store, route selector or runtime dependency introduced.
-- [x] Follow-up implementation issues have concrete scope, dependencies and acceptance criteria.
-
-The unchecked items are external/runtime-blocked and are tracked by #165/#166; this contract does not claim them as proven.
+- Why Codex Router is unsuitable as-is: no proven request-scoped decision propagation hook; cancellation/retry gaps.
+- Can it be fixed by a public extension? Possibly, but unproven; that is the #165/adapter-decision gate.
+- Which alternatives support needed protocol? Only Codex Router has partial protocol evidence here; others are not evaluated / not drop-in.
+- What must be written ourselves if none fit? A minimal thin adapter only after adapter decision proves no ready candidate passes the full contract.
+- How adapter gets Go decision per inference request? Request lifecycle above, one dispatch = one explicit correlation rule, `decision_id + session_id`.
+- How gateway guarantees selected Go deployment? Verify decision correlation and narrow to Go-selected deployment; fail closed before upstream.
+- What is proven vs blocked? See four matrix sections and blockers in JSON fixture.

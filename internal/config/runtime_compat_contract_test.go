@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var issueRefRE = regexp.MustCompile(`^#\d+$`)
 
 type runtimeCompatMatrix struct {
 	Issue  string `json:"issue"`
@@ -20,10 +23,10 @@ type runtimeCompatMatrix struct {
 		LiteLLMImage        string `json:"litellm_image"`
 	} `json:"pinned"`
 	Architecture struct {
-		AcceptedPath                 string   `json:"accepted_path"`
+		TargetPath                   string   `json:"target_path"`
 		RouteOwner                   string   `json:"route_owner"`
-		ProtocolAdapter              string   `json:"protocol_adapter"`
-		InferenceGateway             string   `json:"inference_gateway"`
+		GatewayOwner                 string   `json:"gateway_owner"`
+		AdapterOwner                 string   `json:"adapter_owner"`
 		RequestScopedIdentity        []string `json:"request_scoped_identity"`
 		GlobalLatestDecisionFallback bool     `json:"global_latest_decision_fallback"`
 		DirectProviderBypassAllowed  bool     `json:"direct_provider_bypass_allowed"`
@@ -36,10 +39,13 @@ type runtimeCompatMatrix struct {
 		BaseURL    string `json:"base_url"`
 	} `json:"models"`
 	Features []struct {
-		Feature    string `json:"feature"`
-		Fast       string `json:"fast"`
-		FreeCoding string `json:"free-coding"`
-		Evidence   string `json:"evidence"`
+		ID         string   `json:"id"`
+		Class      string   `json:"class"`
+		Feature    string   `json:"feature"`
+		Fast       string   `json:"fast"`
+		FreeCoding string   `json:"free-coding"`
+		Upstream   string   `json:"upstream"`
+		Evidence   []string `json:"evidence"`
 	} `json:"features"`
 	Blockers []struct {
 		Issue  int    `json:"issue"`
@@ -52,9 +58,12 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	matrix := readRuntimeCompatMatrix(t, filepath.Join(root, "docs", "fixtures", "codex-router", "runtime-compatibility-matrix.json"))
 	spike := readJSONMap(t, filepath.Join(root, "docs", "fixtures", "codex-router", "codex-router-spike-report.json"))
 	custom := readJSONMap(t, filepath.Join(root, "docs", "fixtures", "codex-router", "custom-endpoint-spike-report.json"))
+	contractDoc, err := os.ReadFile(filepath.Join(root, "docs", "codex-commandcode-runtime-compatibility-contract.md"))
+	require.NoError(t, err)
 
 	assert.Equal(t, "gazon1/quota-router#167", matrix.Issue)
-	assert.Equal(t, "CONTRACT_LOCKED_RUNTIME_NO_GO", matrix.Status)
+	assert.Equal(t, "INVESTIGATION_LOCKED_ADAPTER_AND_GATEWAY_TBD", matrix.Status)
+	assert.NotContains(t, matrix.Status, "READY")
 
 	// Pinned versions must match the existing spike evidence.
 	assert.Equal(t, jsonString(t, spike, "pinned", "codex_router", "revision"), matrix.Pinned.CodexRouterRevision)
@@ -67,36 +76,83 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 
 	// Architecture invariants.
 	assert.Equal(t, "go-controller", matrix.Architecture.RouteOwner)
-	assert.Equal(t, "codex-router", matrix.Architecture.ProtocolAdapter)
-	assert.Equal(t, "central-litellm", matrix.Architecture.InferenceGateway)
+	assert.Equal(t, "tbd", matrix.Architecture.GatewayOwner)
+	assert.Equal(t, "tbd", matrix.Architecture.AdapterOwner)
 	assert.Equal(t, []string{"decision_id", "session_id"}, matrix.Architecture.RequestScopedIdentity)
 	assert.False(t, matrix.Architecture.GlobalLatestDecisionFallback)
 	assert.False(t, matrix.Architecture.DirectProviderBypassAllowed)
+	assert.Contains(t, matrix.Architecture.TargetPath, "Go Controller")
+	assert.Contains(t, matrix.Architecture.TargetPath, "adapter (TBD)")
+	assert.Contains(t, matrix.Architecture.TargetPath, "gateway (TBD)")
+	assert.Contains(t, string(contractDoc), "Codex-compatible adapter (TBD)")
+	assert.NotContains(t, string(contractDoc), "Codex Router (Codex protocol adapter) -> central quota-router LiteLLM")
 
 	// The contract only covers the selected managed aliases and their real deployment identities.
 	catalogue := readControllerCatalogue(t, filepath.Join(root, "config.example.yaml"))
 	liteLLMModels := readLiteLLMDeployments(t, filepath.Join(root, "deploy", "litellm-config.yaml"))
 	require.Len(t, matrix.Models, 2)
-	byAlias := map[string]struct {
-		Provider   string
-		Model      string
-		Deployment string
-	}{}
+	seenAliases := map[string]bool{}
 	for _, m := range matrix.Models {
-		byAlias[m.Alias] = struct {
-			Provider   string
-			Model      string
-			Deployment string
-		}{Provider: m.Provider, Model: m.Model, Deployment: m.Deployment}
+		require.NotEmpty(t, m.Alias)
+		require.False(t, seenAliases[m.Alias], "duplicate alias %s", m.Alias)
+		seenAliases[m.Alias] = true
 		entry, ok := catalogue.LiteLLM.ModelAliases[m.Alias]
 		require.True(t, ok, "catalogue missing alias %s", m.Alias)
 		assert.Equal(t, entry.Model, m.Model)
 		assert.Equal(t, entry.Deployment, m.Deployment)
 		assert.Equal(t, entry.Deployment, liteLLMModels[m.Alias])
 		assert.Equal(t, entry.Deployment, liteLLMModels[entry.Model])
+		switch m.Alias {
+		case "fast":
+			assert.Equal(t, "minimax", m.Provider)
+			assert.Equal(t, "https://api.minimax.io/v1", m.BaseURL)
+		case "free-coding":
+			assert.Equal(t, "commandcode", m.Provider)
+			assert.Equal(t, "https://api.commandcode.ai/provider/v1", m.BaseURL)
+		default:
+			t.Fatalf("unexpected alias %s", m.Alias)
+		}
 	}
-	assert.Contains(t, byAlias, "fast")
-	assert.Contains(t, byAlias, "free-coding")
+	assert.True(t, seenAliases["fast"])
+	assert.True(t, seenAliases["free-coding"])
+
+	allowedStatus := map[string]bool{"supported": true, "partial": true, "lossy": true, "unsupported": true, "unknown": true, "blocked": true}
+	allowedClass := map[string]bool{"protocol": true, "provider_model": true, "go_integration": true, "full_managed_path": true}
+	allowedUpstream := map[string]bool{"synthetic": true, "real": true, "local_tests": true, "config_test": true, "config_docs": true, "code_tests": true, "none": true}
+	requiredIDs := []string{
+		"proto_responses_to_chat", "proto_stream_text", "proto_tool_call_translation", "proto_reasoning_fields", "proto_cancellation",
+		"provider_fast_chat_transport", "provider_freecoding_chat_transport", "provider_deployment_identity",
+		"go_decision_request_scoped", "go_alias_slice_fail_closed", "go_codex_router_metadata_propagation", "go_no_global_latest_fallback",
+		"full_codex_managed_path", "full_no_direct_bypass", "full_concurrency_isolation", "full_cancel_no_unsafe_replay",
+	}
+	seenIDs := map[string]bool{}
+	seenFeatureNames := map[string]bool{}
+	byID := map[string]runtimeCompatMatrixFeature{}
+	for _, f := range matrix.Features {
+		require.NotEmpty(t, f.ID)
+		require.False(t, seenIDs[f.ID], "duplicate feature id %s", f.ID)
+		seenIDs[f.ID] = true
+		require.NotEmpty(t, f.Feature)
+		require.False(t, seenFeatureNames[f.Feature], "duplicate feature %s", f.Feature)
+		seenFeatureNames[f.Feature] = true
+		require.True(t, allowedClass[f.Class], "bad class %s", f.Class)
+		require.True(t, allowedStatus[f.Fast], "bad fast status %s", f.Fast)
+		require.True(t, allowedStatus[f.FreeCoding], "bad free-coding status %s", f.FreeCoding)
+		require.True(t, allowedUpstream[f.Upstream], "bad upstream %s", f.Upstream)
+		require.NotEmpty(t, f.Evidence, "feature %s missing evidence", f.ID)
+		for _, e := range f.Evidence {
+			if issueRefRE.MatchString(e) {
+				continue
+			}
+			_, err := os.Stat(filepath.Join(root, filepath.FromSlash(e)))
+			require.NoError(t, err, "feature %s evidence path missing: %s", f.ID, e)
+		}
+		assert.Contains(t, string(contractDoc), "`"+f.ID+"`", "contract doc missing feature id %s", f.ID)
+		byID[f.ID] = f
+	}
+	for _, id := range requiredIDs {
+		require.Contains(t, byID, id)
+	}
 
 	// The blocking gaps must stay explicit.
 	blockerIssues := map[int]bool{}
@@ -106,22 +162,34 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	}
 	assert.True(t, blockerIssues[165])
 	assert.True(t, blockerIssues[166])
+	assert.True(t, blockerIssues[168])
 
-	features := map[string]struct{ Fast, Free string }{}
+	// Known hard gaps from #156 spike remain explicit.
+	assert.Equal(t, "blocked", byID["go_codex_router_metadata_propagation"].Fast)
+	assert.Equal(t, "blocked", byID["go_codex_router_metadata_propagation"].FreeCoding)
+	assert.Equal(t, "unsupported", byID["proto_cancellation"].Fast)
+	assert.Equal(t, "lossy", byID["proto_reasoning_fields"].Fast)
+	assert.Equal(t, "blocked", byID["full_codex_managed_path"].Fast)
+	assert.Equal(t, "blocked", byID["full_no_direct_bypass"].Fast)
+
+	// No false production-ready claim.
 	for _, f := range matrix.Features {
-		features[f.Feature] = struct{ Fast, Free string }{Fast: f.Fast, Free: f.FreeCoding}
-		assert.NotEmpty(t, f.Evidence)
-		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(f.Evidence)))
-		if err != nil {
-			// Evidence may be an issue reference, not a file.
-			assert.Contains(t, f.Evidence, "#")
+		if f.Class == "full_managed_path" {
+			assert.NotEqual(t, "supported", f.Fast)
+			assert.NotEqual(t, "supported", f.FreeCoding)
 		}
 	}
-	// Known hard gaps from #156 spike remain explicit.
-	assert.Equal(t, "blocked", features["request_scoped_metadata_propagation_via_codex_router"].Fast)
-	assert.Equal(t, "blocked", features["request_scoped_metadata_propagation_via_codex_router"].Free)
-	assert.Equal(t, "unsupported", features["cancellation_propagation"].Fast)
-	assert.Equal(t, "lossy", features["reasoning_fields"].Fast)
+	assert.NotContains(t, string(contractDoc), "Production suitability: GO")
+}
+
+type runtimeCompatMatrixFeature struct {
+	ID         string   `json:"id"`
+	Class      string   `json:"class"`
+	Feature    string   `json:"feature"`
+	Fast       string   `json:"fast"`
+	FreeCoding string   `json:"free-coding"`
+	Upstream   string   `json:"upstream"`
+	Evidence   []string `json:"evidence"`
 }
 
 func readRuntimeCompatMatrix(t *testing.T, path string) runtimeCompatMatrix {
