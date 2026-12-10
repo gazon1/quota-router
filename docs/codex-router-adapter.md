@@ -273,13 +273,21 @@ first.
 
 ### Replay semantics
 
-A decision is reusable while fresh: repeated requests carrying the same
-`decision_id` + `session_id` are accepted. There is no one-time consumption or
-replay rejection in V1; freshness and session binding are the only controls.
-This amends the #154 contract, which previously implied replay rejection but
-whose implementation performs a lookup on every request with no consumption
-marker. Do not use "replay protection" as a synonym for freshness or session
-binding.
+No-replay is the required contract: a decision correlation that has already been
+consumed, or is presented again, fails closed. This is consistent with #154,
+#166 and #168. Freshness and session binding alone are not sufficient: repeated
+use of the same `decision_id` + `session_id` must not allow decisions to leak
+between requests.
+
+Implementation must provide atomic consumption of a decision at the gateway
+enforcement boundary, with defined duplicate and concurrent presentation
+behavior and defined restart semantics. A repeated or concurrently presented
+decision fails closed with zero upstream calls. Do not use "replay protection"
+as a synonym for freshness or session binding.
+
+If the architecture genuinely requires reusable decisions, that must be a
+separate review of #154, #166 and #168 and their acceptance criteria; it is not
+something #169 can change by wording alone.
 
 ### Concurrency
 
@@ -300,7 +308,7 @@ request state.
 
 ### Fail-closed
 
-Missing, malformed, expired, mismatched or unavailable decision
+Missing, malformed, expired, mismatched, replayed or unavailable decision
 correlation fails closed before any upstream provider call. No retry or failover
 occurs after ambiguous dispatch, partial stream or tool side effect.
 
@@ -310,13 +318,13 @@ Prompts, transcripts, tool arguments, reasoning and provider output MUST NOT
 reach the Controller; the Go request carries only the allowed routing metadata
 (session ID and declared capability/task metadata).
 
-Decision identifiers are correlation identifiers, not secrets, and not an
-authentication credential on their own. They MAY appear in access-controlled
-audit records (as in the existing alias-slice audit writer). They MUST NOT
-appear in plaintext in ordinary logs, traces, exception messages or gateway
-request dumps. Define an allowlist of fields permitted in diagnostics and require
-redaction of decision identifiers outside audit records. No request content may
-appear in diagnostics or test fixtures.
+Ticket values are never logged in plaintext. This includes audit records,
+ordinary logs, traces, exception messages and gateway request dumps. Where an
+audit record needs correlation, it must use a redacted or otherwise safe
+correlation reference unless #165 is explicitly amended with a threat model that
+justifies plaintext storage. Decision identifiers remain correlation
+identifiers, not authentication credentials; the gateway-to-Controller lookup
+remains authenticated.
 
 ### Transport
 
@@ -348,6 +356,7 @@ checks include:
 5. Wrong inbound alias.
 6. Wrong deployment.
 7. Expired/unknown decision.
+8. Replayed or concurrently presented decision (fail closed, zero upstream calls).
 8. Controller unavailable.
 9. Gateway unavailable.
 10. Retry after ambiguous dispatch.
