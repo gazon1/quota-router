@@ -256,7 +256,11 @@ type UsageRecord struct {
 	// always stores the current version, and an event stored under another
 	// version is a disagreement rather than a duplicate.
 	SchemaVersion int
-	Provider      string
+	// ID is the store's row identifier for deterministic ordering and cursor
+	// pagination. It is not part of the canonical telemetry contract and is
+	// not serialized by the HTTP API.
+	ID       int64
+	Provider string
 	Model         string
 	// TaskClass is the bounded class of work the request described, when the
 	// reporter named one. The vocabulary belongs to the routing request

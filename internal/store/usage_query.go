@@ -40,6 +40,12 @@ type UsageQuery struct {
 	// Offset skips this many rows before returning. Used for bounded
 	// pagination; negative values are treated as zero.
 	Offset int
+	// CursorObservedAt and CursorID, when HasCursor is true, restrict the
+	// result to rows strictly older than the cursor in the deterministic
+	// (observed_at DESC, id DESC) order.
+	CursorObservedAt time.Time
+	CursorID         int64
+	HasCursor        bool
 }
 
 const (
@@ -55,7 +61,7 @@ const (
 
 // usageColumns is the column list of one stored event, in the order
 // scanUsageRecord reads it.
-const usageColumns = `request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
+const usageColumns = `id, request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
 	input_tokens, input_provenance, output_tokens, output_provenance, source, outcome, error_class,
 	stream_state, ttft_ms, latency_ms, decision_id, observed_at, observed_at_reported, received_at`
 
@@ -73,7 +79,7 @@ func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 		observedAt, receivedAt                               string
 		observedAtReported                                   int
 	)
-	err := row.Scan(&requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
+	err := row.Scan(&u.ID, &requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
 		&taskClass, &routeSource, &input, &inputProv, &output, &outputProv, &u.Source, &u.Outcome,
 		&errorClass, &streamState, &ttft, &latency, &decisionID, &observedAt, &observedAtReported, &receivedAt)
 	if err != nil {
@@ -177,6 +183,10 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 		for _, id := range requestIDs {
 			args = append(args, id)
 		}
+	}
+	if q.HasCursor {
+		where = append(where, "(observed_at < ? OR (observed_at = ? AND id < ?))")
+		args = append(args, q.CursorObservedAt.UTC().Format(time.RFC3339Nano), q.CursorObservedAt.UTC().Format(time.RFC3339Nano), q.CursorID)
 	}
 	query := `SELECT ` + usageColumns + ` FROM usage_records`
 	if len(where) > 0 {

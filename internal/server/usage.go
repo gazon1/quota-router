@@ -291,6 +291,11 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		next := q.Offset + len(records)
 		resp["next_offset"] = next
 		resp["next_cursor"] = fmt.Sprintf("%d", next)
+		if len(records) > 0 {
+			last := records[len(records)-1]
+			cursor := base64.StdEncoding.EncodeToString([]byte(last.ObservedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)))
+			resp["next_cursor"] = cursor
+		}
 	}
 	s.writeJSON(w, http.StatusOK, resp)
 }
@@ -414,19 +419,41 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 		q.RequestID = rid
 	}
 	if raw := strings.TrimSpace(v.Get("decision_ids")); raw != "" {
-		for _, part := range strings.Split(raw, ",") {
+		parts := strings.Split(raw, ",")
+		if len(parts) > 100 {
+			return q, errors.New("decision_ids must contain at most 100 values")
+		}
+		for _, part := range parts {
 			part = strings.TrimSpace(part)
-			if part != "" {
-				q.DecisionIDs = append(q.DecisionIDs, part)
+			if part == "" {
+				return q, errors.New("decision_ids must not contain empty values")
 			}
+			if len(part) > 256 {
+				return q, errors.New("decision_ids values must be at most 256 bytes")
+			}
+			q.DecisionIDs = append(q.DecisionIDs, part)
+		}
+		if len(q.DecisionIDs) == 0 {
+			return q, errors.New("decision_ids must contain at least one id")
 		}
 	}
 	if raw := strings.TrimSpace(v.Get("request_ids")); raw != "" {
-		for _, part := range strings.Split(raw, ",") {
+		parts := strings.Split(raw, ",")
+		if len(parts) > 100 {
+			return q, errors.New("request_ids must contain at most 100 values")
+		}
+		for _, part := range parts {
 			part = strings.TrimSpace(part)
-			if part != "" {
-				q.RequestIDs = append(q.RequestIDs, part)
+			if part == "" {
+				return q, errors.New("request_ids must not contain empty values")
 			}
+			if len(part) > 256 {
+				return q, errors.New("request_ids values must be at most 256 bytes")
+			}
+			q.RequestIDs = append(q.RequestIDs, part)
+		}
+		if len(q.RequestIDs) == 0 {
+			return q, errors.New("request_ids must contain at least one id")
 		}
 	}
 
@@ -443,22 +470,37 @@ func parseUsageQuery(r *http.Request) (store.UsageQuery, error) {
 	offset := 0
 	cursor := strings.TrimSpace(v.Get("cursor"))
 	if cursor != "" {
-		n, err := strconv.Atoi(cursor)
-		if err != nil {
-			// Allow a base64-encoded integer cursor as well.
+		// Integer cursor: legacy offset pagination.
+		if n, err := strconv.Atoi(cursor); err == nil {
+			if n < 0 {
+				return q, errors.New("cursor must be a non-negative integer")
+			}
+			offset = n
+		} else {
+			// Keyset cursor: base64(observed_at RFC3339Nano|id).
 			decoded, derr := base64Decode(cursor)
 			if derr != nil {
-				return q, errors.New("cursor must be an integer offset")
+				return q, errors.New("cursor must be an integer offset or a keyset cursor")
 			}
-			n, err = strconv.Atoi(strings.TrimSpace(decoded))
-			if err != nil {
-				return q, errors.New("cursor must be an integer offset")
+			parts := strings.SplitN(strings.TrimSpace(decoded), "|", 2)
+			if len(parts) != 2 {
+				return q, errors.New("cursor must be an integer offset or a keyset cursor")
 			}
+			t, terr := time.Parse(time.RFC3339Nano, parts[0])
+			if terr != nil {
+				t, terr = time.Parse(time.RFC3339, parts[0])
+			}
+			if terr != nil {
+				return q, errors.New("cursor timestamp must be RFC 3339")
+			}
+			id, ierr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			if ierr != nil {
+				return q, errors.New("cursor id must be an integer")
+			}
+			q.CursorObservedAt = t.UTC()
+			q.CursorID = id
+			q.HasCursor = true
 		}
-		if n < 0 {
-			return q, errors.New("cursor must be a non-negative integer")
-		}
-		offset = n
 	}
 	if raw := strings.TrimSpace(v.Get("offset")); raw != "" {
 		n, err := strconv.Atoi(raw)
