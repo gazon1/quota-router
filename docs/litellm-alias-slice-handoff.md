@@ -55,7 +55,7 @@ Routing decisions and affinity are per session. A single global "last decision" 
 
 `CommitRouteOutcome` writes the decision (including the chosen deployment identity), session affinity, optional performance hysteresis, and diagnostic alias state in one SQLite transaction. A failed commit changes neither SQLite nor the in-memory publisher; a successful retry advances the publisher version exactly once.
 
-The request-scoped decision is durable in `routing_decisions`. The controller does not need a process-local cache for enforcement: each LiteLLM request asks for the one decision it names. A controller restart therefore does not lose a decision that is still within its freshness bound. A stale, unknown, cross-session, or unavailable decision fails closed.
+The request-scoped decision is durable in `routing_decisions`. The controller does not need a process-local cache for enforcement: each LiteLLM request asks for the one decision it names. A controller restart therefore does not lose a decision that is still within its freshness bound. A stale, unknown, cross-session, or unavailable decision fails closed. A decision may be fetched and used repeatedly while it remains fresh; there is no single-use consumption or replay rejection, and freshness plus session binding are the only limits.
 
 ## Failure semantics
 

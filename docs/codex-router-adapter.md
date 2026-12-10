@@ -275,8 +275,10 @@ first.
 
 A decision is reusable while fresh: repeated requests carrying the same
 `decision_id` + `session_id` are accepted. There is no one-time consumption or
-replay rejection in V1; freshness and session binding (from #154) are the
-controls. Do not use "replay protection" as a synonym for freshness or session
+replay rejection in V1; freshness and session binding are the only controls.
+This amends the #154 contract, which previously implied replay rejection but
+whose implementation performs a lookup on every request with no consumption
+marker. Do not use "replay protection" as a synonym for freshness or session
 binding.
 
 ### Concurrency
