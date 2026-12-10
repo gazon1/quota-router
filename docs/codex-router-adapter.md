@@ -208,9 +208,11 @@ lookup remains read-only and is not sufficient for single-winner consumption.
   endpoints.
 - **Request body:** `{"session_id":"..."}` (JSON). `decision_id` comes from the
   path.
-- **Success (200):** `{"decision_id":"...","session_id":"...","consumed":true}`
+- **Success (200):** `{"decision_id":"...","session_id":"...","consumed":true,
+  "selected_alias":"...","selected_provider":"...","selected_deployment":"..."}`
   (or an equivalent explicit success marker). The response proves the caller won
-  the single consumption.
+  the single consumption and returns the authoritative selected alias, provider
+  and deployment the gateway must use for dispatch.
 - **Fail-closed responses:**
   - `400` — missing/malformed `decision_id` or `session_id`.
   - `401` — missing/invalid bearer token.
@@ -233,8 +235,8 @@ to the original request.
 
 - The gateway must distinguish a validation failure (`4xx`) from Controller
   unavailability (`5xx`/transport error): only the former is a definitive
-  rejection; the latter fails closed without an upstream call and without
-  recording consumption.
+  rejection; the latter fails closed without an upstream call; consumption may or may not
+  have been recorded.
 - Controller-side validation is limited to what the consume request carries:
   existence of the durable decision, session binding, TTL/freshness and atomic
   consumption of the correlation record. The Controller does not receive the
