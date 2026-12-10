@@ -292,20 +292,35 @@ something #169 can change by wording alone.
 ### Atomic consumption
 
 No-replay requires an authoritative consumption mechanism owned by the Go
-Controller over storage it owns (the persisted routing decision record). It is
-not per-worker or in-memory state.
+Controller. Two lifecycles must stay separate:
+
+- **Durable routing decision history** (`routing_decisions`): the long-lived
+  audit/diagnostic record of a route choice. It is not consumed and is not
+  deleted by request correlation.
+- **Time-bounded request correlation state**: a separate, TTL-bounded record in
+  the same store (not a separate database or service) that tracks whether a
+  particular decision identity has been consumed. It is created when the
+  decision is issued and removed when its TTL expires.
+
+The atomic operation acts on the time-bounded correlation record, not on the
+durable history:
 
 - Operation: given `decision_id` + `session_id`, validate existence, session
-  binding, freshness and deployment identity, then atomically transition the
-  decision from `issued` to `consumed`.
+  binding, freshness and deployment identity against the durable decision, then
+  atomically transition the correlation record from `issued` to `consumed`.
 - Concurrency: exactly one presenter succeeds; every other presentation fails
   closed before any upstream I/O.
 - Restart: the consumed state is persisted, so a Controller or gateway restart
   cannot resurrect a consumed decision.
+- TTL and cleanup: correlation records expire and are removed on TTL without
+  touching the durable audit history.
 - Post-consumption failure: if an error occurs after consumption but before
-  actual upstream dispatch, the decision remains consumed. The caller must
-  obtain a new decision rather than retry the same one; partial or ambiguous
-  reuse is never allowed.
+  actual upstream dispatch, the correlation record remains consumed. The caller
+  must obtain a new decision rather than retry the same one; partial or
+  ambiguous reuse is never allowed.
+- Bounded timeout: the gateway's call to the consumption operation has a bounded
+  timeout; if the Controller is unavailable, the request fails closed with no
+  upstream call.
 - If the gateway performs the consumption check at its enforcement boundary, it
   must call the Controller's atomic consumption operation; checking locally in
   the plugin does not provide atomicity.
