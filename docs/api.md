@@ -12,6 +12,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/health` | none | Liveness. Returns `{"status":"ok"}`. |
+| GET | `/v1/alias/state` | bearer | Latest published alias decision (`DecisionDoc`) for the LiteLLM alias-slice plugin; 503 when none is published or it is stale. |
 | GET | `/v1/status` | bearer | Latest quota and provider health per provider. |
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
 | POST | `/v1/routing/select` | bearer | Route decision: versioned request → decision with explanation. |
@@ -67,7 +68,7 @@ Mapping notes:
 - Malformed input and validation failures are `400`; an audit/state failure is
   `503`; a conflicting idempotency key is `409`; a busy database is `503` with
   `retryable: true` (the identity makes the retry safe).
-- Local authentication: every non-`/health` endpoint requires the bearer token
+- Local authentication: every endpoint except `/health` requires the bearer token
   from `QUOTA_ROUTER_AUTH__TOKEN`; an unset token refuses every request. The
   comparison is constant time.
 - No prompt/context fields are accepted or persisted: request bodies use closed

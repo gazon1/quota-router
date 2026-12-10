@@ -28,6 +28,7 @@ def state_doc(chosen=A, version=1, observed_at=None, max_age=600):
         "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
         "max_age_seconds": max_age,
         "chosen_deployment": chosen,
+        "ticket": "t1",
     }
 
 
@@ -126,9 +127,107 @@ class StateStorePollTest(unittest.TestCase):
             self.assertIn("same version", store.error)
 
 
+class StateStoreHTTPTest(unittest.TestCase):
+    def test_fetch_sends_configured_bearer_token(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        seen = {}
+
+        class Response:
+            def read(self):
+                return json.dumps(state_doc(chosen=A, version=1)).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=0):
+            seen["auth"] = request.get_header("Authorization")
+            return Response()
+
+        old = mod.GO_TOKEN
+        try:
+            mod.GO_TOKEN = "secret"
+            with tempfile.TemporaryDirectory() as td:
+                store = make_store(Path(td), go_url="http://controller:8080")
+                with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    store.poll()
+            self.assertEqual(seen["auth"], "Bearer secret")
+            self.assertEqual(store.current()["chosen_deployment"], A)
+        finally:
+            mod.GO_TOKEN = old
+
+    def test_go_token_reads_from_file_when_env_is_unset(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "token"
+            path.write_text("from-file\n", encoding="utf-8")
+            env = {"ALIAS_GO_TOKEN": "", "ALIAS_GO_TOKEN_FILE": str(path)}
+            with mock.patch.dict(mod.os.environ, env, clear=False):
+                self.assertEqual(mod._go_token(), "from-file")
+
+    def test_go_token_env_wins_over_file(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "token"
+            path.write_text("from-file", encoding="utf-8")
+            env = {"ALIAS_GO_TOKEN": "from-env", "ALIAS_GO_TOKEN_FILE": str(path)}
+            with mock.patch.dict(mod.os.environ, env, clear=False):
+                self.assertEqual(mod._go_token(), "from-env")
+
+    def test_go_token_missing_file_is_empty(self):
+        from unittest import mock
+
+        env = {"ALIAS_GO_TOKEN": "", "ALIAS_GO_TOKEN_FILE": "/nonexistent/token"}
+        with mock.patch.dict(mod.os.environ, env, clear=False):
+            self.assertEqual(mod._go_token(), "")
+
+    def test_fetch_sends_no_header_without_token(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        seen = {}
+
+        class Response:
+            def read(self):
+                return json.dumps(state_doc(chosen=A, version=1)).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=0):
+            seen["auth"] = request.get_header("Authorization")
+            return Response()
+
+        old = mod.GO_TOKEN
+        try:
+            mod.GO_TOKEN = ""
+            with tempfile.TemporaryDirectory() as td:
+                store = make_store(Path(td), go_url="http://controller:8080")
+                with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    store.poll()
+            self.assertIsNone(seen["auth"])
+        finally:
+            mod.GO_TOKEN = old
+
+
 class AliasSlicePluginRunTest(unittest.TestCase):
     def run_plugin(self, plugin, candidates, session_id="s1"):
-        ctx = RoutingContext(candidate_models=candidates, metadata={"session_id": session_id})
+        ctx = RoutingContext(candidate_models=candidates, metadata={"session_id": session_id, "decision_ticket": "t1"})
         return asyncio.run(plugin.run(ctx)), ctx
 
     def test_no_state_fails_closed(self):
@@ -171,6 +270,37 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             plugin = make_plugin(store)
             _, ctx = self.run_plugin(plugin, [A, B])
             self.assertEqual(ctx.candidate_models, [])
+
+    def test_missing_ticket_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = make_store(tmp)
+            store.state = pol.load_state(json.dumps(state_doc(chosen=A, version=1)))
+            plugin = make_plugin(store)
+            ctx = RoutingContext(candidate_models=[A, B], metadata={"session_id": "s1"})
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
+
+    def test_wrong_ticket_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = make_store(tmp)
+            store.state = pol.load_state(json.dumps(state_doc(chosen=A, version=1)))
+            plugin = make_plugin(store)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={"session_id": "s1", "decision_ticket": "wrong"},
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertIn("invalid_ticket", store.audit[-1]["reasons"])
 
     def test_fail_mode_raise(self):
         import tempfile

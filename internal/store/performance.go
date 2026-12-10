@@ -54,17 +54,22 @@ func (s *Store) SavePerformanceSessionState(ctx context.Context, p PerformanceSe
 		return fmt.Errorf("performance session state: %w", err)
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO performance_sessions (session_id, route, switched_at, cooldown_until, updated_at)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (session_id) DO UPDATE SET
-			   route = excluded.route,
-			   switched_at = excluded.switched_at,
-			   cooldown_until = excluded.cooldown_until,
-			   updated_at = excluded.updated_at`,
-			p.SessionID, p.Route, nullTime(p.SwitchedAt), nullTime(p.CooldownUntil), ts(p.UpdatedAt))
-		return classify(err)
+		return upsertPerformanceSession(ctx, tx, p)
 	})
+}
+
+// upsertPerformanceSession writes one hysteresis row inside tx.
+func upsertPerformanceSession(ctx context.Context, tx *sql.Tx, p PerformanceSessionState) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO performance_sessions (session_id, route, switched_at, cooldown_until, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT (session_id) DO UPDATE SET
+		   route = excluded.route,
+		   switched_at = excluded.switched_at,
+		   cooldown_until = excluded.cooldown_until,
+		   updated_at = excluded.updated_at`,
+		p.SessionID, p.Route, nullTime(p.SwitchedAt), nullTime(p.CooldownUntil), ts(p.UpdatedAt))
+	return classify(err)
 }
 
 // PerformanceSession reads the hysteresis state of a session; ok is false when

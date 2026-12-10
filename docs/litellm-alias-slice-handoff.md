@@ -15,7 +15,8 @@ The contract is `GET /v1/alias/state` returning a `DecisionDoc` JSON (same shape
    - The quota-controller HTTP server (`/v1/route`, `/v1/routing/select`, …) uses `RouteService.Route()`, which runs the **real** selector against live state (poll cycles/health/quota from the controller store), persists decisions/affinity, and **publishes** the latest `DecisionDoc` in memory (via the in-process publisher wired in `cmd/quota-controller`).  
    - LiteLLM plugin polls **`ALIAS_GO_URL`** (e.g. `http://quota-controller:8080`) → `GET /v1/alias/state`.  
    - **Semantics:** publishes the **latest decision produced by controller routing API calls** (`/v1/route` / `/v1/routing/select`). This is **not** automatically invoked for every LiteLLM upstream request unless your client/orchestrator calls the controller first for the session/request flow you define. Document the call site explicitly.  
-   - **In-memory only:** restart of the controller clears the publisher → `GET /v1/alias/state` returns **503** until the next successful `RouteService.Route()` publishes state (`chosen_deployment` may be `__no_route__` when the decision selects nothing). Treat as **fail-closed degradation** until the next routing decision is published.
+   - **Durable across restart:** the latest doc is persisted in the controller's `controller_state` table (`alias_state` key) and rehydrated at startup, so a restart does not empty the endpoint while the doc is still within its `max_age_seconds`. A rehydrated doc that is already stale (or future-dated) is **not** served: `GET /v1/alias/state` returns **503** until the next successful `RouteService.Route()` publishes a fresh one (`chosen_deployment` may be `__no_route__` when the decision selects nothing). The plugin's version check never sees a rollback: the restored version keeps increasing. A stored doc that cannot be read or validated is a startup error, not a silent version reset.
+   - **A failed publication fails the routing request:** when the publisher is attached, `POST /v1/route` / `POST /v1/routing/select` return **503** if the alias doc cannot be persisted, because LiteLLM would otherwise keep enforcing the previous doc. The last committed doc stays served and its version does not advance.
 
 2. **Harness sidecar publisher** (`deploy/litellm-alias-slice/goservice`, opt-in override `deploy/compose.alias-slice.override.yaml`).  
    - Computes decisions via real selector from fixture/watch or from a durable sqlite DB depending on config (`ALIAS_GO_DB`, `ALIAS_GO_FIXTURE`/watch). Useful for harness/e2e; **not** evidence of “decisions from `RouteService.Route()` on the production controller HTTP path” unless explicitly wired that way.
@@ -39,8 +40,8 @@ Optional diagnostic fields (ignored by plugin, may be present): `decision_id`, `
 - Missing/invalid/stale/future/rolled-back/same-version-conflict behavior as enforced by the plugin → **fail closed** (no eligible candidate). No route → publisher emits `chosen_deployment="__no_route__"` (sentinel).
 - Plugin never selects routes, never polls quota, never owns leases; it only enforces the published decision.
 - Native LiteLLM `session_affinity` must not conflict with this plugin (ADR 137).
-- **`GET /v1/alias/state` authentication (current behavior):** the controller serves `/v1/alias/state` **without bearer auth** (to match the plugin, which does not send `Authorization`). Treat as **internal/trusted network only** (compose/internal network, localhost). Requiring auth is a **contract change** (plugin + deploy + docs) and must be done explicitly.
-- **Controller restart / in-memory loss:** empty publisher after restart → `GET /v1/alias/state` returns **503** until the next `RouteService.Route()` call publishes a decision. Accept as fail-closed degradation or implement durable last-doc persistence separately (not done here).
+- **`GET /v1/alias/state` authentication:** the route requires the same `Authorization: Bearer <token>` as every other API route and answers **401** without it - an unset `auth.token` refuses it too, it is not an implicit trusted-network exemption (the server listens on all interfaces by default). The plugin sends the token from `ALIAS_GO_TOKEN`; point it at the same value as `QUOTA_ROUTER_AUTH__TOKEN`.
+- **Controller restart:** the last doc is persisted and rehydrated (see publisher mode 1). A restart serves the persisted doc again while it is fresh, and **503** once it is stale until the next `RouteService.Route()` call publishes a new one. A persisted doc that cannot be read or validated stops startup instead of resetting the version. Fail-closed either way.
 
 ## Operational enablement (opt-in)
 
@@ -60,7 +61,7 @@ See `docs/fixtures/litellm-alias-slice/slice-e2e-report.json` (PASS in that harn
 - That every production LLM request path automatically calls `RouteService.Route()` unless you wired that call site (controller API publisher mode depends on it).
 - Distributed multi-host lease beyond referenced single-host/sqlite assumptions.
 - Mid-flight in-request alias mutation.
-- Durability of the controller in-memory publisher across restarts.
+- Production end-to-end verification of the restart/rehydration path (the persisted doc is restored by unit tests, not yet by a recorded controller-restart e2e).
 - Full end-to-end proof of item 2 of the current goal until checks run against the chosen production/controller decide path with recorded artifacts.
 
 ## Validation checklist (items 1–2 of current goal)

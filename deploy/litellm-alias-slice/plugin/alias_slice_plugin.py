@@ -25,6 +25,24 @@ from alias_slice_policy import evaluate, load_state
 from litellm.types.router import RoutingContext
 
 GO_URL = os.environ.get("ALIAS_GO_URL", "").strip()
+# Bearer token for the controller, read from the environment or from a mounted
+# secret file (the controller supports the same file-based form). The file wins
+# only when the variable is unset, and both are read when the plugin starts.
+def _go_token() -> str:
+    value = os.environ.get("ALIAS_GO_TOKEN", "").strip()
+    if value:
+        return value
+    path = os.environ.get("ALIAS_GO_TOKEN_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+GO_TOKEN = _go_token()
 STATE_FILE = os.environ.get("ALIAS_STATE_FILE", "/slice-out/state.json")
 AUDIT_FILE = os.environ.get("ALIAS_AUDIT_FILE", "/slice-out/audit.jsonl")
 READS_FILE = os.environ.get("ALIAS_READS_FILE", "/slice-out/reads.jsonl")
@@ -61,7 +79,10 @@ class StateStore:
     def fetch(self) -> tuple[str, dict]:
         if self.go_url:
             url = self.go_url.rstrip("/") + "/v1/alias/state"
-            with urllib.request.urlopen(url, timeout=1) as resp:
+            request = urllib.request.Request(url)
+            if GO_TOKEN:
+                request.add_header("Authorization", f"Bearer {GO_TOKEN}")
+            with urllib.request.urlopen(request, timeout=1) as resp:
                 raw = resp.read()
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             candidate = load_state(text)
@@ -179,6 +200,35 @@ class AliasSlicePlugin:
             )
             raise ValueError("the request named no model group to filter")
         state = self.store.current()
+        metadata = context.metadata if isinstance(context.metadata, dict) else {}
+        request_ticket = None
+        for key in ("decision_ticket", "alias_decision_ticket", "ticket"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value:
+                request_ticket = value
+                break
+        if state is not None:
+            state_ticket = state.get("ticket") if isinstance(state, dict) else ""
+            ticket_mismatch = request_ticket is None or not state_ticket or request_ticket != state_ticket
+        else:
+            ticket_mismatch = False
+        if ticket_mismatch:
+            self.store.remember(
+                {
+                    "started": started,
+                    "finished": time.time(),
+                    "state_version": state.get("version", 0) if isinstance(state, dict) else 0,
+                    "candidates": candidates,
+                    "selected": None,
+                    "eligible": [],
+                    "rejected": {},
+                    "reasons": ["invalid_ticket"],
+                    "session_id": session_id,
+                    "request_file_reads": self.store.request_file_reads,
+                }
+            )
+            context.candidate_models = []
+            return context
         decision = evaluate(state, candidates)
         context.candidate_models = [decision["selected"]] if decision["selected"] else []
         self.store.remember(

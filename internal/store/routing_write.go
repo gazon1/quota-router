@@ -11,6 +11,64 @@ import (
 	"time"
 )
 
+// RouteOutcome is everything one routing request commits: the decision audit
+// record, the session pin, the optional performance hysteresis and the alias
+// handoff document.
+type RouteOutcome struct {
+	Decision    RoutingDecisionRecord
+	Affinity    *SessionAffinity
+	Performance *PerformanceSessionState
+	// AliasState is the canonical JSON of the alias DecisionDoc, or empty when
+	// no publisher is attached.
+	AliasState     string
+	AliasUpdatedAt time.Time
+}
+
+// CommitRouteOutcome writes the whole routing outcome in one transaction: the
+// decision, the pin, the hysteresis and the alias state are committed together
+// or not at all. A caller that reports success can then rely on every part
+// being durable, and a failure leaves no half-applied routing state.
+func (s *Store) CommitRouteOutcome(ctx context.Context, o RouteOutcome) error {
+	if err := o.Decision.Validate(); err != nil {
+		return fmt.Errorf("routing decision: %w", err)
+	}
+	if o.Affinity != nil {
+		if err := o.Affinity.Validate(); err != nil {
+			return fmt.Errorf("session affinity: %w", err)
+		}
+	}
+	if o.Performance != nil {
+		if err := o.Performance.Validate(); err != nil {
+			return fmt.Errorf("performance session state: %w", err)
+		}
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if err := insertRoutingDecision(ctx, tx, o.Decision); err != nil {
+			return err
+		}
+		if o.Affinity != nil {
+			if err := upsertSessionAffinity(ctx, tx, *o.Affinity); err != nil {
+				return err
+			}
+		}
+		if o.Performance != nil {
+			if err := upsertPerformanceSession(ctx, tx, *o.Performance); err != nil {
+				return err
+			}
+		}
+		if o.AliasState != "" {
+			_, err := tx.ExecContext(ctx,
+				`INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, ?)
+				 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				"alias_state", o.AliasState, ts(o.AliasUpdatedAt))
+			if err != nil {
+				return classify(err)
+			}
+		}
+		return nil
+	})
+}
+
 // SaveRoutingDecision appends a routing decision audit record together with the
 // candidates the selector evaluated.
 //
@@ -21,37 +79,42 @@ func (s *Store) SaveRoutingDecision(ctx context.Context, r RoutingDecisionRecord
 	if err := r.Validate(); err != nil {
 		return fmt.Errorf("routing decision: %w", err)
 	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		return insertRoutingDecision(ctx, tx, r)
+	})
+}
+
+// insertRoutingDecision writes one decision and its candidates inside tx.
+func insertRoutingDecision(ctx context.Context, tx *sql.Tx, r RoutingDecisionRecord) error {
 	var affinityExpiresAt *string
 	if r.AffinityExpiresAt != nil && !r.AffinityExpiresAt.IsZero() {
 		v := ts(*r.AffinityExpiresAt)
 		affinityExpiresAt = &v
 	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_decisions
-			   (decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
-			    requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
-			    payload, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.DecisionID, r.PolicyVersion, r.SessionID, nullString(r.SelectedAlias), nullString(r.SelectedProvider),
-			nullString(r.TaskClass), r.Explicit,
-			nullString(r.RequestedAlias), nullString(r.RequestedProvider),
-			nullString(r.SelectedReasonCode), nullString(r.SelectedReason), affinityExpiresAt,
-			r.Payload, ts(r.CreatedAt))
-		if err != nil {
-			return classify(err)
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO routing_decisions
+		   (decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
+		    requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
+		    payload, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.DecisionID, r.PolicyVersion, r.SessionID, nullString(r.SelectedAlias), nullString(r.SelectedProvider),
+		nullString(r.TaskClass), r.Explicit,
+		nullString(r.RequestedAlias), nullString(r.RequestedProvider),
+		nullString(r.SelectedReasonCode), nullString(r.SelectedReason), affinityExpiresAt,
+		r.Payload, ts(r.CreatedAt))
+	if err != nil {
+		return classify(err)
+	}
+	rowID, err := res.LastInsertId()
+	if err != nil {
+		return classify(err)
+	}
+	for _, c := range r.Candidates {
+		if err := insertDecisionCandidate(ctx, tx, rowID, r.DecisionID, r.CreatedAt, c); err != nil {
+			return err
 		}
-		rowID, err := res.LastInsertId()
-		if err != nil {
-			return classify(err)
-		}
-		for _, c := range r.Candidates {
-			if err := insertDecisionCandidate(ctx, tx, rowID, r.DecisionID, r.CreatedAt, c); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // insertDecisionCandidate writes one evaluated candidate of a decision. The
@@ -139,15 +202,20 @@ func (s *Store) SaveSessionAffinity(ctx context.Context, a SessionAffinity) erro
 		return fmt.Errorf("session affinity: %w", err)
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO session_affinity (session_id, alias, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (session_id) DO UPDATE SET
-			   alias = excluded.alias,
-			   updated_at = excluded.updated_at,
-			   expires_at = excluded.expires_at`,
-			a.SessionID, a.Alias, ts(a.CreatedAt), ts(a.UpdatedAt), ts(a.ExpiresAt))
-		return classify(err)
+		return upsertSessionAffinity(ctx, tx, a)
 	})
+}
+
+// upsertSessionAffinity writes one pin inside tx.
+func upsertSessionAffinity(ctx context.Context, tx *sql.Tx, a SessionAffinity) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO session_affinity (session_id, alias, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT (session_id) DO UPDATE SET
+		   alias = excluded.alias,
+		   updated_at = excluded.updated_at,
+		   expires_at = excluded.expires_at`,
+		a.SessionID, a.Alias, ts(a.CreatedAt), ts(a.UpdatedAt), ts(a.ExpiresAt))
+	return classify(err)
 }
 
 // SessionAffinity reads one session's pin; ok is false when none is stored. An

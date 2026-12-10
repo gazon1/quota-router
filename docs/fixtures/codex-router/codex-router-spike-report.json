@@ -1,0 +1,47 @@
+{
+  "issue": "gazon1/quota-router#156",
+  "status": "PARTIAL",
+  "pinned": {
+    "codex_router": {
+      "revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
+      "version": "0.6.0",
+      "commit_date": "2026-12-02T04:44:41Z"
+    },
+    "codex_client": "0.174.0",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+  },
+  "route_execution_plan": {
+    "unregistered_native_gpt": {
+      "required_services": []
+    },
+    "http_websocket_responses_provider": {
+      "required_services": [
+        "API forwarder"
+      ]
+    },
+    "chat_messages_vertex_translation": {
+      "required_services": [
+        "API forwarder",
+        "gateway"
+      ]
+    },
+    "supported_oauth": {
+      "required_services": [
+        "OAuth listener",
+        "gateway"
+      ]
+    },
+    "native_ollama": {
+      "required_services": [
+        "Ollama listener",
+        "gateway"
+      ]
+    }
+  },
+  "ticket_propagation": {
+    "quota_router_plugin": "supports decision_ticket metadata keys",
+    "codex_router_public_hook": false,
+    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_ticket"
+  },
+  "production_config_changed": false
+}
