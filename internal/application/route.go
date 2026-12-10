@@ -199,6 +199,16 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
+	// The published alias state is what LiteLLM enforces, so it is written
+	// before any routing state: a failed publication is reported as a failed
+	// request with nothing committed behind it (no audit row, pin or
+	// hysteresis for a route LiteLLM was never told about). Without a
+	// publisher this is a no-op. One attempt is one observer event, and no
+	// switch is recorded for a failed one.
+	if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
+		s.observeDecision(req, "error", "", "", time.Since(started))
+		return routing.Decision{}, routing.SelectState{}, err
+	}
 	if err := s.persistDecision(ctx, decision, state); err != nil {
 		s.observeDecision(req, "error", "", "", time.Since(started))
 		return routing.Decision{}, routing.SelectState{}, errors.New("routing decision audit persistence failed")
@@ -218,15 +228,6 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 	// The performance hysteresis is written last: it describes the route the
 	// session is on, so it must not be stored for a decision that failed.
 	s.savePerformanceState(ctx, req.SessionID, decision)
-	// The published alias state is what LiteLLM enforces, so a decision whose
-	// publication failed is not reported as success: the previous committed doc
-	// stays served and the caller gets the failure. Without a publisher this is
-	// a no-op. The failure is observed once, in place of the success event, so
-	// one attempt is one observer event and no switch is recorded for it.
-	if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
-		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, routing.SelectState{}, err
-	}
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
 		outcome = "selected"

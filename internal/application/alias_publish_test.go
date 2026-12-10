@@ -26,9 +26,10 @@ func (failingAliasStore) ControllerState(context.Context, string) (string, bool,
 }
 
 // A failed publication is reported once as an error and is not counted as a
-// selected route or a provider switch: one attempt, one observer event.
+// selected route or a provider switch: one attempt, one observer event. Nothing
+// is committed behind it either - no audit row, no pin, no hysteresis.
 func TestRoutePublishFailureReportsOneErrorEvent(t *testing.T) {
-	svc, _, _, _ := newTestService()
+	svc, _, aff, dec := newTestService()
 	pub := aliasstate.NewPublisher().WithStore(failingAliasStore{})
 	svc.SetAliasPublisher(pub)
 	obs := &fakeObserver{}
@@ -41,6 +42,8 @@ func TestRoutePublishFailureReportsOneErrorEvent(t *testing.T) {
 	assert.Equal(t, "error", obs.decisions[0].outcome)
 	assert.Empty(t, obs.switches, "a failed attempt is not a switch")
 	assert.Nil(t, pub.Get())
+	assert.Empty(t, aff.m, "affinity was pinned for a request that failed")
+	assert.Empty(t, dec.records, "the decision was audited for a request that failed")
 }
 
 // Without a publisher the same route succeeds and reports the selection.
