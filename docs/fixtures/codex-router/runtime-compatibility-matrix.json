@@ -9,7 +9,7 @@
     "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
   },
   "architecture": {
-    "target_path": "Codex CLI -> Codex-compatible adapter (TBD) -> Go Controller -> Selected inference gateway (TBD) -> Provider",
+    "target_path": "Codex CLI -> Codex-compatible adapter (TBD); adapter requests routing decision from Go Controller; adapter sends inference request + decision_id/session_id to selected inference gateway (TBD) -> Provider",
     "route_owner": "go-controller",
     "gateway_owner": "tbd",
     "adapter_owner": "tbd",

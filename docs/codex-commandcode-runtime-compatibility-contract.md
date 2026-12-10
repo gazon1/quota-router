@@ -35,18 +35,17 @@ Not covered: Anthropic-shaped CommandCode routes (`/v1/messages`), Coding Plan `
 ## Gateway-neutral target architecture (TBD choices)
 
 ```text
-Codex CLI
-    |
-Codex-compatible adapter (TBD)
-    |
-Go Controller
-    |
-Selected inference gateway (TBD)
-    |
-Provider
+                 routing decision
+             +----------------------+
+             |                      v
+Codex CLI -> Adapter ----------> Go Controller
+                |
+                | inference request + decision_id + session_id
+                v
+        Inference Gateway (TBD) -> Provider
 ```
 
-Go Controller is **not** required to proxy the full inference payload. It owns the routing decision; the adapter obtains that decision and passes exact decision correlation to the selected gateway. The gateway enforces the Go-selected deployment before any upstream provider call.
+Go Controller is **not** required to proxy the full inference payload. The adapter asks Go Controller for a decision, then sends the inference request directly to the selected gateway with the exact `decision_id + session_id` correlation. The gateway enforces the Go-selected deployment before any upstream provider call.
 
 ## Request lifecycle (required)
 
@@ -103,47 +102,52 @@ Codex Router evidence details (pinned):
 
 Statuses are per evidence class. Do not read a protocol result as provider/go-path/production readiness.
 
+`docs/fixtures/codex-router/runtime-compatibility-matrix.json` is the machine-readable source of truth for IDs, classes, statuses, upstream kind, and evidence refs. The tables below are a human-readable view and are checked by `internal/config/runtime_compat_contract_test.go`.
+
+<!-- BEGIN GENERATED COMPATIBILITY MATRIX -->
 ### 1. Protocol compatibility
 
-| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
-|---|---|---|---|---|---|---|
-| `proto_responses_to_chat` | Responses -> Chat Completions translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Same synthetic adapter path; no per-provider semantic diff beyond transport shape. |
-| `proto_multi_turn_history` | Multi-turn history | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No long/complex tool-history matrix. |
-| `proto_stream_text` | Streaming text / terminal events | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No reasoning-delta/tool-arg delta matrix. |
-| `proto_tool_call_translation` | Tool declaration/call translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | No full tool execution continuation on managed path. |
-| `proto_tool_lifecycle_managed` | Full tool lifecycle on managed path | blocked | blocked | none | `#165`, `#166` | Needs request correlation + E2E. |
-| `proto_reasoning_fields` | Reasoning/thinking fields | lossy | lossy | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | `reasoning_effort` rejected/dropped by generic LiteLLM path. |
-| `proto_cancellation` | Cancellation propagation | unsupported | unsupported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Client abort did not cancel upstream. |
-| `proto_parallel_tool_calls` | Parallel tool calls | unknown | unknown | none | none | Not measured. |
-| `proto_json_schema` | JSON schema / refs / composition | unknown | unknown | none | none | Not measured. |
-| `proto_multimodal` | Images/multimodal input | unknown | unknown | none | none | Not measured; do not infer. |
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence |
+|---|---|---|---|---|---|
+| `proto_responses_to_chat` | responses_to_chat_translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_multi_turn_history` | multi_turn_history | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_stream_text` | streaming_text_terminal_events | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_tool_call_translation` | tool_declaration_call_translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_tool_lifecycle_managed` | full_tool_lifecycle_managed_path | blocked | blocked | none | `#165`, `#166` |
+| `proto_reasoning_fields` | reasoning_fields_preservation | lossy | lossy | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_cancellation` | cancellation_propagation | unsupported | unsupported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_parallel_tool_calls` | parallel_tool_calls | unknown | unknown | none | `docs/codex-commandcode-runtime-compatibility-contract.md` |
+| `proto_json_schema` | json_schema_refs_composition | unknown | unknown | none | `docs/codex-commandcode-runtime-compatibility-contract.md` |
+| `proto_multimodal` | multimodal_input | unknown | unknown | none | `docs/codex-commandcode-runtime-compatibility-contract.md` |
 
 ### 2. Provider/model compatibility
 
-| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
-|---|---|---|---|---|---|---|
-| `provider_fast_chat_transport` | MiniMax fast alias transport through central LiteLLM | partial | unknown | real provider | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | Transport leg verified before request-scoped plugin merge; not full managed Codex path. |
-| `provider_freecoding_chat_transport` | CommandCode free-coding alias transport through central LiteLLM | unknown | partial | real provider | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` | First attempt 429, retry 200; provider-leg only; not managed Codex path. |
-| `provider_deployment_identity` | Deployment identity mapping (`chosen_deployment` == LiteLLM candidate) | supported | supported | config/test | `internal/config/deployment_identity_test.go`, `config.example.yaml`, `deploy/litellm-config.yaml` | Re-verify on config/model changes. |
-| `provider_model_catalogue` | Model IDs / endpoints selected for contract | supported | supported | config/docs | `config.example.yaml`, `docs/litellm-provider-compatibility.md` | Only these two aliases covered. |
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence |
+|---|---|---|---|---|---|
+| `provider_fast_chat_transport` | minimax_fast_transport_through_central_litellm | partial | unknown | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `provider_freecoding_chat_transport` | commandcode_free_coding_transport_through_central_litellm | unknown | partial | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `provider_deployment_identity` | deployment_identity_matches_litellm_candidate | supported | supported | config_test | `internal/config/deployment_identity_test.go`, `config.example.yaml`, `deploy/litellm-config.yaml` |
+| `provider_model_catalogue` | model_ids_endpoints_selected | supported | supported | config_docs | `config.example.yaml`, `docs/litellm-provider-compatibility.md` |
 
 ### 3. Go decision integration
 
-| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
-|---|---|---|---|---|---|---|
-| `go_decision_request_scoped` | Go issues request-scoped `decision_id + session_id` and serves exact decision | supported | supported | local tests/e2e | `internal/agent/agent.go`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` | Proves Go/LiteLLM path, not Codex Router propagation. |
-| `go_alias_slice_fail_closed` | LiteLLM alias-slice fails closed on missing/mismatched decision | supported | supported | local tests/e2e | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` | No Codex Router-managed E2E. |
-| `go_codex_router_metadata_propagation` | Codex Router propagates `decision_id + session_id` to gateway | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#165` | Missing public hook; no full managed path. |
-| `go_no_global_latest_fallback` | No global latest/session-only mutable fallback | supported | supported | code/tests | `docs/litellm-alias-slice-handoff.md`, alias-slice plugin/tests | Must remain true in adapter integration. |
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence |
+|---|---|---|---|---|---|
+| `go_decision_request_scoped` | go_issues_request_scoped_decision_id_session_id | supported | supported | local_tests | `internal/agent/agent.go`, `deploy/litellm-alias-slice/e2e/request_scope_test.go`, `docs/litellm-alias-slice-handoff.md` |
+| `go_alias_slice_fail_closed` | gateway_enforces_fail_closed_decision_correlation | supported | supported | local_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` |
+| `go_codex_router_metadata_propagation` | codex_router_propagates_decision_id_session_id | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#165` |
+| `go_no_global_latest_fallback` | no_global_latest_or_session_only_fallback | supported | supported | code_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `docs/litellm-alias-slice-handoff.md` |
 
 ### 4. Full managed-path compatibility
 
-| Feature ID | Feature | fast | free-coding | Upstream | Evidence | Limitations / not checked |
-|---|---|---|---|---|---|---|
-| `full_codex_managed_path` | Codex CLI -> adapter -> Go decision -> gateway -> provider | blocked | blocked | none | `#165`, `#166` | No end-to-end request-scoped proof. |
-| `full_no_direct_bypass` | No direct provider bypass / raw deployment escape | blocked | blocked | none | `#166` | Needs negative E2E with upstream identity/call count. |
-| `full_concurrency_isolation` | A/B concurrent requests keep isolated decisions | blocked | blocked | none | `#166` | Needs interleaved dispatch test. |
-| `full_cancel_no_unsafe_replay` | Cancellation/no unsafe replay on managed path | blocked | blocked | none | `#166` | Current cancellation evidence is NO-GO at protocol layer. |
+| Feature ID | Feature | fast | free-coding | Upstream | Evidence |
+|---|---|---|---|---|---|
+| `full_codex_managed_path` | codex_cli_adapter_go_gateway_provider | blocked | blocked | none | `#165`, `#166` |
+| `full_no_direct_bypass` | no_direct_provider_or_raw_deployment_bypass | blocked | blocked | none | `#166` |
+| `full_concurrency_isolation` | concurrent_requests_keep_isolated_decisions | blocked | blocked | none | `#166` |
+| `full_cancel_no_unsafe_replay` | cancellation_and_no_unsafe_replay | blocked | blocked | none | `#166` |
+
+<!-- END GENERATED COMPATIBILITY MATRIX -->
 
 ## Invariants (locked)
 

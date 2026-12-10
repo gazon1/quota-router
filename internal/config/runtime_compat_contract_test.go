@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -84,8 +85,11 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	assert.Contains(t, matrix.Architecture.TargetPath, "Go Controller")
 	assert.Contains(t, matrix.Architecture.TargetPath, "adapter (TBD)")
 	assert.Contains(t, matrix.Architecture.TargetPath, "gateway (TBD)")
-	assert.Contains(t, string(contractDoc), "Codex-compatible adapter (TBD)")
+	assert.Contains(t, string(contractDoc), "Codex CLI -> Adapter ----------> Go Controller")
+	assert.Contains(t, string(contractDoc), "Inference Gateway (TBD) -> Provider")
+	assert.Contains(t, string(contractDoc), "inference request + decision_id + session_id")
 	assert.NotContains(t, string(contractDoc), "Codex Router (Codex protocol adapter) -> central quota-router LiteLLM")
+	assert.NotContains(t, string(contractDoc), "Adapter ----------> Go Controller\n    |\n    v\nSelected inference gateway")
 
 	// The contract only covers the selected managed aliases and their real deployment identities.
 	catalogue := readControllerCatalogue(t, filepath.Join(root, "config.example.yaml"))
@@ -172,6 +176,23 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	assert.Equal(t, "blocked", byID["full_codex_managed_path"].Fast)
 	assert.Equal(t, "blocked", byID["full_no_direct_bypass"].Fast)
 
+	// Matrix markdown is generated/checked against JSON (the source of truth).
+	markdownRows := parseCompatibilityMatrixMarkdown(t, string(contractDoc))
+	require.Len(t, markdownRows, len(matrix.Features), "markdown matrix row count must match JSON")
+	for _, f := range matrix.Features {
+		row, ok := markdownRows[f.ID]
+		require.True(t, ok, "markdown missing feature id %s", f.ID)
+		assert.Equal(t, f.Feature, row.Feature, "feature name mismatch for %s", f.ID)
+		assert.Equal(t, f.Fast, row.Fast, "fast status mismatch for %s", f.ID)
+		assert.Equal(t, f.FreeCoding, row.FreeCoding, "free-coding status mismatch for %s", f.ID)
+		assert.Equal(t, f.Upstream, row.Upstream, "upstream mismatch for %s", f.ID)
+		assert.Equal(t, f.Evidence, row.Evidence, "evidence mismatch for %s", f.ID)
+		assert.Equal(t, f.Class, row.Class, "class mismatch for %s", f.ID)
+	}
+	for id := range markdownRows {
+		require.True(t, seenIDs[id], "markdown has unknown feature id %s", id)
+	}
+
 	// No false production-ready claim.
 	for _, f := range matrix.Features {
 		if f.Class == "full_managed_path" {
@@ -180,6 +201,99 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 		}
 	}
 	assert.NotContains(t, string(contractDoc), "Production suitability: GO")
+}
+
+type markdownMatrixRow struct {
+	Class      string
+	Feature    string
+	Fast       string
+	FreeCoding string
+	Upstream   string
+	Evidence   []string
+}
+
+func parseCompatibilityMatrixMarkdown(t *testing.T, doc string) map[string]markdownMatrixRow {
+	t.Helper()
+	const (
+		begin = "<!-- BEGIN GENERATED COMPATIBILITY MATRIX -->"
+		end   = "<!-- END GENERATED COMPATIBILITY MATRIX -->"
+	)
+	start := strings.Index(doc, begin)
+	finish := strings.Index(doc, end)
+	require.NotEqual(t, -1, start, "missing matrix begin marker")
+	require.NotEqual(t, -1, finish, "missing matrix end marker")
+	require.Less(t, start, finish, "matrix markers out of order")
+	block := doc[start+len(begin) : finish]
+
+	rows := map[string]markdownMatrixRow{}
+	classByTitle := map[string]string{
+		"1. Protocol compatibility":          "protocol",
+		"2. Provider/model compatibility":    "provider_model",
+		"3. Go decision integration":         "go_integration",
+		"4. Full managed-path compatibility": "full_managed_path",
+	}
+	currentClass := ""
+	for _, line := range strings.Split(block, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "### ") {
+			title := strings.TrimPrefix(line, "### ")
+			cls, ok := classByTitle[title]
+			require.True(t, ok, "unexpected matrix section %q", title)
+			currentClass = cls
+			continue
+		}
+		if !strings.HasPrefix(line, "| `") {
+			continue
+		}
+		cells := splitMarkdownRow(line)
+		require.Len(t, cells, 6, "matrix row shape: %s", line)
+		id := strings.Trim(strings.TrimSpace(cells[0]), "`")
+		require.NotEmpty(t, id)
+		require.NotEmpty(t, currentClass, "row before section: %s", line)
+		require.NotContains(t, rows, id, "duplicate markdown row %s", id)
+		rows[id] = markdownMatrixRow{
+			Class:      currentClass,
+			Feature:    strings.TrimSpace(cells[1]),
+			Fast:       strings.TrimSpace(cells[2]),
+			FreeCoding: strings.TrimSpace(cells[3]),
+			Upstream:   strings.TrimSpace(cells[4]),
+			Evidence:   parseEvidenceCell(cells[5]),
+		}
+	}
+	require.NotEmpty(t, rows, "no markdown matrix rows parsed")
+	return rows
+}
+
+func splitMarkdownRow(line string) []string {
+	line = strings.TrimPrefix(line, "|")
+	line = strings.TrimSuffix(line, "|")
+	parts := strings.Split(line, "|")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, p)
+	}
+	return out
+}
+
+func parseEvidenceCell(cell string) []string {
+	cell = strings.TrimSpace(cell)
+	if cell == "" || cell == "none" {
+		return nil
+	}
+	parts := strings.Split(cell, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, "`")
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 type runtimeCompatMatrixFeature struct {
