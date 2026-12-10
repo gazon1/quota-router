@@ -214,15 +214,30 @@ lookup remains read-only and is not sufficient for single-winner consumption.
 - **Fail-closed responses:**
   - `400` — missing/malformed `decision_id` or `session_id`.
   - `401` — missing/invalid bearer token.
-  - `404` — decision unknown, session mismatch, or deployment identity mismatch.
+  - `404` — decision unknown or session mismatch.
   - `409` — decision already consumed, expired, or otherwise not consumable.
   - `503` — Controller or store unavailable (treat as unavailable, not consumed).
+
+Ambiguous outcome: if the HTTP response is lost or times out after the
+Controller may have committed consumption, the gateway cannot determine whether
+consumption happened. In that case it must fail closed, treat the decision as
+potentially consumed, make no upstream call, and obtain a new decision for any
+later attempt. Retrying the same consume call is not a way to resolve the
+ambiguity: a subsequent `409` does not prove what happened to the original
+request.
+
 - The gateway must distinguish a validation failure (`4xx`) from Controller
   unavailability (`5xx`/transport error): only the former is a definitive
   rejection; the latter fails closed without an upstream call and without
   recording consumption.
-- The operation acts on the time-bounded correlation record described above and
-  does not mutate durable routing decision history.
+- Controller-side validation is limited to what the consume request carries:
+  existence of the durable decision, session binding, TTL/freshness and atomic
+  consumption of the correlation record. The Controller does not receive the
+  gateway's intended upstream deployment, so it cannot validate a deployment
+  mismatch here.
+- Gateway-side enforcement is separate: the gateway reads the authoritative
+  selected deployment from the decision and guarantees that the final upstream
+  deployment equals it. A mismatch is rejected at the gateway before upstream I/O.
 
 ### Alias / model / deployment binding (P1)
 
