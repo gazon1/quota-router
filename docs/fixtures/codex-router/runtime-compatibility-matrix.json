@@ -75,7 +75,7 @@
     {
       "id": "proto_tool_call_translation",
       "class": "protocol",
-      "feature": "tool_declaration_call_translation",
+      "feature": "tool_declaration_call_translation_protocol",
       "fast": "supported",
       "free-coding": "supported",
       "upstream": "synthetic",
@@ -86,13 +86,14 @@
     {
       "id": "proto_tool_lifecycle_managed",
       "class": "protocol",
-      "feature": "full_tool_lifecycle_managed_path",
+      "feature": "full_tool_lifecycle_continuation_managed_path",
       "fast": "blocked",
       "free-coding": "blocked",
       "upstream": "none",
       "evidence": [
-        "#165",
-        "#166"
+        "#168",
+        "#166",
+        "docs/fixtures/codex-router/codex-router-spike-report.json"
       ]
     },
     {
@@ -231,7 +232,7 @@
       "upstream": "none",
       "evidence": [
         "docs/fixtures/codex-router/codex-router-spike-report.json",
-        "#165"
+        "#168"
       ]
     },
     {
@@ -254,7 +255,8 @@
       "free-coding": "blocked",
       "upstream": "none",
       "evidence": [
-        "#165",
+        "#168",
+        "docs/fixtures/codex-router/codex-router-spike-report.json",
         "#166"
       ]
     },
@@ -294,16 +296,12 @@
   ],
   "blockers": [
     {
-      "issue": 165,
-      "reason": "No proven adapter hook propagates request-scoped decision_id/session_id to selected gateway on every managed inference dispatch"
+      "issue": 168,
+      "reason": "Gateway/adapter decision not made: selected gateway must provide request-scoped decision enforcement hook and propagation contract (Codex Router hook was only historical spike context #165)"
     },
     {
       "issue": 166,
       "reason": "No concurrent/cancellation/no-bypass/no-replay end-to-end proof for full managed path"
-    },
-    {
-      "issue": 168,
-      "reason": "Gateway decision (LiteLLM vs Bifrost vs keep current) is not made"
     }
   ]
 }

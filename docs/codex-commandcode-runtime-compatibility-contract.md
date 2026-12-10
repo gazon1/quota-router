@@ -95,7 +95,7 @@ Codex Router evidence details (pinned):
 
 - Protocol translation: partially confirmed (`custom-endpoint-spike-report.json`: transport/streaming/tool/multi-turn GO).
 - Go Controller integration: not confirmed for managed path.
-- Request-scoped decision propagation: blocker (`codex-router-spike-report.json`: no public hook; request-scoped plugin fails closed without metadata).
+- Request-scoped decision propagation: blocker for Codex Router as-is (`codex-router-spike-report.json`: no public hook; request-scoped plugin fails closed without metadata). #165 is historical hook-spike context, not the current decision owner; gateway/extension-point decision belongs to #168.
 - Production suitability: NO-GO given current evidence.
 
 ## Compatibility matrix (separated evidence classes)
@@ -112,8 +112,8 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 | `proto_responses_to_chat` | responses_to_chat_translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_multi_turn_history` | multi_turn_history | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_stream_text` | streaming_text_terminal_events | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| `proto_tool_call_translation` | tool_declaration_call_translation | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| `proto_tool_lifecycle_managed` | full_tool_lifecycle_managed_path | blocked | blocked | none | `#165`, `#166` |
+| `proto_tool_call_translation` | tool_declaration_call_translation_protocol | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `proto_tool_lifecycle_managed` | full_tool_lifecycle_continuation_managed_path | blocked | blocked | none | `#168`, `#166`, `docs/fixtures/codex-router/codex-router-spike-report.json` |
 | `proto_reasoning_fields` | reasoning_fields_preservation | lossy | lossy | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_cancellation` | cancellation_propagation | unsupported | unsupported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_parallel_tool_calls` | parallel_tool_calls | unknown | unknown | none | `docs/codex-commandcode-runtime-compatibility-contract.md` |
@@ -135,14 +135,14 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 |---|---|---|---|---|---|
 | `go_decision_request_scoped` | go_issues_request_scoped_decision_id_session_id | supported | supported | local_tests | `internal/agent/agent.go`, `deploy/litellm-alias-slice/e2e/request_scope_test.go`, `docs/litellm-alias-slice-handoff.md` |
 | `go_alias_slice_fail_closed` | gateway_enforces_fail_closed_decision_correlation | supported | supported | local_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` |
-| `go_codex_router_metadata_propagation` | codex_router_propagates_decision_id_session_id | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#165` |
+| `go_codex_router_metadata_propagation` | codex_router_propagates_decision_id_session_id | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#168` |
 | `go_no_global_latest_fallback` | no_global_latest_or_session_only_fallback | supported | supported | code_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `docs/litellm-alias-slice-handoff.md` |
 
 ### 4. Full managed-path compatibility
 
 | Feature ID | Feature | fast | free-coding | Upstream | Evidence |
 |---|---|---|---|---|---|
-| `full_codex_managed_path` | codex_cli_adapter_go_gateway_provider | blocked | blocked | none | `#165`, `#166` |
+| `full_codex_managed_path` | codex_cli_adapter_go_gateway_provider | blocked | blocked | none | `#168`, `docs/fixtures/codex-router/codex-router-spike-report.json`, `#166` |
 | `full_no_direct_bypass` | no_direct_provider_or_raw_deployment_bypass | blocked | blocked | none | `#166` |
 | `full_concurrency_isolation` | concurrent_requests_keep_isolated_decisions | blocked | blocked | none | `#166` |
 | `full_cancel_no_unsafe_replay` | cancellation_and_no_unsafe_replay | blocked | blocked | none | `#166` |
@@ -167,10 +167,10 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 |---|---|---|---|
 | #167 | Compatibility contract / investigation (this PR) | existing evidence (#145/#154/#156/#168 context) | No implementation. |
 | #168 | Gateway decision (LiteLLM vs Bifrost vs keep current) | #145, #154, #156, #157, #167 evidence | **Not** blocked by #165/#166. #165/#166 are follow-up validations after a decision. |
-| Adapter decision (new issue or extension of #165) | Select ready adapter or minimal own thin adapter | #167, #168 | Must pass full integration contract, not only protocol smoke. |
+| Adapter decision (new issue or extension after #168; #165 is historical Codex Router hook-spike context only) | Select ready adapter or minimal own thin adapter | #167, #168 | Must pass full integration contract, not only protocol smoke. Do not reopen #165. |
 | #164 | LiteLLM native Responses comparison | #167 and LiteLLM selected | Conditional only; skip/close as not-planned if LiteLLM not selected. |
-| #165 | Adapter integration: request-scoped decision propagation | adapter decision, #154, #145 | Implement hook/propagation; no routing move. |
-| #166 | Final E2E gate (concurrency/cancel/no-bypass/no-replay) | #165, selected gateway decision, #167 matrix | Production-readiness gate. |
+| #168 follow-up | Adapter integration: request-scoped decision propagation on selected gateway | adapter decision, #168, #154, #145 | Implement hook/propagation; no routing move. #165 is historical Codex Router hook-spike context only. |
+| #166 | Final E2E gate (concurrency/cancel/no-bypass/no-replay) | adapter integration, selected gateway decision, #167 matrix | Production-readiness gate. |
 
 ## What this PR does not do
 
@@ -190,7 +190,7 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 After this PR we can answer without guessing:
 
 - Why Codex Router is unsuitable as-is: no proven request-scoped decision propagation hook; cancellation/retry gaps.
-- Can it be fixed by a public extension? Possibly, but unproven; that is the #165/adapter-decision gate.
+- Can it be fixed by a public extension? Possibly for a specific adapter/gateway pair, but unproven; #165 is historical Codex Router hook-spike context. The current gateway/extension-point decision belongs to #168, then adapter integration follows.
 - Which alternatives support needed protocol? Only Codex Router has partial protocol evidence here; others are not evaluated / not drop-in.
 - What must be written ourselves if none fit? A minimal thin adapter only after adapter decision proves no ready candidate passes the full contract.
 - How adapter gets Go decision per inference request? Request lifecycle above, one dispatch = one explicit correlation rule, `decision_id + session_id`.

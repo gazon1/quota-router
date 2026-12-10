@@ -164,9 +164,9 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 		blockerIssues[b.Issue] = true
 		assert.NotEmpty(t, b.Reason)
 	}
-	assert.True(t, blockerIssues[165])
-	assert.True(t, blockerIssues[166])
 	assert.True(t, blockerIssues[168])
+	assert.True(t, blockerIssues[166])
+	assert.False(t, blockerIssues[165], "#165 is historical context only; it must not be an active blocker/decision owner")
 
 	// Known hard gaps from #156 spike remain explicit.
 	assert.Equal(t, "blocked", byID["go_codex_router_metadata_propagation"].Fast)
@@ -201,6 +201,9 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 		}
 	}
 	assert.NotContains(t, string(contractDoc), "Production suitability: GO")
+	// #165 remains historical context only (closed hook spike), not an active decision owner.
+	assert.Contains(t, string(contractDoc), "#165 is historical Codex Router hook-spike context")
+	assert.NotContains(t, string(contractDoc), "| #165 | Adapter integration: request-scoped decision propagation |")
 }
 
 type markdownMatrixRow struct {
@@ -267,12 +270,7 @@ func parseCompatibilityMatrixMarkdown(t *testing.T, doc string) map[string]markd
 func splitMarkdownRow(line string) []string {
 	line = strings.TrimPrefix(line, "|")
 	line = strings.TrimSuffix(line, "|")
-	parts := strings.Split(line, "|")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, p)
-	}
-	return out
+	return strings.Split(line, "|")
 }
 
 func parseEvidenceCell(cell string) []string {
