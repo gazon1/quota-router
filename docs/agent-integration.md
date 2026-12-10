@@ -223,6 +223,12 @@ usage report it produces therefore names no decision — and that gap is the aud
 trail: a `manual: true` route is a request the router did not choose. An empty
 `Manual` (the zero value) fails closed, which is the default.
 
+Manual fallback is **not compatible with alias-slice enforcement**. The plugin
+requires `metadata.decision_id` and `metadata.session_id`, and a manual route has
+neither. If the alias-slice plugin is enabled on LiteLLM, a manual route is
+rejected with no upstream call. Use manual fallback only when that enforcement is
+disabled, or obtain a real controller decision before calling the proxy.
+
 Why `409` is not an outage: the controller answered. It said no model is eligible
 right now. Falling back there would make the agent overrule the policy that
 existed to stop exactly that.

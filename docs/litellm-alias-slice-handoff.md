@@ -54,6 +54,8 @@ The request-scoped decision is durable in `routing_decisions`. The controller do
 ## Failure semantics
 
 - Missing or malformed `decision_id`/`session_id` metadata: no candidates, fail closed.
+- A manual fallback route has no controller decision id and is therefore not
+  usable through the enforced proxy; use it only when alias-slice is disabled.
 - Decision unknown, from another session, unreadable, or outside `max_age_seconds`: no candidates, fail closed.
 - Returned identity does not match the requested ids: no candidates, fail closed.
 - `chosen_deployment` is absent from the request's candidate set: no candidates, fail closed.

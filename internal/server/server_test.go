@@ -995,6 +995,7 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	st := &fakeStore{decisions: []store.RoutingDecisionRecord{
 		{ID: 1, DecisionID: "dec-a", SessionID: "session-a", SelectedAlias: "mm-fast", SelectedDeployment: "minimax/MiniMax-M2.7", CreatedAt: now},
 		{ID: 2, DecisionID: "dec-b", SessionID: "session-b", SelectedAlias: "cc-coding", SelectedDeployment: "commandcode/glyph:free", CreatedAt: now},
+		{ID: 3, DecisionID: "dec-legacy", SessionID: "session-a", SelectedAlias: "mm-fast", CreatedAt: now},
 	}}
 	srv := New(nil, Options{Config: testRoutingConfig(), AuthToken: testRoutingToken, Decisions: st})
 
@@ -1023,6 +1024,11 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	assert.Equal(t, "commandcode/glyph:free", doc.ChosenDeployment)
+
+	// A legacy row has no deployment identity captured at decision time. It
+	// must not be resolved against today's catalogue.
+	w = get("/v1/alias/decisions/dec-legacy?session_id=session-a")
+	assert.Equal(t, http.StatusConflict, w.Code, "body=%s", w.Body.String())
 }
 
 // failingAliasStore is a controller_state surface whose writes always fail.

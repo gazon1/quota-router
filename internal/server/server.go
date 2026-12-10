@@ -754,14 +754,11 @@ func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chosen := rec.SelectedDeployment
-	if chosen == "" && rec.SelectedAlias != "" {
-		if m, ok := s.cfg.Catalogue().Model(rec.SelectedAlias); ok {
-			chosen = m.Model
-		} else {
-			chosen = rec.SelectedAlias
-		}
-	}
 	if chosen == "" {
+		if rec.SelectedAlias != "" {
+			s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision has no deployment identity", false)
+			return
+		}
 		chosen = "__no_route__"
 	}
 	maxAge := int(staleAfter(s.cfg.Polling.Interval).Seconds())

@@ -1,13 +1,14 @@
-# Opt-in override: wire LiteLLM to the Go alias decision publisher (issue #146).
-# Usage (only when Go publisher is reachable):
+# Harness override: point LiteLLM at the standalone Go sidecar publisher instead
+# of the production controller. The default Compose configuration already uses
+# the controller path; this override exists for the sidecar harness only.
+# Usage (only when the sidecar publisher is reachable):
 #   docker compose -f compose.yaml -f compose.alias-slice.override.yaml up -d
 #
-# This keeps the pinned LiteLLM image and does NOT change the default compose.
 # The plugin fails closed when ALIAS_GO_URL is unset/unreachable.
 #
 # The alias-publisher sidecar reads real poll cycles + session_affinity from the
 # controller sqlite DB (shared volume, WAL) and publishes DecisionDoc via the
-# real routing.Selector. It is the Go source-of-truth decision publisher.
+# real routing.Selector. It is a harness publisher, not the production authority.
 
 services:
   alias-publisher:

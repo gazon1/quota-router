@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -263,6 +264,50 @@ class AliasSlicePluginRunTest(unittest.TestCase):
                     )
                 )
             self.assertEqual(read_audit(Path(td))[-1]["reasons"], ["empty_candidates"])
+
+    def test_diagnostic_flush_does_not_block_the_event_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            source = make_source(tmp)
+            (tmp / "state.json").write_text(
+                json.dumps(state_doc(chosen=A, decision_id="d1", session_id="s1")),
+                encoding="utf-8",
+            )
+            original_flush = source.flush
+
+            def slow_flush():
+                time.sleep(0.3)
+                original_flush()
+
+            source.flush = slow_flush
+            plugin = make_plugin(source)
+            ticks = 0
+            done = False
+
+            async def heartbeat():
+                nonlocal ticks
+                while not done:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            async def scenario():
+                nonlocal done
+                beat = asyncio.create_task(heartbeat())
+                await asyncio.sleep(0.05)
+                before = ticks
+                await plugin.run(
+                    RoutingContext(
+                        candidate_models=[A, B],
+                        metadata={"decision_id": "d1", "session_id": "s1"},
+                    )
+                )
+                after = ticks
+                done = True
+                await beat
+                return after - before
+
+            self.assertGreater(asyncio.run(scenario()), 5,
+                               "file diagnostics blocked the event loop")
 
 
 class PolicyIdentityTest(unittest.TestCase):

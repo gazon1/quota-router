@@ -179,7 +179,7 @@ class AliasSlicePlugin:
                     "request_file_reads": self.store.request_file_reads,
                 }
             )
-            self.store.flush()
+            await asyncio.to_thread(self.store.flush)
             raise ValueError("the request named no model group to filter")
 
         error = ""
@@ -217,7 +217,7 @@ class AliasSlicePlugin:
         if error:
             audit["error"] = error
         self.store.remember(audit)
-        self.store.flush()
+        await asyncio.to_thread(self.store.flush)
         return context
 
 

@@ -62,3 +62,14 @@ Acceptance criteria: **no cross-session decision reuse**, **no cross-alias escap
 ## Historical evidence
 
 The reports dated 2026-12-09 were produced against the previous global latest-state publisher. They are historical harness evidence, not proof of the request-scoped contract. Re-run the matrix above against the controller path before claiming the new contract verified end-to-end.
+
+The focused pinned-image check is automated:
+
+```bash
+sh deploy/litellm-alias-slice/run-request-scoped-e2e.sh
+```
+
+It routes two real agent sessions through the controller, sends their metadata
+through the pinned LiteLLM image, and asserts that each upstream receives only
+its own deployment. Missing metadata, a cross-session id, and a decision used
+against the wrong alias all fail closed with no upstream call.
