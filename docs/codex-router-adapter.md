@@ -181,7 +181,8 @@ the chosen gateway.
   the gateway metadata contract version; changes only on an incompatible change
   to this hook API).
 - **Routing request schema version:** `RouteRequestVersionV1` (`1`).
-- **Gateway metadata contract version:** `1` (alias-slice plugin contract).
+- **Gateway-neutral metadata envelope version:** `1` (common metadata keys).
+- **Gateway-specific enforcement contract version:** `1` (alias-slice plugin contract for the LiteLLM baseline).
 - **Owner of route selection:** Go controller only. Codex Router is a protocol
   adapter.
 - **Scope:** opt-in, isolated to quota-managed routes (the CommandCode alias
@@ -195,6 +196,33 @@ Codex Router obtains a Go decision by calling exactly one canonical endpoint:
 alias of the same contract and must not be treated as a second, possibly
 different route. Request/response schema is `RouteRequestVersionV1`; unknown
 versions are rejected.
+
+### Atomic consumption HTTP contract
+
+The gateway obtains atomic consumption through an authenticated Controller
+operation. The existing `GET /v1/alias/decisions/{decision_id}?session_id=...`
+lookup remains read-only and is not sufficient for single-winner consumption.
+
+- **Method/endpoint:** `POST /v1/alias/decisions/{decision_id}/consume`
+- **Auth:** `QUOTA_ROUTER_AUTH__TOKEN` bearer token, same as other controller
+  endpoints.
+- **Request body:** `{"session_id":"..."}` (JSON). `decision_id` comes from the
+  path.
+- **Success (200):** `{"decision_id":"...","session_id":"...","consumed":true}`
+  (or an equivalent explicit success marker). The response proves the caller won
+  the single consumption.
+- **Fail-closed responses:**
+  - `400` — missing/malformed `decision_id` or `session_id`.
+  - `401` — missing/invalid bearer token.
+  - `404` — decision unknown, session mismatch, or deployment identity mismatch.
+  - `409` — decision already consumed, expired, or otherwise not consumable.
+  - `503` — Controller or store unavailable (treat as unavailable, not consumed).
+- The gateway must distinguish a validation failure (`4xx`) from Controller
+  unavailability (`5xx`/transport error): only the former is a definitive
+  rejection; the latter fails closed without an upstream call and without
+  recording consumption.
+- The operation acts on the time-bounded correlation record described above and
+  does not mutate durable routing decision history.
 
 ### Alias / model / deployment binding (P1)
 
