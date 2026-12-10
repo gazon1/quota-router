@@ -216,15 +216,20 @@ lookup remains read-only and is not sufficient for single-winner consumption.
   - `401` — missing/invalid bearer token.
   - `404` — decision unknown or session mismatch.
   - `409` — decision already consumed, expired, or otherwise not consumable.
-  - `503` — Controller or store unavailable (treat as unavailable, not consumed).
+  - `503` or any `5xx`/transport failure — ambiguous result. The Controller may
+    have committed consumption before the response was lost; the gateway cannot
+    tell. Treat the decision as potentially consumed: fail closed, no upstream
+    call, and obtain a new decision for any later attempt.
 
-Ambiguous outcome: if the HTTP response is lost or times out after the
-Controller may have committed consumption, the gateway cannot determine whether
-consumption happened. In that case it must fail closed, treat the decision as
-potentially consumed, make no upstream call, and obtain a new decision for any
-later attempt. Retrying the same consume call is not a way to resolve the
-ambiguity: a subsequent `409` does not prove what happened to the original
-request.
+Ambiguous outcome: for any result where the Controller may have committed
+consumption (lost response, timeout, connection drop, or a `5xx` that arrives
+after commit), the gateway cannot determine whether consumption happened. It must
+fail closed, treat the decision as potentially consumed, make no upstream call,
+and obtain a new decision for any later attempt. A `5xx` before commit and a
+`5xx` after commit are indistinguishable to the client; therefore no `5xx` may
+be treated as a guaranteed non-consumption. Retrying the same consume call is not
+a way to resolve the ambiguity: a subsequent `409` does not prove what happened
+to the original request.
 
 - The gateway must distinguish a validation failure (`4xx`) from Controller
   unavailability (`5xx`/transport error): only the former is a definitive
@@ -354,8 +359,10 @@ durable history:
   the two writes must not leave a consumable decision without a correlation
   record.
 - Operation: given `decision_id` + `session_id`, validate existence, session
-  binding, freshness and deployment identity against the durable decision, then
-  atomically transition the correlation record from `issued` to `consumed`.
+  binding and freshness against the durable decision, then atomically transition
+  the correlation record from `issued` to `consumed`. The Controller returns the
+  authoritative `selected_deployment` from the durable decision; it does not
+  receive or compare the gateway's intended deployment.
 - Concurrency: exactly one presenter succeeds; every other presentation fails
   closed before any upstream I/O.
 - Restart: the consumed state is persisted, so a Controller or gateway restart
