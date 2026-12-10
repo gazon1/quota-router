@@ -49,20 +49,28 @@ type Revision struct {
 // stays the source for secrets and every non-operator setting; each revision
 // only records the allowlisted operator settings.
 type Store struct {
-	base      config.Config
-	path      string
-	durable   bool
-	mu        sync.Mutex
-	revisions []Revision
-	current   int
-	active    int
+	base                config.Config
+	path                string
+	durable             bool
+	mu                  sync.Mutex
+	revisions           []Revision
+	current             int
+	active              int
+	durabilityConfirmed bool
+	syncDir             func(string) error
 }
 
 // NewStore creates a store. An empty path keeps revisions in memory only and
 // makes mutations fail with ErrPersistenceRequired: a memory-only desired
 // revision would not survive restart.
 func NewStore(base config.Config, path string) (*Store, error) {
-	s := &Store{base: base, path: path, durable: path != ""}
+	s := &Store{
+		base:                base,
+		path:                path,
+		durable:             path != "",
+		durabilityConfirmed: true,
+		syncDir:             syncDirectory,
+	}
 	if path != "" {
 		if err := s.load(); err != nil {
 			return nil, err
@@ -136,14 +144,15 @@ func (s *Store) effective() Revision {
 // snapshot returns a consistent desired revision and the revision/config the
 // runtime actually loaded. It is the only way the service reads mutable store
 // state, so a concurrent apply cannot make one response mix two revisions.
-func (s *Store) snapshot() (desired Revision, active int, desiredConfig config.Config, activeConfig config.Config) {
+func (s *Store) snapshot() (desired Revision, active int, desiredConfig config.Config, activeConfig config.Config, durabilityConfirmed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	desired = copyRevision(s.revisions[s.current])
 	active = s.active
 	desiredConfig = s.config(desired)
 	activeConfig = s.config(s.revisions[active])
-	return desired, active, desiredConfig, activeConfig
+	durabilityConfirmed = s.durabilityConfirmed
+	return desired, active, desiredConfig, activeConfig, durabilityConfirmed
 }
 
 func (s *Store) desiredRevision() Revision {
@@ -152,10 +161,10 @@ func (s *Store) desiredRevision() Revision {
 	return copyRevision(s.revisions[s.current])
 }
 
-func (s *Store) activeState() (int, config.Config) {
+func (s *Store) activeState() (int, config.Config, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active, s.config(s.revisions[s.active])
+	return s.active, s.config(s.revisions[s.active]), s.durabilityConfirmed
 }
 
 func (s *Store) config(rev Revision) config.Config {
@@ -352,11 +361,13 @@ func (s *Store) Apply(patch OperatorConfig, expected int) (Revision, error) {
 	updated := make([]Revision, len(s.revisions))
 	copy(updated, s.revisions)
 	updated = append(updated, rev)
-	if err := s.persist(updated); err != nil {
-		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, err)
+	result := s.persist(updated)
+	if !result.published {
+		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, result.err)
 	}
 	s.revisions = updated
 	s.current = rev.Revision
+	s.durabilityConfirmed = result.durabilityConfirmed
 	return copyRevision(rev), nil
 }
 
@@ -378,11 +389,13 @@ func (s *Store) Rollback(rev int, expected int) (Revision, error) {
 	updated := make([]Revision, len(s.revisions))
 	copy(updated, s.revisions)
 	updated = append(updated, next)
-	if err := s.persist(updated); err != nil {
-		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, err)
+	result := s.persist(updated)
+	if !result.published {
+		return Revision{}, fmt.Errorf("%w: %v", ErrPersistenceFailed, result.err)
 	}
 	s.revisions = updated
 	s.current = next.Revision
+	s.durabilityConfirmed = result.durabilityConfirmed
 	return copyRevision(next), nil
 }
 
@@ -400,51 +413,70 @@ func copyRevision(rev Revision) Revision {
 	return Revision{Revision: rev.Revision, Operator: copyOperator(rev.Operator)}
 }
 
-func (s *Store) persist(revisions []Revision) error {
+// persistResult distinguishes publication from crash durability. Once rename
+// succeeds the new file is visible to readers and to later restarts; a failed
+// directory fsync only means that publication may not survive a crash.
+type persistResult struct {
+	published           bool
+	durabilityConfirmed bool
+	err                 error
+}
+
+func (s *Store) persist(revisions []Revision) persistResult {
 	file := struct {
 		Versions []Revision `json:"versions"`
 	}{Versions: revisions}
 	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
-		return err
+		return persistResult{err: err}
 	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return persistResult{err: err}
 	}
 	tmp, err := os.CreateTemp(dir, ".quota-router-admin-*")
 	if err != nil {
-		return err
+		return persistResult{err: err}
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(0o600); err != nil {
-		return err
+		tmp.Close()
+		return persistResult{err: err}
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return err
+		return persistResult{err: err}
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return err
+		return persistResult{err: err}
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return persistResult{err: err}
 	}
 	if err := os.Rename(tmp.Name(), s.path); err != nil {
-		return err
+		return persistResult{err: err}
 	}
+	syncDir := s.syncDir
+	if syncDir == nil {
+		syncDir = syncDirectory
+	}
+	if err := syncDir(dir); err != nil {
+		return persistResult{published: true, durabilityConfirmed: false}
+	}
+	return persistResult{published: true, durabilityConfirmed: true}
+}
+
+func syncDirectory(dir string) error {
 	dirFile, err := os.Open(dir)
 	if err != nil {
-		// The rename has already published the file. A directory sync failure
-		// affects crash durability, not the file currently on disk, so it must
-		// not make the caller believe the mutation was rejected while the file
-		// (and every later restart) already carries it.
-		return nil
+		return err
 	}
-	defer dirFile.Close()
-	_ = dirFile.Sync()
-	return nil
+	if err := dirFile.Sync(); err != nil {
+		dirFile.Close()
+		return err
+	}
+	return dirFile.Close()
 }
 
 // Service is the in-process facade over Store.
@@ -464,13 +496,14 @@ func NewService(base config.Config, path string) (*Service, error) {
 
 // ConfigResponse is the redacted effective typed configuration.
 type ConfigResponse struct {
-	DesiredRevision   int               `json:"desired_revision"`
-	ActiveRevision    int               `json:"active_revision"`
-	RestartRequired   bool              `json:"restart_required"`
-	Fingerprint       string            `json:"fingerprint"`
-	ActiveFingerprint string            `json:"active_fingerprint"`
-	Provenance        map[string]string `json:"provenance"`
-	Config            ConfigView        `json:"config"`
+	DesiredRevision          int               `json:"desired_revision"`
+	ActiveRevision           int               `json:"active_revision"`
+	RestartRequired          bool              `json:"restart_required"`
+	CrashDurabilityConfirmed bool              `json:"crash_durability_confirmed"`
+	Fingerprint              string            `json:"fingerprint"`
+	ActiveFingerprint        string            `json:"active_fingerprint"`
+	Provenance               map[string]string `json:"provenance"`
+	Config                   ConfigView        `json:"config"`
 }
 
 // SchemaResponse names the operator allowlist.
@@ -518,18 +551,18 @@ type AuditResponse struct {
 }
 
 func (s *Service) Effective() (ConfigResponse, error) {
-	rev, active, _, activeConfig := s.store.snapshot()
-	return s.responseForRevision(rev, active, activeConfig)
+	rev, active, _, activeConfig, durabilityConfirmed := s.store.snapshot()
+	return s.responseForRevision(rev, active, activeConfig, durabilityConfirmed)
 }
 
 // Config returns the desired typed configuration. Startup uses it to apply the
 // persisted operator overlay before any runtime service is constructed.
 func (s *Service) Config() config.Config {
-	_, _, desiredConfig, _ := s.store.snapshot()
+	_, _, desiredConfig, _, _ := s.store.snapshot()
 	return desiredConfig
 }
 
-func (s *Service) responseForRevision(rev Revision, active int, activeConfig config.Config) (ConfigResponse, error) {
+func (s *Service) responseForRevision(rev Revision, active int, activeConfig config.Config, durabilityConfirmed bool) (ConfigResponse, error) {
 	cfg := s.store.config(rev)
 	fingerprint, err := configFingerprint(cfg)
 	if err != nil {
@@ -540,13 +573,14 @@ func (s *Service) responseForRevision(rev Revision, active int, activeConfig con
 		return ConfigResponse{}, err
 	}
 	return ConfigResponse{
-		DesiredRevision:   rev.Revision,
-		ActiveRevision:    active,
-		RestartRequired:   rev.Revision != active,
-		Fingerprint:       fingerprint,
-		ActiveFingerprint: activeFingerprint,
-		Provenance:        configProvenance(s.store.base, cfg),
-		Config:            configView(cfg),
+		DesiredRevision:          rev.Revision,
+		ActiveRevision:           active,
+		RestartRequired:          rev.Revision != active,
+		CrashDurabilityConfirmed: durabilityConfirmed,
+		Fingerprint:              fingerprint,
+		ActiveFingerprint:        activeFingerprint,
+		Provenance:               configProvenance(s.store.base, cfg),
+		Config:                   configView(cfg),
 	}, nil
 }
 
@@ -637,8 +671,8 @@ func (s *Service) Apply(patch OperatorConfig, expected int) (ApplyResponse, erro
 	if err != nil {
 		return ApplyResponse{}, err
 	}
-	active, activeConfig := s.store.activeState()
-	return s.responseForRevision(rev, active, activeConfig)
+	active, activeConfig, durabilityConfirmed := s.store.activeState()
+	return s.responseForRevision(rev, active, activeConfig, durabilityConfirmed)
 }
 
 func (s *Service) Rollback(rev int, expected int) (ConfigResponse, error) {
@@ -646,8 +680,8 @@ func (s *Service) Rollback(rev int, expected int) (ConfigResponse, error) {
 	if err != nil {
 		return ConfigResponse{}, err
 	}
-	active, activeConfig := s.store.activeState()
-	return s.responseForRevision(target, active, activeConfig)
+	active, activeConfig, durabilityConfirmed := s.store.activeState()
+	return s.responseForRevision(target, active, activeConfig, durabilityConfirmed)
 }
 
 func (s *Service) SetProvider(id string, enabled bool, expected int) (ApplyResponse, error) {

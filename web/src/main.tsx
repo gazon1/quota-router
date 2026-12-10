@@ -20,7 +20,10 @@ async function bootstrap() {
   // The Go server serves the UI under /admin. The router basename keeps the
   // app's own paths absolute from the root ("/", "/providers", ...) while
   // the browser address stays under /admin.
-  const router = createBrowserRouter([{ path: "/", element: <App /> }], { basename: "/admin" });
+  // App owns the nested operator routes. The outside route must match every
+  // path under the /admin basename, otherwise a nav click replaces the page
+  // with an empty router match.
+  const router = createBrowserRouter([{ path: "*", element: <App /> }], { basename: "/admin" });
 
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>

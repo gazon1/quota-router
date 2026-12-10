@@ -42,8 +42,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 
 // handleAdminRuntimeConfig tells the UI whether an operator token is required.
 // It never returns the token: the operator enters it at runtime and the UI
-// keeps it only in memory for the page session, so the secret is neither in
-// the JavaScript bundle nor readable by any other local process.
+// keeps it only in page memory (a reload starts empty), so the secret is
+// neither in the JavaScript bundle nor written to browser storage.
 func (s *Server) handleAdminRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, struct {
 		TokenRequired bool `json:"token_required"`

@@ -21,8 +21,9 @@ function TokenGate({ onSaved }: { onSaved: () => void }) {
     <Stack maw={520} mx="auto" mt="xl">
       <Text fw={700}>Operator authentication</Text>
       <Text size="sm">
-        Enter the operator token configured as admin.token. It is kept only in this browser tab's
-        memory for the page session; it is never written into the UI bundle or returned by the server.
+        Enter the operator token configured as admin.token. It is kept only in this page's JavaScript
+        memory; reloading or opening a new tab clears it and asks again. It is never written into the
+        UI bundle or returned by the server.
       </Text>
       <TextInput
         label="Operator token"

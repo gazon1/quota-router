@@ -60,7 +60,7 @@ func TestRollbackPersistsAndSurvivesRestart(t *testing.T) {
 	loaded, err := NewStore(base, path)
 	require.NoError(t, err)
 	assert.Equal(t, 2, loaded.effective().Revision)
-	active, _ := loaded.activeState()
+	active, _, _ := loaded.activeState()
 	assert.Equal(t, 2, active)
 	cfg := loaded.config(loaded.effective())
 	p := cfg.Providers["p"]
@@ -214,7 +214,8 @@ func TestConfigResponseJSONUsesSnakeCase(t *testing.T) {
 	require.NoError(t, err)
 	for _, key := range []string{
 		`"desired_revision"`, `"active_revision"`, `"restart_required"`,
-		`"fingerprint"`, `"active_fingerprint"`, `"provenance"`, `"config"`,
+		`"crash_durability_confirmed"`, `"fingerprint"`, `"active_fingerprint"`,
+		`"provenance"`, `"config"`,
 		`"routing"`, `"low_quota_threshold"`, `"reserve_fraction"`,
 		`"model_aliases"`, `"api_key_configured"`,
 	} {
@@ -249,8 +250,8 @@ func TestWireDTOsHaveExactSnakeCaseShape(t *testing.T) {
 	}
 	sort.Strings(got)
 	assert.Equal(t, []string{
-		"active_fingerprint", "active_revision", "config", "desired_revision",
-		"fingerprint", "provenance", "restart_required",
+		"active_fingerprint", "active_revision", "config", "crash_durability_confirmed",
+		"desired_revision", "fingerprint", "provenance", "restart_required",
 	}, got)
 }
 

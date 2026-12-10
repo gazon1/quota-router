@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Card, Group, Table, Text } from "@mantine/core";
+import { Alert, Badge, Card, Group, Table, Text } from "@mantine/core";
 import { api } from "../api";
 
 export default function Dashboard() {
@@ -28,6 +28,13 @@ export default function Dashboard() {
           {data.restart_required ? "restart required" : "active"}
         </Badge>
       </Group>
+      {!data.crash_durability_confirmed && (
+        <Alert color="orange" mb="md">
+          Revision {data.desired_revision} is published, but the directory fsync failed. It is
+          visible to a restart but may not survive an abrupt crash; a later successful change
+          re-runs the fsync.
+        </Alert>
+      )}
       <Table>
         <Table.Tbody>
           <Table.Tr>
@@ -53,6 +60,10 @@ export default function Dashboard() {
           <Table.Tr>
             <Table.Td>Durable revisions</Table.Td>
             <Table.Td>{String(data.config.admin.durable_revisions)}</Table.Td>
+          </Table.Tr>
+          <Table.Tr>
+            <Table.Td>Crash durability confirmed</Table.Td>
+            <Table.Td>{String(data.crash_durability_confirmed)}</Table.Td>
           </Table.Tr>
         </Table.Tbody>
       </Table>

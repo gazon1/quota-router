@@ -94,12 +94,37 @@ func TestStoreApplyPersistFailureKeepsLastGood(t *testing.T) {
 	_, err = store.Apply(OperatorConfig{Providers: map[string]bool{"p": true}}, 1)
 	require.Error(t, err)
 	assert.Equal(t, 1, store.effective().Revision)
-	active, _ := store.activeState()
+	active, _, _ := store.activeState()
 	assert.Equal(t, 0, active)
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(before), string(after), "a failed publication must preserve the last known-good file")
+}
+
+func TestDirectorySyncFailurePublishesButFlagsUnconfirmedDurability(t *testing.T) {
+	base := baseConfigWithProvider()
+	store, path := durableStore(t, base)
+	svc := &Service{store: store}
+	store.syncDir = func(string) error { return errors.New("directory fsync failed") }
+
+	resp, err := svc.SetProvider("p", false, 0)
+	require.NoError(t, err, "the renamed file is published even when the directory fsync fails")
+	assert.Equal(t, 1, resp.DesiredRevision)
+	assert.Equal(t, 0, resp.ActiveRevision)
+	assert.True(t, resp.RestartRequired)
+	assert.False(t, resp.CrashDurabilityConfirmed)
+	assert.False(t, resp.Config.Providers["p"].Enabled)
+
+	loaded, err := NewStore(base, path)
+	require.NoError(t, err)
+	assert.Equal(t, 1, loaded.effective().Revision, "the published revision is visible to a restart")
+
+	store.syncDir = syncDirectory
+	resp, err = svc.SetProvider("p", true, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 2, resp.DesiredRevision)
+	assert.True(t, resp.CrashDurabilityConfirmed, "a later successful directory fsync confirms durability")
 }
 
 func TestEffectiveConfigRedactsSecretsAndReportsRestart(t *testing.T) {
@@ -186,7 +211,7 @@ func TestApplyAfterRestartUsesLoadedRevisionAsActive(t *testing.T) {
 	restarted, err := NewStore(base, path)
 	require.NoError(t, err)
 	assert.Equal(t, 1, restarted.effective().Revision)
-	active, _ := restarted.activeState()
+	active, _, _ := restarted.activeState()
 	assert.Equal(t, 1, active)
 
 	svc := &Service{store: restarted}

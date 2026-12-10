@@ -2,6 +2,7 @@ export interface ConfigResponse {
   desired_revision: number;
   active_revision: number;
   restart_required: boolean;
+  crash_durability_confirmed: boolean;
   fingerprint: string;
   active_fingerprint: string;
   provenance: Record<string, string>;
@@ -121,25 +122,22 @@ export class ApiError extends Error {
 }
 
 /**
- * The operator token is entered at runtime, kept only in memory for this page
- * session, and never part of a build artifact or a runtime-config response.
+ * The operator token is entered at runtime and kept only in this module's
+ * JavaScript memory. A page reload or a new tab starts empty and prompts again;
+ * the token is never written to storage, a build artifact, or a response.
  */
-const tokenKey = "quota-router-admin-token";
+let operatorToken = "";
 
 export function getOperatorToken(): string {
-  return sessionStorage.getItem(tokenKey) ?? "";
+  return operatorToken;
 }
 
 export function setOperatorToken(token: string): void {
-  if (token.trim() === "") {
-    sessionStorage.removeItem(tokenKey);
-    return;
-  }
-  sessionStorage.setItem(tokenKey, token);
+  operatorToken = token.trim() === "" ? "" : token;
 }
 
 export function clearOperatorToken(): void {
-  sessionStorage.removeItem(tokenKey);
+  operatorToken = "";
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {

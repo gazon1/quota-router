@@ -104,9 +104,10 @@ func TestAdminStaticBundleContainsNoEmbeddedSecret(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.NotContains(t, bundle.String(), "VITE_ADMIN_TOKEN")
-	// The UI may name the storage key and the runtime-config endpoint, but it
-	// must not contain a token value or read one from a build variable.
+	// The UI must not contain a token value, read one from a build variable,
+	// or persist the operator token under a browser-storage key.
 	assert.NotContains(t, bundle.String(), "__ADMIN_TOKEN__")
+	assert.NotContains(t, bundle.String(), "quota-router-admin-token", "the token is in-memory only")
 }
 
 func TestAdminProviderMutationRequiresRealTokenAndReturnsConflict(t *testing.T) {
