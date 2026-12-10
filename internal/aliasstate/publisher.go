@@ -20,6 +20,7 @@ type DecisionDoc struct {
 	SessionID        string    `json:"session_id,omitempty"`
 	SelectedReason   string    `json:"selected_reason_code,omitempty"`
 	NoRouteReason    string    `json:"no_route_reason_code,omitempty"`
+	Ticket           string    `json:"ticket,omitempty"`
 }
 
 // StateKey is the controller_state key the latest DecisionDoc is persisted under.

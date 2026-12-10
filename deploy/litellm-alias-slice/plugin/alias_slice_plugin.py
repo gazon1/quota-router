@@ -200,6 +200,35 @@ class AliasSlicePlugin:
             )
             raise ValueError("the request named no model group to filter")
         state = self.store.current()
+        metadata = context.metadata if isinstance(context.metadata, dict) else {}
+        request_ticket = None
+        for key in ("decision_ticket", "alias_decision_ticket", "ticket"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value:
+                request_ticket = value
+                break
+        if state is not None:
+            state_ticket = state.get("ticket") if isinstance(state, dict) else ""
+            ticket_mismatch = request_ticket is None or not state_ticket or request_ticket != state_ticket
+        else:
+            ticket_mismatch = False
+        if ticket_mismatch:
+            self.store.remember(
+                {
+                    "started": started,
+                    "finished": time.time(),
+                    "state_version": state.get("version", 0) if isinstance(state, dict) else 0,
+                    "candidates": candidates,
+                    "selected": None,
+                    "eligible": [],
+                    "rejected": {},
+                    "reasons": ["invalid_ticket"],
+                    "session_id": session_id,
+                    "request_file_reads": self.store.request_file_reads,
+                }
+            )
+            context.candidate_models = []
+            return context
         decision = evaluate(state, candidates)
         context.candidate_models = [decision["selected"]] if decision["selected"] else []
         self.store.remember(

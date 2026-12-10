@@ -28,6 +28,7 @@ def state_doc(chosen=A, version=1, observed_at=None, max_age=600):
         "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
         "max_age_seconds": max_age,
         "chosen_deployment": chosen,
+        "ticket": "t1",
     }
 
 
@@ -226,7 +227,7 @@ class StateStoreHTTPTest(unittest.TestCase):
 
 class AliasSlicePluginRunTest(unittest.TestCase):
     def run_plugin(self, plugin, candidates, session_id="s1"):
-        ctx = RoutingContext(candidate_models=candidates, metadata={"session_id": session_id})
+        ctx = RoutingContext(candidate_models=candidates, metadata={"session_id": session_id, "decision_ticket": "t1"})
         return asyncio.run(plugin.run(ctx)), ctx
 
     def test_no_state_fails_closed(self):

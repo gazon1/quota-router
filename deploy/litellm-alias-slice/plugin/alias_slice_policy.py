@@ -45,11 +45,15 @@ def parse_state(raw: object) -> dict:
     chosen = raw.get("chosen_deployment")
     if not isinstance(chosen, str) or not chosen:
         raise ValueError("chosen_deployment")
+    ticket = raw.get("ticket")
+    if ticket is not None and (not isinstance(ticket, str) or not ticket):
+        raise ValueError("ticket")
     return {
         "version": version,
         "observed_at": observed,
         "max_age_seconds": max_age,
         "chosen_deployment": chosen,
+        "ticket": ticket if isinstance(ticket, str) else "",
     }
 
 
