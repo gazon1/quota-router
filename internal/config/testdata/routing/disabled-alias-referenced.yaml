@@ -2,11 +2,14 @@ litellm:
   model_aliases:
     a1:
       model: p1/m1
+      deployment: p1/m1
     a2:
       model: p1/m2
+      deployment: p1/m2
       enabled: false
     b1:
       model: p2/m1
+      deployment: p2/m1
 routing:
   providers:
     p1:

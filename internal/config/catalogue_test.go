@@ -85,6 +85,7 @@ func TestLoadAcceptsFullCatalogueEntry(t *testing.T) {
 	assert.Equal(t, 0, fast.ContextLimit)
 	want := Model{
 		Model:        "commandcode/stealth/glyph-cluster:free",
+		Deployment:   "commandcode/stealth/glyph-cluster:free",
 		Enabled:      ptr(false),
 		ContextLimit: 256000,
 		Capabilities: Capabilities{
@@ -193,6 +194,7 @@ func ptr[T any](v T) *T { return &v }
 func TestLoadEnvSetsCatalogueFields(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__ENABLED", "false")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__CONTEXT_LIMIT", "262144")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__CAPABILITIES__TOOL_CALLING", "supported")
@@ -202,6 +204,7 @@ func TestLoadEnvSetsCatalogueFields(t *testing.T) {
 	require.NoError(t, err)
 	want := Model{
 		Model:        "minimax/MiniMax-M2.7",
+		Deployment:   "openai/MiniMax-M2.7",
 		Enabled:      ptr(false),
 		ContextLimit: 262144,
 		Capabilities: Capabilities{ToolCalling: CapabilitySupported},

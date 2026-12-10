@@ -274,8 +274,8 @@ func testRoutingConfig() config.Config {
 	cfg := config.Default()
 	on := true
 	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"cc-coding": {Model: "commandcode/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
-		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
+		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
+		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
@@ -993,8 +993,8 @@ func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
 func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	now := time.Now().UTC()
 	st := &fakeStore{decisions: []store.RoutingDecisionRecord{
-		{ID: 1, DecisionID: "dec-a", SessionID: "session-a", SelectedAlias: "mm-fast", SelectedDeployment: "minimax/MiniMax-M2.7", CreatedAt: now},
-		{ID: 2, DecisionID: "dec-b", SessionID: "session-b", SelectedAlias: "cc-coding", SelectedDeployment: "commandcode/glyph:free", CreatedAt: now},
+		{ID: 1, DecisionID: "dec-a", SessionID: "session-a", SelectedAlias: "mm-fast", SelectedDeployment: "openai/MiniMax-M2.7", CreatedAt: now},
+		{ID: 2, DecisionID: "dec-b", SessionID: "session-b", SelectedAlias: "cc-coding", SelectedDeployment: "openai/glyph:free", CreatedAt: now},
 		{ID: 3, DecisionID: "dec-legacy", SessionID: "session-a", SelectedAlias: "mm-fast", CreatedAt: now},
 	}}
 	srv := New(nil, Options{Config: testRoutingConfig(), AuthToken: testRoutingToken, Decisions: st})
@@ -1013,7 +1013,7 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	assert.Equal(t, "dec-a", doc.DecisionID)
 	assert.Equal(t, "session-a", doc.SessionID)
-	assert.Equal(t, "minimax/MiniMax-M2.7", doc.ChosenDeployment)
+	assert.Equal(t, "openai/MiniMax-M2.7", doc.ChosenDeployment)
 
 	// The same decision id with another session is absent, not merely filtered
 	// by the plugin after it was returned.
@@ -1023,7 +1023,7 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	w = get("/v1/alias/decisions/dec-b?session_id=session-b")
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
-	assert.Equal(t, "commandcode/glyph:free", doc.ChosenDeployment)
+	assert.Equal(t, "openai/glyph:free", doc.ChosenDeployment)
 
 	// A legacy row has no deployment identity captured at decision time. It
 	// must not be resolved against today's catalogue.

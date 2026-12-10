@@ -1,0 +1,129 @@
+{
+  "issue": "gazon1/quota-router#156",
+  "verdict": {
+    "compatibility": "PARTIAL_GO",
+    "production_integration": "NO_GO",
+    "scope": "quota-managed CommandCode alias through central LiteLLM; not every Codex Router route"
+  },
+  "pinned": {
+    "codex_router": {
+      "revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
+      "version": "0.6.0",
+      "commit_date": "2026-12-02T04:44:41Z"
+    },
+    "codex_client": "0.174.0",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+  },
+  "route_execution_plan": {
+    "unregistered_native_gpt": {
+      "required_services": []
+    },
+    "http_websocket_responses_provider": {
+      "required_services": [
+        "API forwarder"
+      ]
+    },
+    "chat_messages_vertex_translation": {
+      "required_services": [
+        "API forwarder",
+        "gateway"
+      ]
+    },
+    "supported_oauth": {
+      "required_services": [
+        "OAuth listener",
+        "gateway"
+      ]
+    },
+    "native_ollama": {
+      "required_services": [
+        "Ollama listener",
+        "gateway"
+      ]
+    },
+    "quota_managed_commandcode_alias": {
+      "required_services": [
+        "API forwarder",
+        "central LiteLLM gateway"
+      ],
+      "quota_controller_owned": true
+    }
+  },
+  "controlled_scope": {
+    "quota_managed_alias_via_central_litellm": true,
+    "all_codex_router_routes_controlled": false,
+    "responses_native_bypasses_litellm": true
+  },
+  "production_integration_blockers": [
+    "no public request-scoped Codex Router hook for decision_id and session_id",
+    "the generic LiteLLM path does not forward the request-scoped decision metadata",
+    "cancellation does not abort the upstream",
+    "reasoning_effort is dropped or rejected by the generic LiteLLM path",
+    "local runtime path not tested"
+  ],
+  "production_scope": {
+    "routing_mode": "manual",
+    "routing_mode_changed": false,
+    "provider_selection_default_changed": false,
+    "active_rollout_enabled": false
+  },
+  "candidate_custom_endpoint": {
+    "documented_by_codex_router": true,
+    "candidate_base_url": "http://127.0.0.1:4000/v1",
+    "candidate_adapter": "openai-chat",
+    "documented_protocols": [
+      "Chat Completions",
+      "Responses"
+    ],
+    "model_discovery": "/models",
+    "transport_verified": true,
+    "full_quota_managed_e2e_verified": false,
+    "verified_checks": [
+      "Responses to Chat Completions conversion for generic openai-chat endpoint",
+      "model ID reaches LiteLLM and the upstream without silent renaming",
+      "streaming, tool calls and multi-turn history survive the path",
+      "real Codex CLI -> Codex Router -> central LiteLLM -> MiniMax fast transport returned e2e-fast-ok before the request-scoped plugin merge",
+      "real CommandCode and MiniMax provider legs returned HTTP 200 through central LiteLLM"
+    ],
+    "open_checks": [
+      "Codex Router forwards decision_id and session_id to LiteLLM request metadata",
+      "the merged request-scoped plugin accepts the decision through the full Codex Router chain",
+      "client cancellation aborts the upstream request",
+      "reasoning_effort is preserved or intentionally mapped",
+      "local Ollama or LM Studio through LiteLLM"
+    ],
+    "evidence_report": "docs/fixtures/codex-router/custom-endpoint-spike-report.json",
+    "full_quota_managed_e2e_scope": "transport verified before the request-scoped plugin merge; the merged plugin acceptance path remains blocked",
+    "request_scoped_e2e_verified": false
+  },
+  "local_models": {
+    "direct_ollama_lmstudio_path_documented": true,
+    "same_as_litellm_gateway_path": false,
+    "verified_e2e": false
+  },
+  "deployment_identity": {
+    "result": "GO",
+    "field": "litellm.model_aliases.<alias>.deployment",
+    "chosen_deployment": "litellm_params.model from the selected deployment",
+    "publisher_fails_closed_without_deployment": true,
+    "verified_aliases": {
+      "fast": {
+        "model": "minimax/MiniMax-M2.7",
+        "deployment": "openai/MiniMax-M2.7"
+      },
+      "free-coding": {
+        "model": "commandcode/stealth/glyph-cluster:free",
+        "deployment": "openai/stealth/glyph-cluster:free"
+      }
+    },
+    "test": "internal/config/deployment_identity_test.go reads config.example.yaml, the controller template and deploy/litellm-config.yaml"
+  },
+  "decision_identity": {
+    "go_issues_decision_id_and_session_id": true,
+    "decision_doc_carries_decision_id_and_session_id": true,
+    "quota_router_plugin": "request-scoped GET /v1/alias/decisions/<decision_id>?session_id=<session_id>",
+    "codex_router_public_hook": false,
+    "latest_diagnostic_state_is_enforcement_source": false,
+    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_id and session_id"
+  }
+}

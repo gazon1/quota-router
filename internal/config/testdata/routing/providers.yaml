@@ -1,8 +1,11 @@
 litellm:
   model_aliases:
-    fast: minimax/MiniMax-M2.7
+    fast:
+      model: minimax/MiniMax-M2.7
+      deployment: minimax/MiniMax-M2.7
     coding:
       model: commandcode/stealth/glyph-cluster:free
+      deployment: commandcode/stealth/glyph-cluster:free
 routing:
   providers:
     commandcode:

@@ -33,7 +33,7 @@ The shipped Go agent does this automatically in `ProxyRequest`: it copies the ve
 - `version` (positive integer; the stored decision row id)
 - `observed_at` (RFC3339 timestamp with timezone)
 - `max_age_seconds` (positive integer)
-- `chosen_deployment` (LiteLLM deployment/model identity; `__no_route__` when the decision selected nothing)
+- `chosen_deployment` (the selected deployment's `litellm_params.model`; `__no_route__` when the decision selected nothing). The controller catalogue's `deployment` field supplies this value. It is stored on the routing decision at decision time, so a later catalogue edit cannot change what the request is allowed to use.
 - `decision_id` and `session_id` (the request-scoped identity the plugin verifies)
 - optional `selected_reason_code` and `no_route_reason_code`
 
@@ -65,6 +65,7 @@ The request-scoped decision is durable in `routing_decisions`. The controller do
 - Decision unknown, from another session, unreadable, or outside `max_age_seconds`: no candidates, fail closed.
 - Returned identity does not match the requested ids: no candidates, fail closed.
 - `chosen_deployment` is absent from the request's candidate set: no candidates, fail closed.
+- The controller catalogue entry has no `deployment` identity: the routing decision cannot be persisted or published; fail closed.
 - No global or last-known decision is used as a fallback.
 
 ## Authentication and operations

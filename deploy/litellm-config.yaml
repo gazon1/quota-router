@@ -27,6 +27,9 @@
 # alias is an entry of its own. An operator whose catalogue names other aliases
 # adds an entry per alias the same way.
 model_list:
+  # Alias-slice identity contract: the plugin compares chosen_deployment with
+  # this deployment's litellm_params.model. The controller catalogue entry for
+  # the same alias must carry that exact value in its `deployment` field.
   # MiniMax Token Plan. openai/ keeps the OpenAI-compatible request path, and the
   # inference host is api.minimax.io — never the quota host.
   - model_name: minimax/MiniMax-M2.7

@@ -19,6 +19,11 @@ type Capabilities struct {
 type Model struct {
 	// Model is LiteLLM's model_name, exactly "<provider>/<model>".
 	Model string `koanf:"model" validate:"required,model_id"`
+	// Deployment is the deployment's litellm_params.model, the identity LiteLLM
+	// puts in RoutingContext.candidate_models. It differs from Model when the
+	// proxy serves the same deployment under a routing alias. The alias
+	// publisher rejects an enabled entry without it.
+	Deployment string `koanf:"deployment" validate:"omitempty,model_id"`
 	// Enabled reports whether routing may use this entry. Absent means enabled.
 	Enabled *bool `koanf:"enabled"`
 	// ContextLimit is the verified input context window in tokens. Zero means
@@ -62,6 +67,7 @@ type UnavailableWindow struct {
 func (m Model) runtime() settings.Model {
 	out := settings.Model{
 		Model:        m.Model,
+		Deployment:   m.Deployment,
 		Enabled:      m.Enabled,
 		ContextLimit: m.ContextLimit,
 		Capabilities: settings.Capabilities{

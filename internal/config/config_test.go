@@ -146,7 +146,8 @@ func TestLoadEnvSetsProvider(t *testing.T) {
 
 func TestLoadEnvSetsModelAlias(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 
 	cfg, err := Load()
 	require.NoError(t, err)
@@ -420,8 +421,10 @@ func TestExampleConfigLoads(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, "../../config.example.yaml")
 
-	_, err := Load()
+	cfg, err := Load()
 	require.NoError(t, err, "the shipped config.example.yaml must load")
+	assert.Equal(t, "openai/MiniMax-M2.7", cfg.LiteLLM.ModelAliases["fast"].Deployment)
+	assert.Equal(t, "openai/stealth/glyph-cluster:free", cfg.LiteLLM.ModelAliases["free-coding"].Deployment)
 }
 
 func writeConfig(t *testing.T, body string) string {

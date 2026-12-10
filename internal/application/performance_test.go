@@ -73,7 +73,7 @@ func performanceConfig() config.Config {
 	cfg := testConfig()
 	on := true
 	cfg.LiteLLM.ModelAliases["cc-fast"] = config.Model{
-		Model: "commandcode/fast:free", Enabled: &on,
+		Model: "commandcode/fast:free", Deployment: "openai/fast:free", Enabled: &on,
 		Capabilities: config.Capabilities{Streaming: config.CapabilitySupported},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{

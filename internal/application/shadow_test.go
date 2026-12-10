@@ -506,7 +506,7 @@ func noRouteDecision(t *testing.T) routing.Decision {
 	cfg := config.Default()
 	off := false
 	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"cc-coding": {Model: "commandcode/glyph:free", Enabled: &off},
+		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &off},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},

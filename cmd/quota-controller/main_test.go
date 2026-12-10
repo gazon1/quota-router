@@ -110,6 +110,7 @@ func TestRunRefusesUnservedAlias(t *testing.T) {
 	t.Setenv("QUOTA_ROUTER_LITELLM__BASE_URL", srv.URL)
 	t.Setenv("QUOTA_ROUTER_LITELLM__API_KEY", "master-key")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 	t.Setenv("QUOTA_ROUTER_SERVER__ADDR", freeAddr(t))
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -125,6 +126,7 @@ func TestRunServesWhileCatalogueUnavailable(t *testing.T) {
 	t.Setenv("QUOTA_ROUTER_LITELLM__BASE_URL", "http://"+closed)
 	t.Setenv("QUOTA_ROUTER_LITELLM__API_KEY", "master-key")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 
 	addr := freeAddr(t)
 	t.Setenv("QUOTA_ROUTER_SERVER__ADDR", addr)

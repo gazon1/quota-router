@@ -214,8 +214,8 @@ func startController(t *testing.T) (string, func()) {
 	cfg.Routing.Mode = settings.RoutingModeActive
 	cfg.Polling.Interval = 10 * time.Second
 	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"alias-a": {Model: "openai/slice-upstream-a", Enabled: &on},
-		"alias-b": {Model: "openai/slice-upstream-b", Enabled: &on},
+		"alias-a": {Model: "openai/slice-upstream-a", Deployment: "openai/slice-upstream-a", Enabled: &on},
+		"alias-b": {Model: "openai/slice-upstream-b", Deployment: "openai/slice-upstream-b", Enabled: &on},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"openai": {Priority: 1, Models: map[string]int{"alias-a": 1, "alias-b": 2}},

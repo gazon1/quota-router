@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
 )
@@ -245,6 +246,44 @@ func TestRouteOutcomeIsAtomicThroughRealStoreAndPublisher(t *testing.T) {
 	require.Len(t, decisions, 2)
 	model, ok := cfg.Catalogue().Model(decision.SelectedAlias)
 	require.True(t, ok)
-	assert.Equal(t, model.Model, pub.Get().ChosenDeployment)
+	assert.Equal(t, model.Deployment, pub.Get().ChosenDeployment)
 	assert.Equal(t, decision.DecisionID, pub.Get().DecisionID, "the retry's alias state names another decision")
+}
+
+// The request-scoped handoff must publish LiteLLM's deployment identity
+// (litellm_params.model), not the public model_name or routing alias.
+func TestSelectedDeploymentUsesLiteLLMIdentity(t *testing.T) {
+	cfg := testConfig()
+	cfg.LiteLLM.ModelAliases["fast"] = config.Model{
+		Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7",
+	}
+	cfg.LiteLLM.ModelAliases["free-coding"] = config.Model{
+		Model: "commandcode/stealth/glyph-cluster:free", Deployment: "openai/stealth/glyph-cluster:free",
+	}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()},
+		&fakeState{}, &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
+
+	for alias, want := range map[string]string{
+		"fast":        "openai/MiniMax-M2.7",
+		"free-coding": "openai/stealth/glyph-cluster:free",
+	} {
+		got, err := svc.selectedDeployment(routing.Decision{SelectedAlias: alias})
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "alias %s published the wrong deployment identity", alias)
+	}
+}
+
+func TestSelectedDeploymentFailsClosedWithoutCatalogIdentity(t *testing.T) {
+	cfg := testConfig()
+	cfg.LiteLLM.ModelAliases["missing-deployment"] = config.Model{Model: "minimax/MiniMax-M2.7"}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()},
+		&fakeState{}, &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
+
+	_, err := svc.selectedDeployment(routing.Decision{SelectedAlias: "missing-deployment"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deployment identity")
+
+	_, err = svc.selectedDeployment(routing.Decision{SelectedAlias: "not-in-catalogue"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not in the catalogue")
 }

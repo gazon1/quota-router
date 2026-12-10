@@ -51,6 +51,10 @@ litellm:
     # docs/mcode-byok-verification.md.
     fast:
       model: minimax/MiniMax-M2.7
+      # LiteLLM serves this deployment under litellm_params.model
+      # `openai/MiniMax-M2.7`; the alias-slice plugin compares that exact
+      # deployment identity, not the public model name above.
+      deployment: openai/MiniMax-M2.7
       capabilities:
         streaming: supported
         tool_calling: supported
@@ -62,6 +66,9 @@ litellm:
     # GET /v1/models reports for it.
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
+      # LiteLLM's deployment identity for this alias. The plugin's candidates
+      # are litellm_params.model values, so the two must match exactly.
+      deployment: openai/stealth/glyph-cluster:free
       context_limit: 256000
       capabilities:
         streaming: supported
@@ -92,6 +99,7 @@ litellm:
     # Anthropic-shaped (/messages).
     retired:
       model: commandcode/deepseek-v4.1-flash
+      deployment: anthropic/deepseek/deepseek-v4.1-flash
       enabled: false
 
 providers:
@@ -225,6 +233,7 @@ auth:
   # the request-scoped alias decision endpoint also requires it, so the LiteLLM
   # alias-slice plugin must send the same value as ALIAS_GO_TOKEN
   # (deploy/compose.yaml wires it from this variable).
+
   # token: set QUOTA_ROUTER_AUTH__TOKEN instead
 
 observability:

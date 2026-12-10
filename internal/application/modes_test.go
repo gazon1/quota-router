@@ -39,7 +39,7 @@ func TestDefaultDeploymentDoesNotRouteAutomatically(t *testing.T) {
 	require.Equal(t, settings.RoutingModeManual, cfg.Routing.Mode, "the default mode is not the safe one")
 
 	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"cc-coding": {Model: "commandcode/glyph:free"},
+		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free"},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},

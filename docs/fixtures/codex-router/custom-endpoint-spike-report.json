@@ -1,0 +1,217 @@
+{
+  "issue": "gazon1/quota-router#156",
+  "date_checked": "2026-12-10",
+  "status": "PARTIAL_GO",
+  "pinned": {
+    "codex_router": {
+      "revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
+      "version": "0.6.0"
+    },
+    "codex_client": "0.174.0",
+    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+  },
+  "verdict": {
+    "custom_endpoint_transport": "GO",
+    "streaming": "GO",
+    "tool_calls": "GO",
+    "multi_turn": "GO",
+    "upstream_errors": "GO_WITH_RETRY_CAVEAT",
+    "cancellation": "NO_GO",
+    "reasoning_fields": "PARTIAL",
+    "quota_controller_correlation": "NO_GO",
+    "local_runtime": "NOT_TESTED",
+    "deployment_identity": "GO"
+  },
+  "tested_path": {
+    "codex_cli": "0.174.0",
+    "codex_router_adapter": "openai-chat",
+    "codex_router_translation_gateway": true,
+    "codex_router_api_forwarder": true,
+    "custom_endpoint": "LiteLLM",
+    "custom_endpoint_mode": "openai-chat",
+    "quota_router_alias_plugin": true,
+    "upstream": "synthetic OpenAI-compatible server for transport tests; real CommandCode and MiniMax for direct LiteLLM tests"
+  },
+  "basic_transport": {
+    "result": "PASS",
+    "codex_exit": 0,
+    "assistant_text": "hello from upstream",
+    "upstream_request": {
+      "path": "/v1/chat/completions",
+      "model": "test-alias",
+      "stream": true,
+      "tool_count": 27
+    },
+    "usage": {
+      "input_tokens": 26190,
+      "output_tokens": 3
+    }
+  },
+  "streaming": {
+    "result": "PASS",
+    "upstream_stream": true,
+    "responses_events": [
+      "response.created",
+      "response.output_text.delta",
+      "response.output_text.done",
+      "response.completed"
+    ]
+  },
+  "tool_calls": {
+    "result": "PASS",
+    "upstream_tools_received": true,
+    "translated_output": {
+      "type": "function_call",
+      "call_id": "call_spike_tool",
+      "name": "exec_command"
+    }
+  },
+  "multi_turn": {
+    "result": "PASS",
+    "resume_exit": 0,
+    "request_message_count": 8,
+    "roles": [
+      "system",
+      "system",
+      "system",
+      "system",
+      "user",
+      "user",
+      "assistant",
+      "user"
+    ]
+  },
+  "upstream_errors": {
+    "result": "PASS_WITH_RETRY_CAVEAT",
+    "direct_router_http_status": 500,
+    "direct_router_upstream_requests": 1,
+    "codex_retry_attempts_observed": 5,
+    "plugin_rejections_in_full_failure_path": 30
+  },
+  "cancellation": {
+    "result": "NO_GO",
+    "client_timeout_seconds": 1,
+    "client_exit": 28,
+    "upstream_delay_seconds": 10,
+    "upstream_disconnect_observed": false,
+    "litellm_completed_after_client_abort": true
+  },
+  "reasoning": {
+    "result": "PARTIAL",
+    "codex_sent_reasoning_effort": true,
+    "litellm_default": "rejected unsupported reasoning_effort",
+    "with_drop_params": "request succeeded but reasoning_effort was dropped",
+    "upstream_received_reasoning_fields": false
+  },
+  "quota_controller_correlation": {
+    "result": "NO_GO",
+    "controller_route_http_status": 200,
+    "selected_alias": "fast",
+    "selected_deployment": "openai/MiniMax-M2.7",
+    "request_scoped_plugin": {
+      "required_metadata": [
+        "decision_id",
+        "session_id"
+      ],
+      "endpoint": "GET /v1/alias/decisions/<decision_id>?session_id=<session_id>",
+      "codex_router_forwards_metadata": false,
+      "observed_result": "fail_closed_before_upstream"
+    },
+    "transport_leg_verified": {
+      "codex_cli_exit": 0,
+      "codex_output": "e2e-fast-ok",
+      "real_upstream": "MiniMax",
+      "note": "Verified before the request-scoped plugin merge; this proves the Codex Router -> central LiteLLM -> MiniMax transport, not the merged plugin acceptance path."
+    },
+    "provider_leg_verified": {
+      "commandcode": {
+        "alias": "free-coding",
+        "selected_deployment": "openai/stealth/glyph-cluster:free",
+        "first_attempt_http_status": 429,
+        "retry_http_status": 200
+      },
+      "minimax": {
+        "alias": "fast",
+        "selected_deployment": "openai/MiniMax-M2.7"
+      }
+    }
+  },
+  "real_providers": {
+    "commandcode": {
+      "alias": "free-coding",
+      "model": "openai/stealth/glyph-cluster:free",
+      "first_attempt_http_status": 429,
+      "retry_http_status": 200,
+      "path": "central LiteLLM -> CommandCode",
+      "note": "Provider leg only; not the merged request-scoped plugin path through Codex Router."
+    },
+    "minimax": {
+      "alias": "fast",
+      "model": "openai/MiniMax-M2.7",
+      "http_status": 200,
+      "path": "Codex CLI -> Codex Router -> central LiteLLM -> MiniMax",
+      "codex_output": "e2e-fast-ok",
+      "note": "Transport verified before the request-scoped plugin merge."
+    }
+  },
+  "critical_findings": [
+    "openai-chat is a translation route: Codex Router uses its own LiteLLM gateway and API forwarder before the custom endpoint, so targeting another LiteLLM creates a second LiteLLM hop.",
+    "The deployment identity contract is explicit: chosen_deployment is litellm_params.model, and the controller catalogue carries a deployment field that must be set.",
+    "The publisher fails closed when an enabled alias has no deployment identity, so it cannot silently publish a public model name the plugin will never match.",
+    "The merged alias-slice plugin is request-scoped: it requires decision_id and session_id in LiteLLM request metadata and fetches the exact decision from the controller.",
+    "Codex Router exposes no public hook that forwards decision_id/session_id to LiteLLM, so the full request-scoped chain fails closed before the upstream.",
+    "Client cancellation did not abort the in-flight upstream request in this chain.",
+    "Reasoning_effort is not preserved by the generic LiteLLM path by default; it is either rejected or dropped."
+  ],
+  "not_tested": [
+    "Request-scoped decision identity propagation (decision_id + session_id) through Codex Router without a static header.",
+    "Streaming, tool calls, reasoning and cancellation against real providers through the full Codex Router chain with per-request decision_id/session_id.",
+    "Local Ollama or LM Studio through LiteLLM (runtime absent).",
+    "The direct openai-responses provider path (no Codex Router LiteLLM gateway), which may avoid the second gateway.",
+    "Long-response and explicit upstream-timeout behavior.",
+    "Multi-worker, long-context, retry/failover and protocol-matrix coverage."
+  ],
+  "recommendation": {
+    "custom_endpoint": "Keep the generic openai-chat custom endpoint as a viable transport, but document that it is a double-LiteLLM path when the custom endpoint is LiteLLM.",
+    "identity": "Keep the explicit deployment field and the real-config parity test for fast and free-coding.",
+    "correlation": "Add a public Codex Router hook that forwards decision_id and session_id to LiteLLM request metadata; without it the merged request-scoped plugin fails closed.",
+    "next_trial": "Try the generic openai-responses provider against quota-router LiteLLM /v1/responses to remove Codex Router's translation gateway, then rerun the functional matrix.",
+    "production": "NO-GO until request-scoped decision metadata, cancellation and the full E2E matrix are proven."
+  },
+  "deployment_identity_contract": {
+    "result": "GO",
+    "chosen_deployment": "litellm_params.model from the selected deployment",
+    "controller_field": "litellm.model_aliases.<alias>.deployment",
+    "publisher_fails_closed_without_deployment": true,
+    "verified_aliases": {
+      "fast": {
+        "model": "minimax/MiniMax-M2.7",
+        "deployment": "openai/MiniMax-M2.7"
+      },
+      "free-coding": {
+        "model": "commandcode/stealth/glyph-cluster:free",
+        "deployment": "openai/stealth/glyph-cluster:free"
+      }
+    },
+    "tests": [
+      "config test reads config.example.yaml, the controller template and deploy/litellm-config.yaml",
+      "application test asserts aliasDecisionDoc publishes the deployment identity",
+      "tests cover real deployment identities and request-scoped decision enforcement"
+    ]
+  },
+  "architecture_invariants": [
+    "quota-controller/Go owns route selection, quota, freshness, leases and audit",
+    "Codex Router is a protocol adapter for managed routes, not a provider selector",
+    "central LiteLLM is the inference gateway and alias-slice enforcement boundary",
+    "every inference request needs its own Go decision and correlation identity; one Codex turn may contain several inference requests",
+    "no global latest-decision fallback",
+    "no independent Codex Router provider failover",
+    "no automatic replay after ambiguous dispatch, partial stream or tool side effect"
+  ],
+  "production_blockers": {
+    "retry_failover": "Codex CLI retried a failing turn five times; LiteLLM num_retries 0 does not stop Codex retries. Retry before dispatch only when proven safe; no provider switch after ambiguous dispatch, partial stream or tool side effect.",
+    "cancellation": "A client abort did not cancel the upstream. Test cancellation before dispatch, while waiting, during streaming, after partial output, and A/B isolation.",
+    "reasoning_parameters": "reasoning_effort is rejected or silently dropped; each model needs an explicit supported/converted/unsupported/lossy field policy.",
+    "no_bypass_evidence": "Must prove direct provider forwarding is impossible for managed aliases, unknown aliases cannot bypass enforcement, raw deployment IDs cannot be used as an escape, and missing/wrong decisions never call upstream."
+  }
+}

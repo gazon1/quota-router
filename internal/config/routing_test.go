@@ -23,7 +23,9 @@ func TestLoadRoutingProviders(t *testing.T) {
 func TestLoadRoutingProvidersFromEnv(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "minimax/MiniMax-M2.7")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__CODING__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__CODING__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__CODING", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__MINIMAX__PRIORITY", "2")
@@ -126,7 +128,9 @@ func TestValidateRoutingRequiresCompleteCoverageWhenConfigured(t *testing.T) {
 func TestLoadRoutingProviderModelFromEnvHyphenatedAlias(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE-CODING__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE-CODING__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "minimax/MiniMax-M2.7")
 	// Literal hyphens in env var names are supported and map to hyphenated aliases.
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE-CODING", "1")
@@ -141,7 +145,9 @@ func TestLoadRoutingProviderModelFromEnvHyphenatedAlias(t *testing.T) {
 func TestLoadRoutingProviderModelFromEnvUnderscoreAliasNormalized(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE-CODING__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE-CODING__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "minimax/MiniMax-M2.7")
 	// Common env-var convention uses underscores; normalize only when the
 	// hyphenated form is a known catalogue alias and the underscore form is not.
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
@@ -174,6 +180,7 @@ func TestLoadRoutingProviderModelFromEnvHyphenEscape(t *testing.T) {
 	cleanEnv(t)
 	// The documented _H_ escape encodes a hyphen in an alias name.
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_H_CODING", "1")
 
@@ -187,6 +194,7 @@ func TestLoadRoutingProviderModelFromEnvHyphenEscapeIsCaseFolded(t *testing.T) {
 	cleanEnv(t)
 	// Names are case folded before the escape is decoded.
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__Free_H_Coding__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__Free_H_Coding__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__Free_H_Coding", "1")
 
@@ -200,6 +208,7 @@ func TestLoadRoutingProviderModelFromEnvUnderscoreResolvesHyphenatedAlias(t *tes
 	// The catalogue alias is declared with the escape, so the underscore form
 	// of the same alias has no catalogue entry of its own and resolves to it.
 	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL", "commandcode/stealth/glyph-cluster:free")
+	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__DEPLOYMENT", "commandcode/stealth/glyph-cluster:free")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY", "1")
 	t.Setenv("QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_CODING", "1")
 

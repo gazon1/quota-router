@@ -10,9 +10,12 @@ import (
 const optInCatalogue = `
 litellm:
   model_aliases:
-    fast: minimax/MiniMax-M2.7
+    fast:
+      model: minimax/MiniMax-M2.7
+      deployment: openai/MiniMax-M2.7
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
+      deployment: openai/stealth/glyph-cluster:free
 routing:
   mode: active
   providers:

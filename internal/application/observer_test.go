@@ -93,7 +93,7 @@ func TestProviderSwitchIsCountedByProvider(t *testing.T) {
 	cfg := testConfig()
 	// A second alias of the same provider, so an alias change that keeps the
 	// provider can be told apart from a failover.
-	cfg.LiteLLM.ModelAliases["cc-writing"] = config.Model{Model: "commandcode/glyph:free"}
+	cfg.LiteLLM.ModelAliases["cc-writing"] = config.Model{Model: "commandcode/glyph:free", Deployment: "openai/glyph:free"}
 	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, &fakeState{}, &fakeAffinity{}, &fakeDecisions{})
 
 	cases := []struct {

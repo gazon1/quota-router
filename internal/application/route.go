@@ -502,6 +502,10 @@ func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecision
 	if err != nil {
 		return store.RoutingDecisionRecord{}, err
 	}
+	deployment, err := s.selectedDeployment(d)
+	if err != nil {
+		return store.RoutingDecisionRecord{}, err
+	}
 	return store.RoutingDecisionRecord{
 		DecisionID:    d.DecisionID,
 		PolicyVersion: d.PolicyVersion,
@@ -515,7 +519,7 @@ func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecision
 		RequestedProvider:  requestedProvider(d.Request),
 		SelectedAlias:      d.SelectedAlias,
 		SelectedProvider:   d.SelectedProvider,
-		SelectedDeployment: s.selectedDeployment(d),
+		SelectedDeployment: deployment,
 		// The reason of the selected route, not the decision's first reason:
 		// a rejected override explains the request, not the route that won.
 		SelectedReasonCode: string(d.SelectedReasonCode),
@@ -712,10 +716,15 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 	return s.aliasPublisher.Publish(ctx, doc)
 }
 
-// aliasDecisionDoc builds the handoff document for one decision. The chosen
-// deployment is the catalogue model identity of the selected alias.
+// aliasDecisionDoc builds the request-scoped handoff document for one decision.
+// chosen_deployment is the selected LiteLLM deployment identity
+// (litellm_params.model), recorded in the decision's SelectedDeployment. It is
+// not the public model ID or the routing alias.
 func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
-	chosen := s.selectedDeployment(d)
+	chosen, err := s.selectedDeployment(d)
+	if err != nil {
+		return aliasstate.DecisionDoc{}, err
+	}
 	doc := aliasstate.DecisionDoc{
 		ObservedAt:       time.Now().UTC(),
 		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
@@ -735,14 +744,20 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 }
 
 // selectedDeployment resolves the deployment identity chosen for one decision.
-// It is captured in the decision record so the request-scoped handoff keeps
-// enforcing that deployment even if the catalogue is edited before it expires.
-func (s *RouteService) selectedDeployment(d routing.Decision) string {
+// RoutingContext.candidate_models is built from litellm_params.model, so the
+// catalogue's explicit Deployment field is the identity the request-scoped
+// handoff must enforce. It is captured in the decision record at decision time
+// so a later catalogue edit cannot change what that request is allowed to use.
+func (s *RouteService) selectedDeployment(d routing.Decision) (string, error) {
 	if d.SelectedAlias == "" {
-		return ""
+		return "", nil
 	}
-	if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
-		return m.Model
+	m, ok := s.cfg.Catalogue().Model(d.SelectedAlias)
+	if !ok {
+		return "", fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its LiteLLM deployment identity", d.SelectedAlias)
 	}
-	return d.SelectedAlias
+	if m.Deployment == "" {
+		return "", fmt.Errorf("model alias %q has no LiteLLM deployment identity; set litellm.model_aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
+	}
+	return m.Deployment, nil
 }
