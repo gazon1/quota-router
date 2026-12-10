@@ -147,7 +147,9 @@ These controls are configuration-level, not proof that no retry occurs after dis
 
 ## Follow-up
 
-The generic `openai-chat` transport is viable. Add a public Codex Router hook that forwards the request-scoped `decision_id` and `session_id` metadata to the merged LiteLLM plugin; without it the path remains fail-closed. Cancellation and reasoning preservation remain open. Try the direct `openai-responses` custom endpoint against quota-router LiteLLM `/v1/responses` to remove Codex Router's translation gateway from the path. Only after those are settled should the work decide between a supported extension point, an upstream change and a custom adapter, then rerun the full bounded matrix.
+The generic `openai-chat` transport is viable. The managed route is gateway-neutral
+and keeps direct Responses-native forwarding disabled (#165). Cancellation and
+reasoning preservation remain open follow-ups.
 
 ## Public request-scoped decision-metadata hook (#165)
 
@@ -197,14 +199,26 @@ versions are rejected.
 ### Alias / model / deployment binding (P1)
 
 Go is the sole owner of the managed `selected_alias`, `selected_provider` and
-`selected_deployment`. The contract is strict:
+`selected_deployment`. Define the aliases explicitly:
+
+- **Requested managed alias:** the alias named in `RouteRequest.Preference.ModelAlias`
+  or `RouteRequest.Override.ModelAlias`, if any. It is a preference/input, not a
+  hard result.
+- **Selected managed alias:** `Decision.SelectedAlias` returned by Go. Go may
+  select a different managed alias from the requested one based on quota, health
+  and policy unless an override pins it.
+- **Gateway dispatch alias:** MUST equal the selected managed alias.
+
+The contract is strict:
 
 - Codex Router receives the Go decision before dispatch.
 - The outbound `model` MUST equal the Go-selected managed alias. Codex Router
   may translate model identifiers for protocol shape but MUST NOT choose a
   different provider/model.
-- If the inbound managed request names an alias that differs from the
-  Go-selected managed alias, the request fails closed before dispatch.
+- The adapter does not compare the requested alias to the selected alias; a
+  different selection by Go is valid and expected. Fail closed only when the
+  adapter cannot determine the selected alias or attempts to use any alias other
+  than the selected one.
 - The gateway MUST constrain the actual upstream deployment to the
   Go-selected deployment and reject any mismatch.
 - Verification MUST inspect the actual upstream host/model/deployment and call
@@ -212,7 +226,22 @@ Go is the sole owner of the managed `selected_alias`, `selected_provider` and
 
 `decision_id` + `session_id` are the only correlation identifiers; no second
 ticket abstraction is introduced. `decision_id` identifies a decision, it is
-not by itself an authentication mechanism.
+not by itself an authentication mechanism; the gateway-to-Controller lookup
+remains authenticated.
+
+### Deployment identity at the enforcement point
+
+The alias-slice plugin narrows `candidate_models` using the selected deployment
+identity, but two deployments sharing the same provider-model identity may not
+be distinguishable at that layer (#168). Therefore:
+
+- Define a deployment identity that is unique at the enforcement point, or reject
+  ambiguous candidate sets.
+- Prove that the chosen identity survives the gateway's routing/catalog layers.
+- Assert the actual upstream URL/provider/model/key in integration tests, not
+  only the filtered candidate list.
+
+This is a gateway GO/NO-GO criterion, not a reason to build a parallel router.
 
 ### Decision lifecycle and identity
 
@@ -242,6 +271,14 @@ Same-decision continuation is NOT part of V1. Every managed inference request
 obtains a fresh decision unless a continuation rule is documented and proven
 first.
 
+### Replay semantics
+
+A decision is reusable while fresh: repeated requests carrying the same
+`decision_id` + `session_id` are accepted. There is no one-time consumption or
+replay rejection in V1; freshness and session binding (from #154) are the
+controls. Do not use "replay protection" as a synonym for freshness or session
+binding.
+
 ### Concurrency
 
 Each outbound request carries exactly one decision identity. Concurrent requests
@@ -261,7 +298,7 @@ request state.
 
 ### Fail-closed
 
-Missing, malformed, expired, mismatched, replayed or unavailable decision
+Missing, malformed, expired, mismatched or unavailable decision
 correlation fails closed before any upstream provider call. No retry or failover
 occurs after ambiguous dispatch, partial stream or tool side effect.
 
@@ -271,10 +308,12 @@ Prompts, transcripts, tool arguments, reasoning and provider output MUST NOT
 reach the Controller; the Go request carries only the allowed routing metadata
 (session ID and declared capability/task metadata).
 
-Decision identifiers are opaque and bounded (at most 256 bytes). They are never
-logged in plaintext. Define an allowlist of fields permitted in diagnostics and
-require redaction of decision identifiers in HTTP access logs, debug logs,
-exception messages, tracing and gateway request dumps. No request content may
+Decision identifiers are correlation identifiers, not secrets, and not an
+authentication credential on their own. They MAY appear in access-controlled
+audit records (as in the existing alias-slice audit writer). They MUST NOT
+appear in plaintext in ordinary logs, traces, exception messages or gateway
+request dumps. Define an allowlist of fields permitted in diagnostics and require
+redaction of decision identifiers outside audit records. No request content may
 appear in diagnostics or test fixtures.
 
 ### Transport
@@ -306,7 +345,7 @@ checks include:
 4. Tool continuation.
 5. Wrong inbound alias.
 6. Wrong deployment.
-7. Expired/replayed/unknown decision.
+7. Expired/unknown decision.
 8. Controller unavailable.
 9. Gateway unavailable.
 10. Retry after ambiguous dispatch.
