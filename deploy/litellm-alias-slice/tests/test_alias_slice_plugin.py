@@ -160,6 +160,37 @@ class StateStoreHTTPTest(unittest.TestCase):
         finally:
             mod.GO_TOKEN = old
 
+    def test_go_token_reads_from_file_when_env_is_unset(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "token"
+            path.write_text("from-file\n", encoding="utf-8")
+            env = {"ALIAS_GO_TOKEN": "", "ALIAS_GO_TOKEN_FILE": str(path)}
+            with mock.patch.dict(mod.os.environ, env, clear=False):
+                self.assertEqual(mod._go_token(), "from-file")
+
+    def test_go_token_env_wins_over_file(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "token"
+            path.write_text("from-file", encoding="utf-8")
+            env = {"ALIAS_GO_TOKEN": "from-env", "ALIAS_GO_TOKEN_FILE": str(path)}
+            with mock.patch.dict(mod.os.environ, env, clear=False):
+                self.assertEqual(mod._go_token(), "from-env")
+
+    def test_go_token_missing_file_is_empty(self):
+        from unittest import mock
+
+        env = {"ALIAS_GO_TOKEN": "", "ALIAS_GO_TOKEN_FILE": "/nonexistent/token"}
+        with mock.patch.dict(mod.os.environ, env, clear=False):
+            self.assertEqual(mod._go_token(), "")
+
     def test_fetch_sends_no_header_without_token(self):
         import tempfile
         from pathlib import Path

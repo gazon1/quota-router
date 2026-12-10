@@ -101,8 +101,10 @@ services:
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
       # The controller's bearer token, so the plugin polls /v1/alias/state.
       # The endpoint refuses requests when no token is configured, so this
-      # integration needs a token shared by both services.
+      # integration needs a token shared by both services. A deployment that
+      # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
       ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      ALIAS_GO_TOKEN_FILE: ${QUOTA_ROUTER_AUTH__TOKEN_FILE:-}
       ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl

@@ -25,9 +25,24 @@ from alias_slice_policy import evaluate, load_state
 from litellm.types.router import RoutingContext
 
 GO_URL = os.environ.get("ALIAS_GO_URL", "").strip()
-# Bearer token for the controller. Sent only when the controller requires auth;
-# an unauthenticated controller ignores the header.
-GO_TOKEN = os.environ.get("ALIAS_GO_TOKEN", "").strip()
+# Bearer token for the controller, read from the environment or from a mounted
+# secret file (the controller supports the same file-based form). The file wins
+# only when the variable is unset, and both are read when the plugin starts.
+def _go_token() -> str:
+    value = os.environ.get("ALIAS_GO_TOKEN", "").strip()
+    if value:
+        return value
+    path = os.environ.get("ALIAS_GO_TOKEN_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+GO_TOKEN = _go_token()
 STATE_FILE = os.environ.get("ALIAS_STATE_FILE", "/slice-out/state.json")
 AUDIT_FILE = os.environ.get("ALIAS_AUDIT_FILE", "/slice-out/audit.jsonl")
 READS_FILE = os.environ.get("ALIAS_READS_FILE", "/slice-out/reads.jsonl")
