@@ -98,6 +98,11 @@ The alias must be the alias the controller returned, not one the caller decided
 on: `ProxyRequest` overwrites `model` with it so a caller cannot drift. The
 stream is read by the agent — the controller is not a hop in it.
 
+`ProxyRequest` also merges `metadata.decision_id` and `metadata.session_id` into
+the proxy body from the verified `Routed` value. Those two keys are the
+request-scoped handoff the alias-slice plugin uses; existing metadata is kept,
+and a manual route carries neither key because it has no controller decision.
+
 The body must be a JSON **object**. Anything else — `null`, `[]`, a bare string
 or number, an empty body, malformed JSON — is an ordinary error; `null` in
 particular unmarshals into a nil map without complaint, so the check is explicit
@@ -161,11 +166,11 @@ the proxy-origin row cannot — the proxy never saw the routing decision, so it
 reports the attempt under the proxy's own call id, with attempt 1 and no
 decision.
 
-The Go agent in `internal/agent` sends **no** `metadata` object — `ProxyRequest`
-rewrites the `model` field, sets the `X-Request-Id` header and nothing else —
-and it reports its own attempts, so it is an agent-origin client. Whether the
-proxy also writes a row for it depends on the proxy-origin channel and on the
-self-reported secret.
+The Go agent in `internal/agent` sends only the routing handoff in
+`metadata` — `ProxyRequest` rewrites `model`, adds `decision_id` and
+`session_id`, and keeps any caller metadata it was given. It reports its own
+attempts, so it is an agent-origin client. Whether the proxy also writes a row
+for it depends on the proxy-origin channel and on the self-reported secret.
 
 ### What the agent's attempt is on record as
 
@@ -217,6 +222,12 @@ When it applies, `Routed.Manual` is true and `Routed.DecisionID` is empty. The
 usage report it produces therefore names no decision — and that gap is the audit
 trail: a `manual: true` route is a request the router did not choose. An empty
 `Manual` (the zero value) fails closed, which is the default.
+
+Manual fallback is **not compatible with alias-slice enforcement**. The plugin
+requires `metadata.decision_id` and `metadata.session_id`, and a manual route has
+neither. If the alias-slice plugin is enabled on LiteLLM, a manual route is
+rejected with no upstream call. Use manual fallback only when that enforcement is
+disabled, or obtain a real controller decision before calling the proxy.
 
 Why `409` is not an outage: the controller answered. It said no model is eligible
 right now. Falling back there would make the agent overrule the policy that

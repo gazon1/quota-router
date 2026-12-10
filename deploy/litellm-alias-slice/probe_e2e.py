@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end wiring: REAL Go selector computes decision; LiteLLM plugin enforces it.
+"""LEGACY end-to-end harness for the previous global latest-state handoff.
+
+The production plugin now requires request-scoped decision metadata. This probe
+has not yet been converted to that contract; use the Go and Python tests plus
+docs/alias-slice-controller-validation.md for current coverage.
+
+End-to-end wiring: REAL Go selector computes decision; LiteLLM plugin enforces it.
 
 Handoff (contract, single source of truth):
   Go routing.Selector (+ in-memory lease/affinity state) computes decision from fixture
@@ -60,7 +66,6 @@ PLUGIN_ENV_BASE = {
     "ALIAS_AUDIT_FILE": "/fit-out/audit.jsonl",
     "ALIAS_READS_FILE": "/fit-out/reads.jsonl",
     "ALIAS_CURRENT_FILE": "/fit-out/current.json",
-    "ALIAS_POLL_SECONDS": "0.2",
 }
 
 

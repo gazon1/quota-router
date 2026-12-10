@@ -230,9 +230,10 @@ sqlite:
 auth:
   # Bearer token for the controller's own HTTP API: POST /v1/usage requires it,
   # and an unset token refuses every report (docs/request-usage.md). When set,
-  # GET /v1/alias/state also requires it, so the LiteLLM alias-slice plugin must
-  # send the same value as ALIAS_GO_TOKEN (deploy/compose.yaml wires it from
-  # this variable).
+  # the request-scoped alias decision endpoint also requires it, so the LiteLLM
+  # alias-slice plugin must send the same value as ALIAS_GO_TOKEN
+  # (deploy/compose.yaml wires it from this variable).
+
   # token: set QUOTA_ROUTER_AUTH__TOKEN instead
 
 observability:

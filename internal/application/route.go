@@ -81,10 +81,6 @@ type RouteService struct {
 	log          *slog.Logger
 	// aliasPublisher publishes the latest alias decision doc for LiteLLM plugin consumption (HTTP handoff).
 	aliasPublisher *aliasstate.Publisher
-	// newTicket issues the decision correlation ticket. It is replaceable in
-	// tests so a CSPRNG failure can be exercised without weakening production
-	// generation.
-	newTicket func() (string, error)
 	// outcome commits the whole routing outcome atomically when the store
 	// supports it. Nil keeps the separate writes.
 	outcome RouteOutcomeCommitter
@@ -110,7 +106,6 @@ func NewRouteService(cfg config.Config, selector routing.Selector, state StateRe
 		state:     state,
 		affinity:  affinity,
 		decisions: decisions,
-		newTicket: newDecisionTicket,
 	}
 	if sw, ok := decisions.(ShadowRecorder); ok && s.mode() == settings.RoutingModeShadow {
 		s.shadow = newShadowWriter(sw, shadowQueueCapacity)
@@ -221,17 +216,6 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
-	if s.aliasPublisher != nil {
-		// Issue the ticket before the audit record and the DecisionDoc are
-		// built, and put it on the decision itself. That one value travels to
-		// the stored payload, the published handoff document and the caller.
-		ticket, err := s.newTicket()
-		if err != nil {
-			s.observeDecision(req, "error", "", "", time.Since(started))
-			return routing.Decision{}, routing.SelectState{}, err
-		}
-		decision.Ticket = ticket
-	}
 	if s.outcome != nil {
 		// One transaction commits the audit row, the pin, the hysteresis and the
 		// alias doc; the alias doc is only installed in memory after that
@@ -260,7 +244,7 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		// The performance hysteresis is separate and best effort here: the
 		// preference is soft, so a failed write must not fail a decided request.
 		s.savePerformanceState(ctx, req.SessionID, decision)
-		if err := s.publishAliasDecisionDoc(ctx, decision); err != nil {
+		if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
 			s.observeDecision(req, "error", "", "", time.Since(started))
 			return routing.Decision{}, routing.SelectState{}, err
 		}
@@ -301,26 +285,11 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 		_, err = s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
 			outcome.AliasState = canonical
 			outcome.AliasUpdatedAt = d.ObservedAt
-			return s.commitOrRetrySoft(ctx, outcome)
+			return s.outcome.CommitRouteOutcome(ctx, outcome)
 		})
 		return err
 	}
-	return s.commitOrRetrySoft(ctx, outcome)
-}
-
-// commitOrRetrySoft commits the outcome once. The performance hysteresis is a
-// soft preference - the selector works without it - so it must not turn a
-// decided route into a failure: if the whole commit fails and the outcome
-// carries hysteresis, it is retried without it and the drop is logged, exactly
-// like the best-effort write of the non-transactional path.
-func (s *RouteService) commitOrRetrySoft(ctx context.Context, o store.RouteOutcome) error {
-	err := s.outcome.CommitRouteOutcome(ctx, o)
-	if err == nil || o.Performance == nil {
-		return err
-	}
-	s.warn("commit routing outcome with performance state, retrying without it", err)
-	o.Performance = nil
-	return s.outcome.CommitRouteOutcome(ctx, o)
+	return s.outcome.CommitRouteOutcome(ctx, outcome)
 }
 
 // observeDecision reports one decision to the observer, if there is one.
@@ -533,6 +502,10 @@ func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecision
 	if err != nil {
 		return store.RoutingDecisionRecord{}, err
 	}
+	deployment, err := s.selectedDeployment(d)
+	if err != nil {
+		return store.RoutingDecisionRecord{}, err
+	}
 	return store.RoutingDecisionRecord{
 		DecisionID:    d.DecisionID,
 		PolicyVersion: d.PolicyVersion,
@@ -540,12 +513,13 @@ func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecision
 		// The task class and whether the route was an explicit override are the
 		// route-side facts a consumer of the event contract needs, without
 		// parsing the payload JSON.
-		TaskClass:         string(d.Request.TaskClass),
-		Explicit:          d.OverrideApplied,
-		RequestedAlias:    requestedAlias(d.Request),
-		RequestedProvider: requestedProvider(d.Request),
-		SelectedAlias:     d.SelectedAlias,
-		SelectedProvider:  d.SelectedProvider,
+		TaskClass:          string(d.Request.TaskClass),
+		Explicit:           d.OverrideApplied,
+		RequestedAlias:     requestedAlias(d.Request),
+		RequestedProvider:  requestedProvider(d.Request),
+		SelectedAlias:      d.SelectedAlias,
+		SelectedProvider:   d.SelectedProvider,
+		SelectedDeployment: deployment,
 		// The reason of the selected route, not the decision's first reason:
 		// a rejected override explains the request, not the route that won.
 		SelectedReasonCode: string(d.SelectedReasonCode),
@@ -731,7 +705,7 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 // without a publisher it does nothing. With one, a publication failure is
 // returned, because the decision would otherwise be reported as success while
 // LiteLLM keeps enforcing the previous doc.
-func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision) error {
+func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) error {
 	if s.aliasPublisher == nil {
 		return nil
 	}
@@ -743,23 +717,11 @@ func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.De
 }
 
 // aliasDecisionDoc builds the handoff document for one decision. The chosen
-// deployment is LiteLLM's deployment identity (litellm_params.model), not the
-// public model_name, because RoutingContext.candidate_models carries the
-// former. The catalogue entry's Deployment field bridges the two namespaces.
+// deployment is the catalogue model identity of the selected alias.
 func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
-	if strings.TrimSpace(d.Ticket) == "" {
-		return aliasstate.DecisionDoc{}, errors.New("decision ticket is empty")
-	}
-	chosen := ""
-	if d.SelectedAlias != "" {
-		m, ok := s.cfg.Catalogue().Model(d.SelectedAlias)
-		if !ok {
-			return aliasstate.DecisionDoc{}, fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its LiteLLM deployment identity", d.SelectedAlias)
-		}
-		if m.Deployment == "" {
-			return aliasstate.DecisionDoc{}, fmt.Errorf("model alias %q has no LiteLLM deployment identity; set litellm.model_aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
-		}
-		chosen = m.Deployment
+	chosen, err := s.selectedDeployment(d)
+	if err != nil {
+		return aliasstate.DecisionDoc{}, err
 	}
 	doc := aliasstate.DecisionDoc{
 		ObservedAt:       time.Now().UTC(),
@@ -769,7 +731,6 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 		SessionID:        d.Request.SessionID,
 		SelectedReason:   string(d.SelectedReasonCode),
 		NoRouteReason:    string(d.NoRouteReasonCode),
-		Ticket:           d.Ticket,
 	}
 	if doc.MaxAgeSeconds <= 0 {
 		doc.MaxAgeSeconds = 600
@@ -778,4 +739,23 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 		doc.ChosenDeployment = "__no_route__"
 	}
 	return doc, nil
+}
+
+// selectedDeployment resolves the deployment identity chosen for one decision.
+// RoutingContext.candidate_models is built from litellm_params.model, so the
+// catalogue's explicit Deployment field is the identity the request-scoped
+// handoff must enforce. It is captured in the decision record at decision time
+// so a later catalogue edit cannot change what that request is allowed to use.
+func (s *RouteService) selectedDeployment(d routing.Decision) (string, error) {
+	if d.SelectedAlias == "" {
+		return "", nil
+	}
+	m, ok := s.cfg.Catalogue().Model(d.SelectedAlias)
+	if !ok {
+		return "", fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its LiteLLM deployment identity", d.SelectedAlias)
+	}
+	if m.Deployment == "" {
+		return "", fmt.Errorf("model alias %q has no LiteLLM deployment identity; set litellm.model_aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
+	}
+	return m.Deployment, nil
 }

@@ -14,6 +14,9 @@ STALE_STATE = "stale_state"
 NO_ELIGIBLE = "no_eligible_candidate"
 CHOSEN_NOT_IN_CANDIDATES = "chosen_not_in_candidates"
 CHOSEN_REJECTED = "chosen_rejected"
+NO_DECISION_ID = "missing_decision_id"
+NO_SESSION_ID = "missing_session_id"
+DECISION_UNAVAILABLE = "decision_unavailable"
 
 
 def _timestamp(value: object, name: str) -> datetime:
@@ -45,15 +48,13 @@ def parse_state(raw: object) -> dict:
     chosen = raw.get("chosen_deployment")
     if not isinstance(chosen, str) or not chosen:
         raise ValueError("chosen_deployment")
-    ticket = raw.get("ticket")
-    if ticket is not None and (not isinstance(ticket, str) or not ticket):
-        raise ValueError("ticket")
     return {
         "version": version,
         "observed_at": observed,
         "max_age_seconds": max_age,
         "chosen_deployment": chosen,
-        "ticket": ticket if isinstance(ticket, str) else "",
+        "decision_id": raw.get("decision_id") if isinstance(raw.get("decision_id"), str) else "",
+        "session_id": raw.get("session_id") if isinstance(raw.get("session_id"), str) else "",
     }
 
 
@@ -63,6 +64,17 @@ def load_state(text: str) -> dict:
     except ValueError as exc:
         raise ValueError("state json") from exc
     return parse_state(raw)
+
+
+def fail_closed(candidates: list[str], reason: str) -> dict:
+    """Refuse every candidate with one stable reason."""
+    return {
+        "selected": None,
+        "eligible": [],
+        "rejected": {name: [reason] for name in candidates},
+        "reasons": [reason],
+        "state_version": 0,
+    }
 
 
 def evaluate(state: dict | None, candidates: list[str], now: datetime | None = None) -> dict:
@@ -76,10 +88,7 @@ def evaluate(state: dict | None, candidates: list[str], now: datetime | None = N
         "state_version": 0,
     }
     if state is None:
-        decision["reasons"] = [NO_STATE]
-        for name in candidates:
-            decision["rejected"][name] = [NO_STATE]
-        return decision
+        return fail_closed(candidates, NO_STATE)
     decision["state_version"] = state["version"]
     age = (now - state["observed_at"]).total_seconds()
     if age < -MAX_FUTURE_SECONDS:

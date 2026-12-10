@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Example smoke for controller-as-publisher alias state (path A).
-# NOT a full e2e: it only proves that calling /v1/routing/select publishes GET /v1/alias/state.
+# Example smoke for the controller decision path.
+# NOT a full e2e: it proves /v1/routing/select persists a decision and that the
+# request-scoped decision endpoint returns it for the same session.
 # Prerequisites:
 #   - quota-controller running with this tree's code (so /v1/alias/state is served)
 #   - QUOTA_ROUTER_AUTH__TOKEN set (matches server auth)
@@ -44,6 +45,18 @@ SCODE="$(echo "$STATE" | sed -n 's/^__HTTP_CODE__://p')"
 SJSON="$(echo "$STATE" | sed '/^__HTTP_CODE__:/d')"
 echo "HTTP $SCODE"
 echo "$SJSON"
+
+if command -v jq >/dev/null 2>&1; then
+  DECISION_ID="$(echo "$JSON" | jq -r '.decision.decision_id // empty')"
+  SESSION_ID="$(echo "$JSON" | jq -r '.decision.request.session_id // empty')"
+  if [[ -n "$DECISION_ID" && -n "$SESSION_ID" ]]; then
+    echo
+    echo "=== GET /v1/alias/decisions/$DECISION_ID?session_id=$SESSION_ID ==="
+    curl -sS -w "\n__HTTP_CODE__:%{http_code}\n" \
+      "$CONTROLLER_URL/v1/alias/decisions/$DECISION_ID?session_id=$SESSION_ID" \
+      -H "Authorization: Bearer $TOKEN"
+  fi
+fi
 
 # Basic sanity (non-fatal if jq missing)
 if command -v jq >/dev/null 2>&1; then

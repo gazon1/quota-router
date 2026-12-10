@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Vertical slice: verify retry and workers do not break the Go-chosen alias.
+"""LEGACY file-state harness for the previous global latest-state handoff.
+
+The production plugin now requires request-scoped decision metadata. This probe
+has not yet been converted to that contract; use the unit tests for current
+coverage.
+
+Vertical slice: verify retry and workers do not break the Go-chosen alias.
 
 Narrow scope (this slice only):
 - Go is the source of truth for the chosen alias/route decision. This harness

@@ -12,7 +12,7 @@ This is a bounded compatibility spike. The production routing mode stays manual 
 
 **Compatibility: Partial GO.** Codex Router can act as a Codex protocol/client adapter for routes that require translation, and the quota-router decision can remain the sole route-level policy owner for the quota-managed CommandCode alias routed through central LiteLLM.
 
-**Production integration: NO-GO.** The generic `openai-chat` custom endpoint was exercised with a real Codex CLI and a real LiteLLM process. Basic transport, streaming, tool calls and multi-turn work. A single real `fast` request also reached MiniMax with the alias-slice plugin accepting the controller's decision, using a static ticket header as a test transport. The exact decision ticket is still **not** propagated through a public request-scoped Codex Router hook, client cancellation did not propagate to the upstream, and the current publisher is not request-scoped. The full request-correlation criterion therefore remains NO-GO.
+**Production integration: NO-GO.** The generic `openai-chat` custom endpoint was exercised with a real Codex CLI and a real LiteLLM process. Basic transport, streaming, tool calls and multi-turn work. The deployment identity contract is fixed, and the real MiniMax and CommandCode provider legs were verified through central LiteLLM. The merged alias-slice plugin is request-scoped and requires `decision_id` plus `session_id` in request metadata; Codex Router does not propagate those fields. The full Codex Router → request-scoped LiteLLM path therefore remains NO-GO. Client cancellation also did not propagate to the upstream.
 
 The transport evidence is in [`codex-router-custom-endpoint-spike.md`](./codex-router-custom-endpoint-spike.md) and its [JSON fixture](./fixtures/codex-router/custom-endpoint-spike-report.json).
 
@@ -72,37 +72,29 @@ The spike verified the first three transport points:
 - The configured model ID reached LiteLLM and the upstream without silent renaming.
 - Streaming, tool calls and multi-turn history survived the path.
 
-It did **not** verify a production request-scoped ticket path. Codex Router still has no public request-scoped hook for `decision_ticket`. A **single-request test transport** can carry the ticket in a static provider header; LiteLLM exposes that header in request metadata and the plugin accepts an exact match. Without it, the real Codex CLI requests are rejected with `invalid_ticket` and the upstream is never called.
+It did **not** verify the merged request-scoped plugin path. That plugin fetches `GET /v1/alias/decisions/<decision_id>?session_id=<session_id>` and requires both identifiers in the LiteLLM request metadata. Codex Router has no public hook that forwards them, so the full chain fails closed before the upstream.
 
 The deployment identity contract was also corrected. LiteLLM builds `RoutingContext.candidate_models` from each deployment's `litellm_params.model`; the controller catalogue now carries an explicit `deployment` field, publishes that identity as `chosen_deployment`, and fails closed when an enabled alias lacks it. Tests read the real `fast` and `free-coding` entries from the production files and assert both deployments.
 
 `openai-chat` is a translation route, so Codex Router's own LiteLLM gateway and API forwarder sit before the custom endpoint. Pointing the custom endpoint at another LiteLLM therefore creates a second LiteLLM hop. The generic `openai-responses` provider is a direct Responses path (`api` only, no Codex Router gateway) and is the better candidate if the target supports `/v1/responses`; that path was not tested.
 
-## Decision ticket
+## Decision identity
 
-The quota-router side now supports an opaque decision ticket:
+The merged quota-router alias-slice contract is request-scoped:
 
-- Go creates the ticket with `newDecisionTicket`.
-- The alias decision document carries `ticket`.
-- The LiteLLM alias-slice plugin accepts `decision_ticket`, `alias_decision_ticket`, or `ticket` in request metadata and fails closed when the request ticket is missing or does not match the published ticket.
+- the Go decision carries `decision_id` and `session_id`;
+- the caller puts both in LiteLLM request metadata;
+- the plugin calls `GET /v1/alias/decisions/<decision_id>?session_id=<session_id>`;
+- the controller returns no decision for an unknown id, a stale decision, or a cross-session id;
+- missing or mismatched metadata fails closed.
 
-The alias-slice plugin tests now cover missing and mismatched tickets as fail-closed. The external Codex Router revision exposes no public hook for that ticket. A search of the pinned revision found no `decision_ticket`, `x-quota-router-decision-id`, or quota-router reference. The smallest upstream change is a public Codex Router to LiteLLM request metadata/header path that forwards the caller-supplied `decision_ticket` to LiteLLM’s routing plugin context.
+The external Codex Router revision exposes no public hook that forwards those identifiers. A search of the pinned revision found no `decision_id`, `session_id`, `decision_ticket`, or quota-router metadata path for the routed turn. The smallest upstream change is a public Codex Router to LiteLLM request metadata/header path that forwards the caller-supplied decision identity.
 
-## Single-document publisher is not request-scoped
+## Diagnostic latest state
 
-The current `Publisher` stores exactly one global latest `DecisionDoc`. That is enough for a sequential flow where the next inference request consumes the decision that was just published, but it is not a request-scoped correlation mechanism:
+`GET /v1/alias/state` still exposes one global latest `DecisionDoc` for diagnostics and compatibility, but it is **not** the enforcement source. The plugin does not use it; each request fetches the exact decision named by `decision_id` and `session_id`. The single-latest state therefore cannot leak a concurrent request's decision into this one.
 
-```text
-Request A → controller → ticket A → state A
-Request B → controller → ticket B → state B
-Request A → LiteLLM → ticket A
-                         latest state is B
-                         → reject (correct fail-closed behavior)
-```
-
-Request A is not served B's decision; it fails closed. The limitation is that the publisher cannot retain state A for request A once B has replaced it. No fallback to the latest document, ticket bypass, or weakened mismatch check is acceptable here.
-
-Request-scoped correlation is a separate architectural task. It needs a contract for lookup by unique ticket, a bounded TTL, and rules for ticket reuse and concurrent in-flight decisions. Until that exists, this ADR treats the single-latest publisher as suitable only for sequential or explicitly serialized traffic, not for production concurrency.
+The remaining limitation is purely at the Codex Router boundary: without the request-scoped identifiers in LiteLLM metadata, the merged plugin fails closed before the upstream is called.
 
 ## Failover and retries
 
@@ -121,7 +113,7 @@ These controls are configuration-level, not proof that no retry occurs after dis
 | 1 | Exact Codex Router commit/version, Codex client version and LiteLLM image digest are recorded | **PASS** | Pinned versions table and `docs/fixtures/codex-router/codex-router-spike-report.json` |
 | 2 | A request trace proves Codex request → Go decision → central LiteLLM → intended upstream deployment | **NO-GO** | No end-to-end Codex Router request trace was run |
 | 3 | Every quota-managed route uses the central LiteLLM; no Responses-native direct upstream bypass remains | **PARTIAL** | The quota-managed CommandCode alias is intended to use central LiteLLM; Responses-native routes still bypass LiteLLM and are outside the controlled set |
-| 4 | The exact Go decision ticket is propagated and validated for each inference request/turn | **NO-GO** | No public Codex Router hook exists; quota-router plugin support is present but unreachable from Codex Router |
+| 4 | The exact Go decision identity (`decision_id` + `session_id`) is propagated and validated for each inference request/turn | **NO-GO** | No public Codex Router hook exists for the request-scoped metadata; the merged plugin fails closed without it |
 | 5 | Codex Router cannot silently select another provider/model for managed routes | **PARTIAL** | Alias-slice enforcement limits LiteLLM requests to the Go-chosen deployment; no Codex Router path was tested |
 | 6 | Codex Router retries/failover are disabled or proven safe only before dispatch | **PARTIAL** | Configuration controls exist, but no full request/turn safety matrix was run |
 | 7 | Streaming, tool calls, reasoning fields, cancellation, long context, usage reporting and error propagation are tested | **NO-GO** | No such matrix was run for the Codex Router path |
@@ -135,7 +127,7 @@ These controls are configuration-level, not proof that no retry occurs after dis
 | 15 | Streaming, tool calls, multi-turn, reasoning and cancellation survive the path | **PARTIAL** | Streaming, tool calls and multi-turn passed; reasoning was dropped or rejected; cancellation did not abort the upstream. |
 | 16 | A local Ollama or LM Studio runtime works through the same Codex Router → LiteLLM chain | **NO-GO** | Neither runtime was installed or listening; not tested. |
 | 17 | The controller's `chosen_deployment` matches LiteLLM's candidate deployment identity | **PASS** | Explicit `deployment` field; `fast` and `free-coding` are cross-checked against `deploy/litellm-config.yaml`; publisher fails closed without it. |
-| 18 | One real alias reaches its real upstream and the plugin accepts the decision | **PASS for a single request with a static ticket header** | Real Codex CLI → Codex Router → central LiteLLM → controller → MiniMax `fast`; plugin selected `openai/MiniMax-M2.7`. |
+| 18 | One real alias reaches its real upstream and the request-scoped plugin accepts the decision | **NO-GO** | The transport and real provider legs were verified, but Codex Router does not forward `decision_id`/`session_id` metadata to the merged request-scoped plugin. |
 
 ## What is not proven here
 
@@ -151,4 +143,4 @@ These controls are configuration-level, not proof that no retry occurs after dis
 
 ## Follow-up
 
-The generic `openai-chat` transport is viable, but a static provider header is not request-scoped correlation. Replace it with a public per-request Codex Router ticket hook, then design ticket lookup with bounded TTL and reuse rules. Cancellation and reasoning preservation remain open. Try the direct `openai-responses` custom endpoint against quota-router LiteLLM `/v1/responses` to remove Codex Router's translation gateway from the path. Only after those are settled should the work decide between a supported extension point, an upstream change and a custom adapter, then rerun the full bounded matrix.
+The generic `openai-chat` transport is viable. Add a public Codex Router hook that forwards the request-scoped `decision_id` and `session_id` metadata to the merged LiteLLM plugin; without it the path remains fail-closed. Cancellation and reasoning preservation remain open. Try the direct `openai-responses` custom endpoint against quota-router LiteLLM `/v1/responses` to remove Codex Router's translation gateway from the path. Only after those are settled should the work decide between a supported extension point, an upstream change and a custom adapter, then rerun the full bounded matrix.

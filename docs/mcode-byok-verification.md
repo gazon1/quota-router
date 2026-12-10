@@ -16,6 +16,14 @@ The operator's running deployment was not touched. The acceptance run used a
 second compose project on its own ports (`14011`/`18091`), its own controller
 database and its own LiteLLM proxy.
 
+> **Compatibility note (alias-slice):** MCode sends the decision id only as the
+> `x-quota-router-decision-id` HTTP header. The implemented alias-slice plugin
+> requires `decision_id` and `session_id` in request-body metadata. MCode is
+> therefore **not compatible with enforced alias-slice** until it can emit those
+> fields. Run MCode against a proxy configuration with the alias-slice plugin
+> disabled, or add a launcher that sends request metadata. Do not weaken the
+> plugin to trust an arbitrary model field or a bare header.
+
 ## What was measured
 
 | What | Value |
@@ -222,6 +230,10 @@ So the run is attributable: `GET /v1/routing/decisions` holds the decision,
 and the usage row of the run names it. The row's own identity is still the
 proxy's (`request_id: proxy-<litellm call id>`), which is what makes the row
 exactly one per request.
+
+This header is a **diagnostic correlation only**. It is not a substitute for
+the request-scoped alias decision metadata. MCode's current header-only
+transport cannot pass enforced alias-slice; see the compatibility note above.
 
 The correlation is a **diagnostic claim, not a verified link**: the proxy
 cannot know whether the decision id is real, so the row may be joined to the

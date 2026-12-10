@@ -54,19 +54,9 @@
     "all_codex_router_routes_controlled": false,
     "responses_native_bypasses_litellm": true
   },
-  "ticket_propagation": {
-    "go_issues_ticket": true,
-    "decision_doc_carries_ticket": true,
-    "quota_router_plugin": "supports decision_ticket metadata keys",
-    "codex_router_public_hook": false,
-    "single_latest_publisher_request_scoped": false,
-    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_ticket",
-    "static_header_single_request_verified": true,
-    "request_scoped": false
-  },
   "production_integration_blockers": [
-    "no public request-scoped Codex Router ticket hook",
-    "single-latest publisher is not request-scoped",
+    "no public request-scoped Codex Router hook for decision_id and session_id",
+    "the generic LiteLLM path does not forward the request-scoped decision metadata",
     "cancellation does not abort the upstream",
     "reasoning_effort is dropped or rejected by the generic LiteLLM path",
     "local runtime path not tested"
@@ -87,23 +77,23 @@
     ],
     "model_discovery": "/models",
     "transport_verified": true,
-    "full_quota_managed_e2e_verified": true,
+    "full_quota_managed_e2e_verified": false,
     "verified_checks": [
       "Responses to Chat Completions conversion for generic openai-chat endpoint",
       "model ID reaches LiteLLM and the upstream without silent renaming",
       "streaming, tool calls and multi-turn history survive the path",
-      "real Codex CLI -> Codex Router -> central LiteLLM -> quota-controller -> MiniMax fast alias",
-      "plugin selected openai/MiniMax-M2.7 and did not reject the decision",
-      "free-coding identity openai/stealth/glyph-cluster:free was selected by the plugin; CommandCode returned 200 on retry"
+      "real Codex CLI -> Codex Router -> central LiteLLM -> MiniMax fast transport returned e2e-fast-ok before the request-scoped plugin merge",
+      "real CommandCode and MiniMax provider legs returned HTTP 200 through central LiteLLM"
     ],
     "open_checks": [
-      "request-scoped decision ticket reaches LiteLLM without global latest fallback",
+      "Codex Router forwards decision_id and session_id to LiteLLM request metadata",
+      "the merged request-scoped plugin accepts the decision through the full Codex Router chain",
       "client cancellation aborts the upstream request",
       "reasoning_effort is preserved or intentionally mapped",
       "local Ollama or LM Studio through LiteLLM"
     ],
     "evidence_report": "docs/fixtures/codex-router/custom-endpoint-spike-report.json",
-    "full_quota_managed_e2e_scope": "single real Codex CLI request with a static X-Decision-Ticket provider header",
+    "full_quota_managed_e2e_scope": "transport verified before the request-scoped plugin merge; the merged plugin acceptance path remains blocked",
     "request_scoped_e2e_verified": false
   },
   "local_models": {
@@ -127,5 +117,13 @@
       }
     },
     "test": "internal/config/deployment_identity_test.go reads config.example.yaml, the controller template and deploy/litellm-config.yaml"
+  },
+  "decision_identity": {
+    "go_issues_decision_id_and_session_id": true,
+    "decision_doc_carries_decision_id_and_session_id": true,
+    "quota_router_plugin": "request-scoped GET /v1/alias/decisions/<decision_id>?session_id=<session_id>",
+    "codex_router_public_hook": false,
+    "latest_diagnostic_state_is_enforcement_source": false,
+    "smallest_upstream_change": "add a public Codex Router to LiteLLM request metadata/header path that forwards decision_id and session_id"
   }
 }

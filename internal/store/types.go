@@ -122,6 +122,7 @@ const (
 	OutcomeUnknown Outcome = "UNKNOWN"
 )
 
+func (o Outcome) Valid() bool { return o.valid() }
 func (o Outcome) valid() bool {
 	switch o {
 	case OutcomeSuccess, OutcomeFailedBeforeFirstToken, OutcomePartialStream, OutcomeCancelled, OutcomeAmbiguous, OutcomeUnknown:
@@ -178,6 +179,7 @@ const (
 	ErrorUnknown        ErrorClass = "unknown"
 )
 
+func (e ErrorClass) Valid() bool { return e.valid() }
 func (e ErrorClass) valid() bool {
 	switch e {
 	case ErrorTimeout, ErrorRateLimited, ErrorAuth, ErrorInvalidRequest, ErrorProvider, ErrorNetwork, ErrorUnknown:
@@ -254,8 +256,12 @@ type UsageRecord struct {
 	// always stores the current version, and an event stored under another
 	// version is a disagreement rather than a duplicate.
 	SchemaVersion int
-	Provider      string
-	Model         string
+	// ID is the store's row identifier for deterministic ordering and cursor
+	// pagination. It is not part of the canonical telemetry contract and is
+	// not serialized by the HTTP API.
+	ID       int64
+	Provider string
+	Model    string
 	// TaskClass is the bounded class of work the request described, when the
 	// reporter named one. The vocabulary belongs to the routing request
 	// contract, so an unknown value is rejected before it is stored.
@@ -542,6 +548,10 @@ func (h HealthRecord) Validate() error {
 // RoutingDecisionRecord is one persisted routing decision: the route telemetry
 // side of the event contract (issue #23).
 type RoutingDecisionRecord struct {
+	// ID is the stored row id. It is also the per-decision handoff version:
+	// requests read one decision at a time, so it is a positive version field,
+	// not a global ordering compared across sessions.
+	ID            int64
 	DecisionID    string
 	PolicyVersion string
 	SessionID     string
@@ -558,6 +568,10 @@ type RoutingDecisionRecord struct {
 	RequestedProvider string
 	SelectedAlias     string
 	SelectedProvider  string
+	// SelectedDeployment is the deployment identity chosen when the decision
+	// was made. The alias handoff enforces this value, not a newer catalogue
+	// mapping of the alias.
+	SelectedDeployment string
 	// SelectedReasonCode is the stable code of the policy result that chose
 	// the route; SelectedReason is the prose beside it.
 	SelectedReasonCode string

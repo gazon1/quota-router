@@ -98,3 +98,81 @@ func TestUsageQueryFiltersAndLimits(t *testing.T) {
 	require.NoError(t, err, "QueryUsageRecords")
 	assert.Len(t, got, 3)
 }
+
+// A keyset cursor must compare in the same fixed-width timestamp form the
+// usage columns store. Otherwise RFC 3339Nano's shortened fractional part makes
+// rows with the same observation time look newer than the cursor and drops them.
+func TestUsagePageCursorUsesStoredTimestampFormat(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	records := []UsageRecord{
+		{RequestID: "same-1", Attempt: 1, Provider: "p", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: base},
+		{RequestID: "same-2", Attempt: 1, Provider: "p", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: base},
+		{RequestID: "same-3", Attempt: 1, Provider: "p", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: base},
+		{RequestID: "fraction-1", Attempt: 1, Provider: "p", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: base.Add(123 * time.Millisecond)},
+		{RequestID: "fraction-2", Attempt: 1, Provider: "p", Source: "agent", Outcome: OutcomeSuccess, ObservedAt: base.Add(123*time.Millisecond + 456*time.Nanosecond)},
+	}
+	for _, rec := range records {
+		require.NoError(t, s.SaveUsageRecord(ctx, rec), "SaveUsageRecord %s", rec.RequestID)
+	}
+
+	type cursor struct {
+		observedAt time.Time
+		id         int64
+	}
+	var (
+		seen  []string
+		after *cursor
+	)
+	for {
+		q := UsageQuery{Limit: 1}
+		if after != nil {
+			q.CursorObservedAt = after.observedAt
+			q.CursorID = after.id
+			q.HasCursor = true
+		}
+		page, err := s.QueryUsagePage(ctx, q)
+		require.NoError(t, err, "QueryUsagePage")
+		require.LessOrEqual(t, len(page.Records), 1)
+		if len(page.Records) == 0 {
+			assert.False(t, page.HasMore)
+			break
+		}
+		last := page.Records[len(page.Records)-1]
+		seen = append(seen, last.RequestID)
+		after = &cursor{observedAt: last.ObservedAt, id: last.ID}
+		if !page.HasMore {
+			break
+		}
+	}
+
+	assert.Equal(t, []string{"fraction-2", "fraction-1", "same-3", "same-2", "same-1"}, seen,
+		"each row must appear once in deterministic order")
+}
+
+// The page read uses an internal lookahead row for has-more detection without
+// exposing an overfetch flag on UsageQuery.
+func TestUsagePageUsesLookaheadWithoutReturningIt(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	base := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	for i := range 3 {
+		require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{
+			RequestID: "r-" + string(rune('a'+i)), Attempt: 1, Provider: "p", Source: "agent",
+			Outcome: OutcomeSuccess, ObservedAt: base.Add(time.Duration(i) * time.Second),
+		}), "SaveUsageRecord")
+	}
+
+	page, err := s.QueryUsagePage(ctx, UsageQuery{Limit: 2})
+	require.NoError(t, err, "QueryUsagePage")
+	assert.Len(t, page.Records, 2, "the lookahead row was returned")
+	assert.True(t, page.HasMore, "hasMore")
+
+	page, err = s.QueryUsagePage(ctx, UsageQuery{Limit: 3})
+	require.NoError(t, err, "QueryUsagePage")
+	assert.Len(t, page.Records, 3)
+	assert.False(t, page.HasMore, "hasMore")
+}

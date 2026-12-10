@@ -73,6 +73,7 @@ type RoutingDecision struct {
 	SelectedReasonCode *string
 	SelectedReason     *string
 	AffinityExpiresAt  *string
+	SelectedDeployment *string
 }
 
 type RoutingDecisionCandidate struct {

@@ -2,8 +2,11 @@ package application
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -100,140 +103,187 @@ func (r *recordingOutcome) CommitRouteOutcome(_ context.Context, o store.RouteOu
 	return nil
 }
 
-// The production transactional path must carry one ticket through every
-// representation of the decision: the returned Decision, the stored audit
-// payload and the alias DecisionDoc committed in the same SQLite transaction.
-func TestTransactionalRouteCarriesOneTicketAcrossDecisionAuditAndDoc(t *testing.T) {
-	ctx := context.Background()
-	st := openStore(t)
-
-	now := time.Now().UTC()
-	require.NoError(t, st.SavePollResult(ctx, store.PollResult{
-		Provider:    "commandcode",
-		Snapshot:    quotaSnap("commandcode", store.QuotaAvailable, 80),
-		Health:      healthRec("commandcode", store.Healthy),
-		AttemptedAt: now,
-		SuccessAt:   &now,
-	}))
-
-	cfg := testConfig()
-	pub := aliasstate.NewPublisher().WithStore(st)
-	require.NoError(t, pub.Rehydrate(ctx))
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, st, st).WithRouteOutcome(st)
-	svc.SetAliasPublisher(pub)
-
-	decision, err := svc.Route(ctx, routeReq("s1"))
-	require.NoError(t, err)
-	require.NotEmpty(t, decision.Ticket, "the returned decision has no ticket")
-
-	doc := pub.Get()
-	require.NotNil(t, doc, "the committed alias doc is not served")
-	assert.Equal(t, decision.Ticket, doc.Ticket, "Decision and served DecisionDoc tickets differ")
-
-	raw, ok, err := st.ControllerState(ctx, aliasstate.StateKey)
-	require.NoError(t, err)
-	require.True(t, ok, "the transactional alias doc was not persisted")
-	var persisted aliasstate.DecisionDoc
-	require.NoError(t, json.Unmarshal([]byte(raw), &persisted))
-	assert.Equal(t, decision.Ticket, persisted.Ticket, "persisted DecisionDoc ticket differs")
-
-	records, err := st.LatestRoutingDecisions(ctx, 10)
-	require.NoError(t, err)
-	require.Len(t, records, 1, "the transactional audit row was not persisted")
-	var auditPayload routing.Decision
-	require.NoError(t, json.Unmarshal([]byte(records[0].Payload), &auditPayload))
-	assert.Equal(t, decision.Ticket, auditPayload.Ticket, "audit payload ticket differs")
-	assert.Equal(t, decision.DecisionID, auditPayload.DecisionID, "audit payload names another decision")
+// togglableOutcome fails while failing is set, like a store whose transaction
+// cannot commit.
+type togglableOutcome struct {
+	failing bool
+	calls   int
 }
 
-// A CSPRNG failure must abort routing before the transactional outcome is
-// committed, so no empty or uncorrelated ticket is published.
-func TestDecisionTicketGenerationFailureStopsBeforePublish(t *testing.T) {
-	svc, _, aff, dec := newTestService()
+type countingOutcome struct {
+	inner RouteOutcomeCommitter
+	calls int
+}
+
+func (c *countingOutcome) CommitRouteOutcome(ctx context.Context, o store.RouteOutcome) error {
+	c.calls++
+	return c.inner.CommitRouteOutcome(ctx, o)
+}
+
+func (t *togglableOutcome) CommitRouteOutcome(context.Context, store.RouteOutcome) error {
+	t.calls++
+	if t.failing {
+		return errors.New("commit failed")
+	}
+	return nil
+}
+
+// A failed transactional commit must not move the publisher: it keeps serving
+// the last committed doc, and a retry after recovery advances the version by
+// exactly one.
+func TestRouteOutcomeRollbackKeepsPublisherAndRetryAdvancesOnce(t *testing.T) {
+	svc, _, _, _ := newTestService()
 	pub := aliasstate.NewPublisher()
 	svc.SetAliasPublisher(pub)
-	committed := &recordingOutcome{}
-	svc.WithRouteOutcome(committed)
-	svc.newTicket = func() (string, error) {
-		return "", errors.New("entropy unavailable")
+	outcome := &togglableOutcome{}
+	svc.WithRouteOutcome(outcome)
+
+	committed := aliasstate.DecisionDoc{
+		ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "openai/old",
 	}
-	obs := &fakeObserver{}
-	svc.SetObserver(obs)
+	require.NoError(t, pub.Publish(context.Background(), committed))
+	before := pub.Get()
 
-	decision, err := svc.Route(context.Background(), routeReq("s1"))
-	require.Error(t, err, "routing succeeded without a ticket")
-	assert.Contains(t, err.Error(), "entropy unavailable")
-	assert.Empty(t, decision.Ticket)
+	outcome.failing = true
+	_, err := svc.Route(context.Background(), routeReq("s1"))
+	require.Error(t, err)
 
-	assert.Equal(t, 0, committed.calls, "the outcome was committed despite ticket failure")
-	assert.Empty(t, aff.m, "a pin was written despite ticket failure")
-	assert.Empty(t, dec.records, "an audit row was written despite ticket failure")
-	assert.Nil(t, pub.Get(), "a decision was published despite ticket failure")
-	require.Len(t, obs.decisions, 1)
-	assert.Equal(t, "error", obs.decisions[0].outcome)
+	after := pub.Get()
+	require.NotNil(t, after)
+	assert.Equal(t, before.Version, after.Version, "a failed commit must not advance the version")
+	assert.Equal(t, "openai/old", after.ChosenDeployment)
+
+	outcome.failing = false
+	_, err = svc.Route(context.Background(), routeReq("s1"))
+	require.NoError(t, err)
+	assert.Equal(t, before.Version+1, pub.Get().Version, "the retry must advance exactly one version")
 }
 
-// The handoff document must publish LiteLLM's deployment identity
-// (litellm_params.model), not the public model_name or routing alias. RoutingContext
-// candidate_models carries the deployment identity, so the plugin can match it
-// only when these two values come from the same namespace.
-func TestAliasDecisionDocUsesLiteLLMDeploymentIdentity(t *testing.T) {
+// The transactional path with the real SQLite store, real publisher and real
+// RouteService. A trigger aborts the candidate insert after the decision row,
+// proving that every part of the outcome rolls back and that the retry commits
+// one complete outcome and one publisher version.
+func TestRouteOutcomeIsAtomicThroughRealStoreAndPublisher(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "outcome.db")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := store.Open(store.Config{Path: path, BusyTimeout: 5 * time.Second}, log)
+	require.NoError(t, err)
+	defer st.Close()
+	require.NoError(t, st.Migrate(ctx))
+
+	cfg := testConfig()
+	cfg.Performance.Enabled = true
+	cfg.Performance.Metric = "total_latency"
+	cfg.Performance.Window = time.Hour
+	cfg.Performance.MaxAge = time.Hour
+	cfg.Performance.MinSamples = 1
+	cfg.Performance.SustainedWindow = time.Minute
+	cfg.Performance.Cooldown = time.Minute
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), st, st)
+	pub := aliasstate.NewPublisher().WithStore(st)
+	svc.SetAliasPublisher(pub)
+	outcome := &countingOutcome{inner: st}
+	svc.WithPerformance(st).WithRouteOutcome(outcome)
+
+	_, err = svc.Route(ctx, routeReq("initial"))
+	require.NoError(t, err)
+	before := pub.Get()
+	require.NotNil(t, before)
+	rawBefore, ok, err := st.ControllerState(ctx, aliasstate.StateKey)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// The trigger fails after the decision row and before the alias state write,
+	// which is the middle of the real transaction.
+	faultDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	require.NoError(t, err)
+	defer faultDB.Close()
+	_, err = faultDB.ExecContext(ctx, `
+		CREATE TRIGGER fail_outcome
+		BEFORE INSERT ON routing_decision_candidates
+		WHEN NEW.alias = 'cc-coding'
+		BEGIN SELECT RAISE(ABORT, 'forced outcome failure'); END;`)
+	require.NoError(t, err)
+
+	_, err = svc.Route(ctx, routeReq("failed-session"))
+	require.Error(t, err, "the forced transaction failure was reported as success")
+	assert.Equal(t, 2, outcome.calls, "a failed outcome was retried instead of returning the transaction error")
+	afterFailure := pub.Get()
+	require.NotNil(t, afterFailure)
+	assert.Equal(t, before.Version, afterFailure.Version, "a failed commit moved the publisher")
+	rawAfterFailure, ok, err := st.ControllerState(ctx, aliasstate.StateKey)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, rawBefore, rawAfterFailure, "a failed commit changed the alias state")
+
+	decisions, err := st.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err)
+	assert.Len(t, decisions, 1, "the failed decision was persisted")
+	_, ok, err = st.SessionAffinity(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "the failed outcome persisted affinity")
+	_, ok, err = st.PerformanceSession(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "the failed outcome persisted performance state")
+
+	_, err = faultDB.ExecContext(ctx, `DROP TRIGGER fail_outcome`)
+	require.NoError(t, err)
+	decision, err := svc.Route(ctx, routeReq("failed-session"))
+	require.NoError(t, err)
+	require.NotEmpty(t, decision.DecisionID)
+	assert.Equal(t, before.Version+1, pub.Get().Version, "the retry did not advance exactly one version")
+
+	pin, ok, err := st.SessionAffinity(ctx, "failed-session")
+	require.NoError(t, err)
+	require.True(t, ok, "the retry did not persist affinity")
+	assert.Equal(t, decision.SelectedAlias, pin.Alias)
+	_, ok, err = st.PerformanceSession(ctx, "failed-session")
+	require.NoError(t, err)
+	assert.True(t, ok, "the retry did not persist performance state")
+	decisions, err = st.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, decisions, 2)
+	model, ok := cfg.Catalogue().Model(decision.SelectedAlias)
+	require.True(t, ok)
+	assert.Equal(t, model.Deployment, pub.Get().ChosenDeployment)
+	assert.Equal(t, decision.DecisionID, pub.Get().DecisionID, "the retry's alias state names another decision")
+}
+
+// The request-scoped handoff must publish LiteLLM's deployment identity
+// (litellm_params.model), not the public model_name or routing alias.
+func TestSelectedDeploymentUsesLiteLLMIdentity(t *testing.T) {
 	cfg := testConfig()
 	cfg.LiteLLM.ModelAliases["fast"] = config.Model{
-		Model:      "minimax/MiniMax-M2.7",
-		Deployment: "openai/MiniMax-M2.7",
-		Capabilities: config.Capabilities{
-			Streaming:   config.CapabilitySupported,
-			ToolCalling: config.CapabilitySupported,
-		},
+		Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7",
 	}
 	cfg.LiteLLM.ModelAliases["free-coding"] = config.Model{
-		Model:      "commandcode/stealth/glyph-cluster:free",
-		Deployment: "openai/stealth/glyph-cluster:free",
-		Capabilities: config.Capabilities{
-			Streaming:   config.CapabilitySupported,
-			ToolCalling: config.CapabilitySupported,
-		},
+		Model: "commandcode/stealth/glyph-cluster:free", Deployment: "openai/stealth/glyph-cluster:free",
 	}
-	svc, _, _, _ := newTestServiceWith(cfg)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()},
+		&fakeState{}, &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
 	for alias, want := range map[string]string{
 		"fast":        "openai/MiniMax-M2.7",
 		"free-coding": "openai/stealth/glyph-cluster:free",
 	} {
-		doc, err := svc.aliasDecisionDoc(routing.Decision{
-			SelectedAlias: alias,
-			Ticket:        "ticket-" + alias,
-		})
+		got, err := svc.selectedDeployment(routing.Decision{SelectedAlias: alias})
 		require.NoError(t, err)
-		assert.Equal(t, want, doc.ChosenDeployment, "alias %s published the wrong deployment identity", alias)
+		assert.Equal(t, want, got, "alias %s published the wrong deployment identity", alias)
 	}
 }
 
-// Publishing must fail closed when an alias has no explicit LiteLLM deployment
-// identity. Falling back to the public model name reintroduces the namespace
-// mismatch the deployment field exists to prevent.
-func TestAliasDecisionDocRejectsMissingDeploymentIdentity(t *testing.T) {
+func TestSelectedDeploymentFailsClosedWithoutCatalogIdentity(t *testing.T) {
 	cfg := testConfig()
-	cfg.LiteLLM.ModelAliases["cc-coding"] = config.Model{
-		Model: "commandcode/glyph:free",
-	}
-	svc, _, _, _ := newTestServiceWith(cfg)
+	cfg.LiteLLM.ModelAliases["missing-deployment"] = config.Model{Model: "minimax/MiniMax-M2.7"}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()},
+		&fakeState{}, &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
-	_, err := svc.aliasDecisionDoc(routing.Decision{
-		SelectedAlias: "cc-coding",
-		Ticket:        "ticket-missing-deployment",
-	})
+	_, err := svc.selectedDeployment(routing.Decision{SelectedAlias: "missing-deployment"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "deployment identity")
-}
 
-func TestAliasDecisionDocRejectsUnknownAlias(t *testing.T) {
-	svc, _, _, _ := newTestService()
-	_, err := svc.aliasDecisionDoc(routing.Decision{
-		SelectedAlias: "not-in-the-catalogue",
-		Ticket:        "ticket-unknown-alias",
-	})
+	_, err = svc.selectedDeployment(routing.Decision{SelectedAlias: "not-in-catalogue"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in the catalogue")
 }

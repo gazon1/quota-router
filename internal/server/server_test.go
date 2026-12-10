@@ -258,12 +258,24 @@ func (f *fakeStore) LatestRoutingDecisions(_ context.Context, limit int) ([]stor
 	return out, nil
 }
 
+func (f *fakeStore) RoutingDecisionForSession(_ context.Context, decisionID, sessionID string) (store.RoutingDecisionRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.decisions) - 1; i >= 0; i-- {
+		rec := f.decisions[i]
+		if rec.DecisionID == decisionID && rec.SessionID == sessionID {
+			return rec, true, nil
+		}
+	}
+	return store.RoutingDecisionRecord{}, false, nil
+}
+
 func testRoutingConfig() config.Config {
 	cfg := config.Default()
 	on := true
 	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"cc-coding": {Model: "commandcode/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
-		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
+		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
+		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
@@ -976,6 +988,47 @@ func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
+}
+
+func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
+	now := time.Now().UTC()
+	st := &fakeStore{decisions: []store.RoutingDecisionRecord{
+		{ID: 1, DecisionID: "dec-a", SessionID: "session-a", SelectedAlias: "mm-fast", SelectedDeployment: "openai/MiniMax-M2.7", CreatedAt: now},
+		{ID: 2, DecisionID: "dec-b", SessionID: "session-b", SelectedAlias: "cc-coding", SelectedDeployment: "openai/glyph:free", CreatedAt: now},
+		{ID: 3, DecisionID: "dec-legacy", SessionID: "session-a", SelectedAlias: "mm-fast", CreatedAt: now},
+	}}
+	srv := New(nil, Options{Config: testRoutingConfig(), AuthToken: testRoutingToken, Decisions: st})
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testRoutingToken)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	w := get("/v1/alias/decisions/dec-a?session_id=session-a")
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	var doc aliasstate.DecisionDoc
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+	assert.Equal(t, "dec-a", doc.DecisionID)
+	assert.Equal(t, "session-a", doc.SessionID)
+	assert.Equal(t, "openai/MiniMax-M2.7", doc.ChosenDeployment)
+
+	// The same decision id with another session is absent, not merely filtered
+	// by the plugin after it was returned.
+	w = get("/v1/alias/decisions/dec-a?session_id=session-b")
+	assert.Equal(t, http.StatusNotFound, w.Code, "body=%s", w.Body.String())
+
+	w = get("/v1/alias/decisions/dec-b?session_id=session-b")
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+	assert.Equal(t, "openai/glyph:free", doc.ChosenDeployment)
+
+	// A legacy row has no deployment identity captured at decision time. It
+	// must not be resolved against today's catalogue.
+	w = get("/v1/alias/decisions/dec-legacy?session_id=session-a")
+	assert.Equal(t, http.StatusConflict, w.Code, "body=%s", w.Body.String())
 }
 
 // failingAliasStore is a controller_state surface whose writes always fail.

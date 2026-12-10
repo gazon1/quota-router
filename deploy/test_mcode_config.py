@@ -145,6 +145,14 @@ class ConfigFileTest(unittest.TestCase):
         text = self.write("fast", "5e0224dc5a8fa62cb6e82aaf")
         self.assertIn("x-quota-router-decision-id: \"5e0224dc5a8fa62cb6e82aaf\"", text)
 
+    def test_the_legacy_mcode_transport_is_header_only(self):
+        # The alias-slice plugin requires request-body metadata. MCode's only
+        # supported transport is options.headers, so this configuration must
+        # be used with alias-slice disabled until MCode can send metadata.
+        text = self.write("fast", "5e0224dc5a8fa62cb6e82aaf")
+        self.assertNotIn("metadata:", text)
+        self.assertIn("headers:", text)
+
     def test_an_unusable_alias_never_reaches_the_file(self):
         for alias in UNUSABLE_ALIASES:
             with self.subTest(alias=alias):

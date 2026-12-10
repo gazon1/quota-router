@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,12 +13,13 @@ func outcomeFixture() RouteOutcome {
 	now := time.Now().UTC()
 	return RouteOutcome{
 		Decision: RoutingDecisionRecord{
-			DecisionID:    "d-1",
-			PolicyVersion: "1",
-			SessionID:     "s1",
-			SelectedAlias: "cc-coding",
-			Payload:       `{"x":1}`,
-			CreatedAt:     now,
+			DecisionID:         "d-1",
+			PolicyVersion:      "1",
+			SessionID:          "s1",
+			SelectedAlias:      "cc-coding",
+			SelectedDeployment: "commandcode/glyph:free",
+			Payload:            `{"x":1}`,
+			CreatedAt:          now,
 		},
 		Affinity: &SessionAffinity{
 			SessionID: "s1", Alias: "cc-coding",
@@ -44,6 +43,16 @@ func TestCommitRouteOutcomeWritesEverything(t *testing.T) {
 	decisions, err := s.LatestRoutingDecisions(ctx, 10)
 	require.NoError(t, err)
 	assert.Len(t, decisions, 1)
+	assert.Equal(t, "commandcode/glyph:free", decisions[0].SelectedDeployment)
+
+	rec, ok, err := s.RoutingDecisionForSession(ctx, "d-1", "s1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, decisions[0].ID, rec.ID)
+	assert.Equal(t, "commandcode/glyph:free", rec.SelectedDeployment)
+	_, ok, err = s.RoutingDecisionForSession(ctx, "d-1", "other-session")
+	require.NoError(t, err)
+	assert.False(t, ok, "a decision id was readable through another session")
 
 	pin, ok, err := s.SessionAffinity(ctx, "s1")
 	require.NoError(t, err)
@@ -61,26 +70,16 @@ func TestCommitRouteOutcomeWritesEverything(t *testing.T) {
 	assert.Equal(t, `{"version":1}`, raw)
 }
 
-// A failure of the last write of the outcome rolls back the earlier ones: no
-// audit row and no pin survive a decision that could not be committed.
+// A failure inside the outcome rolls back every part of it: none of the four
+// writes survives. The failure is a candidate row that violates its CHECK
+// constraint, which the transaction hits after the decision row was inserted.
 func TestCommitRouteOutcomeIsAtomic(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "atomic.db")
-	s, err := Open(Config{Path: path, BusyTimeout: 5 * time.Second}, testLog())
-	require.NoError(t, err)
-	defer s.Close()
-	require.NoError(t, s.Migrate(context.Background()))
+	s, _ := openMigrated(t)
 	ctx := context.Background()
 
-	// A second connection to the same file drops controller_state, so the alias
-	// write at the end of the transaction fails after the decision and the pin
-	// were already written inside it.
-	other, err := sql.Open("sqlite", path)
-	require.NoError(t, err)
-	defer other.Close()
-	_, err = other.Exec("DROP TABLE controller_state")
-	require.NoError(t, err)
-
-	require.Error(t, s.CommitRouteOutcome(ctx, outcomeFixture()))
+	bad := outcomeFixture()
+	bad.Decision.Candidates = []RoutingDecisionCandidate{{Ordinal: 0, Alias: "x", Provider: "y", ReasonCode: "z"}}
+	require.Error(t, s.CommitRouteOutcome(ctx, bad), "an unwritable candidate must fail the transaction")
 
 	decisions, err := s.LatestRoutingDecisions(ctx, 10)
 	require.NoError(t, err)
@@ -88,5 +87,14 @@ func TestCommitRouteOutcomeIsAtomic(t *testing.T) {
 
 	_, ok, err := s.SessionAffinity(ctx, "s1")
 	require.NoError(t, err)
-	assert.False(t, ok, "no pin may survive a rolled-back outcome")
+	assert.False(t, ok, "the pin of a rolled-back outcome must not persist")
+
+	_, ok, err = s.PerformanceSession(ctx, "s1")
+	require.NoError(t, err)
+	assert.False(t, ok, "the hysteresis of a rolled-back outcome must not persist")
+
+	raw, ok, err := s.ControllerState(ctx, "alias_state")
+	require.NoError(t, err)
+	assert.False(t, ok, "the alias state of a rolled-back outcome must not persist")
+	assert.Empty(t, raw)
 }

@@ -1,13 +1,14 @@
-# Opt-in override: wire LiteLLM to the Go alias decision publisher (issue #146).
-# Usage (only when Go publisher is reachable):
+# Harness override: point LiteLLM at the standalone Go sidecar publisher instead
+# of the production controller. The default Compose configuration already uses
+# the controller path; this override exists for the sidecar harness only.
+# Usage (only when the sidecar publisher is reachable):
 #   docker compose -f compose.yaml -f compose.alias-slice.override.yaml up -d
 #
-# This keeps the pinned LiteLLM image and does NOT change the default compose.
 # The plugin fails closed when ALIAS_GO_URL is unset/unreachable.
 #
 # The alias-publisher sidecar reads real poll cycles + session_affinity from the
 # controller sqlite DB (shared volume, WAL) and publishes DecisionDoc via the
-# real routing.Selector. It is the Go source-of-truth decision publisher.
+# real routing.Selector. It is a harness publisher, not the production authority.
 
 services:
   alias-publisher:
@@ -47,9 +48,10 @@ services:
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
       QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
-      # Go decision publisher endpoint (HTTP). Points at the alias-publisher sidecar.
+      # Go decision publisher endpoint (HTTP). The plugin reads the decision
+      # named by request metadata from the alias-publisher sidecar.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://alias-publisher:8090}
-      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
+      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

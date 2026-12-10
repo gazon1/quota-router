@@ -214,50 +214,31 @@ The contract is now explicit:
   `deploy/litellm-config.yaml` and asserts those exact pairs, including both
   the alias entry and the public model_id entry.
 
-## quota-controller correlation
+## Request-scoped alias handoff
 
-A real quota-controller route call selected `fast` and published:
+The merged quota-router plugin is request-scoped. It requires `decision_id` and
+`session_id` in the LiteLLM request metadata, fetches
+`GET /v1/alias/decisions/<decision_id>?session_id=<session_id>`, and fails
+closed when either identifier is missing, unknown, stale, or belongs to another
+session.
 
-```json
-{
-  "version": 1,
-  "chosen_deployment": "openai/MiniMax-M2.7",
-  "ticket": "fcd481c89df632482589b53837e68295",
-  "max_age_seconds": 90
-}
+The deployment identity contract was verified against the real catalogue:
+
+```text
+fast        -> minimax/MiniMax-M2.7                 -> openai/MiniMax-M2.7
+free-coding -> commandcode/stealth/glyph-cluster:free -> openai/stealth/glyph-cluster:free
 ```
 
-The single-request E2E then used the real Codex CLI, Codex Router, the
-controller-backed LiteLLM and the real MiniMax upstream. The generic provider
-carried the published ticket in a static `X-Decision-Ticket` header. The pinned
-LiteLLM exposes inbound headers under `metadata["headers"]`; the plugin accepts
-an exact-match header ticket as a transport fallback without weakening the
-published-ticket check.
+The real Codex CLI → Codex Router → central LiteLLM → MiniMax/CommandCode
+transport was exercised before the request-scoped plugin merge. After the merge,
+the full chain still fails closed: Codex Router does not forward
+`decision_id`/`session_id` to LiteLLM, so the request-scoped plugin has no
+decision to fetch.
 
-Result:
-
-- Codex CLI exited 0 and returned `e2e-fast-ok`;
-- the plugin audit showed candidate and selected deployment
-  `openai/MiniMax-M2.7`, with no rejection;
-- the request reached the real MiniMax upstream.
-
-The `free-coding` identity was checked separately: the plugin accepted
-`openai/stealth/glyph-cluster:free`; the first real upstream attempt returned a
-transient 429, and a retry returned HTTP 200 from CommandCode.
-
-This is a **single-request test transport**, not request-scoped correlation.
-Without the static header, the same Codex Router chain still fails closed:
-
-- Codex CLI exited 1 after 5 reconnect attempts;
-- the pinned LiteLLM plugin recorded `invalid_ticket` for every attempt;
-- the upstream was never called.
-
-The reason is structural: Codex Router has no public request-scoped hook for
-`decision_ticket`. A static provider header or a global latest document cannot
-solve concurrent-request correlation. The single-latest publisher limitation
-was also reproduced directly: after state B (`ticket-b`) replaced state A
-(`ticket-a`), ticket A was rejected with no upstream call, while ticket B
-succeeded.
+A real controller decision published with the fixed identity was also checked:
+the controller selected `fast` and stored `selected_deployment =
+openai/MiniMax-M2.7`. The request-scoped plugin path itself is covered by the
+pinned-image request-scoped E2E in `deploy/litellm-alias-slice/e2e/`.
 
 ## Translation path and a second LiteLLM
 
@@ -275,16 +256,16 @@ Pointing that custom endpoint at another LiteLLM therefore creates a second Lite
 With the alias plugin and the pinned LiteLLM image, both configured providers
 were exercised:
 
-- **MiniMax** (`fast` → `openai/MiniMax-M2.7`): the full real Codex CLI →
-  Codex Router → central LiteLLM → controller → MiniMax request returned
-  `e2e-fast-ok`; the plugin selected the deployment.
+- **MiniMax** (`fast` → `openai/MiniMax-M2.7`): the real Codex CLI →
+  Codex Router → central LiteLLM → MiniMax transport returned `e2e-fast-ok`
+  before the request-scoped plugin merge.
 - **CommandCode** (`free-coding` → `openai/stealth/glyph-cluster:free`): the
-  controller published the free-coding decision, the plugin selected the
-  deployment, and the first upstream attempt returned a transient 429; a retry
-  returned HTTP 200 from CommandCode.
+  central LiteLLM/provider leg returned HTTP 200 on retry; the first attempt
+  returned a transient 429.
 
-The MiniMax run proves the single-request Codex Router path. The CommandCode run
-proves the production deployment identity and provider leg.
+These prove the transport and provider legs. They do not prove the merged
+request-scoped plugin path through Codex Router, which still lacks the
+`decision_id`/`session_id` metadata hook.
 
 ## Configuration finding
 
@@ -303,9 +284,9 @@ Ollama was not installed, `127.0.0.1:11434` was not listening and LM Studio was 
 - **Custom endpoint transport: GO** for the tested `openai-chat` path.
 - **Deployment identity contract: GO** for the real `fast` and `free-coding` deployments.
 - **Streaming/tools/multi-turn: GO**.
-- **Single-request quota-controller E2E: GO** with a static ticket header.
+- **Single-request quota-controller E2E through Codex Router: NO-GO** because the merged plugin requires `decision_id`/`session_id` metadata that Codex Router does not forward.
 - **Cancellation: NO-GO** until abort propagation is verified across all hops.
-- **Request-scoped quota-controller correlation: NO-GO** until Codex Router exposes a per-request ticket hook and the single-latest publisher is replaced by ticket lookup with TTL.
+- **Identity contract: GO** for the real `fast` and `free-coding` deployments.
 - **Local models: NOT TESTED**.
 
-The custom endpoint does not require a new protocol adapter for the basic transport. It also does not remove the request-scoped correlation blocker.
+The custom endpoint does not require a new protocol adapter for the basic transport. It still needs a Codex Router metadata hook for the request-scoped decision identity.

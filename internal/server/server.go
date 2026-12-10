@@ -30,6 +30,19 @@ type DecisionStore interface {
 	LatestRoutingDecisions(ctx context.Context, limit int) ([]store.RoutingDecisionRecord, error)
 }
 
+// DecisionReader is the request-scoped handoff read: a decision id is only
+// usable with the session that owns it.
+type DecisionReader interface {
+	RoutingDecisionForSession(ctx context.Context, decisionID, sessionID string) (store.RoutingDecisionRecord, bool, error)
+}
+
+// UsageReader reads bounded request-attempt history. store.Store implements it.
+// Pagination is part of the contract: a reader must be able to return one
+// bounded page and say whether a further page exists.
+type UsageReader interface {
+	QueryUsagePage(ctx context.Context, q store.UsageQuery) (store.UsagePage, error)
+}
+
 // StateStore reads the latest persisted poll cycle per provider — snapshot, health
 // and freshness anchor — plus the session-to-route pins. Affinity lives here rather
 // than behind a second seam because it is routing state the selection path reads
@@ -60,8 +73,12 @@ type Server struct {
 	selector  routing.Selector
 	store     StateStore
 	decisions DecisionStore
-	usage     UsageSink
-	routes    *application.RouteService
+	// decisionReader serves the request-scoped alias handoff. It is optional:
+	// without it the per-decision endpoint returns 503.
+	decisionReader DecisionReader
+	usage          UsageSink
+	usageReader    UsageReader
+	routes         *application.RouteService
 	// metrics receives the operational events. Nil records nothing.
 	metrics MetricsObserver
 	// shadowReport builds the bounded shadow comparison report. It is nil when
@@ -89,6 +106,7 @@ type MetricsObserver interface {
 // ends route use. A nil Metrics leaves the observer unset. AliasPublisher is optional.
 type Options struct {
 	Usage          UsageSink
+	UsageReader    UsageReader
 	AuthToken      string
 	Config         config.Config
 	Store          StateStore
@@ -107,12 +125,13 @@ func New(log *slog.Logger, opts Options) *Server {
 		cfg = config.Default()
 	}
 	s := &Server{
-		log:      log,
-		mux:      http.NewServeMux(),
-		cfg:      cfg,
-		selector: routing.Selector{Catalogue: cfg.Catalogue()},
-		usage:    opts.Usage,
-		token:    opts.AuthToken,
+		log:         log,
+		mux:         http.NewServeMux(),
+		cfg:         cfg,
+		selector:    routing.Selector{Catalogue: cfg.Catalogue()},
+		usage:       opts.Usage,
+		usageReader: opts.UsageReader,
+		token:       opts.AuthToken,
 	}
 	s.store = opts.Store
 	s.decisions = opts.Decisions
@@ -120,6 +139,11 @@ func New(log *slog.Logger, opts Options) *Server {
 		if ds, ok := opts.Store.(DecisionStore); ok {
 			s.decisions = ds
 		}
+	}
+	if dr, ok := opts.Decisions.(DecisionReader); ok {
+		s.decisionReader = dr
+	} else if dr, ok := opts.Store.(DecisionReader); ok {
+		s.decisionReader = dr
 	}
 	var (
 		state    application.StateReader
@@ -149,12 +173,14 @@ func New(log *slog.Logger, opts Options) *Server {
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/alias/state", s.handleAliasState)
+	s.mux.HandleFunc("GET /v1/alias/decisions/{id}", s.handleAliasDecision)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
 	s.mux.HandleFunc("GET /v1/routing/decisions", s.handleDecisions)
 	s.mux.HandleFunc("GET /v1/routing/shadow/report", s.handleShadowReport)
 	s.mux.HandleFunc("POST /v1/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /v1/usage", s.handleUsageList)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/release", s.handleRelease)
 	// Catch-all answers requests no registered route owns, so the mux's own
 	// not-found and method-not-allowed replies flow through the same error
@@ -705,19 +731,86 @@ func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, doc)
 }
 
+// handleAliasDecision returns the one decision named by the request and only
+// when it belongs to the session named in the query. The plugin uses this
+// endpoint on the request path; /v1/alias/state remains diagnostic only.
+func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
+	decisionID := strings.TrimSpace(r.PathValue("id"))
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if decisionID == "" || sessionID == "" {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeValidation, "decision_id and session_id are required", false)
+		return
+	}
+	if len(decisionID) > maxSessionIDLength || len(sessionID) > maxSessionIDLength {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "decision_id and session_id must be at most 256 bytes", false)
+		return
+	}
+	if s.decisionReader == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+	rec, ok, err := s.decisionReader.RoutingDecisionForSession(r.Context(), decisionID, sessionID)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "read alias decision", "error", err, "decision_id", decisionID, "session_id", sessionID)
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to read decision", false)
+		return
+	}
+	if !ok {
+		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
+		return
+	}
+
+	chosen := rec.SelectedDeployment
+	if chosen == "" {
+		if rec.SelectedAlias != "" {
+			s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision has no deployment identity", false)
+			return
+		}
+		chosen = "__no_route__"
+	}
+	maxAge := int(staleAfter(s.cfg.Polling.Interval).Seconds())
+	if maxAge <= 0 {
+		maxAge = 600
+	}
+	if rec.ID <= 0 {
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "stored decision has no id", false)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, aliasstate.DecisionDoc{
+		Version:          int(rec.ID),
+		ObservedAt:       rec.CreatedAt,
+		MaxAgeSeconds:    maxAge,
+		ChosenDeployment: chosen,
+		DecisionID:       rec.DecisionID,
+		SessionID:        rec.SessionID,
+		SelectedReason:   rec.SelectedReasonCode,
+	})
+}
+
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	default:
 		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "not found", false)
 	}
+}
+
+// isAliasDecisionPath reports whether path names one request-scoped decision.
+func isAliasDecisionPath(path string) bool {
+	const prefix = "/v1/alias/decisions/"
+	id := strings.TrimPrefix(path, prefix)
+	return strings.HasPrefix(path, prefix) && id != "" && !strings.Contains(id, "/")
 }
 
 // isSessionReleasePath reports whether path names a session release resource

@@ -21,17 +21,32 @@ type UsageQuery struct {
 	// Provider, Model and TaskClass narrow the events further. Empty matches
 	// any value.
 	Provider, Model, TaskClass string
+	// Outcome and ErrorClass narrow the events to one normalized result.
+	// Empty matches any value.
+	Outcome    Outcome
+	ErrorClass ErrorClass
 	// DecisionIDs narrows the events to the attempts that were routed by one of
 	// these decisions. Empty matches any decision.
 	DecisionIDs []string
+	// RequestIDs narrows the events to attempts of these requests.
+	RequestIDs []string
 	// Limit bounds how many events are returned. Zero uses the default, and
 	// the default is capped: a query never reads the whole table.
 	Limit int
+	// CursorObservedAt and CursorID, when HasCursor is true, restrict the
+	// result to rows strictly older than the cursor in the deterministic
+	// (observed_at DESC, id DESC) order.
+	CursorObservedAt time.Time
+	CursorID         int64
+	HasCursor        bool
 }
 
 const (
 	// defaultUsageQueryLimit is what a query without a limit returns.
 	defaultUsageQueryLimit = 100
+	// DefaultUsageQueryLimit is the exported name for consumers that need to
+	// report the effective default page size.
+	DefaultUsageQueryLimit = defaultUsageQueryLimit
 	// MaxUsageQueryLimit is the hard cap on one query. It is exported so a
 	// consumer that reads in batches knows where the cap of one query is.
 	MaxUsageQueryLimit = 1000
@@ -39,7 +54,7 @@ const (
 
 // usageColumns is the column list of one stored event, in the order
 // scanUsageRecord reads it.
-const usageColumns = `request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
+const usageColumns = `id, request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
 	input_tokens, input_provenance, output_tokens, output_provenance, source, outcome, error_class,
 	stream_state, ttft_ms, latency_ms, decision_id, observed_at, observed_at_reported, received_at`
 
@@ -57,7 +72,7 @@ func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 		observedAt, receivedAt                               string
 		observedAtReported                                   int
 	)
-	err := row.Scan(&requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
+	err := row.Scan(&u.ID, &requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
 		&taskClass, &routeSource, &input, &inputProv, &output, &outputProv, &u.Source, &u.Outcome,
 		&errorClass, &streamState, &ttft, &latency, &decisionID, &observedAt, &observedAtReported, &receivedAt)
 	if err != nil {
@@ -113,6 +128,36 @@ func int64FromNull(v *sql.NullInt64) *int64 {
 // would read it as the newest event.
 func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRecord, error) {
 	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	return s.queryUsageRecords(ctx, q, limit)
+}
+
+// UsagePage is one bounded page of usage history. HasMore says the caller may
+// request another page; it is determined by reading one row past the page
+// size, so it does not leak the overfetch into the public query shape.
+type UsagePage struct {
+	Records []UsageRecord
+	HasMore bool
+}
+
+// QueryUsagePage returns at most q.Limit records and says whether another page
+// exists. The lookahead row is never returned to the caller.
+func (s *Store) QueryUsagePage(ctx context.Context, q UsageQuery) (UsagePage, error) {
+	limit := boundedLimit(q.Limit, defaultUsageQueryLimit, MaxUsageQueryLimit)
+	records, err := s.queryUsageRecords(ctx, q, limit+1)
+	if err != nil {
+		return UsagePage{}, err
+	}
+	hasMore := len(records) > limit
+	if hasMore {
+		records = records[:limit]
+	}
+	return UsagePage{Records: records, HasMore: hasMore}, nil
+}
+
+// queryUsageRecords applies the shared filters and cursor to one bounded read.
+// limit is already capped by the caller; the page read asks for one extra row
+// while the ordinary read asks for exactly its limit.
+func (s *Store) queryUsageRecords(ctx context.Context, q UsageQuery, limit int) ([]UsageRecord, error) {
 	var (
 		where []string
 		args  []any
@@ -130,11 +175,30 @@ func (s *Store) QueryUsageRecords(ctx context.Context, q UsageQuery) ([]UsageRec
 		where = append(where, "task_class = ?")
 		args = append(args, q.TaskClass)
 	}
+	if q.Outcome != "" {
+		where = append(where, "outcome = ?")
+		args = append(args, string(q.Outcome))
+	}
+	if q.ErrorClass != "" {
+		where = append(where, "error_class = ?")
+		args = append(args, string(q.ErrorClass))
+	}
 	if len(q.DecisionIDs) > 0 {
 		where = append(where, "decision_id IN ("+placeholders(len(q.DecisionIDs))+")")
 		for _, id := range q.DecisionIDs {
 			args = append(args, id)
 		}
+	}
+	if len(q.RequestIDs) > 0 {
+		where = append(where, "request_id IN ("+placeholders(len(q.RequestIDs))+")")
+		for _, id := range q.RequestIDs {
+			args = append(args, id)
+		}
+	}
+	if q.HasCursor {
+		where = append(where, "(observed_at < ? OR (observed_at = ? AND id < ?))")
+		cursorTime := ts(q.CursorObservedAt)
+		args = append(args, cursorTime, cursorTime, q.CursorID)
 	}
 	query := `SELECT ` + usageColumns + ` FROM usage_records`
 	if len(where) > 0 {

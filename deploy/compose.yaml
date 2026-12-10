@@ -104,18 +104,22 @@ services:
       # twice (docs/request-usage.md).
       QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
       # Go decision publisher endpoint (HTTP, controller path A, issue #146).
-      # Points at the quota-controller service (real RouteService.Route() ->
-      # GET /v1/alias/state). Plugin fails closed when unreachable/unset or when
-      # state is missing/invalid/stale (e.g. controller restart until next Route()).
+      # The plugin fetches GET /v1/alias/decisions/<decision_id> once per proxy
+      # request, using the decision_id and session_id in request metadata. It
+      # never falls back to a global latest state; unavailable or stale state
+      # fails closed.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
-      # The controller's bearer token, so the plugin polls /v1/alias/state.
+      # The controller's bearer token, so the plugin can read the decision.
       # The endpoint refuses requests when no token is configured, so this
       # integration needs a token shared by both services. A deployment that
       # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
       ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
       # The same mounted file the controller reads, so both use one source.
       ALIAS_GO_TOKEN_FILE: /run/secrets/quota-router-token
-      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
+      # Per-request controller timeout. Bounded, with no automatic retries:
+      # a controller that does not answer makes the request fail closed.
+      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
+
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

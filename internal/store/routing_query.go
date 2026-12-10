@@ -9,6 +9,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -78,6 +79,7 @@ func (s *Store) latestRoutingDecisions(ctx context.Context, tx *sql.Tx, limit in
 // stored stays absent.
 func routingDecisionFromRow(row sqlc.ListLatestRoutingDecisionsRow) (RoutingDecisionRecord, error) {
 	rec := RoutingDecisionRecord{
+		ID:                 row.ID,
 		DecisionID:         row.DecisionID,
 		PolicyVersion:      row.PolicyVersion,
 		SessionID:          row.SessionID,
@@ -87,6 +89,59 @@ func routingDecisionFromRow(row sqlc.ListLatestRoutingDecisionsRow) (RoutingDeci
 		RequestedProvider:  derefString(row.RequestedProvider),
 		SelectedAlias:      derefString(row.SelectedAlias),
 		SelectedProvider:   derefString(row.SelectedProvider),
+		SelectedDeployment: derefString(row.SelectedDeployment),
+		SelectedReasonCode: derefString(row.SelectedReasonCode),
+		SelectedReason:     derefString(row.SelectedReason),
+		Payload:            row.Payload,
+	}
+	if row.AffinityExpiresAt != nil {
+		t, err := parseTS(*row.AffinityExpiresAt)
+		if err != nil {
+			return RoutingDecisionRecord{}, fmt.Errorf("routing decision: %w", err)
+		}
+		rec.AffinityExpiresAt = &t
+	}
+	createdAt, err := parseTS(row.CreatedAt)
+	if err != nil {
+		return RoutingDecisionRecord{}, fmt.Errorf("routing decision: %w", err)
+	}
+	rec.CreatedAt = createdAt
+	return rec, nil
+}
+
+// RoutingDecisionForSession reads one decision by id and session. The session
+// is part of the lookup, so a decision id from another session reads as absent.
+func (s *Store) RoutingDecisionForSession(ctx context.Context, decisionID, sessionID string) (RoutingDecisionRecord, bool, error) {
+	row, err := s.q.GetRoutingDecisionForSession(ctx, sqlc.GetRoutingDecisionForSessionParams{
+		DecisionID: decisionID,
+		SessionID:  sessionID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return RoutingDecisionRecord{}, false, nil
+	}
+	if err != nil {
+		return RoutingDecisionRecord{}, false, classify(err)
+	}
+	rec, err := routingDecisionFromGetRow(row)
+	if err != nil {
+		return RoutingDecisionRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func routingDecisionFromGetRow(row sqlc.GetRoutingDecisionForSessionRow) (RoutingDecisionRecord, error) {
+	rec := RoutingDecisionRecord{
+		ID:                 row.ID,
+		DecisionID:         row.DecisionID,
+		PolicyVersion:      row.PolicyVersion,
+		SessionID:          row.SessionID,
+		TaskClass:          derefString(row.TaskClass),
+		Explicit:           row.Explicit == 1,
+		RequestedAlias:     derefString(row.RequestedAlias),
+		RequestedProvider:  derefString(row.RequestedProvider),
+		SelectedAlias:      derefString(row.SelectedAlias),
+		SelectedProvider:   derefString(row.SelectedProvider),
+		SelectedDeployment: derefString(row.SelectedDeployment),
 		SelectedReasonCode: derefString(row.SelectedReasonCode),
 		SelectedReason:     derefString(row.SelectedReason),
 		Payload:            row.Payload,
