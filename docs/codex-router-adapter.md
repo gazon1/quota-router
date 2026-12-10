@@ -148,3 +148,86 @@ These controls are configuration-level, not proof that no retry occurs after dis
 ## Follow-up
 
 The generic `openai-chat` transport is viable. Add a public Codex Router hook that forwards the request-scoped `decision_id` and `session_id` metadata to the merged LiteLLM plugin; without it the path remains fail-closed. Cancellation and reasoning preservation remain open. Try the direct `openai-responses` custom endpoint against quota-router LiteLLM `/v1/responses` to remove Codex Router's translation gateway from the path. Only after those are settled should the work decide between a supported extension point, an upstream change and a custom adapter, then rerun the full bounded matrix.
+
+## Public request-scoped decision-metadata hook (#165)
+
+### Status
+
+The hook is defined here as the quota-router side of the contract. The Codex
+Router side remains NO-GO until an upstream public extension point exists; this
+document is the specification that point must satisfy. No fork or standalone
+gateway is built on the basis of this document alone.
+
+### Hook identity
+
+- **Name:** `quota-router decision metadata` (request-scoped).
+- **Version:** `1` (matches `RouteRequestVersionV1` and the alias-slice plugin
+  contract version).
+- **Owner of route selection:** Go controller only. Codex Router is a protocol
+  adapter.
+- **Scope:** opt-in, isolated to quota-managed routes (the CommandCode alias
+  routed through central LiteLLM). Non-managed providers are untouched.
+
+### Lifecycle
+
+Before every managed outbound LiteLLM inference request Codex Router must:
+
+1. Obtain a fresh Go decision by calling `POST /v1/routing/select` (or its
+   alias `POST /v1/route`) with the existing versioned routing request contract:
+   `version`, `session_id`, `capabilities`, optional `task_class`, `preference`,
+   `override`. Prompts, transcripts, tool arguments, reasoning or provider
+   output MUST NOT be sent.
+2. Receive `decision_id`, `session_id`, `selected_alias`, `selected_provider`,
+   `selected_deployment`.
+3. Attach `decision_id` and `session_id` to the exact outbound LiteLLM request
+   metadata (the same keys the alias-slice plugin reads). No other correlation
+   token is introduced.
+4. Preserve the selected alias/deployment through Responses-to-Chat-Completions
+   conversion and any other supported transport path. Codex Router may translate
+   model identifiers but MUST NOT select a different provider/model.
+
+A tool continuation, retry or second inference call in one Codex turn is a new
+managed inference request and therefore requires a new decision (or an explicitly
+documented same-decision continuation rule recorded before reuse). Tool
+execution itself is not a model request and creates no decision correlation.
+Decision correlation is never inherited implicitly from a prior request, a
+conversation object or a session-global "latest" state.
+
+### Concurrency
+
+Each outbound request carries exactly one decision identity. Concurrent requests
+A and B retain A/B correlation under deliberately interleaved route lookup and
+dispatch. There is no global latest-decision fallback and no shared mutable
+request state.
+
+### Fail-closed
+
+Missing, malformed, expired, mismatched or unavailable decision correlation
+fails closed before any upstream provider call. No retry or failover occurs
+after ambiguous dispatch, partial stream or tool side effect.
+
+### Privacy and logging
+
+Ticket values (`decision_id`, `session_id`) are opaque and bounded (at most 256
+bytes, matching the controller limit). They are never logged in plaintext. No
+prompt, transcript, tool argument, reasoning or provider response reaches the
+Controller.
+
+### Transport
+
+The hook is attached to the actual managed LiteLLM dispatch, after the Go
+decision is resolved. Direct Responses-native forwarding remains disabled for the
+managed route. All managed request paths converge at this hook.
+
+### Gateway neutrality
+
+The hook targets the selected central inference gateway, not LiteLLM forever.
+LiteLLM is the current baseline; if #168 selects Bifrost, the same Go decision
+lifecycle and privacy rules apply and Bifrost must reject invalid correlation
+before upstream I/O.
+
+### Verification
+
+Pinned integration tests must prove Codex CLI -> Codex Router -> LiteLLM metadata
+preservation and assert actual upstream identity and call count. Existing
+non-managed Codex Router providers continue to work unchanged.
