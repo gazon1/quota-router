@@ -84,8 +84,8 @@
       ]
     },
     {
-      "id": "proto_tool_lifecycle_managed",
-      "class": "protocol",
+      "id": "full_tool_lifecycle_continuation",
+      "class": "full_managed_path",
       "feature": "full_tool_lifecycle_continuation_managed_path",
       "fast": "blocked",
       "free-coding": "blocked",

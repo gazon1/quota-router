@@ -113,7 +113,6 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 | `proto_multi_turn_history` | multi_turn_history | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_stream_text` | streaming_text_terminal_events | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_tool_call_translation` | tool_declaration_call_translation_protocol | supported | supported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| `proto_tool_lifecycle_managed` | full_tool_lifecycle_continuation_managed_path | blocked | blocked | none | `#168`, `#166`, `docs/fixtures/codex-router/codex-router-spike-report.json` |
 | `proto_reasoning_fields` | reasoning_fields_preservation | lossy | lossy | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_cancellation` | cancellation_propagation | unsupported | unsupported | synthetic | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
 | `proto_parallel_tool_calls` | parallel_tool_calls | unknown | unknown | none | `docs/codex-commandcode-runtime-compatibility-contract.md` |
@@ -142,6 +141,7 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 
 | Feature ID | Feature | fast | free-coding | Upstream | Evidence |
 |---|---|---|---|---|---|
+| `full_tool_lifecycle_continuation` | full_tool_lifecycle_continuation_managed_path | blocked | blocked | none | `#168`, `#166`, `docs/fixtures/codex-router/codex-router-spike-report.json` |
 | `full_codex_managed_path` | codex_cli_adapter_go_gateway_provider | blocked | blocked | none | `#168`, `docs/fixtures/codex-router/codex-router-spike-report.json`, `#166` |
 | `full_no_direct_bypass` | no_direct_provider_or_raw_deployment_bypass | blocked | blocked | none | `#166` |
 | `full_concurrency_isolation` | concurrent_requests_keep_isolated_decisions | blocked | blocked | none | `#166` |

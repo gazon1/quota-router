@@ -124,10 +124,10 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	allowedClass := map[string]bool{"protocol": true, "provider_model": true, "go_integration": true, "full_managed_path": true}
 	allowedUpstream := map[string]bool{"synthetic": true, "real": true, "local_tests": true, "config_test": true, "config_docs": true, "code_tests": true, "none": true}
 	requiredIDs := []string{
-		"proto_responses_to_chat", "proto_stream_text", "proto_tool_call_translation", "proto_reasoning_fields", "proto_cancellation",
-		"provider_fast_chat_transport", "provider_freecoding_chat_transport", "provider_deployment_identity",
+		"proto_responses_to_chat", "proto_multi_turn_history", "proto_stream_text", "proto_tool_call_translation", "proto_reasoning_fields", "proto_cancellation", "proto_parallel_tool_calls", "proto_json_schema", "proto_multimodal",
+		"provider_fast_chat_transport", "provider_freecoding_chat_transport", "provider_deployment_identity", "provider_model_catalogue",
 		"go_decision_request_scoped", "go_alias_slice_fail_closed", "go_codex_router_metadata_propagation", "go_no_global_latest_fallback",
-		"full_codex_managed_path", "full_no_direct_bypass", "full_concurrency_isolation", "full_cancel_no_unsafe_replay",
+		"full_tool_lifecycle_continuation", "full_codex_managed_path", "full_no_direct_bypass", "full_concurrency_isolation", "full_cancel_no_unsafe_replay",
 	}
 	seenIDs := map[string]bool{}
 	seenFeatureNames := map[string]bool{}
@@ -157,6 +157,7 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	for _, id := range requiredIDs {
 		require.Contains(t, byID, id)
 	}
+	require.Len(t, seenIDs, len(requiredIDs), "feature set must match required IDs exactly")
 
 	// The blocking gaps must stay explicit.
 	blockerIssues := map[int]bool{}
@@ -169,12 +170,27 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	assert.False(t, blockerIssues[165], "#165 is historical context only; it must not be an active blocker/decision owner")
 
 	// Known hard gaps from #156 spike remain explicit.
+	assert.Equal(t, "protocol", byID["proto_tool_call_translation"].Class)
+	assert.Equal(t, "supported", byID["proto_tool_call_translation"].Fast)
+	assert.Equal(t, "supported", byID["proto_tool_call_translation"].FreeCoding)
+	assert.Equal(t, "full_managed_path", byID["full_tool_lifecycle_continuation"].Class)
+	assert.Equal(t, "blocked", byID["full_tool_lifecycle_continuation"].Fast)
+	assert.Equal(t, "blocked", byID["full_tool_lifecycle_continuation"].FreeCoding)
+
 	assert.Equal(t, "blocked", byID["go_codex_router_metadata_propagation"].Fast)
 	assert.Equal(t, "blocked", byID["go_codex_router_metadata_propagation"].FreeCoding)
 	assert.Equal(t, "unsupported", byID["proto_cancellation"].Fast)
+	assert.Equal(t, "unsupported", byID["proto_cancellation"].FreeCoding)
 	assert.Equal(t, "lossy", byID["proto_reasoning_fields"].Fast)
+	assert.Equal(t, "lossy", byID["proto_reasoning_fields"].FreeCoding)
 	assert.Equal(t, "blocked", byID["full_codex_managed_path"].Fast)
+	assert.Equal(t, "blocked", byID["full_codex_managed_path"].FreeCoding)
 	assert.Equal(t, "blocked", byID["full_no_direct_bypass"].Fast)
+	assert.Equal(t, "blocked", byID["full_no_direct_bypass"].FreeCoding)
+	assert.Equal(t, "blocked", byID["full_concurrency_isolation"].Fast)
+	assert.Equal(t, "blocked", byID["full_concurrency_isolation"].FreeCoding)
+	assert.Equal(t, "blocked", byID["full_cancel_no_unsafe_replay"].Fast)
+	assert.Equal(t, "blocked", byID["full_cancel_no_unsafe_replay"].FreeCoding)
 
 	// Matrix markdown is generated/checked against JSON (the source of truth).
 	markdownRows := parseCompatibilityMatrixMarkdown(t, string(contractDoc))
