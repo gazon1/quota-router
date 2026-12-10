@@ -261,7 +261,7 @@ type UsageRecord struct {
 	// not serialized by the HTTP API.
 	ID       int64
 	Provider string
-	Model         string
+	Model    string
 	// TaskClass is the bounded class of work the request described, when the
 	// reporter named one. The vocabulary belongs to the routing request
 	// contract, so an unknown value is rejected before it is stored.
