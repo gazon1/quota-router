@@ -250,6 +250,22 @@ context field can slip in). Idempotent on `(request_id, attempt)`: an identical
 redelivery writes nothing and returns `202`; reusing an event id for different
 content returns `409 conflict`.
 
+### `GET /v1/usage`
+
+Auth required. Returns recent request attempts and outcomes, newest observation
+first, with bounded pagination. Query parameters:
+
+- `since`, `until` — RFC 3339 observation-time bounds (inclusive; either may be omitted).
+- `provider`, `model` (or `alias`), `task_class`.
+- `outcome`, `error_class` — normalized enum values; unknown values are rejected.
+- `decision_id` (or comma-separated `decision_ids`), `request_id` (or `request_ids`).
+- `limit` — page size; defaults to 100 and is capped at 1000.
+- `offset` or `cursor` — zero-based offset into the ordered result.
+
+Response: `{"usage":[...], "limit":N, "offset":M}` plus `next_offset` and
+`next_cursor` when another full page may exist. Missing token counts, decision
+IDs, timing and error classes remain absent rather than fabricated.
+
 ### `POST /v1/sessions/{id}/release`
 
 Auth required. Ends one session's route use by deleting its persisted route pin.

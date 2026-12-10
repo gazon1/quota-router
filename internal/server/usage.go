@@ -270,23 +270,24 @@ func (s *Server) handleUsageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effectiveLimit := q.Limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = store.DefaultUsageQueryLimit
+	}
+	if effectiveLimit > store.MaxUsageQueryLimit {
+		effectiveLimit = store.MaxUsageQueryLimit
+	}
+
 	items := make([]usageItem, 0, len(records))
 	for _, rec := range records {
 		items = append(items, usageItemFromRecord(rec))
 	}
 	resp := map[string]any{
-		"usage":     items,
-		"records":   items,
-		"requests":  items,
-		"items":     items,
-		"attempts":  items,
-		"history":   items,
-		"data":      items,
-		"results":   items,
-		"limit":     q.Limit,
-		"offset":    q.Offset,
+		"usage":  items,
+		"limit":  effectiveLimit,
+		"offset": q.Offset,
 	}
-	if len(records) == q.Limit && q.Limit > 0 {
+	if len(records) == effectiveLimit && effectiveLimit > 0 {
 		next := q.Offset + len(records)
 		resp["next_offset"] = next
 		resp["next_cursor"] = fmt.Sprintf("%d", next)

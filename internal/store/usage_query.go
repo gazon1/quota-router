@@ -45,6 +45,9 @@ type UsageQuery struct {
 const (
 	// defaultUsageQueryLimit is what a query without a limit returns.
 	defaultUsageQueryLimit = 100
+	// DefaultUsageQueryLimit is the exported name for consumers that need to
+	// report the effective default page size.
+	DefaultUsageQueryLimit = defaultUsageQueryLimit
 	// MaxUsageQueryLimit is the hard cap on one query. It is exported so a
 	// consumer that reads in batches knows where the cap of one query is.
 	MaxUsageQueryLimit = 1000
