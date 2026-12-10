@@ -175,6 +175,27 @@ global latest state) are identical for LiteLLM and Bifrost. The metadata
 transport and enforcement mechanism are implementation-specific and live with
 the chosen gateway.
 
+### Canonical metadata envelope (V1)
+
+Every managed outbound inference request carries exactly this metadata object:
+
+```json
+{
+  "version": 1,
+  "decision_id": "opaque-decision-id",
+  "session_id": "opaque-session-id"
+}
+```
+
+- `version`, `decision_id` and `session_id` are all required.
+- `decision_id` and `session_id` are non-empty opaque strings.
+- An unknown `version` fails closed.
+- The metadata is scoped to one outbound inference request.
+- The envelope is preserved unchanged through Responses-to-Chat-Completions
+  conversion and any other supported transport path.
+- No session-global latest decision, inherited previous decision, or second
+  ticket is used.
+
 ### Hook identity
 
 - **Hook version:** `1` (independent of the routing request schema version and
@@ -245,6 +266,20 @@ to the original request.
 - Gateway-side enforcement is separate: the gateway reads the authoritative
   selected deployment from the decision and guarantees that the final upstream
   deployment equals it. A mismatch is rejected at the gateway before upstream I/O.
+
+### Atomic consumption result table
+
+| Result | Meaning | Gateway action |
+|---|---|---|
+| `200` | Decision atomically consumed | Use returned `selected_alias`/`selected_provider`/`selected_deployment` |
+| `400` | Malformed request | Fail closed |
+| `401` | Unauthorized | Fail closed |
+| `404` | Unknown decision or session mismatch | Fail closed |
+| `409` | Expired, already consumed, or not consumable | Fail closed; obtain a new decision |
+| `5xx` / timeout / connection loss | Ambiguous (may be post-commit) | Fail closed; treat as potentially consumed; no upstream call; obtain a new decision |
+
+No repeated consume with the same `decision_id` after an ambiguous result. A new
+inference request requires a new routing decision.
 
 ### Alias / model / deployment binding (P1)
 
