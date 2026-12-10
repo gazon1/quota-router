@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/gazon1/quota-router/internal/store/sqlc"
 )
 
 // PerformanceSessionState is the stored hysteresis state of one session.
@@ -54,17 +56,20 @@ func (s *Store) SavePerformanceSessionState(ctx context.Context, p PerformanceSe
 		return fmt.Errorf("performance session state: %w", err)
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO performance_sessions (session_id, route, switched_at, cooldown_until, updated_at)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (session_id) DO UPDATE SET
-			   route = excluded.route,
-			   switched_at = excluded.switched_at,
-			   cooldown_until = excluded.cooldown_until,
-			   updated_at = excluded.updated_at`,
-			p.SessionID, p.Route, nullTime(p.SwitchedAt), nullTime(p.CooldownUntil), ts(p.UpdatedAt))
-		return classify(err)
+		return upsertPerformanceSession(ctx, s.q.WithTx(tx), p)
 	})
+}
+
+// upsertPerformanceSession writes one hysteresis row inside tx.
+func upsertPerformanceSession(ctx context.Context, q *sqlc.Queries, p PerformanceSessionState) error {
+	err := q.UpsertPerformanceSession(ctx, sqlc.UpsertPerformanceSessionParams{
+		SessionID:     p.SessionID,
+		Route:         p.Route,
+		SwitchedAt:    nullTime(p.SwitchedAt),
+		CooldownUntil: nullTime(p.CooldownUntil),
+		UpdatedAt:     ts(p.UpdatedAt),
+	})
+	return classify(err)
 }
 
 // PerformanceSession reads the hysteresis state of a session; ok is false when
@@ -110,11 +115,12 @@ func (s *Store) PerformanceSession(ctx context.Context, sessionID string) (Perfo
 
 // nullTime formats an optional timestamp for a nullable column. A missing
 // timestamp is NULL, never the zero time.
-func nullTime(t *time.Time) any {
+func nullTime(t *time.Time) *string {
 	if t == nil || t.IsZero() {
 		return nil
 	}
-	return ts(*t)
+	v := ts(*t)
+	return &v
 }
 
 // DeletePerformanceSession removes the hysteresis state of a session. A

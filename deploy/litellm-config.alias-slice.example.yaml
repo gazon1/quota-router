@@ -1,11 +1,13 @@
 # LiteLLM config (opt-in alias-slice wiring, issue #146).
 # Same as deploy/litellm-config.yaml, plus the alias_slice_plugin that enforces
-# a Go-published DecisionDoc (HTTP). Enable ONLY when a Go decision publisher is
-# reachable at ALIAS_GO_URL; the plugin fails closed otherwise.
+# the request's own Go decision (HTTP). Enable ONLY when a Go decision publisher
+# is reachable at ALIAS_GO_URL; the plugin fails closed otherwise.
+# MCode's header-only decision id is not accepted by this plugin; MCode needs a
+# launcher that sends decision_id and session_id in request metadata.
 #
 # Required env (set in compose or shell):
 #   ALIAS_GO_URL=http://quota-controller:8080   (or the publisher address)
-# Optional: ALIAS_POLL_SECONDS, ALIAS_AUDIT_FILE, ALIAS_READS_FILE, ALIAS_CURRENT_FILE
+# Optional: ALIAS_AUDIT_FILE, ALIAS_READS_FILE, ALIAS_CURRENT_FILE
 #
 # Safety: keeps num_retries: 0 and disable_cooldowns: true. Do NOT enable native
 # LiteLLM session_affinity in conflict with this plugin (ADR 137).

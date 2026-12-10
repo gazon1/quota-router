@@ -548,6 +548,10 @@ func (h HealthRecord) Validate() error {
 // RoutingDecisionRecord is one persisted routing decision: the route telemetry
 // side of the event contract (issue #23).
 type RoutingDecisionRecord struct {
+	// ID is the stored row id. It is also the per-decision handoff version:
+	// requests read one decision at a time, so it is a positive version field,
+	// not a global ordering compared across sessions.
+	ID            int64
 	DecisionID    string
 	PolicyVersion string
 	SessionID     string
@@ -564,6 +568,10 @@ type RoutingDecisionRecord struct {
 	RequestedProvider string
 	SelectedAlias     string
 	SelectedProvider  string
+	// SelectedDeployment is the deployment identity chosen when the decision
+	// was made. The alias handoff enforces this value, not a newer catalogue
+	// mapping of the alias.
+	SelectedDeployment string
 	// SelectedReasonCode is the stable code of the policy result that chose
 	// the route; SelectedReason is the prose beside it.
 	SelectedReasonCode string

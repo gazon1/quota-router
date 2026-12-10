@@ -39,6 +39,13 @@ type DecisionWriter interface {
 	SaveRoutingDecision(ctx context.Context, r store.RoutingDecisionRecord) error
 }
 
+// RouteOutcomeCommitter commits a whole routing outcome - decision, pin,
+// hysteresis and alias state - in one transaction. It is optional: without it
+// the writes stay separate.
+type RouteOutcomeCommitter interface {
+	CommitRouteOutcome(ctx context.Context, o store.RouteOutcome) error
+}
+
 // Observer receives one routing decision. It is optional: a nil Observer
 // records nothing, and the routing path does not depend on it.
 type Observer interface {
@@ -74,6 +81,9 @@ type RouteService struct {
 	log          *slog.Logger
 	// aliasPublisher publishes the latest alias decision doc for LiteLLM plugin consumption (HTTP handoff).
 	aliasPublisher *aliasstate.Publisher
+	// outcome commits the whole routing outcome atomically when the store
+	// supports it. Nil keeps the separate writes.
+	outcome RouteOutcomeCommitter
 }
 
 // NewRouteService creates a route use-case service.
@@ -159,6 +169,13 @@ func (s *RouteService) SetAliasPublisher(p *aliasstate.Publisher) {
 	s.aliasPublisher = p
 }
 
+// WithRouteOutcome attaches the transactional committer. It is optional: when
+// the store cannot commit the outcome atomically, the separate writes are used.
+func (s *RouteService) WithRouteOutcome(c RouteOutcomeCommitter) *RouteService {
+	s.outcome = c
+	return s
+}
+
 // errRoutingStateUnavailable is returned when the state snapshot a decision
 // needs could not be obtained. It is a sentinel so the shadow branch can
 // record an unavailable evaluation without inspecting error text.
@@ -199,33 +216,80 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		return routing.Decision{}, routing.SelectState{}, errRoutingStateUnavailable
 	}
 	decision := s.selector.Select(req, state)
-	if err := s.persistDecision(ctx, decision, state); err != nil {
-		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, routing.SelectState{}, errors.New("routing decision audit persistence failed")
+	if s.outcome != nil {
+		// One transaction commits the audit row, the pin, the hysteresis and the
+		// alias doc; the alias doc is only installed in memory after that
+		// commit, so a failure leaves no half-applied routing state.
+		if err := s.commitOutcome(ctx, req, decision, state); err != nil {
+			s.observeDecision(req, "error", "", "", time.Since(started))
+			return routing.Decision{}, routing.SelectState{}, err
+		}
+	} else {
+		if err := s.persistDecision(ctx, decision, state); err != nil {
+			s.observeDecision(req, "error", "", "", time.Since(started))
+			return routing.Decision{}, routing.SelectState{}, errors.New("routing decision audit persistence failed")
+		}
+		// The pin is written after the decision is audited: a decision that cannot be
+		// stored is not returned as success, and a route that was never recorded must
+		// not persist as the session's. This is a deliberate two-write sequence, not
+		// one transaction: the audit log records what was decided, the pin records
+		// what will be used, and a failure here leaves a decision that was reported as
+		// failed. Every decision with a route writes the pin, including one that just
+		// kept it, so the TTL is measured from the last use and an active session does
+		// not lose its route while it is still being used.
+		if err := s.pinAffinity(ctx, req.SessionID, decision, state.Now); err != nil {
+			s.observeDecision(req, "error", "", "", time.Since(started))
+			return routing.Decision{}, routing.SelectState{}, errors.New("session affinity could not be stored")
+		}
+		// The performance hysteresis is separate and best effort here: the
+		// preference is soft, so a failed write must not fail a decided request.
+		s.savePerformanceState(ctx, req.SessionID, decision)
+		if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
+			s.observeDecision(req, "error", "", "", time.Since(started))
+			return routing.Decision{}, routing.SelectState{}, err
+		}
 	}
-	// The pin is written after the decision is audited: a decision that cannot be
-	// stored is not returned as success, and a route that was never recorded must
-	// not persist as the session's. This is a deliberate two-write sequence, not
-	// one transaction: the audit log records what was decided, the pin records
-	// what will be used, and a failure here leaves a decision that was reported as
-	// failed. Every decision with a route writes the pin, including one that just
-	// kept it, so the TTL is measured from the last use and an active session does
-	// not lose its route while it is still being used.
-	if err := s.pinAffinity(ctx, req.SessionID, decision, state.Now); err != nil {
-		s.observeDecision(req, "error", "", "", time.Since(started))
-		return routing.Decision{}, routing.SelectState{}, errors.New("session affinity could not be stored")
-	}
-	// The performance hysteresis is written last: it describes the route the
-	// session is on, so it must not be stored for a decision that failed.
-	s.savePerformanceState(ctx, req.SessionID, decision)
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
 		outcome = "selected"
 	}
 	s.observeDecision(req, outcome, decision.SelectedProvider, decision.SelectedAlias, time.Since(started))
 	s.observeSwitch(state, decision)
-	s.publishAliasDecisionDoc(decision, state)
 	return decision, state, nil
+}
+
+// commitOutcome writes the whole routing outcome in one store transaction and
+// installs the alias doc in the publisher only after it commits.
+func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteRequest, decision routing.Decision, state routing.SelectState) error {
+	rec, err := s.decisionRecord(decision)
+	if err != nil {
+		return errors.New("routing decision audit persistence failed")
+	}
+	rec.AffinityExpiresAt = sessionExpiry(req.SessionID, decision, state.Now)
+	outcome := store.RouteOutcome{Decision: rec}
+	if req.SessionID != "" && decision.SelectedAlias != "" {
+		outcome.Affinity = &store.SessionAffinity{
+			SessionID: req.SessionID,
+			Alias:     decision.SelectedAlias,
+			CreatedAt: state.Now,
+			UpdatedAt: state.Now,
+			ExpiresAt: state.Now.Add(sessionAffinityTTL),
+		}
+	}
+	outcome.Performance = performanceState(req.SessionID, decision)
+	if s.aliasPublisher != nil {
+		doc, err := s.aliasDecisionDoc(decision)
+		if err != nil {
+			return err
+		}
+		_, err = s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
+			outcome.AliasState = canonical
+			outcome.AliasUpdatedAt = d.ObservedAt
+			return s.outcome.CommitRouteOutcome(ctx, outcome)
+		})
+		return err
+	}
+	return s.outcome.CommitRouteOutcome(ctx, outcome)
 }
 
 // observeDecision reports one decision to the observer, if there is one.
@@ -422,23 +486,36 @@ func (s *RouteService) persistDecision(ctx context.Context, d routing.Decision, 
 	if s.decisions == nil {
 		return fmt.Errorf("decision store unavailable")
 	}
-	payload, err := json.Marshal(d)
+	rec, err := s.decisionRecord(d)
 	if err != nil {
 		return err
 	}
-	rec := store.RoutingDecisionRecord{
+	// The pin's expiry is the route lease the decision was made under: it says
+	// how long the chosen route stays the session's route.
+	rec.AffinityExpiresAt = sessionExpiry(d.Request.SessionID, d, state.Now)
+	return s.decisions.SaveRoutingDecision(ctx, rec)
+}
+
+// decisionRecord maps a decision onto its stored audit record.
+func (s *RouteService) decisionRecord(d routing.Decision) (store.RoutingDecisionRecord, error) {
+	payload, err := json.Marshal(d)
+	if err != nil {
+		return store.RoutingDecisionRecord{}, err
+	}
+	return store.RoutingDecisionRecord{
 		DecisionID:    d.DecisionID,
 		PolicyVersion: d.PolicyVersion,
 		SessionID:     d.Request.SessionID,
 		// The task class and whether the route was an explicit override are the
 		// route-side facts a consumer of the event contract needs, without
 		// parsing the payload JSON.
-		TaskClass:         string(d.Request.TaskClass),
-		Explicit:          d.OverrideApplied,
-		RequestedAlias:    requestedAlias(d.Request),
-		RequestedProvider: requestedProvider(d.Request),
-		SelectedAlias:     d.SelectedAlias,
-		SelectedProvider:  d.SelectedProvider,
+		TaskClass:          string(d.Request.TaskClass),
+		Explicit:           d.OverrideApplied,
+		RequestedAlias:     requestedAlias(d.Request),
+		RequestedProvider:  requestedProvider(d.Request),
+		SelectedAlias:      d.SelectedAlias,
+		SelectedProvider:   d.SelectedProvider,
+		SelectedDeployment: s.selectedDeployment(d),
 		// The reason of the selected route, not the decision's first reason:
 		// a rejected override explains the request, not the route that won.
 		SelectedReasonCode: string(d.SelectedReasonCode),
@@ -446,14 +523,33 @@ func (s *RouteService) persistDecision(ctx context.Context, d routing.Decision, 
 		Payload:            string(payload),
 		CreatedAt:          time.Now().UTC(),
 		Candidates:         decisionCandidates(d.Candidates),
+	}, nil
+}
+
+// sessionExpiry is the pin lease the decision was made under, or nil when there
+// is no live pin to expire.
+func sessionExpiry(sessionID string, d routing.Decision, now time.Time) *time.Time {
+	if sessionID == "" || d.SelectedAlias == "" {
+		return nil
 	}
-	// The pin's expiry is the route lease the decision was made under: it says
-	// how long the chosen route stays the session's route.
-	if state.Affinity != nil && !state.Affinity.ExpiresAt.IsZero() {
-		expires := state.Affinity.ExpiresAt.UTC()
-		rec.AffinityExpiresAt = &expires
+	expires := now.Add(sessionAffinityTTL).UTC()
+	return &expires
+}
+
+// performanceState maps the hysteresis a decision left behind onto its stored
+// row, or nil when there is nothing to store.
+func performanceState(sessionID string, d routing.Decision) *store.PerformanceSessionState {
+	if d.Performance == nil || d.Performance.Hysteresis == nil {
+		return nil
 	}
-	return s.decisions.SaveRoutingDecision(ctx, rec)
+	h := d.Performance.Hysteresis
+	return &store.PerformanceSessionState{
+		SessionID:     sessionID,
+		Route:         h.Route,
+		SwitchedAt:    h.SwitchedAt,
+		CooldownUntil: h.CooldownUntil,
+		UpdatedAt:     time.Now().UTC(),
+	}
 }
 
 // requestedAlias is the alias the request asked for: an override first, then a
@@ -601,26 +697,25 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 }
 
 // publishAliasDecisionDoc publishes the latest decision as a narrow DecisionDoc
-// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher;
-// it never fails the routing decision.
-func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.SelectState) {
+// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher:
+// without a publisher it does nothing. With one, a publication failure is
+// returned, because the decision would otherwise be reported as success while
+// LiteLLM keeps enforcing the previous doc.
+func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) error {
 	if s.aliasPublisher == nil {
-		return
+		return nil
 	}
-	cat := s.cfg.Catalogue()
-	// Build alias -> LiteLLM deployment identity mapping (Model is the deployment identity string).
-	aliasToIdentity := make(map[string]string, len(cat.ModelAliases))
-	for alias, m := range cat.ModelAliases {
-		aliasToIdentity[alias] = m.Model
+	doc, err := s.aliasDecisionDoc(d)
+	if err != nil {
+		return err
 	}
-	chosen := ""
-	if d.SelectedAlias != "" {
-		if id, ok := aliasToIdentity[d.SelectedAlias]; ok {
-			chosen = id
-		} else {
-			chosen = d.SelectedAlias
-		}
-	}
+	return s.aliasPublisher.Publish(ctx, doc)
+}
+
+// aliasDecisionDoc builds the handoff document for one decision. The chosen
+// deployment is the catalogue model identity of the selected alias.
+func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
+	chosen := s.selectedDeployment(d)
 	doc := aliasstate.DecisionDoc{
 		ObservedAt:       time.Now().UTC(),
 		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
@@ -636,5 +731,18 @@ func (s *RouteService) publishAliasDecisionDoc(d routing.Decision, st routing.Se
 	if doc.ChosenDeployment == "" {
 		doc.ChosenDeployment = "__no_route__"
 	}
-	s.aliasPublisher.Publish(doc)
+	return doc, nil
+}
+
+// selectedDeployment resolves the deployment identity chosen for one decision.
+// It is captured in the decision record so the request-scoped handoff keeps
+// enforcing that deployment even if the catalogue is edited before it expires.
+func (s *RouteService) selectedDeployment(d routing.Decision) string {
+	if d.SelectedAlias == "" {
+		return ""
+	}
+	if m, ok := s.cfg.Catalogue().Model(d.SelectedAlias); ok {
+		return m.Model
+	}
+	return d.SelectedAlias
 }

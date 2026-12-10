@@ -8,8 +8,69 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/gazon1/quota-router/internal/store/sqlc"
 	"time"
 )
+
+// RouteOutcome is everything one routing request commits: the decision audit
+// record, the session pin, the optional performance hysteresis and the alias
+// handoff document.
+type RouteOutcome struct {
+	Decision    RoutingDecisionRecord
+	Affinity    *SessionAffinity
+	Performance *PerformanceSessionState
+	// AliasState is the canonical JSON of the alias DecisionDoc, or empty when
+	// no publisher is attached.
+	AliasState     string
+	AliasUpdatedAt time.Time
+}
+
+// CommitRouteOutcome writes the whole routing outcome in one transaction: the
+// decision, the pin, the hysteresis and the alias state are committed together
+// or not at all. A caller that reports success can then rely on every part
+// being durable, and a failure leaves no half-applied routing state.
+func (s *Store) CommitRouteOutcome(ctx context.Context, o RouteOutcome) error {
+	if err := o.Decision.Validate(); err != nil {
+		return fmt.Errorf("routing decision: %w", err)
+	}
+	if o.Affinity != nil {
+		if err := o.Affinity.Validate(); err != nil {
+			return fmt.Errorf("session affinity: %w", err)
+		}
+	}
+	if o.Performance != nil {
+		if err := o.Performance.Validate(); err != nil {
+			return fmt.Errorf("performance session state: %w", err)
+		}
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		q := s.q.WithTx(tx)
+		if err := insertRoutingDecision(ctx, q, o.Decision); err != nil {
+			return err
+		}
+		if o.Affinity != nil {
+			if err := upsertSessionAffinity(ctx, q, *o.Affinity); err != nil {
+				return err
+			}
+		}
+		if o.Performance != nil {
+			if err := upsertPerformanceSession(ctx, q, *o.Performance); err != nil {
+				return err
+			}
+		}
+		if o.AliasState != "" {
+			err := q.UpsertControllerState(ctx, sqlc.UpsertControllerStateParams{
+				Key:       "alias_state",
+				Value:     o.AliasState,
+				UpdatedAt: ts(o.AliasUpdatedAt),
+			})
+			if err != nil {
+				return classify(err)
+			}
+		}
+		return nil
+	})
+}
 
 // SaveRoutingDecision appends a routing decision audit record together with the
 // candidates the selector evaluated.
@@ -21,43 +82,50 @@ func (s *Store) SaveRoutingDecision(ctx context.Context, r RoutingDecisionRecord
 	if err := r.Validate(); err != nil {
 		return fmt.Errorf("routing decision: %w", err)
 	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		return insertRoutingDecision(ctx, s.q.WithTx(tx), r)
+	})
+}
+
+// insertRoutingDecision writes one decision and its candidates inside tx.
+func insertRoutingDecision(ctx context.Context, q *sqlc.Queries, r RoutingDecisionRecord) error {
 	var affinityExpiresAt *string
 	if r.AffinityExpiresAt != nil && !r.AffinityExpiresAt.IsZero() {
 		v := ts(*r.AffinityExpiresAt)
 		affinityExpiresAt = &v
 	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_decisions
-			   (decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
-			    requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
-			    payload, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.DecisionID, r.PolicyVersion, r.SessionID, nullString(r.SelectedAlias), nullString(r.SelectedProvider),
-			nullString(r.TaskClass), r.Explicit,
-			nullString(r.RequestedAlias), nullString(r.RequestedProvider),
-			nullString(r.SelectedReasonCode), nullString(r.SelectedReason), affinityExpiresAt,
-			r.Payload, ts(r.CreatedAt))
-		if err != nil {
-			return classify(err)
-		}
-		rowID, err := res.LastInsertId()
-		if err != nil {
-			return classify(err)
-		}
-		for _, c := range r.Candidates {
-			if err := insertDecisionCandidate(ctx, tx, rowID, r.DecisionID, r.CreatedAt, c); err != nil {
-				return err
-			}
-		}
-		return nil
+	rowID, err := q.InsertRoutingDecision(ctx, sqlc.InsertRoutingDecisionParams{
+		DecisionID:         r.DecisionID,
+		PolicyVersion:      r.PolicyVersion,
+		SessionID:          r.SessionID,
+		SelectedAlias:      nullString(r.SelectedAlias),
+		SelectedProvider:   nullString(r.SelectedProvider),
+		SelectedDeployment: nullString(r.SelectedDeployment),
+		TaskClass:          nullString(r.TaskClass),
+		Explicit:           int64(boolInt(r.Explicit)),
+		RequestedAlias:     nullString(r.RequestedAlias),
+		RequestedProvider:  nullString(r.RequestedProvider),
+		SelectedReasonCode: nullString(r.SelectedReasonCode),
+		SelectedReason:     nullString(r.SelectedReason),
+		AffinityExpiresAt:  affinityExpiresAt,
+		Payload:            r.Payload,
+		CreatedAt:          ts(r.CreatedAt),
 	})
+	if err != nil {
+		return classify(err)
+	}
+	for _, c := range r.Candidates {
+		if err := insertDecisionCandidate(ctx, q, rowID, r.DecisionID, r.CreatedAt, c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // insertDecisionCandidate writes one evaluated candidate of a decision. The
 // values that were not observed are written as NULL, never as a zero or a
 // healthy-looking default.
-func insertDecisionCandidate(ctx context.Context, tx *sql.Tx, rowID int64, decisionID string, createdAt time.Time, c RoutingDecisionCandidate) error {
+func insertDecisionCandidate(ctx context.Context, q *sqlc.Queries, rowID int64, decisionID string, createdAt time.Time, c RoutingDecisionCandidate) error {
 	var quotaObservedAt, quotaResetAt, healthObservedAt, cooldownUntil *string
 	for _, f := range []struct {
 		dst **string
@@ -74,16 +142,28 @@ func insertDecisionCandidate(ctx context.Context, tx *sql.Tx, rowID int64, decis
 		v := ts(*f.src)
 		*f.dst = &v
 	}
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO routing_decision_candidates
-		   (decision_row_id, decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage,
-		    reason_code, reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
-		    health_state, health_reason, health_observed_at, cooldown_until, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rowID, decisionID, c.Ordinal, c.Alias, c.Provider, boolInt(c.Selected), boolInt(c.Eligible),
-		nullString(c.EliminatedStage), c.ReasonCode, nullString(c.Reason), boolInt(c.Transient),
-		nullString(c.QuotaState), nullString(c.QuotaUnknownReason), quotaObservedAt, quotaResetAt,
-		nullString(c.HealthState), nullString(c.HealthReason), healthObservedAt, cooldownUntil, ts(createdAt))
+	err := q.InsertRoutingDecisionCandidate(ctx, sqlc.InsertRoutingDecisionCandidateParams{
+		DecisionRowID:      rowID,
+		DecisionID:         decisionID,
+		Ordinal:            int64(c.Ordinal),
+		Alias:              c.Alias,
+		Provider:           c.Provider,
+		Selected:           int64(boolInt(c.Selected)),
+		Eligible:           int64(boolInt(c.Eligible)),
+		EliminatedStage:    nullString(c.EliminatedStage),
+		ReasonCode:         c.ReasonCode,
+		Reason:             nullString(c.Reason),
+		Transient:          int64(boolInt(c.Transient)),
+		QuotaState:         nullString(c.QuotaState),
+		QuotaUnknownReason: nullString(c.QuotaUnknownReason),
+		QuotaObservedAt:    quotaObservedAt,
+		QuotaResetAt:       quotaResetAt,
+		HealthState:        nullString(c.HealthState),
+		HealthReason:       nullString(c.HealthReason),
+		HealthObservedAt:   healthObservedAt,
+		CooldownUntil:      cooldownUntil,
+		CreatedAt:          ts(createdAt),
+	})
 	return classify(err)
 }
 
@@ -139,15 +219,20 @@ func (s *Store) SaveSessionAffinity(ctx context.Context, a SessionAffinity) erro
 		return fmt.Errorf("session affinity: %w", err)
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO session_affinity (session_id, alias, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (session_id) DO UPDATE SET
-			   alias = excluded.alias,
-			   updated_at = excluded.updated_at,
-			   expires_at = excluded.expires_at`,
-			a.SessionID, a.Alias, ts(a.CreatedAt), ts(a.UpdatedAt), ts(a.ExpiresAt))
-		return classify(err)
+		return upsertSessionAffinity(ctx, s.q.WithTx(tx), a)
 	})
+}
+
+// upsertSessionAffinity writes one pin inside tx.
+func upsertSessionAffinity(ctx context.Context, q *sqlc.Queries, a SessionAffinity) error {
+	err := q.UpsertSessionAffinity(ctx, sqlc.UpsertSessionAffinityParams{
+		SessionID: a.SessionID,
+		Alias:     a.Alias,
+		CreatedAt: ts(a.CreatedAt),
+		UpdatedAt: ts(a.UpdatedAt),
+		ExpiresAt: ts(a.ExpiresAt),
+	})
+	return classify(err)
 }
 
 // SessionAffinity reads one session's pin; ok is false when none is stored. An

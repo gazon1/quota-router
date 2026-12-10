@@ -95,3 +95,17 @@ jobs:
           name: litellm-filter-probe-report
           path: docs/fixtures/litellm-filter/probe-report.json
           if-no-files-found: warn
+
+  alias-slice-request-scope:
+    # The alias-slice plugin reads the decision id and session id from LiteLLM
+    # request metadata. This proves that wiring on the pinned image, including
+    # two sessions choosing different deployments and fail-closed invalid pairs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Request-scoped alias handoff on the pinned LiteLLM image
+        run: sh deploy/litellm-alias-slice/run-request-scoped-e2e.sh

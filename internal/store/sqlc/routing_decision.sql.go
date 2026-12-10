@@ -10,6 +10,171 @@ import (
 	"strings"
 )
 
+const getRoutingDecisionForSession = `-- name: GetRoutingDecisionForSession :one
+SELECT id, decision_id, policy_version, session_id, selected_alias, selected_provider, selected_deployment,
+       task_class, explicit, requested_alias, requested_provider, selected_reason_code, selected_reason,
+       affinity_expires_at, payload, created_at
+FROM routing_decisions
+WHERE decision_id = ? AND session_id = ?
+ORDER BY id DESC
+LIMIT 1
+`
+
+type GetRoutingDecisionForSessionParams struct {
+	DecisionID string
+	SessionID  string
+}
+
+type GetRoutingDecisionForSessionRow struct {
+	ID                 int64
+	DecisionID         string
+	PolicyVersion      string
+	SessionID          string
+	SelectedAlias      *string
+	SelectedProvider   *string
+	SelectedDeployment *string
+	TaskClass          *string
+	Explicit           int64
+	RequestedAlias     *string
+	RequestedProvider  *string
+	SelectedReasonCode *string
+	SelectedReason     *string
+	AffinityExpiresAt  *string
+	Payload            string
+	CreatedAt          string
+}
+
+func (q *Queries) GetRoutingDecisionForSession(ctx context.Context, arg GetRoutingDecisionForSessionParams) (GetRoutingDecisionForSessionRow, error) {
+	row := q.db.QueryRowContext(ctx, getRoutingDecisionForSession, arg.DecisionID, arg.SessionID)
+	var i GetRoutingDecisionForSessionRow
+	err := row.Scan(
+		&i.ID,
+		&i.DecisionID,
+		&i.PolicyVersion,
+		&i.SessionID,
+		&i.SelectedAlias,
+		&i.SelectedProvider,
+		&i.SelectedDeployment,
+		&i.TaskClass,
+		&i.Explicit,
+		&i.RequestedAlias,
+		&i.RequestedProvider,
+		&i.SelectedReasonCode,
+		&i.SelectedReason,
+		&i.AffinityExpiresAt,
+		&i.Payload,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const insertRoutingDecision = `-- name: InsertRoutingDecision :one
+INSERT INTO routing_decisions
+  (decision_id, policy_version, session_id, selected_alias, selected_provider, selected_deployment,
+   task_class, explicit, requested_alias, requested_provider, selected_reason_code, selected_reason,
+   affinity_expires_at, payload, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id
+`
+
+type InsertRoutingDecisionParams struct {
+	DecisionID         string
+	PolicyVersion      string
+	SessionID          string
+	SelectedAlias      *string
+	SelectedProvider   *string
+	SelectedDeployment *string
+	TaskClass          *string
+	Explicit           int64
+	RequestedAlias     *string
+	RequestedProvider  *string
+	SelectedReasonCode *string
+	SelectedReason     *string
+	AffinityExpiresAt  *string
+	Payload            string
+	CreatedAt          string
+}
+
+func (q *Queries) InsertRoutingDecision(ctx context.Context, arg InsertRoutingDecisionParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertRoutingDecision,
+		arg.DecisionID,
+		arg.PolicyVersion,
+		arg.SessionID,
+		arg.SelectedAlias,
+		arg.SelectedProvider,
+		arg.SelectedDeployment,
+		arg.TaskClass,
+		arg.Explicit,
+		arg.RequestedAlias,
+		arg.RequestedProvider,
+		arg.SelectedReasonCode,
+		arg.SelectedReason,
+		arg.AffinityExpiresAt,
+		arg.Payload,
+		arg.CreatedAt,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const insertRoutingDecisionCandidate = `-- name: InsertRoutingDecisionCandidate :exec
+INSERT INTO routing_decision_candidates
+  (decision_row_id, decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage,
+   reason_code, reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
+   health_state, health_reason, health_observed_at, cooldown_until, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertRoutingDecisionCandidateParams struct {
+	DecisionRowID      int64
+	DecisionID         string
+	Ordinal            int64
+	Alias              string
+	Provider           string
+	Selected           int64
+	Eligible           int64
+	EliminatedStage    *string
+	ReasonCode         string
+	Reason             *string
+	Transient          int64
+	QuotaState         *string
+	QuotaUnknownReason *string
+	QuotaObservedAt    *string
+	QuotaResetAt       *string
+	HealthState        *string
+	HealthReason       *string
+	HealthObservedAt   *string
+	CooldownUntil      *string
+	CreatedAt          string
+}
+
+func (q *Queries) InsertRoutingDecisionCandidate(ctx context.Context, arg InsertRoutingDecisionCandidateParams) error {
+	_, err := q.db.ExecContext(ctx, insertRoutingDecisionCandidate,
+		arg.DecisionRowID,
+		arg.DecisionID,
+		arg.Ordinal,
+		arg.Alias,
+		arg.Provider,
+		arg.Selected,
+		arg.Eligible,
+		arg.EliminatedStage,
+		arg.ReasonCode,
+		arg.Reason,
+		arg.Transient,
+		arg.QuotaState,
+		arg.QuotaUnknownReason,
+		arg.QuotaObservedAt,
+		arg.QuotaResetAt,
+		arg.HealthState,
+		arg.HealthReason,
+		arg.HealthObservedAt,
+		arg.CooldownUntil,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const listDecisionCandidates = `-- name: ListDecisionCandidates :many
 SELECT id, decision_row_id, decision_id, ordinal, alias, provider, selected, eligible, eliminated_stage, reason_code,
        reason, transient, quota_state, quota_unknown_reason, quota_observed_at, quota_reset_at,
@@ -75,9 +240,9 @@ func (q *Queries) ListDecisionCandidates(ctx context.Context, decisionIds []stri
 }
 
 const listLatestRoutingDecisions = `-- name: ListLatestRoutingDecisions :many
-SELECT id, decision_id, policy_version, session_id, selected_alias, selected_provider, task_class, explicit,
-       requested_alias, requested_provider, selected_reason_code, selected_reason, affinity_expires_at,
-       payload, created_at
+SELECT id, decision_id, policy_version, session_id, selected_alias, selected_provider, selected_deployment,
+       task_class, explicit, requested_alias, requested_provider, selected_reason_code, selected_reason,
+       affinity_expires_at, payload, created_at
 FROM routing_decisions
 ORDER BY id DESC
 LIMIT ?
@@ -90,6 +255,7 @@ type ListLatestRoutingDecisionsRow struct {
 	SessionID          string
 	SelectedAlias      *string
 	SelectedProvider   *string
+	SelectedDeployment *string
 	TaskClass          *string
 	Explicit           int64
 	RequestedAlias     *string
@@ -117,6 +283,7 @@ func (q *Queries) ListLatestRoutingDecisions(ctx context.Context, limit int64) (
 			&i.SessionID,
 			&i.SelectedAlias,
 			&i.SelectedProvider,
+			&i.SelectedDeployment,
 			&i.TaskClass,
 			&i.Explicit,
 			&i.RequestedAlias,

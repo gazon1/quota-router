@@ -117,11 +117,12 @@ type Fixture struct {
 }
 
 type service struct {
-	mu       sync.Mutex
-	lastVer  int
-	state    *DecisionDoc
-	affinity map[string]routing.Affinity // fallback in-memory (used when no durable store configured)
-	st       *store.Store                // optional durable lease store (real session_affinity table)
+	mu        sync.Mutex
+	lastVer   int
+	state     *DecisionDoc
+	decisions map[string]DecisionDoc
+	affinity  map[string]routing.Affinity // fallback in-memory (used when no durable store configured)
+	st        *store.Store                // optional durable lease store (real session_affinity table)
 }
 
 func (s *service) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -135,6 +136,22 @@ func (s *service) handleState(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if doc == nil {
 		http.Error(w, "no state set", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(doc)
+}
+
+// handleDecision serves the request-scoped handoff. The global /v1/alias/state
+// remains diagnostic; the plugin checks a decision id against its session.
+func (s *service) handleDecision(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	s.mu.Lock()
+	doc, ok := s.decisions[id]
+	s.mu.Unlock()
+	if id == "" || sessionID == "" || !ok || doc.SessionID != sessionID {
+		http.Error(w, "decision not found for this session", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -465,6 +482,9 @@ func (s *service) decideAndPublish(fx Fixture) (*DecisionDoc, error) {
 	s.mu.Lock()
 	s.lastVer = fx.Version
 	s.state = doc
+	if doc.DecisionID != "" {
+		s.decisions[doc.DecisionID] = *doc
+	}
 	s.mu.Unlock()
 	return doc, nil
 }
@@ -652,7 +672,7 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:18993"
 	}
-	svc := &service{affinity: map[string]routing.Affinity{}}
+	svc := &service{affinity: map[string]routing.Affinity{}, decisions: map[string]DecisionDoc{}}
 	if dbPath := os.Getenv("ALIAS_GO_DB"); dbPath != "" {
 		st, err := store.Open(store.Config{Path: dbPath, BusyTimeout: 5 * time.Second}, slog.Default())
 		if err != nil {
@@ -670,7 +690,8 @@ func main() {
 
 	// Optional real-store watch mode: periodically compute decision from real poll cycles
 	// (store PollCycles + session_affinity) using real routing.Selector and publish it.
-	// This is the production-shaped source: Go owns decision/lease; LiteLLM polls /v1/alias/state.
+	// This is the harness source: Go owns decision/lease; the plugin reads the
+	// decision named by request metadata.
 	fixturePath := os.Getenv("ALIAS_GO_FIXTURE")
 	watchEvery := 0
 	if v := os.Getenv("ALIAS_GO_WATCH_SECONDS"); v != "" {
@@ -706,6 +727,7 @@ func main() {
 	mux.HandleFunc("POST /v1/alias/decide", svc.handleDecide)
 	mux.HandleFunc("GET /__state", svc.handleState)
 	mux.HandleFunc("GET /v1/alias/state", svc.handleState)
+	mux.HandleFunc("GET /v1/alias/decisions/{id}", svc.handleDecision)
 	mux.HandleFunc("POST /__release", svc.handleRelease)
 	log.Printf("alias-slice go real-selector publisher on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))

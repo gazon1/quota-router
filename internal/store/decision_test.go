@@ -328,6 +328,7 @@ func TestDecisionCandidateMigrationDownDropsTheCandidateSet(t *testing.T) {
 		"0010_shadow_decisions.sql",
 		"0011_performance_sessions.sql",
 		"0012_shadow_override_marker.sql",
+		"0013_routing_selected_deployment.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}
@@ -345,7 +346,7 @@ func TestDecisionCandidateMigrationDownDropsTheCandidateSet(t *testing.T) {
 
 	var columns int
 	require.NoError(t, s.db.QueryRow(
-		`SELECT COUNT(*) FROM pragma_table_info('routing_decisions') WHERE name IN ('requested_alias', 'requested_provider', 'selected_reason_code', 'selected_reason', 'affinity_expires_at')`).Scan(&columns),
+		`SELECT COUNT(*) FROM pragma_table_info('routing_decisions') WHERE name IN ('requested_alias', 'requested_provider', 'selected_reason_code', 'selected_reason', 'affinity_expires_at', 'selected_deployment')`).Scan(&columns),
 		"column check")
 	assert.Equal(t, 0, columns, "the decision columns survive the downgrade")
 

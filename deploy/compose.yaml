@@ -37,8 +37,15 @@ services:
     # read_only stays true because the volume is mounted read-write on its own.
     volumes:
       - controller-db:/var/lib/quota-router
+      # Optional shared token file, mounted only when ALIAS_TOKEN_SECRET is set
+      # (see the top of this file). Both services read the same file.
+      - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # File mode only: the plain token above wins when it is set, so this reads
+      # the mounted secret only when QUOTA_ROUTER_AUTH__TOKEN is empty. Without
+      # ALIAS_TOKEN_SECRET the mount is /dev/null and the file is empty.
+      QUOTA_ROUTER_AUTH__TOKEN_FILE: /run/secrets/quota-router-token
       # The routing mode is the explicit switch between "no automatic
       # selection" (manual), "policy selection plus shadow evaluation"
       # (shadow) and "policy selection only" (active). It is named here so
@@ -81,6 +88,8 @@ services:
       # DecisionDoc. Fails closed when ALIAS_GO_URL is unset/unreachable.
       - ./litellm-alias-slice/plugin/alias_slice_plugin.py:/app/alias_slice_plugin.py:ro
       - ./litellm-alias-slice/plugin/alias_slice_policy.py:/app/alias_slice_policy.py:ro
+      # The controller's token file, when a mounted secret is used.
+      - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       # The controller's bearer token, so the shim's reports are accepted.
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
@@ -95,11 +104,21 @@ services:
       # twice (docs/request-usage.md).
       QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
       # Go decision publisher endpoint (HTTP, controller path A, issue #146).
-      # Points at the quota-controller service (real RouteService.Route() ->
-      # GET /v1/alias/state). Plugin fails closed when unreachable/unset or when
-      # state is missing/invalid/stale (e.g. controller restart until next Route()).
+      # The plugin fetches GET /v1/alias/decisions/<decision_id> once per proxy
+      # request, using the decision_id and session_id in request metadata. It
+      # never falls back to a global latest state; unavailable or stale state
+      # fails closed.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
-      ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
+      # The controller's bearer token, so the plugin can read the decision.
+      # The endpoint refuses requests when no token is configured, so this
+      # integration needs a token shared by both services. A deployment that
+      # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
+      ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      # The same mounted file the controller reads, so both use one source.
+      ALIAS_GO_TOKEN_FILE: /run/secrets/quota-router-token
+      # Per-request controller timeout. Bounded, with no automatic retries:
+      # a controller that does not answer makes the request fail closed.
+      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json
