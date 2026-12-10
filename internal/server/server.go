@@ -130,6 +130,9 @@ func New(log *slog.Logger, opts Options) *Server {
 		affinity = s.store
 	}
 	s.routes = application.NewRouteService(s.cfg, s.selector, state, affinity, s.decisions).WithLogger(log)
+	if oc, ok := opts.Store.(application.RouteOutcomeCommitter); ok {
+		s.routes.WithRouteOutcome(oc)
+	}
 	if ps, ok := opts.Store.(application.PerformanceStore); ok {
 		s.routes.WithPerformance(ps)
 	}

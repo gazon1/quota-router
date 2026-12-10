@@ -148,33 +148,53 @@ func canonical(doc DecisionDoc) (string, error) {
 // fails the routing request, so an unpersisted decision is never reported as
 // success.
 func (p *Publisher) Publish(ctx context.Context, doc DecisionDoc) error {
+	if p.store == nil {
+		_, err := p.PublishWith(ctx, doc, func(DecisionDoc, string) error { return nil })
+		return err
+	}
+	_, err := p.PublishWith(ctx, doc, func(d DecisionDoc, canonical string) error {
+		return p.store.SaveControllerState(ctx, StateKey, canonical, p.now().UTC())
+	})
+	return err
+}
+
+// PublishWith is Publish with the persistence step supplied by the caller: it
+// assigns and validates the version, serializes the canonical JSON and calls
+// persist(doc, canonical) before the doc becomes the served state. That lets a
+// caller write the alias state in the same transaction as the rest of its
+// outcome, instead of a second, separately-committed write.
+//
+// The returned doc carries the assigned version. On error nothing is installed
+// in memory, and an unchanged doc (idempotent) calls persist again - the caller
+// relies on its upserts being idempotent.
+func (p *Publisher) PublishWith(ctx context.Context, doc DecisionDoc, persist func(DecisionDoc, string) error) (DecisionDoc, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if doc.Version <= 0 {
 		doc.Version = p.lastVer + 1
 	}
 	if err := doc.Validate(); err != nil {
-		return err
+		return DecisionDoc{}, err
 	}
 	digest, err := canonical(doc)
 	if err != nil {
-		return err
+		return DecisionDoc{}, err
 	}
 	if doc.Version <= p.lastVer {
 		if doc.Version == p.lastVer && digest == p.digest {
-			return nil // idempotent republication
+			return *p.state, nil // idempotent republication
 		}
-		return ErrVersionConflict
+		return DecisionDoc{}, ErrVersionConflict
 	}
-	if p.store != nil {
-		if err := p.store.SaveControllerState(ctx, StateKey, digest, p.now().UTC()); err != nil {
-			return err
+	if persist != nil {
+		if err := persist(doc, digest); err != nil {
+			return DecisionDoc{}, err
 		}
 	}
 	p.lastVer = doc.Version
 	p.state = &doc
 	p.digest = digest
-	return nil
+	return doc, nil
 }
 
 // Get returns the current state, or nil if none was published or the state is

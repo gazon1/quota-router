@@ -110,9 +110,8 @@ services:
       # integration needs a token shared by both services. A deployment that
       # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
       ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
-      # The same mounted file the controller reads. It is mounted into this
-      # container too (ALIAS_TOKEN_SECRET, see the top of this file).
-      ALIAS_GO_TOKEN_FILE: ${ALIAS_GO_TOKEN_FILE:-}
+      # The same mounted file the controller reads, so both use one source.
+      ALIAS_GO_TOKEN_FILE: /run/secrets/quota-router-token
       ALIAS_POLL_SECONDS: ${ALIAS_POLL_SECONDS:-1}
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl

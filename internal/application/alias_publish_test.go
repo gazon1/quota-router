@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
-	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -47,9 +46,17 @@ func (s *switchableAliasStore) ControllerState(_ context.Context, key string) (s
 	return v, ok, nil
 }
 
+// failingOutcome is a committer that fails every commit, standing in for a
+// store transaction that cannot be committed.
+type failingOutcome struct{ calls int }
+
+func (f *failingOutcome) CommitRouteOutcome(context.Context, store.RouteOutcome) error {
+	f.calls++
+	return errors.New("commit failed")
+}
+
 // A failed publication is reported once as an error and is not counted as a
-// selected route or a provider switch: one attempt, one observer event. The
-// previous committed doc stays served and the new one is never exposed.
+// selected route or a provider switch: one attempt, one observer event.
 func TestRoutePublishFailureReportsOneErrorEvent(t *testing.T) {
 	svc, _, _, _ := newTestService()
 	pub := aliasstate.NewPublisher().WithStore(failingAliasStore{})
@@ -66,39 +73,48 @@ func TestRoutePublishFailureReportsOneErrorEvent(t *testing.T) {
 	assert.Nil(t, pub.Get(), "a failed publication must not be served")
 }
 
-// The failure is reported as an error, and the doc that was committed before it
-// keeps being served: LiteLLM keeps enforcing the last successful decision.
-func TestRoutePublishFailureKeepsLastCommittedDoc(t *testing.T) {
-	svc, _, _, _ := newTestService()
-	store := &switchableAliasStore{}
-	pub := aliasstate.NewPublisher().WithStore(store)
+// With the transactional committer, a failed commit leaves no pin, no audit row
+// and no served alias doc: the routing outcome is all or nothing.
+func TestRouteOutcomeCommitFailureLeavesNoState(t *testing.T) {
+	svc, _, aff, dec := newTestService()
+	pub := aliasstate.NewPublisher()
 	svc.SetAliasPublisher(pub)
-
-	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{
-		ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "openai/committed",
-	}))
-	store.failing = true
+	outcome := &failingOutcome{}
+	svc.WithRouteOutcome(outcome)
 
 	_, err := svc.Route(context.Background(), routeReq("s1"))
 	require.Error(t, err)
 
-	got := pub.Get()
-	require.NotNil(t, got)
-	assert.Equal(t, "openai/committed", got.ChosenDeployment)
-	assert.Equal(t, 1, got.Version, "the failed publication must not advance the version")
+	assert.Equal(t, 1, outcome.calls, "the outcome must be committed through one call")
+	assert.Empty(t, aff.m, "no pin may survive a failed commit")
+	assert.Empty(t, dec.records, "no audit row may survive a failed commit")
+	assert.Nil(t, pub.Get(), "no alias doc may be served after a failed commit")
 }
 
-// Without a publisher the same route succeeds and reports the selection.
-func TestRouteWithoutPublisherStillReportsSelection(t *testing.T) {
+// A successful commit installs the doc in the publisher and reports the route.
+func TestRouteOutcomeCommitPublishesOnSuccess(t *testing.T) {
 	svc, _, _, _ := newTestService()
-	obs := &fakeObserver{}
-	svc.SetObserver(obs)
+	pub := aliasstate.NewPublisher()
+	svc.SetAliasPublisher(pub)
+	committed := &recordingOutcome{}
+	svc.WithRouteOutcome(committed)
 
-	_, err := svc.Route(context.Background(), routeReq("s1"))
+	decision, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
-	require.Len(t, obs.decisions, 1)
-	assert.Equal(t, "selected", obs.decisions[0].outcome)
+	assert.Equal(t, 1, committed.calls)
+	assert.Equal(t, "cc-coding", decision.SelectedAlias)
+	require.NotNil(t, pub.Get())
+	assert.Equal(t, "cc-coding", committed.last.Affinity.Alias)
 }
 
-var _ = routing.TaskCoding
-var _ = store.QuotaAvailable
+// recordingOutcome is a committer that records the outcome it was given.
+type recordingOutcome struct {
+	calls int
+	last  store.RouteOutcome
+}
+
+func (r *recordingOutcome) CommitRouteOutcome(_ context.Context, o store.RouteOutcome) error {
+	r.calls++
+	r.last = o
+	return nil
+}
