@@ -340,6 +340,27 @@ func TestProxyRequestAddsTheRequestScopedHandoffMetadata(t *testing.T) {
 	assert.Error(t, err, "non-object metadata must not be silently replaced")
 }
 
+func TestProxyRequestRemovesHandoffKeysFromAManualRoute(t *testing.T) {
+	h := newHarness(t)
+	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", Manual: true}
+	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(
+		`{"metadata":{"trace":"keep","decision_id":"stale","session_id":"stale"}}`))
+	require.NoError(t, err)
+	body, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	var payload struct {
+		Metadata map[string]string `json:"metadata"`
+	}
+	require.NoError(t, json.Unmarshal(body, &payload))
+	assert.Equal(t, "keep", payload.Metadata["trace"])
+	assert.NotContains(t, payload.Metadata, "decision_id")
+	assert.NotContains(t, payload.Metadata, "session_id")
+
+	routed.SessionID = "session-without-decision"
+	_, err = h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
+	assert.Error(t, err, "a half-set handoff identity must be refused")
+}
+
 // A client without the deployment's credential must not claim the attempt:
 // the header is a claim, and the proxy believes it only when it names the
 // secret it holds.

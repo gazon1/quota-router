@@ -9,6 +9,9 @@
 # decision, session match, or freshness is missing. Safety: num_retries 0,
 # disable_cooldowns true. Do NOT enable native LiteLLM session_affinity in
 # conflict with this plugin (ADR 137).
+# MCode sends only the x-quota-router-decision-id header today, not request
+# metadata, so MCode must not run through this enforced configuration until its
+# launcher can send decision_id and session_id in the request body.
 #
 # Model IDs were verified against the live providers on 2026-11-26
 # (docs/litellm-provider-compatibility.md). model_name must be exactly

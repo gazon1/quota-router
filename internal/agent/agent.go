@@ -342,10 +342,8 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 		return nil, fmt.Errorf("agent: encode alias: %w", err)
 	}
 	fields["model"] = alias
-	if routed.DecisionID != "" && routed.SessionID != "" {
-		if err := addHandoffMetadata(fields, routed.DecisionID, routed.SessionID); err != nil {
-			return nil, err
-		}
+	if err := setHandoffMetadata(fields, routed.DecisionID, routed.SessionID); err != nil {
+		return nil, err
 	}
 	out, err := json.Marshal(fields)
 	if err != nil {
@@ -372,18 +370,40 @@ func (c *Client) ProxyRequest(ctx context.Context, routed Routed, body []byte) (
 	return req, nil
 }
 
-// addHandoffMetadata puts the decision and session ids where the LiteLLM
-// routing plugin reads them. Existing metadata is preserved; these two keys are
-// overwritten from the verified route the agent is about to use.
-func addHandoffMetadata(fields map[string]json.RawMessage, decisionID, sessionID string) error {
+// setHandoffMetadata owns the two reserved metadata keys. A controller route
+// overwrites them with verified ids; a manual route removes them, so a caller
+// cannot smuggle an earlier decision into a route the controller did not make.
+// Unrelated metadata is preserved.
+func setHandoffMetadata(fields map[string]json.RawMessage, decisionID, sessionID string) error {
+	if (decisionID == "") != (sessionID == "") {
+		return errors.New("agent: routed decision id and session id must be set together")
+	}
+	raw, present := fields["metadata"]
+	if !present && decisionID == "" {
+		return nil
+	}
 	metadata := map[string]json.RawMessage{}
-	if raw, ok := fields["metadata"]; ok {
+	if present {
 		if err := json.Unmarshal(raw, &metadata); err != nil {
 			return fmt.Errorf("agent: chat metadata must be a JSON object: %w", err)
 		}
 		if metadata == nil {
 			metadata = map[string]json.RawMessage{}
 		}
+	}
+	if decisionID == "" {
+		delete(metadata, "decision_id")
+		delete(metadata, "session_id")
+		if len(metadata) == 0 {
+			delete(fields, "metadata")
+			return nil
+		}
+		out, err := json.Marshal(metadata)
+		if err != nil {
+			return err
+		}
+		fields["metadata"] = out
+		return nil
 	}
 	var err error
 	if metadata["decision_id"], err = json.Marshal(decisionID); err != nil {

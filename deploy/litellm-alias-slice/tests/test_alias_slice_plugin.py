@@ -196,6 +196,21 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             self.assertEqual(rec["reasons"], ["decision_unavailable"])
             self.assertIn("session", rec["error"])
 
+    def test_legacy_decision_id_header_is_not_a_metadata_transport(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = make_source(Path(td))
+            plugin = make_plugin(source)
+            ctx = RoutingContext(
+                candidate_models=[A, B],
+                metadata={
+                    "session_id": "s1",
+                    "headers": {"x-quota-router-decision-id": "d1"},
+                },
+            )
+            asyncio.run(plugin.run(ctx))
+            self.assertEqual(ctx.candidate_models, [])
+            self.assertEqual(read_audit(Path(td))[-1]["reasons"], ["missing_decision_id"])
+
     def test_two_sessions_get_only_their_own_decision(self):
         docs = {
             "dec-a": state_doc(chosen=A, version=1, decision_id="dec-a", session_id="s-a"),
