@@ -45,12 +45,11 @@ func repoFile(t *testing.T, name string) string {
 
 type hookResult struct {
 	Headers map[string]string `json:"headers"`
-	Model   string            `json:"model"`
 }
 
 // runDynamicHook executes the reference Codex Router hook the same way the
-// router does: the hook returns the transport headers and the chosen model for
-// one outbound dispatch.
+// router does: the hook returns the transport headers for one outbound
+// dispatch.
 func runDynamicHook(t *testing.T, hookPath, configPath, providerID, sessionID string) hookResult {
 	t.Helper()
 	runner := filepath.Join(t.TempDir(), "runner.mjs")
@@ -104,16 +103,22 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 		decision  string
 		session   string
 		authorize string
+		selects   int
+		documents int
 	}
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/routing/select":
+			lookup.mu.Lock()
+			lookup.selects++
+			lookup.mu.Unlock()
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"decision": map[string]any{"decision_id": "dec-a", "selected_alias": "free-coding"},
 			})
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			lookup.mu.Lock()
+			lookup.documents++
 			lookup.decision = strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/")
 			lookup.session = r.URL.Query().Get("session_id")
 			lookup.authorize = r.Header.Get("Authorization")
@@ -144,8 +149,13 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	if hook.Headers[defaultDecisionHeader] != "dec-a" || hook.Headers[defaultSessionHeader] != "sess-a" {
 		t.Fatalf("the hook returned headers %v, want the plugin defaults", hook.Headers)
 	}
-	if hook.Model != "stub-account-a/anything" {
-		t.Fatalf("the hook chose %q", hook.Model)
+	// The hook asks the Controller for the routing decision only. The decision
+	// document is read by the gateway plugin, so the hook does not look it up.
+	lookup.mu.Lock()
+	selects, documents := lookup.selects, lookup.documents
+	lookup.mu.Unlock()
+	if selects != 1 || documents != 0 {
+		t.Fatalf("the hook made %d routing selections and %d decision document lookups, want 1 and 0", selects, documents)
 	}
 
 	plugin := &Plugin{

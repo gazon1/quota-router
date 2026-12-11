@@ -111,11 +111,15 @@ loader is used, and the gateway does not need the native-plugin ABI.
 
 The hook flow:
 
-1. Read the decision/session headers. The pair is `x-quota-decision-id` /
-   `x-quota-session-id`: the embedded plugin defaults, which the reference
-   Codex Router hook also emits. There is one identity contract on both sides
-   of the transport, the example gateway configs do not rename the headers,
-   and a contract test fails if the hook, the patch or a config drifts apart.
+1. Read the decision/session headers. The pair is `x-qr-did` / `x-qr-sid`:
+   the embedded plugin defaults, which the reference Codex Router hook also
+   emits. There is one identity contract on both sides of the transport, the
+   example gateway configs do not rename the headers, and a contract test
+   fails if the hook, the patch or a config drifts apart. The short names are
+   required by the transport itself: the Codex Router refuses to forward a
+   header whose name looks like a credential (`session`, `token`, `key`,
+   `auth`), so a longer name for the session identity never reaches the
+   gateway.
 2. Call `GET /v1/alias/decisions/{id}?session_id=...` on quota-controller with a
    bounded timeout and no retry.
 3. Verify `document_version`, `decision_id`, `session_id`, `version`,
@@ -287,10 +291,11 @@ prompts, tool payloads, reasoning text or credentials are stored in the fixture.
 - Bifrost's default logging stores prompt/output content. The spike sets
   `client.disable_content_logging: true`; the tested row had `content_hidden: 1`
   and empty content fields.
-- The Go agent remains the only writer to the Controller usage table in this
-  spike. Bifrost logs are not forwarded to the Controller.
-- If gateway-side usage is later implemented, it must report one event per
-  actual attempt and must not duplicate the agent-origin event.
+- The two request paths have one writer each and never overlap: the Go agent
+  writes the events of the direct agent path, the Bifrost reporter writes the
+  events of the Codex Router path. A request of one path never produces an
+  event of the other path.
+- Bifrost logs are not forwarded to the Controller.
 - Bifrost provider/model configuration must be a generated projection of the Go
   catalogue (#157), not an independently edited registry.
 
@@ -312,6 +317,14 @@ a working gateway reporter:
   timeout, so client cancellation does not cancel the usage write. A delivered
   attempt is not reported again; a failed or conflicting delivery is recorded
   as failed and is not presented as success.
+- The delivery of one event is **not durable**: the event lives in the memory
+  of the gateway until it is acknowledged, and an event whose retry budget is
+  exhausted is lost with the process. The proven property is therefore the
+  single delivery and the idempotency of a confirmed event, not the guaranteed
+  delivery of every event. A durable outbox with a recovery after the restart
+  of the gateway and of the Controller is a production requirement of #182,
+  and until it exists this reporter must not be the only source of the quota
+  accounting of a production deployment.
 - Failures are recorded as `FAILED_BEFORE_FIRST_TOKEN`, timeouts as `AMBIGUOUS`,
   and interrupted streams as `PARTIAL_STREAM`.
 
@@ -362,10 +375,9 @@ The Go controller issued a real manual `free-coding` decision selecting
 - gateway user agent: `codex-router/0.6.0`;
 - Codex CLI response marker: `codex-bifrost-e2e-ok`.
 
-The transport uses the `x-quota-decision-id` / `x-quota-session-id` headers,
-the same pair the embedded gateway plugin reads. The recorded run below
-predates that rename and used `x-qr-did` / `x-qr-sid`; the automated contract
-tests cover the current pair. This is a **single-dispatch proof with a
+The transport uses the `x-qr-did` / `x-qr-sid` headers, the same pair the
+embedded gateway plugin reads. The automated contract tests cover that pair.
+This is a **single-dispatch proof with a
 pre-issued decision**. It proves the full transport and enforcement path, but
 it does not
 prove dynamic Codex Router decision acquisition: the merged #165 change is a
@@ -380,11 +392,14 @@ end to end:
 
 [`deploy/bifrost-spike/codex-router-dynamic-hook.patch`](../deploy/bifrost-spike/codex-router-dynamic-hook.patch)
 
-At the generic-provider outbound boundary the hook calls
-`POST /v1/routing/select` for that dispatch, reads the chosen deployment from the
-decision endpoint, rewrites the outbound model to that deployment, and attaches
-`x-quota-decision-id` / `x-quota-session-id`. No pre-issued decision header is
-used.
+At the generic-provider outbound boundary the hook makes one call for that
+dispatch, `POST /v1/routing/select`, and attaches the returned decision id and
+the session id as `x-qr-did` / `x-qr-sid`. The hook does not read the decision
+document and does not rewrite the model: the gateway plugin reads the
+authoritative decision document itself, verifies it and installs the provider
+and the model of the chosen deployment. The deployment is therefore resolved
+in exactly one place, and the hook cannot disagree with it. No pre-issued
+decision header is used.
 
 One real run reached CommandCode with decision
 `6c88380a5add6690fc65cc5c` and returned HTTP 200; the Controller recorded exactly
@@ -450,8 +465,13 @@ Production is not changed by this ADR. The rollout sequence is:
 3. **Generated configuration.** Generate/check Bifrost provider/model instances
    from the Go catalogue (#157). Do not let the Bifrost UI/API become a second
    editable routing truth.
-4. **Usage/telemetry integration.** Choose exactly one usage writer per attempt,
-   or add attempt-level idempotency before enabling gateway-side reporting.
+4. **Usage/telemetry integration.** The writer of every request path is fixed:
+   the Go agent writes the direct agent path, the Bifrost reporter writes the
+   Codex Router path, and the attempt-level identity `(request_id, attempt)`
+   makes a repeated delivery idempotent. What is still missing for production
+   is the durable delivery of the events of the gateway path: a durable outbox,
+   the recovery of its backlog after a restart and the alert on a backlog
+   (#182).
 5. **Canary and rollback.** Move managed traffic to Bifrost only after the E2E
    gate; keep the LiteLLM alias-slice path available for immediate rollback.
 
@@ -471,9 +491,9 @@ Production is not changed by this ADR. The rollout sequence is:
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
 | Codex CLI -> Codex Router -> Bifrost -> CommandCode transport | **PASS** | Pre-issued transport proof and per-dispatch dynamic-hook proof both succeeded against real CommandCode |
 | Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Published immutable image digest | **PARTIAL** | A digest was published and pulled back by digest at `ttl.sh`, but it predates the current source and its upload can no longer be completed; the permanent project-registry publish is blocked by the missing `write:packages` scope |
-| Go owns usage, budgets, quota and registry | **PASS for single-writer** | Go agent is the only usage writer; Bifrost content logging is disabled and the spike has no gateway usage writer |
-| Gateway usage reporting for Codex Router traffic | **PASS** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row |
+| Published immutable image digest | **PARTIAL** | The digest of the current source was published and pulled back by digest at `ttl.sh` (`image-publish.json`); the registry is temporary, so the permanent project-registry publish is still open (#180) and blocked by the missing `write:packages` scope |
+| Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
+| Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |
 | No production Compose, credentials, default routing mode or traffic changed | **PASS** | Spike only |
 
@@ -488,6 +508,10 @@ Production is not changed by this ADR. The rollout sequence is:
 - A supported upstream Bifrost embedded-hook API (the current spike uses a small
   build-time patch).
 - A combined deployment where both the Go agent and the gateway report for the same attempt. The single-writer rule keeps the two paths disjoint.
+- The durable delivery of the usage events of the gateway path. The delivery of
+  one event is confirmed and idempotent, but it lives in the memory of the
+  gateway until it is acknowledged; the outbox and its recovery are a
+  production gate (#182).
 - A full generated Bifrost config writer. The current gate is a deterministic projection/parity test over the canonical catalogue, not an automatic file generator.
 
 These are rollout gates, not reasons to return to the earlier NO-GO. The

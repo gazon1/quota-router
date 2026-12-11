@@ -14,8 +14,8 @@
   },
   "transport": {
     "headers_at_run": ["x-qr-did", "x-qr-sid"],
-    "headers_current": ["x-quota-decision-id", "x-quota-session-id"],
-    "note": "The decision was pre-issued by the Go controller and attached to the Codex Router generic provider as static headers for this single-dispatch proof. The transport names were unified to the embedded plugin defaults after this run; the contract tests cover the current pair."
+    "headers_current": ["x-qr-did", "x-qr-sid"],
+    "note": "The decision was pre-issued by the Go controller and attached to the Codex Router generic provider as static headers for this single-dispatch proof. The transport pair of the current source is the same one: the embedded plugin defaults are x-qr-did and x-qr-sid, because the Codex Router refuses to forward a header whose name looks like a credential."
   },
   "result": {
     "gateway_status": 200,

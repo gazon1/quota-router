@@ -13,10 +13,29 @@ import (
 // The decision identity travels from the Codex Router hook to the embedded
 // gateway plugin in two HTTP headers. One pair of names is used on both
 // sides, so the reference hook and the gateway config cannot drift apart.
+//
+// The names also have to survive the hop: the Codex Router refuses to
+// forward a header to a generic provider when its name carries a session,
+// token, key or credential word, so a transport name that mentions the
+// session would be dropped before the gateway ever reads it.
 const (
-	decisionHeader = "x-quota-decision-id"
-	sessionHeader  = "x-quota-session-id"
+	decisionHeader = "x-qr-did"
+	sessionHeader  = "x-qr-sid"
 )
+
+// forbiddenTransportHeader is the name pattern of the Codex Router that
+// rejects a header on the way to a generic provider. A transport header that
+// matches it never reaches the gateway, so the contract is broken even though
+// both sides agree on the name.
+var forbiddenTransportHeader = regexp.MustCompile(`(?i)(?:^|[-_])(auth|authorization|api[-_]?key|key|token|secret|credential|cookie|password|session|signature)(?:$|[-_])`)
+
+func TestTheTransportHeadersSurviveTheForwardingOfTheRouter(t *testing.T) {
+	for _, name := range []string{decisionHeader, sessionHeader} {
+		if forbiddenTransportHeader.MatchString(name) {
+			t.Fatalf("the transport header %q names a reserved word and the Codex Router would refuse to forward it", name)
+		}
+	}
+}
 
 func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 	hook, err := os.ReadFile("codex-router-hook.mjs")
@@ -32,13 +51,25 @@ func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 		"unmanaged_providers",
 		"could not determine the session",
 		"/v1/routing/select",
-		"/v1/alias/decisions/",
 	} {
 		require.Contains(t, patchText, want)
 	}
-	// The hook must not keep a second identity contract alive.
-	require.NotContains(t, patchText, "x-qr-did")
-	require.NotContains(t, patchText, "x-qr-sid")
+	// The hook asks the Controller for the routing decision only. The decision
+	// document itself is read by the gateway, which validates it and binds the
+	// request to the selected deployment. A second lookup of the same document
+	// in the hook would be a second place where the deployment of a decision
+	// could be read differently.
+	require.NotContains(t, patchText, "/v1/alias/decisions/")
+	hookText := string(hook)
+	require.NotContains(t, hookText, "/v1/alias/decisions/")
+	// The gateway still reads the decision document.
+	plugin, err := os.ReadFile("embedded/quota_decision/decision.go")
+	require.NoError(t, err)
+	require.Contains(t, string(plugin), "/v1/alias/decisions/")
+	// The hook must not keep a second identity contract alive: the old names of
+	// the transport are gone from the patch.
+	require.NotContains(t, patchText, "x-quota-decision-id")
+	require.NotContains(t, patchText, "x-quota-session-id")
 	// The patch must add the checked-in hook source, not a drifting copy.
 	start := strings.Index(patchText, "+++ b/src/quota-router-hook.mjs\n")
 	require.NotEqual(t, -1, start)
@@ -85,6 +116,21 @@ func TestPatchForwardsTheDecisionHeadersToTheUpstreamRequest(t *testing.T) {
 	arguments := strings.Split(call, ",")
 	require.GreaterOrEqual(t, len(arguments), 5)
 	require.Contains(t, arguments[4], "quotaDecision.headers")
+}
+
+// The Codex CLI sends its session and thread headers with every request. The
+// generic provider boundary of the router refuses them, so the managed
+// dispatch has to keep them off the upstream request: the identity of the
+// decision travels in the transport headers of the hook, not in the session
+// headers of the caller.
+func TestPatchKeepsTheCallerSessionHeadersOffTheUpstreamRequest(t *testing.T) {
+	patch, err := os.ReadFile("codex-router-dynamic-hook.patch")
+	require.NoError(t, err)
+	after := patchedFile(string(patch), "src/api-forwarder.mjs")
+	for _, name := range []string{"session-id", "session_id", "thread-id", "thread_id"} {
+		require.Contains(t, after, `"`+name+`"`, "the patch does not drop the header %q", name)
+	}
+	require.Contains(t, after, "managedGenericHeaders(")
 }
 
 // patchedFile rebuilds the patched content of one file from the patch hunks:

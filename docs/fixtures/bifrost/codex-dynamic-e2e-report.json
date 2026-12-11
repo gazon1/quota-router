@@ -4,37 +4,39 @@
   "codex_cli": "0.174.0",
   "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7)",
   "reference_patch": "deploy/bifrost-spike/codex-router-dynamic-hook.patch",
+  "gateway_image": "ttl.sh/quota-router-bifrost-168c@sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d",
   "flow": "Codex CLI -> Codex Router per-dispatch hook -> static Bifrost -> real CommandCode",
   "decision": {
-    "decision_id": "6c88380a5add6690fc65cc5c",
-    "session_id": "sess-dyn-e2e",
+    "decision_id": "03622b3e4cd9cebb46186fc2",
+    "session_id": "01a26555-c3ba-75a2-98ae-aa21a4b4a865",
     "selected_alias": "free-coding",
     "selected_provider": "commandcode-account-a",
     "chosen_deployment": "commandcode-account-a/stealth/glyph-cluster:free"
   },
   "router": {
     "status": 200,
-    "total_ms": 10353,
-    "upstream_ms": 10068,
-    "out_tokens": 8
+    "upstream": "Bifrost answered the Responses request of the Codex CLI with the answer of the real provider"
   },
   "usage": {
-    "request_id": "26c72d2f-9632-42a1-ae93-da215ae8e727",
+    "request_id": "7e9b3cfa-8959-4a48-959a-e287f0c7ccc3",
     "attempt": 1,
     "provider": "commandcode-account-a",
     "model": "stealth/glyph-cluster:free",
-    "input_tokens": 12383,
-    "output_tokens": 63,
+    "input_tokens": 9186,
+    "output_tokens": 26,
+    "input_provenance": "provider_reported",
+    "output_provenance": "provider_reported",
     "source": "bifrost.quota_decision",
     "outcome": "SUCCESS",
-    "stream_state": "complete"
+    "stream_state": "complete",
+    "decision_id": "03622b3e4cd9cebb46186fc2"
   },
-  "decision_acquisition": "The reference hook called POST /v1/routing/select for the outbound dispatch, then read the chosen deployment from the decision endpoint and attached x-qr-did/x-qr-sid to the Bifrost request. No pre-issued decision header was used.",
+  "decision_acquisition": "The reference hook made exactly one Controller call for the outbound dispatch, POST /v1/routing/select, and attached the returned decision id and the session id as x-qr-did/x-qr-sid. It did not read the decision document and did not rewrite the model of the request: the gateway plugin read the authoritative decision document itself, verified it and installed the provider and the model of the chosen deployment. No pre-issued decision header was used.",
   "transport_headers": {
-    "at_run": ["x-qr-did", "x-qr-sid"],
-    "current": ["x-quota-decision-id", "x-quota-session-id"],
-    "note": "The transport names were unified to the embedded plugin defaults after this run. The contract tests (deploy/bifrost-spike/contract_test.go, the Codex Router hook test and the embedded integration test) cover the current pair: hook -> HTTP request -> plugin -> Controller lookup -> chosen deployment."
+    "decision": "x-qr-did",
+    "session": "x-qr-sid",
+    "note": "The names carry no session, token, key or credential word on purpose: the Codex Router refuses to forward a header whose name looks like a credential, so a longer name for the session identity is rejected before the gateway sees it. The session and the thread of the caller stay in the router; the gateway gets the identity of the decision in the transport headers of the hook."
   },
-  "later_requests": "After the free-tier budget was exhausted, later dispatches received the real CommandCode 429; the hook still issued a fresh Go decision per outbound request.",
+  "later_requests": "After the free-tier budget was exhausted, later dispatches received the real CommandCode 429; the hook still issued a fresh Go decision per outbound request. A dispatch whose provider connection broke after the request was sent was recorded by the Controller as AMBIGUOUS with the error class network, because the provider may have processed and billed it.",
   "content_policy": "No prompt, transcript, tool payload, reasoning text, credential or provider response content is stored."
 }

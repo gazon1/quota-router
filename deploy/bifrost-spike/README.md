@@ -22,9 +22,35 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
 | `codex-router-dynamic-hook.patch` | Patches the pinned Codex Router revision with the hook |
 
-The decision identity travels in two HTTP headers: `x-quota-decision-id` and
-`x-quota-session-id`. They are the embedded plugin defaults, the reference
-hook emits them, and the example gateway configs do not rename them.
+The decision identity travels in two HTTP headers: `x-qr-did` and
+`x-qr-sid`. They are the embedded plugin defaults, the reference hook emits
+them, and the example gateway configs do not rename them. The short names are
+not cosmetic: the Codex Router refuses to forward a header whose name looks
+like a credential (`session`, `token`, `key`, `auth`), so a longer name for
+the session identity is rejected by the router before the gateway sees it.
+
+The hook performs one call per dispatch: `POST /v1/routing/select` returns the
+decision id, and the hook passes that id and the session id on to the
+gateway. The gateway reads the authoritative decision document itself and
+installs the provider and the model of the chosen deployment, so the
+deployment is resolved in exactly one place.
+
+The hook is configured by one JSON file and by the environment:
+
+| Setting | Environment | File | Meaning |
+|---|---|---|---|
+| `QUOTA_ROUTER_HOOK_FILE` | yes | - | Path of the configuration file. Without it the hook reads `<home>/.codex/codex-router/quota-hook.json` |
+| `QUOTA_ROUTER_URL` | yes | `url` | Base URL of the Controller |
+| `QUOTA_ROUTER_TOKEN` | yes | `token` | Bearer token of the Controller |
+| `QUOTA_ROUTER_ALIAS` | yes | `alias` | The alias the dispatch asks the Controller for |
+| `QUOTA_ROUTER_MANAGED_PROVIDERS` | yes | `managed_providers` | The provider ids whose dispatch goes through the Controller |
+| `QUOTA_ROUTER_UNMANAGED_PROVIDERS` | yes | `unmanaged_providers` | The provider ids that keep the ordinary Codex Router path |
+| `QUOTA_ROUTER_TIMEOUT_MS` | yes | - | Deadline of one Controller call, 5000 ms by default |
+
+The deadline of the Controller call is bounded and the cancellation of the
+client stops it, so a hung Controller cannot hold a dispatch. A configuration
+that cannot be read or parsed is reported with its reason instead of becoming
+an empty configuration.
 
 The hook classifies every provider explicitly. A provider in
 `managed_providers` gets a Controller decision per dispatch; a provider in

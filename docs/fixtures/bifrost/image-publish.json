@@ -1,20 +1,16 @@
 {
   "issue": 168,
   "date": "2026-12-11",
-  "image": "ttl.sh/quota-router-bifrost-168b:24h",
-  "digest": "sha256:60d188a2a5e7ce842fbd500a6ab9d7030b84a5370eb6fbb93851620b875548b0",
-  "size_bytes": 492416708,
+  "image": "ttl.sh/quota-router-bifrost-168c:24h",
+  "digest": "sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d",
+  "size_bytes": 492439563,
   "pulled_by_digest": true,
+  "pulled_by_digest_command": "docker pull ttl.sh/quota-router-bifrost-168c@sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d",
   "ttl_hours": 24,
   "ghcr_push": "denied: token lacks write:packages scope",
-  "current_source_build": {
-    "local_manifest_list_digest": "sha256:314e678b80ac639032a6986ba600680fdf89a2246e1fecedc75206e3b4d13c9c",
-    "local_image_id": "sha256:314e678b80ac639032a6986ba600680fdf89a2246e1fecedc75206e3b4d13c9c",
-    "size_bytes": 492406169,
-    "built_at": "2026-12-11T06:13:43+03:00",
-    "contains": "the explicit document_version of the decision document, the bounded TTL, the strict future-timestamp refusal, the redirect-free usage delivery and the stable request identity",
-    "published": false,
-    "publish_error": "the ttl.sh blob and manifest endpoints time out from the build host (15 retries, HEAD and GET); the upload of the current build could not be completed"
-  },
-  "note": "The published digest above is the last image that was pushed and pulled back by digest; it was built before the decision document gained its explicit document_version, so it refuses every current decision and must not be used to run traffic. The image of the current source was rebuilt locally (see current_source_build) and its embedded hook tests pass inside the build, but the upload could not be completed because the temporary registry stopped answering the blob and manifest endpoints from this host. The build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. Both ttl.sh tags expire, so production must publish to the project registry with a permanent immutable digest (rollout gate #180)."
+  "published": true,
+  "published_at": "2026-12-11T16:19:08+03:00",
+  "contains": "the current source of the spike: the explicit document_version of the decision document, the bounded TTL, the strict future-timestamp refusal, the redirect-free usage delivery with the stable request identity, the ambiguous classification of a broken provider connection and the x-qr-did/x-qr-sid transport headers",
+  "verified_by": "the image was pulled back by its digest and the full Codex CLI -> Codex Router -> Bifrost -> CommandCode run was executed against it (docs/fixtures/bifrost/codex-dynamic-e2e-report.json)",
+  "note": "This digest is the image of the current source of the PR: it was pushed to the temporary registry, pulled back by digest and used for the dynamic end-to-end run. It is not a production image: the tag of the temporary registry expires after 24 hours, so the same digest has to be published to the project registry with provenance and a pull-by-digest contract before a rollout (rollout gate #180). The build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build."
 }

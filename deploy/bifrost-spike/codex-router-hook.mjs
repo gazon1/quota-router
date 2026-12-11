@@ -1,14 +1,21 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 
 // Reference per-dispatch quota-router hook for Codex Router (#165).
 //
 // The transport header names are the embedded Bifrost plugin defaults,
-// x-quota-decision-id and x-quota-session-id. The gateway reads them from the
-// headers of the outbound Bifrost request, so the hook and the gateway use one
-// identity contract and neither side needs a per-deployment override.
+// x-qr-did and x-qr-sid. The gateway reads them from the headers of the
+// outbound Bifrost request, so the hook and the gateway use one identity
+// contract and neither side needs a per-deployment override.
+//
+// The names carry no session, token, key or credential word on purpose: the
+// Codex Router refuses to forward such a header to a generic provider, so a
+// name that carries the session word would be rejected before the gateway
+// ever sees it.
 
-export const DECISION_HEADER = "x-quota-decision-id";
-export const SESSION_HEADER = "x-quota-session-id";
+export const DECISION_HEADER = "x-qr-did";
+export const SESSION_HEADER = "x-qr-sid";
 
 // A provider whose id starts with this prefix belongs to the managed path by
 // convention. It is the safety net for a missing managed-provider list: a
@@ -16,14 +23,70 @@ export const SESSION_HEADER = "x-quota-session-id";
 // decision.
 const MANAGED_PREFIX = "quota-";
 
+// The deadline of one Controller call. The hook must not wait for a hung
+// Controller for as long as the client is willing to wait, and a request
+// that arrives without a decision must fail fast and visibly.
+const CONTROLLER_TIMEOUT_MS = 5000;
+
+// The configuration of the hook is one file. Its path is explicit through the
+// environment and portable through the home directory of the user that runs
+// the router: a path of one machine is not a configuration.
+export function hookConfigPath() {
+  return process.env.QUOTA_ROUTER_HOOK_FILE || path.join(homedir(), ".codex", "codex-router", "quota-hook.json");
+}
+
+// readHookConfig reads the configuration of the hook. A configuration that
+// cannot be read or parsed is reported with the reason instead of becoming an
+// empty object: an operator has to see why the provider classification of the
+// hook failed, not a refusal that names the wrong cause.
 function readHookConfig() {
+  const file = hookConfigPath();
+  let text;
   try {
-    const path = process.env.QUOTA_ROUTER_HOOK_FILE || "/home/max/.codex/codex-router/quota-hook.json";
-    const parsed = JSON.parse(readFileSync(path, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return { config: {}, error: null, missing: true };
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    return { config: {}, error: `quota-router hook configuration ${file} could not be read: ${reason}` };
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { config: {}, error: `quota-router hook configuration ${file} is not valid JSON: ${reason}` };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { config: {}, error: `quota-router hook configuration ${file} is not a JSON object` };
+  }
+  return { config: parsed, error: null };
+}
+
+// controllerSignal returns the signal of one Controller call: the deadline
+// of the hook and the cancellation of the client request, combined. The
+// client may stop waiting at any moment, and the hook must stop with it.
+function controllerSignal(signal, timeoutMs) {
+  const controller = new AbortController();
+  const state = { timedOut: false };
+  const timer = setTimeout(() => {
+    state.timedOut = true;
+    controller.abort(new Error("timeout"));
+  }, timeoutMs);
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    state,
+    done: () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    },
+  };
 }
 
 // providerList reads one explicit list of provider ids from the hook config
@@ -101,7 +164,12 @@ function fail(status, message) {
 }
 
 export async function acquireQuotaDecision({ provider, headers, payload, signal }) {
-  const fileConfig = readHookConfig();
+  const { config: fileConfig, error: configError, missing } = readHookConfig();
+  if (configError) {
+    // A configuration that cannot be read is not an empty configuration: the
+    // operator has to see the reason of the refusal.
+    fail(500, configError);
+  }
   const managed = managedProviders(fileConfig);
   const unmanaged = unmanagedProviders(fileConfig);
   const providerID = String(provider?.id || "");
@@ -113,10 +181,16 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
       fail(503, `managed provider ${providerID} is not in the quota-router managed list`);
     }
     if (!unmanaged.includes(providerID)) {
+      if (missing && managed.length === 0 && unmanaged.length === 0) {
+        fail(
+          503,
+          `quota-router hook configuration ${hookConfigPath()} is missing and no provider list is set in the environment`,
+        );
+      }
       fail(503, `provider ${providerID} is neither managed nor explicitly unmanaged for quota-router`);
     }
     // A genuinely unmanaged provider keeps the ordinary Codex Router path.
-    return { headers: {}, model: "" };
+    return { headers: {} };
   }
 
   const base = process.env.QUOTA_ROUTER_URL || fileConfig.url;
@@ -129,30 +203,54 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
   if (!session) {
     fail(400, "quota-router hook could not determine the session");
   }
-  const select = await fetch(`${base.replace(/\/$/, "")}/v1/routing/select`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-    body: JSON.stringify({ version: 1, session_id: session, capabilities: capabilities(payload), override: { model_alias: alias } }),
-    signal,
-  });
+  const timeoutMs = Number(process.env.QUOTA_ROUTER_TIMEOUT_MS || CONTROLLER_TIMEOUT_MS);
+  const deadline = controllerSignal(signal, timeoutMs > 0 ? timeoutMs : CONTROLLER_TIMEOUT_MS);
+  let select;
+  try {
+    select = await fetch(`${base.replace(/\/$/, "")}/v1/routing/select`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ version: 1, session_id: session, capabilities: capabilities(payload), override: { model_alias: alias } }),
+      signal: deadline.signal,
+    });
+  } catch (error) {
+    if (deadline.signal.aborted) {
+      if (deadline.state.timedOut) {
+        fail(504, `quota-router hook did not get a routing decision within ${timeoutMs}ms`);
+      }
+      fail(503, "quota-router hook was cancelled with the request");
+    }
+    fail(503, `quota-router hook could not reach the Controller: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    deadline.done();
+  }
   const selected = await select.json().catch(() => ({}));
   const decision = selected.decision || selected;
   if (!select.ok || !decision.decision_id || !decision.selected_alias) {
     fail(503, `quota-router routing/select failed with status ${select.status}`);
   }
-  const lookup = await fetch(
-    `${base.replace(/\/$/, "")}/v1/alias/decisions/${encodeURIComponent(decision.decision_id)}?session_id=${encodeURIComponent(session)}`,
-    { headers: { authorization: `Bearer ${token}` }, signal },
-  );
-  const doc = await lookup.json().catch(() => ({}));
-  if (!lookup.ok || !doc.chosen_deployment || doc.chosen_deployment === "__no_route__") {
-    fail(503, `quota-router decision lookup failed with status ${lookup.status}`);
+  // The decision has to be the decision of this request: a decision for
+  // another alias would bind the dispatch to a route nobody asked for.
+  if (decision.selected_alias !== alias) {
+    fail(503, `quota-router returned a decision for alias ${decision.selected_alias}, the request asked for ${alias}`);
   }
+  // The identity of the decision has to be the identity of the request. The
+  // gateway verifies the same pair again before it uses the decision, so a
+  // mismatch here is a refusal, not a warning.
+  const decidedSession = decision.request?.session_id || decision.session_id;
+  if (decidedSession && decidedSession !== session) {
+    fail(503, `quota-router returned a decision for another session than the request`);
+  }
+  // The deployment of the decision is not read here. The gateway reads the
+  // decision document of the Controller itself, validates it and binds the
+  // request to the deployment the decision selected. A second lookup of the
+  // same document would ask the Controller for something the gateway already
+  // has to ask for, and it would be a second place where the deployment of a
+  // decision could be read differently.
   return {
     headers: {
       [DECISION_HEADER]: decision.decision_id,
       [SESSION_HEADER]: session,
     },
-    model: doc.chosen_deployment,
   };
 }

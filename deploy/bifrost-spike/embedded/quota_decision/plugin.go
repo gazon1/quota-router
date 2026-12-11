@@ -18,8 +18,13 @@ const (
 	// defaultDecisionHeader and defaultSessionHeader are the identity headers
 	// of a request. The Codex Router hook sends them and the gateway reads
 	// them, so the two sides of the hop share one contract.
-	defaultDecisionHeader = "x-quota-decision-id"
-	defaultSessionHeader  = "x-quota-session-id"
+	//
+	// The names are short on purpose. The Codex Router forwards the headers
+	// of a request to a generic provider and refuses every header whose name
+	// carries a session, token, key or credential word: a transport name that
+	// mentions the session would be rejected before the gateway ever sees it.
+	defaultDecisionHeader = "x-qr-did"
+	defaultSessionHeader  = "x-qr-sid"
 )
 
 // Plugin is the embedded hook of the gateway. It resolves the decision of the

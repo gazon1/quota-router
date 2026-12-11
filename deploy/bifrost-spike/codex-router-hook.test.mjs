@@ -18,15 +18,40 @@ async function hookConfig(t, extra = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "quota-hook-"));
   const configPath = path.join(dir, "quota-hook.json");
   await writeFile(configPath, JSON.stringify(extra));
+  // The environment of the test run must not leak into the hook: the hook
+  // reads the URL, the token, the alias and the provider lists from the
+  // environment as well as from the file. Every test starts from the same
+  // environment and gets it back afterwards.
+  const names = [
+    "QUOTA_ROUTER_HOOK_FILE",
+    "QUOTA_ROUTER_URL",
+    "QUOTA_ROUTER_TOKEN",
+    "QUOTA_ROUTER_ALIAS",
+    "QUOTA_ROUTER_MANAGED_PROVIDERS",
+    "QUOTA_ROUTER_UNMANAGED_PROVIDERS",
+    "QUOTA_ROUTER_SESSION_ID",
+    "QUOTA_ROUTER_TIMEOUT_MS",
+  ];
+  const saved = new Map(names.map((name) => [name, process.env[name]]));
+  for (const name of names) {
+    if (name !== "QUOTA_ROUTER_HOOK_FILE") delete process.env[name];
+  }
   process.env.QUOTA_ROUTER_HOOK_FILE = configPath;
-  t.after(() => { delete process.env.QUOTA_ROUTER_HOOK_FILE; });
+  t.after(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
   return configPath;
 }
 
 test("managed provider gets a decision and the Bifrost request carries both headers", async (t) => {
   let selectBody;
-  let lookupSession;
+  let lookupCalls = 0;
+  const controllerPaths = [];
   const controller = await listen((req, res) => {
+    controllerPaths.push(req.url);
     if (req.url === "/v1/routing/select") {
       let body = "";
       req.on("data", (chunk) => { body += chunk; });
@@ -37,7 +62,7 @@ test("managed provider gets a decision and the Bifrost request carries both head
       });
       return;
     }
-    lookupSession = new URL(req.url, "http://localhost").searchParams.get("session_id");
+    lookupCalls += 1;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ decision_id: "dec-a", session_id: "sess-a", chosen_deployment: "stub-account-a/anything" }));
   });
@@ -68,25 +93,30 @@ test("managed provider gets a decision and the Bifrost request carries both head
     payload: { stream: true, tools: [{ type: "function" }] },
     signal: undefined,
   });
-  assert.equal(result.model, "stub-account-a/anything");
   assert.equal(result.headers[DECISION_HEADER], "dec-a");
   assert.equal(result.headers[SESSION_HEADER], "sess-a");
   assert.deepEqual(Object.keys(result.headers).sort(), [DECISION_HEADER, SESSION_HEADER].sort());
   assert.equal(selectBody.session_id, "sess-a");
   assert.equal(selectBody.capabilities.streaming, true);
   assert.equal(selectBody.capabilities.tool_calling, true);
-  assert.equal(lookupSession, "sess-a");
+  // The hook asks the Controller once: the decision document itself is read
+  // by the gateway, which needs it anyway to bind the request to the
+  // deployment the decision selected.
+  assert.deepEqual(controllerPaths, ["/v1/routing/select"]);
+  assert.equal(lookupCalls, 0);
 
   // The headers survive an HTTP hop into the gateway: the plugin reads them
   // from the request headers of the outbound Bifrost request.
   await fetch(`http://127.0.0.1:${bifrost.address().port}/v1/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json", ...result.headers },
-    body: JSON.stringify({ model: result.model }),
+    body: JSON.stringify({ model: "alias-name" }),
   });
   assert.equal(received.headers[DECISION_HEADER], "dec-a");
   assert.equal(received.headers[SESSION_HEADER], "sess-a");
-  assert.equal(received.body.model, "stub-account-a/anything");
+  // The hook does not rewrite the model of the request: the gateway decides
+  // the deployment from the decision document.
+  assert.equal(received.body.model, "alias-name");
 });
 
 test("two parallel sessions keep their own Controller decisions", async (t) => {
@@ -124,8 +154,6 @@ test("two parallel sessions keep their own Controller decisions", async (t) => {
   assert.equal(first.headers[SESSION_HEADER], "sess-1");
   assert.equal(second.headers[SESSION_HEADER], "sess-2");
   assert.notEqual(first.headers[DECISION_HEADER], second.headers[DECISION_HEADER]);
-  assert.equal(first.model, "stub-account-sess-1/anything");
-  assert.equal(second.model, "stub-account-sess-2/anything");
   assert.deepEqual(seen.sort(), ["sess-1", "sess-2"]);
 });
 
@@ -179,8 +207,6 @@ test("a request with only the Codex thread header gets its own decision", async 
   assert.equal(second.headers[SESSION_HEADER], "thread-2");
   assert.equal(first.headers[DECISION_HEADER], "dec-thread-1");
   assert.equal(second.headers[DECISION_HEADER], "dec-thread-2");
-  assert.equal(first.model, "stub-account-thread-1/anything");
-  assert.equal(second.model, "stub-account-thread-2/anything");
   assert.deepEqual(seen.sort(), ["thread-1", "thread-2"]);
 });
 
@@ -242,7 +268,7 @@ test("the turn metadata wins over the identity headers", async (t) => {
 test("an explicitly unmanaged provider passes through without a Controller call", async (t) => {
   await hookConfig(t, { unmanaged_providers: ["openai"] });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
-  assert.deepEqual(result, { headers: {}, model: "" });
+  assert.deepEqual(result, { headers: {} });
 });
 
 test("a provider that is in neither list fails closed", async (t) => {
@@ -273,7 +299,7 @@ test("an unmanaged provider never reaches the Controller", async (t) => {
     unmanaged_providers: ["openai"],
   });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
-  assert.deepEqual(result, { headers: {}, model: "" });
+  assert.deepEqual(result, { headers: {} });
   assert.equal(calls, 0);
 });
 
@@ -336,6 +362,149 @@ test("the production hook has no static session fallback", async () => {
   const source = await readFile(new URL("./codex-router-hook.mjs", import.meta.url), "utf8");
   assert.equal(source.includes("QUOTA_ROUTER_SESSION_ID"), false);
   assert.equal(/fileConfig\.session_id/.test(source), false);
+});
+
+// The hook asks the Controller for the routing decision and nothing else. The
+// decision document is read by the gateway, which validates it and binds the
+// request to the deployment the decision selected.
+test("the production hook does not read the decision document itself", async () => {
+  const source = await readFile(new URL("./codex-router-hook.mjs", import.meta.url), "utf8");
+  assert.equal(source.includes("/v1/alias/decisions/"), false);
+});
+
+// A decision for another alias binds the dispatch to a route nobody asked
+// for. The hook asks for one alias and refuses a decision of another one.
+test("a decision for another alias fails closed", async (t) => {
+  const controller = await listen((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision: { decision_id: "dec-a", selected_alias: "other-alias" } }));
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /decision for alias other-alias/,
+  );
+});
+
+// A decision of another session is not the decision of this request.
+test("a decision for another session fails closed", async (t) => {
+  const controller = await listen((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      decision: { decision_id: "dec-a", selected_alias: "free-coding", request: { session_id: "other-session" } },
+    }));
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /another session/,
+  );
+});
+
+// The hook must not wait for a hung Controller for as long as the client is
+// willing to wait: the call to the Controller has a deadline of its own.
+test("a hung Controller does not hold the dispatch", async (t) => {
+  const sockets = [];
+  const controller = await listen((req, res) => {
+    // The request is received and never answered.
+    sockets.push(req.socket);
+  });
+  t.after(() => {
+    controller.close();
+    for (const socket of sockets) socket.destroy();
+  });
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  process.env.QUOTA_ROUTER_TIMEOUT_MS = "200";
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /did not get a routing decision within 200ms/,
+  );
+});
+
+// The cancellation of the client stops the call to the Controller as well.
+test("the cancellation of the client stops the call to the Controller", async (t) => {
+  let calls = 0;
+  const controller = await listen((req, res) => {
+    calls += 1;
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  const abort = new AbortController();
+  const pending = acquireQuotaDecision({
+    provider: { id: "quota-bifrost-dyn" },
+    headers: { "session-id": "sess-a" },
+    payload: {},
+    signal: abort.signal,
+  });
+  // The call to the Controller is in flight when the client goes away.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  abort.abort();
+  await assert.rejects(pending, /cancelled with the request/);
+  assert.equal(calls, 1);
+});
+
+// A configuration that cannot be read is reported with its reason instead of
+// becoming an empty configuration.
+test("a broken configuration file is reported", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "quota-hook-"));
+  const configPath = path.join(dir, "quota-hook.json");
+  await writeFile(configPath, "{not json");
+  const saved = process.env.QUOTA_ROUTER_HOOK_FILE;
+  process.env.QUOTA_ROUTER_HOOK_FILE = configPath;
+  t.after(() => {
+    if (saved === undefined) delete process.env.QUOTA_ROUTER_HOOK_FILE;
+    else process.env.QUOTA_ROUTER_HOOK_FILE = saved;
+  });
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /is not valid JSON/,
+  );
+});
+
+test("a missing configuration file is reported", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "quota-hook-"));
+  const saved = process.env.QUOTA_ROUTER_HOOK_FILE;
+  process.env.QUOTA_ROUTER_HOOK_FILE = path.join(dir, "absent.json");
+  t.after(() => {
+    if (saved === undefined) delete process.env.QUOTA_ROUTER_HOOK_FILE;
+    else process.env.QUOTA_ROUTER_HOOK_FILE = saved;
+  });
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "openai" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /is missing and no provider list is set/,
+  );
 });
 
 // The hook is only useful if Codex Router puts the headers on the wire. The
@@ -555,6 +724,33 @@ function dispatchBlock(patched) {
   return patched.slice(start, end) + ";";
 }
 
+// The header filter of the patched router: the session and the thread of the
+// caller stay in the router, the gateway gets the identity of the decision in
+// the transport headers of the hook.
+function managedGenericHeadersSource(patched) {
+  const start = patched.indexOf("function managedGenericHeaders(");
+  if (start < 0) {
+    throw new Error("the patched router has no managedGenericHeaders()");
+  }
+  const bodyStart = patched.indexOf("{", patched.indexOf(")", start));
+  let depth = 0;
+  let end = -1;
+  for (let i = bodyStart; i < patched.length; i += 1) {
+    if (patched[i] === "{") depth += 1;
+    if (patched[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) {
+    throw new Error("the managedGenericHeaders() of the patched router is not closed");
+  }
+  return patched.slice(start, end);
+}
+
 test("the patched dispatch hands the decision headers to the upstream request", async (t) => {
   const patched = await patchedDispatchSource(t);
   if (!patched) return;
@@ -588,9 +784,9 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   // real modules of the pinned checkout.
   const upstreamHeaders = await pinnedUpstreamHeaders(process.env.CODEX_ROUTER_SRC, patched);
   const dispatch = new Function(
-    "acquireQuotaDecision", "normalized", "request", "response", "controller",
+    "acquireQuotaDecision", "managedGenericHeaders", "normalized", "request", "response", "controller",
     "requestGenericProvider", "upstreamHeaders", "route", "requestUrl", "Buffer",
-    `return (async () => { ${block} })();`,
+    `${managedGenericHeadersSource(patched)}\nreturn (async () => { ${block} })();`,
   );
 
   const run = async (providerID, headers = { "session-id": "sess-a" }) => {
@@ -600,6 +796,7 @@ test("the patched dispatch hands the decision headers to the upstream request", 
     const { acquireQuotaDecision } = await import("./codex-router-hook.mjs");
     const call = dispatch(
       acquireQuotaDecision,
+      new Function(`return (${managedGenericHeadersSource(patched)});`)(),
       { provider: { id: providerID }, body: Buffer.from(JSON.stringify({ model: "alias-name" })), payload: {} },
       { headers, method: "POST" },
       {},
@@ -619,7 +816,8 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   };
 
   // A managed provider: the decision headers reach the upstream request and the
-  // model of the request is the chosen deployment.
+  // model of the request is left to the gateway, which reads the decision
+  // document of the Controller itself.
   await run("quota-bifrost-dyn");
   if (upstreamCalls !== 1) {
     assert.fail(`the upstream was called ${upstreamCalls} times, want 1`);
@@ -627,8 +825,19 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   if (upstreamHeadersSeen[DECISION_HEADER] !== "dec-a" || upstreamHeadersSeen[SESSION_HEADER] !== "sess-a") {
     assert.fail(`the upstream request headers are ${JSON.stringify(upstreamHeadersSeen)}`);
   }
-  if (JSON.parse(upstreamBody.toString("utf8")).model !== "stub-account-a/anything") {
+  // The session of the caller stays in the router: the generic provider
+  // boundary refuses it, and the gateway gets the identity of the decision
+  // in the transport headers of the hook.
+  if (upstreamHeadersSeen["session-id"] !== undefined) {
+    assert.fail(`the session of the caller reached the upstream request: ${JSON.stringify(upstreamHeadersSeen)}`);
+  }
+  if (JSON.parse(upstreamBody.toString("utf8")).model !== "alias-name") {
     assert.fail(`the upstream request body is ${upstreamBody.toString("utf8")}`);
+  }
+  // One Controller call per dispatch: the routing decision. The decision
+  // document is not fetched twice.
+  if (controllerCalls !== 1) {
+    assert.fail(`the Controller was asked ${controllerCalls} times, want 1`);
   }
 
   // Every refused request stops the dispatch before the provider is called:

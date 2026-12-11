@@ -11,10 +11,15 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 SPIKE="$REPO/deploy/bifrost-spike"
 BIFROST_SRC=${BIFROST_SRC:-/tmp/bifrost-2.9.0}
 IMAGE=${IMAGE:-bifrost-static-spike:v2.9.0}
-CONTAINER=bifrost-168-static
+# The container of this run carries the identity of the run in its name. A
+# fixed name would let the cleanup of one run destroy the container of
+# another one, so the name is never reused and only the container of this run
+# is ever removed.
+CONTAINER=${CONTAINER:-"bifrost-168-static-$$"}
 # The gateway port is overridable so the proof can run next to a live
 # instance instead of taking its port.
 PORT=${PORT:-18081}
+STUB_PORT=${STUB_PORT:-19090}
 REPORT=${REPORT:-"$REPO/docs/fixtures/bifrost/spike-report.json"}
 
 [ -d "$BIFROST_SRC/transports" ] || { echo "BIFROST_SRC must be a Bifrost checkout at transports/v2.9.0" >&2; exit 1; }
@@ -22,11 +27,35 @@ REPORT=${REPORT:-"$REPO/docs/fixtures/bifrost/spike-report.json"}
 WORK=$(mktemp -d)
 STUB_PID=
 cleanup() {
+  # The status of the run is kept: a failure of the cleanup must not mask the
+  # failure of the build or of the proof.
+  status=$?
   [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null || true
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
+  exit $status
 }
 trap cleanup EXIT INT TERM
+
+# A port that is taken would make the proof talk to a stranger: the run stops
+# before it starts instead of measuring something else.
+port_is_free() {
+  python3 - "$1" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        sys.exit(1)
+PY
+}
+
+for port in "$PORT" "$STUB_PORT"; do
+  port_is_free "$port" || { echo "the port $port is busy, the proof would talk to a stranger" >&2; exit 1; }
+done
 
 docker buildx build --load \
   --build-context quota="$SPIKE" \
@@ -36,11 +65,10 @@ docker buildx build --load \
 
 cp "$SPIKE/config.stub.example.json" "$WORK/config.json"
 
-STUB_PORT=19090 python3 "$SPIKE/stub.py" &
+STUB_PORT=$STUB_PORT python3 "$SPIKE/stub.py" &
 STUB_PID=$!
 sleep 1
 
-docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$CONTAINER" --network host \
   -e APP_PORT=$PORT -e APP_DIR=/app/data \
   -v "$WORK:/app/data" "$IMAGE" >/dev/null
@@ -51,7 +79,7 @@ done
 
 STATIC_CHECK=$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /app/main 2>&1 || true')
 GATEWAY_URL="http://127.0.0.1:$PORT" \
-STUB_URL="http://127.0.0.1:19090" \
+STUB_URL="http://127.0.0.1:$STUB_PORT" \
 STATIC_CHECK="$STATIC_CHECK" \
 REPORT="$REPORT" \
 python3 "$SPIKE/probe.py"
