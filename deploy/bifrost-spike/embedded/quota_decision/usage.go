@@ -245,17 +245,19 @@ func reportedClass(err *schemas.BifrostError) string {
 // OpenAI compatible provider (CommandCode), which rejects a request before it
 // reaches the model:
 //   - 400: the request is malformed and is rejected on the way in;
-//   - 401 and 403: the credential is rejected before the request is served;
-//   - 429: the rate limit is checked before the request is dispatched.
+//   - 401 and 403: the credential is rejected before the request is served.
 //
-// Every other client error (408, 409, 499 and the like) says nothing about
-// the work of the provider, and every server error may follow work that was
-// already done. Both stay ambiguous.
+// Every other client error says nothing about the work of the provider. That
+// includes 429: the documentation of the provider calls the answer a rate
+// limit of the upstream and asks for a retry with a backoff, but it does not
+// say that the request was refused before it was billed, so a rate limit
+// stays ambiguous until the provider documents that it is not. It also
+// includes 408, 409, 499 and the like, and every server error may follow work
+// that was already done.
 var provenRefusalStatuses = map[int]bool{
-	http.StatusBadRequest:      true,
-	http.StatusUnauthorized:    true,
-	http.StatusForbidden:       true,
-	http.StatusTooManyRequests: true,
+	http.StatusBadRequest:   true,
+	http.StatusUnauthorized: true,
+	http.StatusForbidden:    true,
 }
 
 // refusedBeforeWork reports whether the failure proves that the provider did

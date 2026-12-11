@@ -98,13 +98,16 @@ embedded plugin alone. The contract of the delivery is explicit:
 The outcome of a failed attempt says what is known about it. A refusal that
 the contract of the provider proves is a failure before the first token: the
 provider rejected the request before it worked on it. For the provider of the
-spike these statuses are 400, 401, 403 and 429, and the list is explicit
-because a status alone is no proof. Every other status is ambiguous: a client
-error the contract does not name (408, 409, 499) may follow work that was
-already done, and a server error of the provider certainly may, so such an
-attempt proves nothing about the spend. A timeout and a broken connection are
-ambiguous as well, an interrupted stream is a partial stream, and a cancelled
-attempt is a cancellation.
+spike these statuses are 400, 401 and 403, and the list is explicit because a
+status alone is no proof. Every other status is ambiguous: a client error the
+contract does not name (408, 409, 499) may follow work that was already done,
+and a server error of the provider certainly may, so such an attempt proves
+nothing about the spend. A rate limit (429) is ambiguous as well: the
+documentation of the provider calls it a rate limit of the upstream and asks
+for a retry with a backoff, but it does not say that the request was refused
+before it was billed, so it stays a rate limit and not a proven refusal. A
+timeout and a broken connection are ambiguous as well, an interrupted stream
+is a partial stream, and a cancelled attempt is a cancellation.
 
 The contracts are covered by tests that do not need Docker or a provider:
 

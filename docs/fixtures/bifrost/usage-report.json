@@ -17,7 +17,7 @@
     "400": "FAILED_BEFORE_FIRST_TOKEN",
     "401": "FAILED_BEFORE_FIRST_TOKEN",
     "403": "FAILED_BEFORE_FIRST_TOKEN",
-    "429": "FAILED_BEFORE_FIRST_TOKEN",
+    "429": "AMBIGUOUS",
     "402": "AMBIGUOUS",
     "408": "AMBIGUOUS",
     "409": "AMBIGUOUS",
@@ -29,7 +29,7 @@
     "timeout": "AMBIGUOUS",
     "stream_error": "PARTIAL_STREAM"
   },
-  "error_outcomes_semantics": "Only the statuses of the contract of the provider (400, 401, 403, 429) prove that the provider refused the request before it worked on it, so they are the only ones reported as a failure before the first token. Every other status stays ambiguous: a status alone is no proof that the provider served nothing, and an accounting that claims it hides the spend of an attempt that really happened.",
+  "error_outcomes_semantics": "Only the statuses of the contract of the provider (400, 401, 403) prove that the provider refused the request before it worked on it, so they are the only ones reported as a failure before the first token. A rate limit (429) is not one of them: the documentation of the provider calls it a rate limit of the upstream and asks for a retry with a backoff, but it does not say that the request was refused before it was billed, so it stays ambiguous. Every other status stays ambiguous as well: a status alone is no proof that the provider served nothing, and an accounting that claims it hides the spend of an attempt that really happened.",
   "stream_success": {
     "rows": 1,
     "outcome": "SUCCESS",

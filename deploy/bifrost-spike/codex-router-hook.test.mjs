@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   acquireQuotaDecision,
+  controllerTimeoutMs,
   DECISION_HEADER,
   refuseUnsupportedManagedTransport,
   SESSION_HEADER,
@@ -424,6 +425,49 @@ test("a decision for another session fails closed", async (t) => {
 
 // The hook must not wait for a hung Controller for as long as the client is
 // willing to wait: the call to the Controller has a deadline of its own.
+// The deadline of the hook is a delay that has to mean what it says. Node.js
+// turns Infinity and every value above the largest delay of a timer into a
+// delay of one millisecond, so a value outside of the range would refuse
+// every managed request almost at once. The value is checked before the timer
+// is created and a value that cannot be meant is a configuration error.
+test("a timeout that cannot be meant is refused instead of being used", () => {
+  assert.equal(controllerTimeoutMs(undefined), 5000);
+  assert.equal(controllerTimeoutMs(""), 5000);
+  assert.equal(controllerTimeoutMs("200"), 200);
+  assert.equal(controllerTimeoutMs(200), 200);
+  for (const value of ["Infinity", "-Infinity", "NaN", "abc", "0", "-1", 0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648, "2147483648"]) {
+    assert.throws(() => controllerTimeoutMs(value), /quota-router hook timeout/);
+  }
+});
+
+test("a managed request with an unusable timeout fails as a configuration error", async (t) => {
+  let controllerCalls = 0;
+  const controller = await listen((req, res) => {
+    controllerCalls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end('{"decision":{"decision_id":"dec-a","selected_alias":"free-coding"}}');
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  process.env.QUOTA_ROUTER_TIMEOUT_MS = "Infinity";
+
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    (error) => {
+      assert.equal(error.status, 500);
+      assert.match(error.message, /quota-router hook timeout/);
+      return true;
+    },
+  );
+  assert.equal(controllerCalls, 0);
+});
+
 test("a hung Controller does not hold the dispatch", async (t) => {
   const sockets = [];
   const controller = await listen((req, res) => {

@@ -163,19 +163,24 @@ func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
 	cases := []struct {
 		status      int
 		wantOutcome string
+		wantClass   string
 	}{
-		{status: http.StatusBadRequest, wantOutcome: outcomeFailedBeforeFirstToken},
-		{status: http.StatusUnauthorized, wantOutcome: outcomeFailedBeforeFirstToken},
-		{status: http.StatusForbidden, wantOutcome: outcomeFailedBeforeFirstToken},
-		{status: http.StatusTooManyRequests, wantOutcome: outcomeFailedBeforeFirstToken},
-		{status: http.StatusRequestTimeout, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusConflict, wantOutcome: outcomeAmbiguous},
-		{status: 499, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusPaymentRequired, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusInternalServerError, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusBadGateway, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusServiceUnavailable, wantOutcome: outcomeAmbiguous},
-		{status: http.StatusGatewayTimeout, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusBadRequest, wantOutcome: outcomeFailedBeforeFirstToken, wantClass: classInvalidRequest},
+		{status: http.StatusUnauthorized, wantOutcome: outcomeFailedBeforeFirstToken, wantClass: classAuth},
+		{status: http.StatusForbidden, wantOutcome: outcomeFailedBeforeFirstToken, wantClass: classAuth},
+		// A rate limit is not a proof that the provider refused the request
+		// before it worked on it: the documentation of the provider asks for a
+		// retry with a backoff and says nothing about the billing of the
+		// attempt, so it stays ambiguous.
+		{status: http.StatusTooManyRequests, wantOutcome: outcomeAmbiguous, wantClass: classRateLimited},
+		{status: http.StatusRequestTimeout, wantOutcome: outcomeAmbiguous, wantClass: classInvalidRequest},
+		{status: http.StatusConflict, wantOutcome: outcomeAmbiguous, wantClass: classInvalidRequest},
+		{status: 499, wantOutcome: outcomeAmbiguous, wantClass: classInvalidRequest},
+		{status: http.StatusPaymentRequired, wantOutcome: outcomeAmbiguous, wantClass: classInvalidRequest},
+		{status: http.StatusInternalServerError, wantOutcome: outcomeAmbiguous, wantClass: classProviderError},
+		{status: http.StatusBadGateway, wantOutcome: outcomeAmbiguous, wantClass: classProviderError},
+		{status: http.StatusServiceUnavailable, wantOutcome: outcomeAmbiguous, wantClass: classProviderError},
+		{status: http.StatusGatewayTimeout, wantOutcome: outcomeAmbiguous, wantClass: classTimeout},
 	}
 	for _, tc := range cases {
 		name := strconv.Itoa(tc.status)
@@ -191,8 +196,8 @@ func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
 			if streamState != "not_streamed" {
 				t.Fatalf("the stream state of the status %d is %q, want not_streamed", tc.status, streamState)
 			}
-			if class == "" {
-				t.Fatalf("the status %d is reported without an error class", tc.status)
+			if class != tc.wantClass {
+				t.Fatalf("the error class of the status %d is %q, want %q", tc.status, class, tc.wantClass)
 			}
 		})
 	}
@@ -201,8 +206,8 @@ func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
 // A stream that ends with an error is classified by the error itself, not by
 // the fact that the request was a stream. The gateway marks the end of a
 // stream when the request fails, so the indicator alone would call every
-// refusal of a streaming request a partial answer: a rate limit that the
-// provider refused before it streamed anything would be reported as a
+// refusal of a streaming request a partial answer: a refusal that the
+// provider answered before it streamed anything would be reported as a
 // delivered part of an answer, and the Controller would account a spend that
 // never happened.
 func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
@@ -218,7 +223,7 @@ func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 				StatusCode: intPtr(http.StatusTooManyRequests),
 				Error:      &schemas.ErrorField{Message: "the provider is rate limited"},
 			},
-			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantOutcome: outcomeAmbiguous,
 			wantClass:   classRateLimited,
 		},
 		{

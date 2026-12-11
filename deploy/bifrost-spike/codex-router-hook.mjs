@@ -28,6 +28,11 @@ const MANAGED_PREFIX = "quota-";
 // that arrives without a decision must fail fast and visibly.
 const CONTROLLER_TIMEOUT_MS = 5000;
 
+// The largest delay a Node.js timer can hold. A larger delay is not a long
+// deadline: the runtime turns it into a delay of one millisecond, so a value
+// outside of the range would refuse every managed request almost at once.
+const MAX_TIMEOUT_MS = 2147483647;
+
 // The configuration of the hook is one file. Its path is explicit through the
 // environment and portable through the home directory of the user that runs
 // the router: a path of one machine is not a configuration.
@@ -87,6 +92,32 @@ function controllerSignal(signal, timeoutMs) {
       if (signal) signal.removeEventListener("abort", onAbort);
     },
   };
+}
+
+// controllerTimeoutMs reads the deadline of one Controller call from the
+// environment.
+//
+// The value has to be a delay that means what it says: a finite number, more
+// than zero and no larger than the largest delay of a timer. A value outside
+// of that range is a configuration mistake, and it is reported as one instead
+// of being used: setTimeout turns Infinity and every too large value into a
+// delay of one millisecond, which would refuse every managed request before
+// the Controller had a chance to answer.
+export function controllerTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return CONTROLLER_TIMEOUT_MS;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value)) {
+    throw new Error(`quota-router hook timeout ${JSON.stringify(String(raw))} is not a finite number`);
+  }
+  if (value <= 0) {
+    throw new Error(`quota-router hook timeout ${JSON.stringify(String(raw))} is not a positive number of milliseconds`);
+  }
+  if (value > MAX_TIMEOUT_MS) {
+    throw new Error(`quota-router hook timeout ${JSON.stringify(String(raw))} is larger than the largest delay of a timer (${MAX_TIMEOUT_MS} milliseconds)`);
+  }
+  return value;
 }
 
 // providerList reads one explicit list of provider ids from the hook config
@@ -203,8 +234,16 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
   if (!session) {
     fail(400, "quota-router hook could not determine the session");
   }
-  const timeoutMs = Number(process.env.QUOTA_ROUTER_TIMEOUT_MS || CONTROLLER_TIMEOUT_MS);
-  const deadline = controllerSignal(signal, timeoutMs > 0 ? timeoutMs : CONTROLLER_TIMEOUT_MS);
+  let timeoutMs;
+  try {
+    timeoutMs = controllerTimeoutMs(process.env.QUOTA_ROUTER_TIMEOUT_MS);
+  } catch (error) {
+    // A deadline that cannot be meant is a configuration error, not a
+    // request that failed: the operator has to see the reason of the refusal
+    // instead of a mysterious instant failure of every managed request.
+    fail(500, error instanceof Error ? error.message : String(error));
+  }
+  const deadline = controllerSignal(signal, timeoutMs);
   let select;
   let selected;
   try {

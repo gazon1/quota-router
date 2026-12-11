@@ -327,13 +327,16 @@ a working gateway reporter:
   accounting of a production deployment.
 - A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN` only
   when the contract of the provider proves it: for the provider of the spike
-  these are 400, 401, 403 and 429, the statuses with which the provider
-  rejects a request before any work, so the attempt cost nothing. The list is
-  explicit, because an HTTP status alone is no proof: every other status is
-  recorded as `AMBIGUOUS`, a client error the contract does not name may
-  follow work that was already done, and a server error of the provider may
-  have worked on the request before it failed. Timeouts are `AMBIGUOUS` as
-  well, and interrupted streams are `PARTIAL_STREAM`.
+  these are 400, 401 and 403, the statuses with which the provider rejects a
+  request before any work, so the attempt cost nothing. The list is explicit,
+  because an HTTP status alone is no proof: every other status is recorded as
+  `AMBIGUOUS`, a client error the contract does not name may follow work that
+  was already done, and a server error of the provider may have worked on the
+  request before it failed. A rate limit (429) is `AMBIGUOUS` as well: the
+  documentation of the provider calls it a rate limit of the upstream and
+  asks for a retry with a backoff, but it does not say that the request was
+  refused before it was billed. Timeouts are `AMBIGUOUS` as well, and
+  interrupted streams are `PARTIAL_STREAM`.
 
 The real Controller accepted the gateway event (one row, correct provider/model/
 usage/decision ID). Re-posting `request_id + attempt` with different content is
