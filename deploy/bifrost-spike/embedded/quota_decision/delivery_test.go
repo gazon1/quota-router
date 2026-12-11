@@ -342,6 +342,7 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	// The connection of the provider broke in the middle of the stream: the
 	// answer the provider had already started was cut off.

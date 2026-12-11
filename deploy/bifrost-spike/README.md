@@ -123,7 +123,12 @@ documentation of the provider calls it a rate limit of the upstream and asks
 for a retry with a backoff, but it does not say that the request was refused
 before it was billed, so it stays a rate limit and not a proven refusal. A
 timeout and a broken connection are ambiguous as well, an interrupted stream
-is a partial stream, and a cancelled attempt is a cancellation.
+is a partial stream, and a cancelled attempt is a cancellation. The
+`stream_state` is based on whether a chunk actually reached the caller, not on
+whether the request asked for streaming: a cancellation or timeout before the
+first chunk is `not_streamed`, while the same failure after a chunk is
+`interrupted`. A network failure becomes `PARTIAL_STREAM` only after that first
+chunk.
 
 The contracts are covered by tests that do not need Docker or a provider:
 

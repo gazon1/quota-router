@@ -60,9 +60,35 @@ type resolved struct {
 	// of this request. It lives with the request, so two concurrent callbacks
 	// of the same request share it without a global lock.
 	usage deliveryState
+	// stream records whether an attempt actually delivered a stream chunk.
+	// The request type alone only says that streaming was requested.
+	stream streamLifecycle
 }
 
 type resolvedKey struct{}
+
+// streamLifecycle is the request-scoped record of actual stream delivery. It
+// is keyed by attempt so a terminal callback cannot borrow the start of a
+// different attempt.
+type streamLifecycle struct {
+	mu      sync.Mutex
+	started map[int]bool
+}
+
+func (s *streamLifecycle) markChunk(attemptNo int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started == nil {
+		s.started = map[int]bool{}
+	}
+	s.started[attemptNo] = true
+}
+
+func (s *streamLifecycle) startedFor(attemptNo int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started[attemptNo]
+}
 
 func (p *Plugin) GetName() string { return PluginName }
 func (p *Plugin) Cleanup() error  { return nil }

@@ -50,7 +50,7 @@ a new HTTP transport/adapter owned by quota-router.
 | LiteLLM baseline | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
 | Codex Router | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, from #156) |
 | Codex CLI | `0.174.0` |
-| Static Bifrost spike image | local build, manifest list `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` |
+| Static Bifrost spike image (stream lifecycle build) | local build, manifest list `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` |
 | Node builder base | `node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4` |
 | Go builder base | `golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280` |
 | Runtime base | `alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63` |
@@ -378,7 +378,11 @@ a working gateway reporter:
   documentation of the provider calls it a rate limit of the upstream and
   asks for a retry with a backoff, but it does not say that the request was
   refused before it was billed. Timeouts are `AMBIGUOUS` as well, and
-  interrupted streams are `PARTIAL_STREAM`.
+  interrupted streams are `PARTIAL_STREAM`. `stream_state` is independent of
+  the outcome and follows actual delivery: a cancellation or timeout before the
+  first chunk is `not_streamed`, the same failure after a chunk is
+  `interrupted`, and a network failure is `PARTIAL_STREAM` only after the first
+  chunk.
 
 The real Controller accepted the gateway event (one row, correct provider/model/
 usage/decision ID). Re-posting `request_id + attempt` with different content is
@@ -513,18 +517,22 @@ embedded hook, 200 requests at concurrency 20 completed with zero errors at
 exited 0, and it was not OOM-killed. Evidence:
 [`performance-report.json`](./fixtures/bifrost/performance-report.json).
 
-**Tested image.** The current source was built as
-`bifrost-static-spike:v2.9.0-168f`, local digest
+**Tested images.** The complete routing and dispatch E2E ran on
+`bifrost-static-spike:v2.9.0-168f`, digest
 `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167`.
-The image contains one-shot consumption and the usage-event fix for successful
-attempts without provider-reported counts. The embedded hook tests ran during
-the build, and the complete Codex CLI E2E above ran against this exact digest.
-Evidence: [`image-publish.json`](./fixtures/bifrost/image-publish.json).
+After the independent stream-classification fix, the current source was rebuilt
+as `bifrost-static-spike:v2.9.0-168g`, digest
+`sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6`.
+The embedded hook tests ran in both builds. The full E2E was not repeated on
+the latter digest because the hook, headers, decision and dispatch path did not
+change; its evidence remains tied to the digest that actually ran it. Evidence:
+[`image-publish.json`](./fixtures/bifrost/image-publish.json) and
+[`usage-report.json`](./fixtures/bifrost/usage-report.json).
 
 The image is not published to a permanent registry. Publication with
 provenance and a pull-by-digest contract stays the separate #180 rollout gate.
-The full E2E evidence therefore names a local digest, not an earlier temporary
-registry publication.
+The evidence therefore names local digests, not an earlier temporary registry
+publication.
 
 ## Rollout
 
@@ -566,7 +574,7 @@ Production is not changed by this ADR. The rollout sequence is:
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
 | Full Codex CLI -> Codex Router -> Bifrost -> CommandCode E2E | **PASS** | Codex CLI exited 0 and received `PONG`; one Controller decision and consumption, one provider call, one `SUCCESS/complete` usage row, and a refused replay with no additional provider call |
 | Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Tested immutable image digest | **PASS for the local build; publication remains separate** | `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` is the exact image used by the passing full E2E; permanent registry publication remains the #180 gate |
+| Tested immutable image digests | **PASS for the local builds; publication remains separate** | `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` ran the passing full E2E; `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` is the current stream-lifecycle build with embedded tests run during build. Permanent registry publication remains #180 |
 | Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
 | Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |

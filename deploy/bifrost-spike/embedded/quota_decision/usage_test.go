@@ -105,7 +105,7 @@ func TestTheOutcomeOfAFailureTellsWhatIsKnown(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			outcome, streamState, class := classify(tc.err, false)
+			outcome, streamState, class := classify(tc.err, false, false)
 			if outcome != tc.wantOutcome {
 				t.Fatalf("outcome = %q, want %q", outcome, tc.wantOutcome)
 			}
@@ -135,7 +135,7 @@ func TestAServerErrorIsNeverAProvenRefusal(t *testing.T) {
 			StatusCode: intPtr(status),
 			Error:      &schemas.ErrorField{Message: "the provider failed"},
 		}
-		outcome, streamState, class := classify(err, false)
+		outcome, streamState, class := classify(err, false, false)
 		if outcome != outcomeAmbiguous {
 			t.Fatalf("the outcome of the status %d is %q, want %q", status, outcome, outcomeAmbiguous)
 		}
@@ -189,7 +189,7 @@ func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
 				StatusCode: intPtr(tc.status),
 				Error:      &schemas.ErrorField{Message: "the provider answered with an error"},
 			}
-			outcome, streamState, class := classify(err, false)
+			outcome, streamState, class := classify(err, false, false)
 			if outcome != tc.wantOutcome {
 				t.Fatalf("the outcome of the status %d is %q, want %q", tc.status, outcome, tc.wantOutcome)
 			}
@@ -212,10 +212,12 @@ func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
 // never happened.
 func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 	cases := []struct {
-		name        string
-		err         *schemas.BifrostError
-		wantOutcome string
-		wantClass   string
+		name          string
+		err           *schemas.BifrostError
+		streamStarted bool
+		wantOutcome   string
+		wantClass     string
+		wantState     string
 	}{
 		{
 			name: "the provider refused the request with a rate limit",
@@ -225,6 +227,7 @@ func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 			},
 			wantOutcome: outcomeAmbiguous,
 			wantClass:   classRateLimited,
+			wantState:   "not_streamed",
 		},
 		{
 			name: "the provider refused the request with a client error",
@@ -234,6 +237,7 @@ func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 			},
 			wantOutcome: outcomeFailedBeforeFirstToken,
 			wantClass:   classInvalidRequest,
+			wantState:   "not_streamed",
 		},
 		{
 			name: "the provider failed with a server error",
@@ -243,6 +247,7 @@ func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 			},
 			wantOutcome: outcomeAmbiguous,
 			wantClass:   classProviderError,
+			wantState:   "not_streamed",
 		},
 		{
 			name: "the connection broke in the middle of the stream",
@@ -250,27 +255,97 @@ func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
 				StatusCode: intPtr(http.StatusBadGateway),
 				Error:      &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed), Message: "the connection broke"},
 			},
-			wantOutcome: outcomePartialStream,
-			wantClass:   classNetwork,
+			streamStarted: true,
+			wantOutcome:   outcomePartialStream,
+			wantClass:     classNetwork,
+			wantState:     "interrupted",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			outcome, streamState, class := classify(tc.err, true)
+			outcome, streamState, class := classify(tc.err, true, tc.streamStarted)
 			if outcome != tc.wantOutcome {
 				t.Fatalf("outcome = %q, want %q", outcome, tc.wantOutcome)
 			}
 			if class != tc.wantClass {
 				t.Fatalf("error class = %q, want %q", class, tc.wantClass)
 			}
-			if tc.wantOutcome == outcomePartialStream {
-				if streamState != "interrupted" {
-					t.Fatalf("stream state = %q, want interrupted", streamState)
-				}
-				return
+			if streamState != tc.wantState {
+				t.Fatalf("stream state = %q, want %q", streamState, tc.wantState)
 			}
-			if streamState != "not_streamed" {
-				t.Fatalf("stream state = %q, want not_streamed", streamState)
+		})
+	}
+}
+
+// The terminal indicator says that the attempt ended; it does not say that a
+// chunk reached the caller. The request-scoped lifecycle records actual chunk
+// callbacks, so cancellation, timeout and network failures before the first
+// chunk do not claim an interrupted stream.
+func TestStreamLifecycleTracksActualChunks(t *testing.T) {
+	cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Type: strPtr(schemas.RequestCancelled), Message: "cancelled"}}
+	timedOut := &schemas.BifrostError{Error: &schemas.ErrorField{Type: strPtr(schemas.RequestTimedOut), Message: "timed out"}}
+	network := &schemas.BifrostError{
+		StatusCode: intPtr(http.StatusBadGateway),
+		Error:      &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed), Message: "connection failed"},
+	}
+	cases := []struct {
+		name         string
+		chunkSeen    bool
+		finalResp    *schemas.BifrostResponse
+		finalErr     *schemas.BifrostError
+		wantOutcome  string
+		wantState    string
+		wantClass    string
+		wantClassSet bool
+	}{
+		{name: "cancellation before the first chunk", finalErr: cancelled, wantOutcome: outcomeCancelled, wantState: "not_streamed"},
+		{name: "cancellation after a chunk", chunkSeen: true, finalErr: cancelled, wantOutcome: outcomeCancelled, wantState: "interrupted"},
+		{name: "timeout before the first chunk", finalErr: timedOut, wantOutcome: outcomeAmbiguous, wantState: "not_streamed", wantClass: classTimeout, wantClassSet: true},
+		{name: "timeout after a chunk", chunkSeen: true, finalErr: timedOut, wantOutcome: outcomeAmbiguous, wantState: "interrupted", wantClass: classTimeout, wantClassSet: true},
+		{name: "network failure before the first chunk", finalErr: network, wantOutcome: outcomeAmbiguous, wantState: "not_streamed", wantClass: classNetwork, wantClassSet: true},
+		{name: "network failure after a chunk", chunkSeen: true, finalErr: network, wantOutcome: outcomePartialStream, wantState: "interrupted", wantClass: classNetwork, wantClassSet: true},
+		{
+			name:        "successful stream",
+			chunkSeen:   true,
+			finalResp:   &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}},
+			wantOutcome: outcomeSuccess,
+			wantState:   "complete",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var last captured
+			plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				last.set(payload)
+				w.WriteHeader(http.StatusAccepted)
+			})
+			ctx := usageContext()
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+			if tc.chunkSeen {
+				_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
+			}
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			resp := tc.finalResp
+			if resp == nil {
+				resp = &schemas.BifrostResponse{}
+			}
+			_, _, _ = plugin.PostLLMHook(ctx, resp, tc.finalErr)
+			if calls.Load() != 1 {
+				t.Fatalf("usage events = %d, want 1", calls.Load())
+			}
+			if last.get()["outcome"] != tc.wantOutcome || last.get()["stream_state"] != tc.wantState {
+				t.Fatalf("usage payload = %#v", last.get())
+			}
+			class, ok := last.get()["error_class"]
+			if ok != tc.wantClassSet {
+				t.Fatalf("error class presence = %v, want %v in %#v", ok, tc.wantClassSet, last.get())
+			}
+			if tc.wantClassSet && class != tc.wantClass {
+				t.Fatalf("error class = %v, want %q", class, tc.wantClass)
 			}
 		})
 	}
@@ -300,7 +375,7 @@ func TestTheOutcomesAndClassesAreTheOnesOfTheController(t *testing.T) {
 		{},
 	}
 	for _, err := range failures {
-		outcome, _, class := classify(err, false)
+		outcome, _, class := classify(err, false, false)
 		if !outcomes[outcome] {
 			t.Fatalf("the outcome %q of %v is not one of the outcomes of the Controller", outcome, err)
 		}

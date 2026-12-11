@@ -72,12 +72,15 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
 	streaming := isStreamingRequest(ctx, resp)
+	attemptNo := attempt(ctx)
+	if streaming && bifrostErr == nil && hasStreamChunk(resp) {
+		v.stream.markChunk(attemptNo)
+	}
 	if streaming && !streamEnd && bifrostErr == nil {
 		return
 	}
 	prompt, completion := extractUsage(resp)
 
-	attemptNo := attempt(ctx)
 	// The attempt is reserved before the delivery starts: two concurrent
 	// callbacks for the same attempt must not both post the event. The state
 	// of the delivery belongs to the request, so the reservation needs no
@@ -102,7 +105,7 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		report["output_tokens"] = *completion
 		report["output_provenance"] = "provider_reported"
 	}
-	outcome, streamState, class := classify(bifrostErr, streamEnd)
+	outcome, streamState, class := classify(bifrostErr, streamEnd, v.stream.startedFor(attemptNo))
 	report["outcome"] = outcome
 	report["stream_state"] = streamState
 	if class != "" {
@@ -136,46 +139,55 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 // provider is an answer of a request that the provider may have worked on
 // already, so it proves nothing about the spend of the attempt and stays
 // ambiguous. A cancellation is a cancellation: the caller stopped the attempt.
-func classify(err *schemas.BifrostError, streamEnd bool) (outcome string, streamState string, class string) {
+//
+// The outcome and the stream state are independent. The outcome says why the
+// attempt ended; the stream state says whether a complete stream, an
+// interrupted stream or no stream reached the caller. A terminal indicator by
+// itself does not prove that a chunk was delivered.
+func classify(err *schemas.BifrostError, streamEnd bool, streamStarted bool) (outcome string, streamState string, class string) {
 	if err == nil {
 		if streamEnd {
 			return outcomeSuccess, "complete", ""
 		}
 		return outcomeSuccess, "not_streamed", ""
 	}
+	streamState = "not_streamed"
+	if streamStarted {
+		streamState = "interrupted"
+	}
 	switch errorClass(err) {
 	case classCancelled:
 		// The caller stopped the attempt: no failure class applies to it.
-		return outcomeCancelled, "not_streamed", ""
+		return outcomeCancelled, streamState, ""
 	case classTimeout:
 		// The provider did not answer in time. It may have worked on the
 		// request before the deadline, so the attempt is a maybe and not a
 		// failure.
-		return outcomeAmbiguous, "not_streamed", reportedClass(err)
+		return outcomeAmbiguous, streamState, reportedClass(err)
 	case classNetwork:
 		// The transport broke after the request was dispatched. A broken
-		// connection in the middle of a stream interrupts the answer that the
-		// provider had already started, so the attempt produced part of it.
-		// Without a stream the same failure is a plain maybe.
-		if streamEnd {
-			return outcomePartialStream, "interrupted", reportedClass(err)
+		// connection after the first stream chunk interrupted an answer the
+		// provider had already started. A network failure before that chunk is
+		// only a maybe: the request type alone is not proof of delivery.
+		if streamStarted {
+			return outcomePartialStream, streamState, reportedClass(err)
 		}
-		return outcomeAmbiguous, "not_streamed", reportedClass(err)
+		return outcomeAmbiguous, streamState, reportedClass(err)
 	}
 	if refusedBeforeWork(err) {
 		// The provider refused the request with a client error. It answered
 		// with an error instead of with an answer, so nothing was streamed
 		// and the attempt produced no token.
-		return outcomeFailedBeforeFirstToken, "not_streamed", reportedClass(err)
+		return outcomeFailedBeforeFirstToken, streamState, reportedClass(err)
 	}
-	if streamEnd && errorClass(err) == classUnknown {
+	if streamStarted && errorClass(err) == classUnknown {
 		// The provider answered and the answer stopped in the middle, and
 		// nothing in the failure says more about it.
-		return outcomePartialStream, "interrupted", reportedClass(err)
+		return outcomePartialStream, streamState, reportedClass(err)
 	}
 	// Nothing in the failure proves that the provider did not work on the
 	// request, so the attempt stays a maybe.
-	return outcomeAmbiguous, "not_streamed", reportedClass(err)
+	return outcomeAmbiguous, streamState, reportedClass(err)
 }
 
 // errorClass names the failure of an attempt.
@@ -290,6 +302,18 @@ func isStreamingRequest(ctx *schemas.BifrostContext, resp *schemas.BifrostRespon
 	}
 	requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
 	return requestType == schemas.ChatCompletionStreamRequest || requestType == schemas.ResponsesStreamRequest
+}
+
+// hasStreamChunk reports whether the callback carries an actual stream event.
+// An error callback and a terminal marker are not chunks by themselves.
+func hasStreamChunk(resp *schemas.BifrostResponse) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.ResponsesStreamResponse != nil {
+		return true
+	}
+	return resp.ChatResponse != nil && strings.Contains(resp.ChatResponse.Object, ".chunk")
 }
 
 // extractUsage reads the token counts of the provider out of the response.
