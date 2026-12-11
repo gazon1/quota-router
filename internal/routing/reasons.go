@@ -29,6 +29,9 @@ const (
 
 	// ReasonModelDisabled means the alias is disabled in the catalogue.
 	ReasonModelDisabled ReasonCode = "model_disabled"
+	// ReasonProviderDisabled means the alias belongs to a provider disabled
+	// by operator configuration.
+	ReasonProviderDisabled ReasonCode = "provider_disabled"
 	// ReasonCapabilityMismatch means the model lacks a required capability or
 	// task class.
 	ReasonCapabilityMismatch ReasonCode = "capability_mismatch"
@@ -108,7 +111,7 @@ func (c ReasonCode) Known() bool {
 	switch c {
 	case ReasonSelectedByPreference, ReasonSelectedByOverride, ReasonSelectedByAffinity,
 		ReasonEligibleNotSelected, ReasonNotSelectedByOverride, ReasonNotSelectedByAffinity,
-		ReasonModelDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
+		ReasonModelDisabled, ReasonProviderDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
 		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
 		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
 		ReasonQuotaIneligible, ReasonQuotaUnknownOptIn, ReasonProviderCooldown,

@@ -10,6 +10,9 @@ type Catalogue struct {
 	// Performance is the performance preference policy. It is disabled by
 	// default, and then it has no effect on any decision.
 	Performance Performance
+	// Providers carries the operator's provider enablement. A missing
+	// provider means enabled, for backward compatibility.
+	Providers map[string]bool
 }
 
 // SortedAliases returns catalogue aliases in a stable order.
@@ -33,7 +36,7 @@ func SortedAliases(models map[string]Model) []string {
 func (c Catalogue) Candidates(r Requirements) []string {
 	aliases := make([]string, 0, len(c.ModelAliases))
 	for _, alias := range SortedAliases(c.ModelAliases) {
-		if m := c.ModelAliases[alias]; m.IsEnabled() && r.SatisfiedBy(m) {
+		if m := c.ModelAliases[alias]; m.IsEnabled() && c.ProviderEnabled(m.Provider()) && r.SatisfiedBy(m) {
 			aliases = append(aliases, alias)
 		}
 	}
@@ -44,4 +47,14 @@ func (c Catalogue) Candidates(r Requirements) []string {
 func (c Catalogue) Model(alias string) (Model, bool) {
 	m, ok := c.ModelAliases[alias]
 	return m, ok
+}
+
+// ProviderEnabled reports whether the provider is enabled. A missing
+// provider means enabled.
+func (c Catalogue) ProviderEnabled(name string) bool {
+	enabled, ok := c.Providers[name]
+	if !ok {
+		return true
+	}
+	return enabled
 }

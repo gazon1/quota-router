@@ -9,11 +9,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
+
+	"crypto/subtle"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/admin"
 	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/quota"
@@ -78,6 +82,8 @@ type Server struct {
 	decisionReader DecisionReader
 	usage          UsageSink
 	usageReader    UsageReader
+	admin          *admin.Service
+	adminToken     string
 	routes         *application.RouteService
 	// metrics receives the operational events. Nil records nothing.
 	metrics MetricsObserver
@@ -108,7 +114,10 @@ type Options struct {
 	Usage          UsageSink
 	UsageReader    UsageReader
 	AuthToken      string
+	Admin          *admin.Service
+	AdminToken     string
 	Config         config.Config
+	AdminPath      string
 	Store          StateStore
 	Decisions      DecisionStore
 	Metrics        MetricsObserver
@@ -124,6 +133,23 @@ func New(log *slog.Logger, opts Options) *Server {
 	if opts.Config.Polling.Interval == 0 && len(opts.Config.LiteLLM.ModelAliases) == 0 && len(opts.Config.Routing.Providers) == 0 {
 		cfg = config.Default()
 	}
+	// Build the management service before the selector and route service: the
+	// persisted operator overlay must be applied to the configuration every
+	// runtime consumer sees, not only to the admin endpoints.
+	var adminService *admin.Service
+	if opts.Admin != nil {
+		adminService = opts.Admin
+	} else if opts.AdminPath != "" {
+		svc, err := admin.NewService(cfg, opts.AdminPath)
+		if err != nil {
+			log.Error("operator config load failed; management routes disabled", "error", err)
+		} else {
+			adminService = svc
+		}
+	}
+	if adminService != nil {
+		cfg = adminService.Config()
+	}
 	s := &Server{
 		log:         log,
 		mux:         http.NewServeMux(),
@@ -132,6 +158,8 @@ func New(log *slog.Logger, opts Options) *Server {
 		usage:       opts.Usage,
 		usageReader: opts.UsageReader,
 		token:       opts.AuthToken,
+		adminToken:  opts.AdminToken,
+		admin:       adminService,
 	}
 	s.store = opts.Store
 	s.decisions = opts.Decisions
@@ -182,6 +210,24 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("POST /v1/usage", s.handleUsage)
 	s.mux.HandleFunc("GET /v1/usage", s.handleUsageList)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/release", s.handleRelease)
+	if s.admin != nil {
+		s.mux.Handle("GET /admin", http.HandlerFunc(s.handleStatic))
+		s.mux.Handle("GET /admin/", http.HandlerFunc(s.handleStatic))
+		s.mux.Handle("GET /admin/assets/", http.HandlerFunc(s.handleStatic))
+		s.mux.HandleFunc("GET /admin/runtime-config", s.handleAdminRuntimeConfig)
+		s.mux.HandleFunc("GET /v1/admin/config", s.handleAdminConfig)
+		s.mux.HandleFunc("POST /v1/admin/config/rollback", s.handleAdminConfigRollback)
+		s.mux.HandleFunc("GET /v1/admin/config/schema", s.handleAdminConfigSchema)
+		s.mux.HandleFunc("GET /v1/admin/integrations/litellm", s.handleAdminLiteLLMIntegration)
+		s.mux.HandleFunc("POST /v1/admin/config/validate", s.handleAdminConfigValidate)
+		s.mux.HandleFunc("POST /v1/admin/config/preview", s.handleAdminConfigPreview)
+		s.mux.HandleFunc("POST /v1/admin/config/apply", s.handleAdminConfigApply)
+		s.mux.HandleFunc("GET /v1/admin/providers", s.handleAdminProviders)
+		s.mux.HandleFunc("PATCH /v1/admin/providers/{id}", s.handleAdminProviderPatch)
+		s.mux.HandleFunc("GET /v1/admin/models", s.handleAdminModels)
+		s.mux.HandleFunc("PATCH /v1/admin/models/{id}", s.handleAdminModelPatch)
+		s.mux.HandleFunc("GET /v1/admin/audit", s.handleAdminAudit)
+	}
 	// Catch-all answers requests no registered route owns, so the mux's own
 	// not-found and method-not-allowed replies flow through the same error
 	// envelope as every handler-level error.
@@ -200,8 +246,44 @@ func (s *Server) Handler() http.Handler {
 		if id == "" {
 			id = newRequestID()
 		}
-		s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, id)))
+		r = r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, id))
+		if (strings.HasPrefix(r.URL.Path, "/v1/admin") || strings.HasPrefix(r.URL.Path, "/admin")) && !loopbackRequest(r) {
+			s.writeError(w, r, http.StatusForbidden, "forbidden", "management routes require loopback access", false)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/admin") && !s.adminAccess(r) {
+			s.writeError(w, r, http.StatusForbidden, "forbidden", "admin routes require an operator token", false)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
 	})
+}
+
+// adminAccess enforces the management API's boundaries: loopback by
+// default, and an operator token when one is configured. Without a
+// configured token, loopback access is sufficient.
+func (s *Server) adminAccess(r *http.Request) bool {
+	if s.adminToken == "" {
+		return true
+	}
+	if !loopbackRequest(r) {
+		return false
+	}
+	const prefix = "Bearer "
+	h := r.Header.Get("Authorization")
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(h[len(prefix):])), []byte(s.adminToken)) == 1
+}
+
+func loopbackRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Close releases what the server owns: the shadow writer behind the route use

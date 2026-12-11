@@ -18,6 +18,17 @@ func TestCatalogueCandidatesConservative(t *testing.T) {
 	assert.Equal(t, "ok", got[0])
 }
 
+func TestCatalogueCandidatesSkipsDisabledProvider(t *testing.T) {
+	c := Catalogue{
+		ModelAliases: map[string]Model{
+			"off": {Model: "p/m"},
+			"on":  {Model: "q/m"},
+		},
+		Providers: map[string]bool{"p": false, "q": true},
+	}
+	assert.Equal(t, []string{"on"}, c.Candidates(Requirements{}))
+}
+
 func TestSatisfiedByIsConservative(t *testing.T) {
 	unknown := Model{Model: "p/m"}
 	for _, req := range []Requirements{
