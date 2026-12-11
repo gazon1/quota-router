@@ -549,7 +549,9 @@ func TestBudgetCountsAggregatesAndRespectsPeriod(t *testing.T) {
 	}
 	// outside period
 	outside := budget.Admission{AttemptID: "a5", Identity: id1, At: p.End.Add(time.Hour), Period: budget.PeriodAt(p.End.Add(time.Hour), time.UTC)}
-	_, _ = s.Admit(ctx, outside)
+	outsideRes, outsideErr := s.Admit(ctx, outside)
+	require.NoError(t, outsideErr)
+	require.True(t, outsideRes.Admitted)
 
 	counts, err := s.BudgetCounts(ctx, p)
 	require.NoError(t, err)

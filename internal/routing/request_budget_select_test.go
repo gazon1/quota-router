@@ -8,7 +8,6 @@ import (
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func budgetCatalogue() settings.Catalogue {
@@ -59,37 +58,53 @@ func TestSelectRequestBudget(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 1}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{"provA/modelX": 1}}}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
-		assert.NotEqual(t, "slow", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
 	})
 
 	t.Run("zero limit", func(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 0}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
-		assert.NotEqual(t, "slow", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
 	})
 
 	t.Run("read error", func(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 10}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}, ReadError: assert.AnError}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
+		for _, r := range d.Rejected {
+			if r.Alias == "fast" || r.Alias == "slow" {
+				assert.Equal(t, "request_budget", r.Stage)
+				assert.Equal(t, ReasonRequestBudgetUnverifiable, r.Code)
+			}
+		}
 	})
 
 	t.Run("nil maps", func(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 10}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: nil, Models: nil}}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
+		for _, r := range d.Rejected {
+			if r.Alias == "fast" || r.Alias == "slow" {
+				assert.Equal(t, "request_budget", r.Stage)
+				assert.Equal(t, ReasonRequestBudgetUnverifiable, r.Code)
+			}
+		}
 	})
 
 	t.Run("invalid period", func(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 10}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: budget.Period{}, Counts: RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
+		for _, r := range d.Rejected {
+			if r.Alias == "fast" || r.Alias == "slow" {
+				assert.Equal(t, "request_budget", r.Stage)
+				assert.Equal(t, ReasonRequestBudgetUnverifiable, r.Code)
+			}
+		}
 	})
 
 	t.Run("all exhausted no route", func(t *testing.T) {
@@ -104,7 +119,7 @@ func TestSelectRequestBudget(t *testing.T) {
 		pol := budget.Policy{Timezone: "UTC", Models: map[string]int{"provA/modelX": 1}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, Affinity: &Affinity{SessionID: "s1", Alias: "fast", ExpiresAt: now.Add(time.Hour)}, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{"provA/modelX": 1}}}}
 		d := sel.Select(req, st)
-		assert.NotEqual(t, "fast", d.SelectedAlias)
+		assert.NotContains(t, []string{"fast", "slow"}, d.SelectedAlias)
 	})
 
 	t.Run("manual override cannot bypass", func(t *testing.T) {
@@ -114,7 +129,6 @@ func TestSelectRequestBudget(t *testing.T) {
 		d := sel.Select(overrideReq, st)
 		assert.False(t, d.OverrideApplied)
 	})
-	_ = require.NotNil
 }
 
 func quotaSnapshots() map[string]quota.Snapshot {
