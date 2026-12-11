@@ -2,13 +2,16 @@ package quota_decision
 
 import (
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -22,14 +25,28 @@ var httpSurface = map[string]bool{
 }
 
 // httpCallSites returns the functions of a file that send an HTTP request. The
-// whole surface of net/http is covered: every call of the package under any
-// alias, every call through a package-level client and every reference to a
-// method that sends a request.
+// analysis resolves every name to the function it really is: a writer is a
+// function of net/http, not a function that happens to carry the same name.
+// A method of another type and a method of another package are not writers,
+// so a new writer cannot hide behind a name or behind an import alias.
 func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
-	parsed, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, name, src, 0)
 	if err != nil {
 		return nil, false, err
 	}
+	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	conf := types.Config{
+		Importer:                 sharedImporter(),
+		Error:                    func(error) {},
+		DisableUnusedImportCheck: true,
+	}
+	check := types.NewChecker(&conf, fset, types.NewPackage(name, parsed.Name.Name), info)
+	// The types of the dependencies of the package are not needed for the
+	// analysis, so a broken import does not stop it: only the names of net/http
+	// matter here.
+	_ = check.Files([]*ast.File{parsed})
+
 	callers := map[string]bool{}
 	packageLevel := false
 	isHTTPSurface := func(node ast.Node) bool {
@@ -37,10 +54,20 @@ func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 		if !ok {
 			return false
 		}
-		// A name of the HTTP surface: the method of a client, the function
-		// of the package under any alias, a method value or a package-level
-		// client.
-		return httpSurface[sel.Sel.Name]
+		if !httpSurface[sel.Sel.Name] {
+			return false
+		}
+		// The name is resolved to the function it really is: the writer is a
+		// function of net/http, no matter which alias or receiver reaches it.
+		obj, ok := info.Uses[sel.Sel]
+		if !ok {
+			return false
+		}
+		fn, ok := obj.(*types.Func)
+		if !ok || fn.Pkg() == nil {
+			return false
+		}
+		return fn.Pkg().Path() == "net/http"
 	}
 	for _, decl := range parsed.Decls {
 		switch typed := decl.(type) {
@@ -64,6 +91,44 @@ func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 	}
 	return callers, packageLevel, nil
 }
+
+// moduleStubImporter resolves the standard library from its source and every
+// other package to an empty one: the analysis only needs to know which names
+// belong to net/http.
+type moduleStubImporter struct {
+	mu     sync.Mutex
+	stdlib types.Importer
+	cache  map[string]*types.Package
+}
+
+func (i *moduleStubImporter) Import(path string) (*types.Package, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if pkg, ok := i.cache[path]; ok {
+		return pkg, nil
+	}
+	if i.cache == nil {
+		i.cache = map[string]*types.Package{}
+	}
+	if strings.Contains(strings.Split(path, "/")[0], ".") {
+		pkg := types.NewPackage(path, "stub")
+		i.cache[path] = pkg
+		return pkg, nil
+	}
+	pkg, err := i.stdlib.Import(path)
+	if err != nil {
+		return nil, err
+	}
+	i.cache[path] = pkg
+	return pkg, nil
+}
+
+// sharedImporter is the importer of the analysis. The standard library is
+// compiled once for the whole test binary, so the analysis does not pay for
+// it on every file.
+var sharedImporter = sync.OnceValue(func() *moduleStubImporter {
+	return &moduleStubImporter{stdlib: importer.ForCompiler(token.NewFileSet(), "source", nil)}
+})
 
 // The embedded module has exactly one usage writer. The check looks at the
 // code itself and not at one spelling of a field: every function of the
@@ -122,7 +187,7 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 	// The functions of the module that send an HTTP request: the decision
 	// lookup and the usage delivery. A second writer would have to be one of
 	// them.
-	wantHTTPCallers := []string{"fetch", "postUsage", "usageHTTPClient"}
+	wantHTTPCallers := []string{"fetch", "postUsage"}
 	if got := sortedKeys(httpCallers); !equalStrings(got, wantHTTPCallers) {
 		t.Fatalf("the functions that talk HTTP are %v, want %v", got, wantHTTPCallers)
 	}
@@ -198,6 +263,35 @@ func writer() { _, _ = send(nil) }`,
 			}
 			if !callers["writer"] && !packageLevel {
 				t.Fatal("the analysis did not see the HTTP call of the fixture")
+			}
+		})
+	}
+}
+
+// The analysis resolves the names, so a name that belongs to another package
+// is not a writer. Without that, a writer could hide behind a name that the
+// surface of net/http happens to carry.
+func TestTheUsageWriterAnalysisIgnoresTheNamesOfOtherPackages(t *testing.T) {
+	cases := map[string]string{
+		"a method of another package": `package p
+import "sync"
+func writer() { var once sync.Once; once.Do(func() {}) }`,
+		"a method of a local type": `package p
+type client struct{}
+func (client) Post(url string) error { return nil }
+func writer() { var c client; _ = c.Post("http://example") }`,
+		"a function of another package": `package p
+import "net/url"
+func writer() { _, _ = url.Parse("http://example") }`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			callers, packageLevel, err := httpCallSites("fixture.go", []byte(src))
+			if err != nil {
+				t.Fatalf("parse the fixture: %v", err)
+			}
+			if callers["writer"] || packageLevel {
+				t.Fatal("the analysis took a name of another package for a writer")
 			}
 		})
 	}

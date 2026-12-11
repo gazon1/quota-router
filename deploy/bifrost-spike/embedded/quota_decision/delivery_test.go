@@ -3,6 +3,7 @@ package quota_decision
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -142,8 +143,7 @@ func TestUsageRetrySendsTheSameEvent(t *testing.T) {
 	var mu sync.Mutex
 	var bodies [][]byte
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
-		buf := make([]byte, r.ContentLength)
-		_, _ = r.Body.Read(buf)
+		buf, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		bodies = append(bodies, buf)
 		mu.Unlock()
@@ -271,8 +271,10 @@ func TestUsageExtractionMatrix(t *testing.T) {
 				}
 				return
 			}
-			if _, ok := last["input_tokens"]; ok {
-				t.Fatalf("usage payload invented token counts: %#v", last)
+			for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+				if _, ok := last[field]; ok {
+					t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+				}
 			}
 		})
 	}
@@ -304,8 +306,10 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 	if last["outcome"] != "PARTIAL_STREAM" || last["stream_state"] != "interrupted" {
 		t.Fatalf("usage payload = %#v", last)
 	}
-	if _, ok := last["input_tokens"]; ok {
-		t.Fatalf("usage payload invented token counts: %#v", last)
+	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+		if _, ok := last[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		}
 	}
 }
 
@@ -332,8 +336,10 @@ func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
 	if last["outcome"] != "SUCCESS" {
 		t.Fatalf("usage payload = %#v", last)
 	}
-	if _, ok := last["input_tokens"]; ok {
-		t.Fatalf("usage payload invented token counts: %#v", last)
+	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+		if _, ok := last[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		}
 	}
 }
 
@@ -461,5 +467,35 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 	}
 	if payloads[0]["attempt"] != float64(1) || payloads[1]["attempt"] != float64(2) {
 		t.Fatalf("the attempts are numbered %v and %v", payloads[0]["attempt"], payloads[1]["attempt"])
+	}
+	// Every attempt carries its own usage of the provider.
+	for i, payload := range payloads {
+		if payload["input_tokens"] != float64(7) || payload["output_tokens"] != float64(3) {
+			t.Fatalf("the usage of the attempt %d is %#v", i+1, payload)
+		}
+		if payload["input_provenance"] != "provider_reported" || payload["output_provenance"] != "provider_reported" {
+			t.Fatalf("the provenance of the attempt %d is %#v", i+1, payload)
+		}
+	}
+}
+
+// An attempt whose provider reported no usage is an attempt without counts:
+// the plugin does not carry the counts of another attempt into it and does
+// not invent any.
+func TestAnAttemptWithoutProviderUsageCarriesNoCounts(t *testing.T) {
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	if last["request_id"] != "req-1" || last["attempt"] != float64(1) {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+		if _, ok := last[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		}
 	}
 }
