@@ -11,6 +11,7 @@
         "controller_url": "http://127.0.0.1:19090",
         "provider_prefix": "stub-account-",
         "timeout_seconds": 5,
+        "usage_delivery_timeout_seconds": 30,
         "usage_url": "http://127.0.0.1:19090/v1/usage",
         "usage_token": "",
         "decision_header": "x-quota-decision-id",

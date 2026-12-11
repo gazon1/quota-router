@@ -52,12 +52,16 @@ const (
 )
 
 type Config struct {
-	ControllerURL                  string  `json:"controller_url"`
-	ControllerToken                string  `json:"controller_token"`
-	ProviderPrefix                 string  `json:"provider_prefix"`
-	DecisionHeader                 string  `json:"decision_header"`
-	SessionHeader                  string  `json:"session_header"`
-	TimeoutSeconds                 float64 `json:"timeout_seconds"`
+	ControllerURL   string  `json:"controller_url"`
+	ControllerToken string  `json:"controller_token"`
+	ProviderPrefix  string  `json:"provider_prefix"`
+	DecisionHeader  string  `json:"decision_header"`
+	SessionHeader   string  `json:"session_header"`
+	TimeoutSeconds  float64 `json:"timeout_seconds"`
+	// UsageDeliveryTimeoutSeconds is the budget of the whole delivery of one
+	// usage event, the retries included. The attempts share this budget, so
+	// the wait of the callback does not grow with the number of the attempts.
+	UsageDeliveryTimeoutSeconds    float64 `json:"usage_delivery_timeout_seconds"`
 	UsageURL                       string  `json:"usage_url"`
 	UsageToken                     string  `json:"usage_token"`
 	AllowUnauthenticatedController bool    `json:"allow_unauthenticated_controller"`
@@ -176,6 +180,18 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	}
 	if cfg.TimeoutSeconds > maxTimeout.Seconds() {
 		return nil, fmt.Errorf("timeout_seconds must not exceed %v", maxTimeout)
+	}
+	// The budget of a usage delivery is the bound of the whole delivery of one
+	// event, the retries included. It is bounded like the timeout of a call,
+	// because it holds the callback of the request.
+	if math.IsNaN(cfg.UsageDeliveryTimeoutSeconds) || math.IsInf(cfg.UsageDeliveryTimeoutSeconds, 0) {
+		return nil, fmt.Errorf("usage_delivery_timeout_seconds is not a finite number")
+	}
+	if cfg.UsageDeliveryTimeoutSeconds <= 0 {
+		cfg.UsageDeliveryTimeoutSeconds = maxUsageDelivery.Seconds()
+	}
+	if cfg.UsageDeliveryTimeoutSeconds > maxTimeout.Seconds() {
+		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxTimeout)
 	}
 	// The timeout becomes a duration, and a duration of zero is no timeout at
 	// all: a client without a timeout waits for the peer forever. A value that
@@ -347,6 +363,14 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 //     attempt stays unrecorded on the Controller side and the loss is written
 //     to the gateway log.
 //
+// Not every attempt produces an event. A successful attempt that is not a
+// stream and that carries no usage of the provider has nothing to account
+// for, so it produces no event at all and no count is invented. A stream
+// attempt stays observable even without counts, because the end of a stream
+// and its interruption are information that only the event carries. A failed
+// attempt stays observable for the same reason: its error class is the
+// information of the event.
+//
 // The delivery runs on its own bounded timeout and not on the context of the
 // inference, so a cancelled request still reports the usage that the provider
 // already produced. The retries share one deadline, so the wait of the
@@ -367,6 +391,14 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if streaming && !streamEnd && bifrostErr == nil {
 		return
 	}
+	prompt, completion := extractUsage(resp)
+	if bifrostErr == nil && !streaming && prompt == nil {
+		// A successful attempt of a request that is not a stream and that the
+		// provider reported without any usage has nothing to account for. The
+		// event is not sent, so that the Controller does not hold a row of an
+		// attempt without counts, and no count is invented.
+		return
+	}
 
 	attemptNo := attempt(ctx)
 	state := p.usageState(ctx)
@@ -385,7 +417,6 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		state.mu.Unlock()
 	}()
 
-	prompt, completion := extractUsage(resp)
 	report := map[string]any{
 		"request_id":   requestID(ctx, v),
 		"attempt":      attemptNo,
@@ -500,7 +531,11 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 	// The whole delivery has one deadline: the retries share the budget of the
 	// delivery instead of getting the timeout of a call each, so the callback
 	// never waits for the attempts times the configured timeout.
-	deadline, stop := context.WithTimeout(context.Background(), maxUsageDelivery)
+	budget := maxUsageDelivery
+	if p.cfg.UsageDeliveryTimeoutSeconds > 0 {
+		budget = time.Duration(p.cfg.UsageDeliveryTimeoutSeconds * float64(time.Second))
+	}
+	deadline, stop := context.WithTimeout(context.Background(), budget)
 	defer stop()
 	for i := 0; i < attempts; i++ {
 		usageCtx, cancel := context.WithTimeout(deadline, p.timeout())

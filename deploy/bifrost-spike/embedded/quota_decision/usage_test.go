@@ -200,16 +200,35 @@ func TestUsageExtractsChatStreamUsage(t *testing.T) {
 	}
 }
 
-// A response without usage still records the attempt: the Controller row says
-// what happened, and no token count is invented.
-func TestUsageWithoutProviderCountsRecordsTheAttempt(t *testing.T) {
+// A successful attempt of a request that is not a stream and that the
+// provider reported without any usage has nothing to account for: it
+// produces no event, and no token count is invented.
+func TestUsageWithoutProviderCountsSendsNoEvent(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	if calls.Load() != 0 {
+		t.Fatalf("usage events = %d, want 0 for an attempt without counts", calls.Load())
+	}
+}
+
+// A stream that ended without a usage stays observable: the attempt is
+// reported and no token count is invented. The event of a stream is the only
+// place where the end of the stream is visible.
+func TestUsageWithoutProviderCountsOfAStreamRecordsTheAttempt(t *testing.T) {
 	var last map[string]any
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&last)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
-	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
 	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["outcome"] != "SUCCESS" {
 		t.Fatalf("usage payload = %#v", last)
 	}

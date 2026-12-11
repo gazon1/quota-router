@@ -34,6 +34,25 @@ cannot open the managed path. The lists come from the hook configuration file
 or from `QUOTA_ROUTER_MANAGED_PROVIDERS` and
 `QUOTA_ROUTER_UNMANAGED_PROVIDERS`.
 
+The usage event of one provider attempt is delivered to the Controller by the
+embedded plugin alone. The contract of the delivery is explicit:
+
+- an attempt of a request that is not a stream and that the provider reported
+  without any usage produces no event at all, because there is nothing to
+  account for and no count is invented;
+- a stream attempt stays observable even without counts, because the end of a
+  stream and its interruption are information that only the event carries;
+- a failed attempt stays observable for the same reason: its error class is
+  the information of the event;
+- the event is delivered on a budget of its own
+  (`usage_delivery_timeout_seconds`), not on the context of the inference, so
+  a cancelled request still reports the usage that the provider produced, and
+  the retries of one event share that budget;
+- a retryable failure (a network error, 429 or 5xx) is retried a bounded
+  number of times with the same request id, the same attempt and the same
+  payload, and every other failure is terminal and never reported as
+  delivered.
+
 The contracts are covered by tests that do not need Docker or a provider:
 
 ```sh

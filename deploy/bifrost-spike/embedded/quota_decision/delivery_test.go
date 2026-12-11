@@ -206,12 +206,14 @@ func TestUsageExtractionMatrix(t *testing.T) {
 		input     float64
 		output    float64
 		counted   bool
+		wantCalls int32
 	}{
 		{
 			name:    "chat completion",
 			request: schemas.ChatCompletionRequest,
 			resp:    &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 3}}},
 			input:   7, output: 3, counted: true,
+			wantCalls: 1,
 		},
 		{
 			name:      "chat completion stream",
@@ -219,12 +221,14 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			streamEnd: true,
 			resp:      &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Object: "chat.completion.chunk", Usage: &schemas.BifrostLLMUsage{PromptTokens: 5, CompletionTokens: 9}}},
 			input:     5, output: 9, counted: true,
+			wantCalls: 1,
 		},
 		{
 			name:    "responses",
 			request: schemas.ResponsesRequest,
 			resp:    &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 11, OutputTokens: 5}}},
 			input:   11, output: 5, counted: true,
+			wantCalls: 1,
 		},
 		{
 			name:      "responses stream",
@@ -232,12 +236,21 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			streamEnd: true,
 			resp:      &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 13, OutputTokens: 2}}}},
 			input:     13, output: 2, counted: true,
+			wantCalls: 1,
 		},
 		{
-			name:    "chat completion without usage",
-			request: schemas.ChatCompletionRequest,
-			resp:    &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}},
-			counted: false,
+			name:      "chat completion without usage",
+			request:   schemas.ChatCompletionRequest,
+			resp:      &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}},
+			counted:   false,
+			wantCalls: 0,
+		},
+		{
+			name:      "responses without usage",
+			request:   schemas.ResponsesRequest,
+			resp:      &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}},
+			counted:   false,
+			wantCalls: 0,
 		},
 	}
 	for _, tc := range cases {
@@ -256,8 +269,16 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, tc.streamEnd)
 			_, _, _ = plugin.PostLLMHook(ctx, tc.resp, nil)
 			_, _, _ = plugin.PostLLMHook(ctx, tc.resp, nil)
-			if calls.Load() != 1 {
-				t.Fatalf("usage events = %d, want 1", calls.Load())
+			if calls.Load() != tc.wantCalls {
+				t.Fatalf("usage events = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+			if tc.wantCalls == 0 {
+				// A successful attempt of a request that is not a stream and that
+				// carries no usage has nothing to account for: no event at all.
+				if last != nil {
+					t.Fatalf("usage payload = %#v, want no event", last)
+				}
+				return
 			}
 			if last["request_id"] != "req-1" || last["attempt"] != float64(1) {
 				t.Fatalf("usage payload = %#v", last)
@@ -277,6 +298,34 @@ func TestUsageExtractionMatrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A failed attempt stays observable even without counts: the error class is
+// the information of the event, and no token count is invented.
+func TestAFailedAttemptIsReportedWithoutCounts(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	status := http.StatusBadGateway
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{}, &schemas.BifrostError{
+		IsBifrostError: true, StatusCode: &status, Error: &schemas.ErrorField{Message: "the provider failed"},
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("usage events = %d, want 1", calls.Load())
+	}
+	if last["outcome"] != "FAILED_BEFORE_FIRST_TOKEN" || last["error_class"] != "provider_error" {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+		if _, ok := last[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		}
 	}
 }
 
@@ -377,28 +426,38 @@ func TestTheUsageRequestCarriesTheConfiguredSecret(t *testing.T) {
 
 // The retries of one delivery share a single deadline, so the callback waits
 // for the budget of the delivery and not for the timeout of an attempt times
-// the number of the attempts.
+// the number of the attempts. The budget of the delivery is smaller than the
+// timeout of an attempt here, so a delivery that gave every attempt a fresh
+// timeout of its own would wait three times as long and would send three
+// requests: the test would see that.
 func TestTheUsageDeliveryHasOneDeadlineForAllItsAttempts(t *testing.T) {
 	var calls atomic.Int32
+	release := make(chan struct{})
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
-		time.Sleep(2 * time.Second)
+		// The endpoint never answers in time: the budget of the delivery is
+		// what ends the wait.
+		<-release
 		w.WriteHeader(http.StatusOK)
 	})
-	plugin.cfg.TimeoutSeconds = 0.2
+	// The cleanup of the test releases the endpoint before the server is
+	// closed, so the test does not wait for the handler.
+	t.Cleanup(func() { close(release) })
+	plugin.cfg.TimeoutSeconds = 5
+	plugin.cfg.UsageDeliveryTimeoutSeconds = 1
 	ctx := usageContext()
 	started := time.Now()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	elapsed := time.Since(started)
-	if elapsed > 2*time.Second {
-		t.Fatalf("the delivery took %v, want the single deadline of the configuration", elapsed)
+	if elapsed > 3*time.Second {
+		t.Fatalf("the delivery took %v, want the budget of one second for all its attempts", elapsed)
 	}
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
 	if delivery.Delivered {
 		t.Fatalf("usage delivery = %+v, want a failed delivery", delivery)
 	}
-	if calls.Load() != 3 {
-		t.Fatalf("usage requests = %d, want the three bounded attempts", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want 1: the budget of the delivery ends the first attempt", calls.Load())
 	}
 }
 
@@ -482,7 +541,9 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 // An attempt whose provider reported no usage is an attempt without counts:
 // the plugin does not carry the counts of another attempt into it and does
 // not invent any. The attempt follows one that had usage, so a count of one
-// attempt cannot leak into the next one.
+// attempt cannot leak into the next one. The attempt without counts is a
+// stream, because a stream is observable and a plain request without usage
+// is not reported at all.
 func TestAnAttemptWithoutProviderUsageCarriesNoCounts(t *testing.T) {
 	var mu sync.Mutex
 	var payloads []map[string]any
@@ -498,7 +559,9 @@ func TestAnAttemptWithoutProviderUsageCarriesNoCounts(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 1)
-	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
 
 	mu.Lock()
 	defer mu.Unlock()

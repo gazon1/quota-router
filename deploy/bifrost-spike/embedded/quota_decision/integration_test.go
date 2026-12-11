@@ -1,13 +1,20 @@
 package quota_decision
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -382,27 +389,126 @@ func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
 		}
 	}
 
-	files, err := filepath.Glob("*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("the embedded module files are not readable: %v", err)
+	// The production code of the plugin has exactly one usage writer and
+	// exactly one decision lookup. The check is on the shape of the code and
+	// not on the text of it, so a request that is built in another way is seen
+	// as well.
+	paths := readProductionPaths(t)
+	if got := paths.builders; !sameCounts(got, map[string]int{"fetch": 1, "postUsage": 1}) {
+		t.Fatalf("the functions that build a request are %v, want the decision lookup and the usage delivery", got)
 	}
-	writers := 0
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		if strings.Contains(string(data), "cfg.UsageURL") {
-			writers++
-			if file != "plugin.go" {
-				t.Fatalf("%s posts usage events, want plugin.go only", file)
+	if got := paths.senders; !sameCounts(got, map[string]int{"fetch": 1, "postUsage": 1}) {
+		t.Fatalf("the functions that send a request are %v, want the decision lookup and the usage delivery", got)
+	}
+	if got := sortedStrings(paths.endpoints["UsageURL"]); !equalStrings(got, []string{"Init", "postUsage", "reportUsage"}) {
+		t.Fatalf("the functions that read the usage endpoint are %v, want [Init postUsage reportUsage]", got)
+	}
+	if got := sortedStrings(paths.endpoints["ControllerURL"]); !equalStrings(got, []string{"Init", "fetch"}) {
+		t.Fatalf("the functions that read the controller endpoint are %v, want [Init fetch]", got)
+	}
+}
+
+// productionPaths is what the production code of the package does with the
+// network: the functions that build a request, the functions that send one
+// and the functions that read one of the two endpoints of the plugin.
+type productionPaths struct {
+	builders  map[string]int
+	senders   map[string]int
+	endpoints map[string][]string
+}
+
+// readProductionPaths reads the production files of the package and says
+// where the requests of the gateway are built and sent. Only the files that
+// are not tests are read, so a request of a test is not a request of the
+// gateway.
+func readProductionPaths(t *testing.T) productionPaths {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(info fs.FileInfo) bool {
+		return !strings.HasSuffix(info.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatalf("read the production files of the package: %v", err)
+	}
+	paths := productionPaths{builders: map[string]int{}, senders: map[string]int{}, endpoints: map[string][]string{}}
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				name := fn.Name.Name
+				ast.Inspect(fn.Body, func(node ast.Node) bool {
+					switch typed := node.(type) {
+					case *ast.CallExpr:
+						sel, ok := typed.Fun.(*ast.SelectorExpr)
+						if !ok {
+							return true
+						}
+						ident, ok := sel.X.(*ast.Ident)
+						if ok && ident.Name == "http" && (sel.Sel.Name == "NewRequest" || sel.Sel.Name == "NewRequestWithContext") {
+							paths.builders[name]++
+						}
+						// A send is the call of the Do method of a client of
+						// net/http. The plugin has two of them: the client of the
+						// decision lookup and the client of the usage delivery.
+						if sel.Sel.Name == "Do" && isHTTPClientReceiver(sel.X) {
+							paths.senders[name]++
+						}
+					case *ast.SelectorExpr:
+						if typed.Sel.Name == "UsageURL" || typed.Sel.Name == "ControllerURL" {
+							if !containsString(paths.endpoints[typed.Sel.Name], name) {
+								paths.endpoints[typed.Sel.Name] = append(paths.endpoints[typed.Sel.Name], name)
+							}
+						}
+					}
+					return true
+				})
 			}
 		}
 	}
-	if writers != 1 {
-		t.Fatalf("the gateway has %d usage writers, want 1", writers)
+	return paths
+}
+
+// isHTTPClientReceiver reports whether an expression is the client of a
+// request of net/http. The plugin holds its clients in the fields of the
+// plugin, so the receiver of the call names the client it belongs to.
+func isHTTPClientReceiver(expr ast.Expr) bool {
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, token.NewFileSet(), expr); err != nil {
+		return false
 	}
+	return strings.Contains(strings.ToLower(buf.String()), "client")
+}
+
+// sameCounts reports whether two maps hold the same keys with the same
+// values.
+func sameCounts(got, want map[string]int) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for key, count := range want {
+		if got[key] != count {
+			return false
+		}
+	}
+	return true
+}
+
+// sortedStrings returns the strings in their order.
+func sortedStrings(values []string) []string {
+	sorted := append([]string(nil), values...)
+	sort.Strings(sorted)
+	return sorted
+}
+
+// containsString reports whether a list holds a value.
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
