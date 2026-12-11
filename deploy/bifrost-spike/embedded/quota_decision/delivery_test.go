@@ -256,10 +256,12 @@ func TestUsageExtractionMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			var last map[string]any
+			var last captured
 			plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
-				_ = json.NewDecoder(r.Body).Decode(&last)
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				last.set(payload)
 				w.WriteHeader(http.StatusAccepted)
 			})
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -275,26 +277,26 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			if tc.wantCalls == 0 {
 				// A successful attempt of a request that is not a stream and that
 				// carries no usage has nothing to account for: no event at all.
-				if last != nil {
-					t.Fatalf("usage payload = %#v, want no event", last)
+				if last.get() != nil {
+					t.Fatalf("usage payload = %#v, want no event", last.get())
 				}
 				return
 			}
-			if last["request_id"] != "req-1" || last["attempt"] != float64(1) {
-				t.Fatalf("usage payload = %#v", last)
+			if last.get()["request_id"] != "req-1" || last.get()["attempt"] != float64(1) {
+				t.Fatalf("usage payload = %#v", last.get())
 			}
 			if tc.counted {
-				if last["input_tokens"] != tc.input || last["output_tokens"] != tc.output {
-					t.Fatalf("usage tokens = %#v", last)
+				if last.get()["input_tokens"] != tc.input || last.get()["output_tokens"] != tc.output {
+					t.Fatalf("usage tokens = %#v", last.get())
 				}
-				if last["input_provenance"] != "provider_reported" || last["output_provenance"] != "provider_reported" {
-					t.Fatalf("usage provenance = %#v", last)
+				if last.get()["input_provenance"] != "provider_reported" || last.get()["output_provenance"] != "provider_reported" {
+					t.Fatalf("usage provenance = %#v", last.get())
 				}
 				return
 			}
 			for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-				if _, ok := last[field]; ok {
-					t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+				if _, ok := last.get()[field]; ok {
+					t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
 				}
 			}
 		})
@@ -305,10 +307,12 @@ func TestUsageExtractionMatrix(t *testing.T) {
 // the information of the event, and no token count is invented.
 func TestAFailedAttemptIsReportedWithoutCounts(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
@@ -319,12 +323,12 @@ func TestAFailedAttemptIsReportedWithoutCounts(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())
 	}
-	if last["outcome"] != "FAILED_BEFORE_FIRST_TOKEN" || last["error_class"] != "provider_error" {
-		t.Fatalf("usage payload = %#v", last)
+	if last.get()["outcome"] != "FAILED_BEFORE_FIRST_TOKEN" || last.get()["error_class"] != "provider_error" {
+		t.Fatalf("usage payload = %#v", last.get())
 	}
 	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-		if _, ok := last[field]; ok {
-			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		if _, ok := last.get()[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
 		}
 	}
 }
@@ -334,10 +338,12 @@ func TestAFailedAttemptIsReportedWithoutCounts(t *testing.T) {
 // invented.
 func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -352,12 +358,12 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())
 	}
-	if last["outcome"] != "PARTIAL_STREAM" || last["stream_state"] != "interrupted" {
-		t.Fatalf("usage payload = %#v", last)
+	if last.get()["outcome"] != "PARTIAL_STREAM" || last.get()["stream_state"] != "interrupted" {
+		t.Fatalf("usage payload = %#v", last.get())
 	}
 	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-		if _, ok := last[field]; ok {
-			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		if _, ok := last.get()[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
 		}
 	}
 }
@@ -367,10 +373,12 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 // does not make up a number.
 func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -382,12 +390,12 @@ func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())
 	}
-	if last["outcome"] != "SUCCESS" {
-		t.Fatalf("usage payload = %#v", last)
+	if last.get()["outcome"] != "SUCCESS" {
+		t.Fatalf("usage payload = %#v", last.get())
 	}
 	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-		if _, ok := last[field]; ok {
-			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		if _, ok := last.get()[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
 		}
 	}
 }
@@ -411,16 +419,16 @@ func TestGeneratedRequestIDsAreDistinct(t *testing.T) {
 // the one the configuration resolved, so a secret of the environment and a
 // secret of the configuration reach the Controller in the same way.
 func TestTheUsageRequestCarriesTheConfiguredSecret(t *testing.T) {
-	var authorization string
+	var authorization capturedText
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
-		authorization = r.Header.Get("Authorization")
+		authorization.set(r.Header.Get("Authorization"))
 		w.WriteHeader(http.StatusAccepted)
 	})
 	plugin.cfg.UsageToken = "usage-secret"
 	ctx := usageContext()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
-	if authorization != "Bearer usage-secret" {
-		t.Fatalf("authorization = %q, want the bearer of the configured secret", authorization)
+	if authorization.get() != "Bearer usage-secret" {
+		t.Fatalf("authorization = %q, want the bearer of the configured secret", authorization.get())
 	}
 }
 

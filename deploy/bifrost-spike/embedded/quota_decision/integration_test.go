@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,7 +96,14 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	hookPath := repoFile(t, "codex-router-hook.mjs")
 
 	now := time.Now().UTC()
-	var lookupDecisionID, lookupSessionID, lookupAuth string
+	// The handler of the Controller runs in another goroutine, so what it
+	// saw is published under a lock.
+	var lookup struct {
+		mu        sync.Mutex
+		decision  string
+		session   string
+		authorize string
+	}
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/routing/select":
@@ -104,9 +112,11 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 				"decision": map[string]any{"decision_id": "dec-a", "selected_alias": "free-coding"},
 			})
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
-			lookupDecisionID = strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/")
-			lookupSessionID = r.URL.Query().Get("session_id")
-			lookupAuth = r.Header.Get("Authorization")
+			lookup.mu.Lock()
+			lookup.decision = strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/")
+			lookup.session = r.URL.Query().Get("session_id")
+			lookup.authorize = r.Header.Get("Authorization")
+			lookup.mu.Unlock()
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(decisionDoc{
 				DocumentVersion: 1, Version: 7, ObservedAt: now, MaxAgeSeconds: 60,
@@ -184,6 +194,9 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("the gateway answered %d", resp.StatusCode)
 	}
+	lookup.mu.Lock()
+	lookupDecisionID, lookupSessionID, lookupAuth := lookup.decision, lookup.session, lookup.authorize
+	lookup.mu.Unlock()
 	if lookupDecisionID != "dec-a" || lookupSessionID != "sess-a" {
 		t.Fatalf("the Controller lookup used %q/%q, want dec-a/sess-a", lookupDecisionID, lookupSessionID)
 	}

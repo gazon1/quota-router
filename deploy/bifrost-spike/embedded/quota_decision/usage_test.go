@@ -35,13 +35,13 @@ func chatUsageResponse() *schemas.BifrostResponse {
 
 func TestUsageDeliveryRetriesUntilAccepted(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	var plugin *Plugin
 	plugin, _ = newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		last = body
+		last.set(body)
 		if n < 3 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -56,14 +56,14 @@ func TestUsageDeliveryRetriesUntilAccepted(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatalf("usage requests = %d, want 3", calls.Load())
 	}
-	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["source"] != "bifrost.quota_decision" || last["decision_id"] != "dec-a" {
-		t.Fatalf("usage payload = %#v", last)
+	if last.get()["request_id"] != "req-1" || last.get()["attempt"] != float64(1) || last.get()["source"] != "bifrost.quota_decision" || last.get()["decision_id"] != "dec-a" {
+		t.Fatalf("usage payload = %#v", last.get())
 	}
-	if last["input_tokens"] != float64(7) || last["output_tokens"] != float64(3) {
-		t.Fatalf("usage tokens = %#v", last)
+	if last.get()["input_tokens"] != float64(7) || last.get()["output_tokens"] != float64(3) {
+		t.Fatalf("usage tokens = %#v", last.get())
 	}
-	if last["input_provenance"] != "provider_reported" || last["output_provenance"] != "provider_reported" {
-		t.Fatalf("usage provenance = %#v", last)
+	if last.get()["input_provenance"] != "provider_reported" || last.get()["output_provenance"] != "provider_reported" {
+		t.Fatalf("usage provenance = %#v", last.get())
 	}
 	// A delivered attempt is not reported again.
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
@@ -108,10 +108,12 @@ func TestUsageDeliverySurvivesCanceledInferenceContext(t *testing.T) {
 
 func TestUsageExtractsResponsesUsage(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
@@ -123,20 +125,22 @@ func TestUsageExtractsResponsesUsage(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("responses usage events = %d, want 1", calls.Load())
 	}
-	if last["input_tokens"] != float64(11) || last["output_tokens"] != float64(5) {
-		t.Fatalf("responses usage = %#v", last)
+	if last.get()["input_tokens"] != float64(11) || last.get()["output_tokens"] != float64(5) {
+		t.Fatalf("responses usage = %#v", last.get())
 	}
-	if last["input_provenance"] != "provider_reported" || last["output_provenance"] != "provider_reported" {
-		t.Fatalf("responses usage provenance = %#v", last)
+	if last.get()["input_provenance"] != "provider_reported" || last.get()["output_provenance"] != "provider_reported" {
+		t.Fatalf("responses usage provenance = %#v", last.get())
 	}
 }
 
 func TestUsageExtractsResponsesStreamUsageOnce(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
@@ -150,8 +154,8 @@ func TestUsageExtractsResponsesStreamUsageOnce(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("stream usage events = %d, want 1", calls.Load())
 	}
-	if last["stream_state"] != "complete" || last["input_tokens"] != float64(13) {
-		t.Fatalf("stream usage = %#v", last)
+	if last.get()["stream_state"] != "complete" || last.get()["input_tokens"] != float64(13) {
+		t.Fatalf("stream usage = %#v", last.get())
 	}
 }
 
@@ -174,10 +178,12 @@ func TestUsageConflictIsTerminal(t *testing.T) {
 
 func TestUsageExtractsChatStreamUsage(t *testing.T) {
 	var calls atomic.Int32
-	var last map[string]any
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
@@ -192,11 +198,11 @@ func TestUsageExtractsChatStreamUsage(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("chat stream usage events = %d, want 1", calls.Load())
 	}
-	if last["input_tokens"] != float64(5) || last["output_tokens"] != float64(9) {
-		t.Fatalf("chat stream usage = %#v", last)
+	if last.get()["input_tokens"] != float64(5) || last.get()["output_tokens"] != float64(9) {
+		t.Fatalf("chat stream usage = %#v", last.get())
 	}
-	if last["outcome"] != "SUCCESS" || last["stream_state"] != "complete" {
-		t.Fatalf("chat stream outcome = %#v", last)
+	if last.get()["outcome"] != "SUCCESS" || last.get()["stream_state"] != "complete" {
+		t.Fatalf("chat stream outcome = %#v", last.get())
 	}
 }
 
@@ -220,11 +226,13 @@ func TestUsageWithoutProviderCountsSendsNoEvent(t *testing.T) {
 // reported and no token count is invented. The event of a stream is the only
 // place where the end of the stream is visible.
 func TestUsageWithoutProviderCountsOfAStreamRecordsTheAttempt(t *testing.T) {
-	var last map[string]any
+	var last captured
 	var calls atomic.Int32
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
@@ -236,14 +244,14 @@ func TestUsageWithoutProviderCountsOfAStreamRecordsTheAttempt(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())
 	}
-	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["outcome"] != "SUCCESS" {
-		t.Fatalf("usage payload = %#v", last)
+	if last.get()["request_id"] != "req-1" || last.get()["attempt"] != float64(1) || last.get()["outcome"] != "SUCCESS" {
+		t.Fatalf("usage payload = %#v", last.get())
 	}
-	if _, ok := last["input_tokens"]; ok {
-		t.Fatalf("usage payload invented token counts: %#v", last)
+	if _, ok := last.get()["input_tokens"]; ok {
+		t.Fatalf("usage payload invented token counts: %#v", last.get())
 	}
-	if _, ok := last["input_provenance"]; ok {
-		t.Fatalf("usage payload claimed a provenance without a count: %#v", last)
+	if _, ok := last.get()["input_provenance"]; ok {
+		t.Fatalf("usage payload claimed a provenance without a count: %#v", last.get())
 	}
 }
 
