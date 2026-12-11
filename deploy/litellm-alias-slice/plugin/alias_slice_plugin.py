@@ -5,6 +5,14 @@ route's ``decision_id`` and ``session_id`` in the LiteLLM request metadata; the
 plugin fetches exactly that decision from the controller and narrows the
 candidate set to its ``chosen_deployment``. There is no latest-state fallback:
 a missing, unknown, stale, or cross-session decision fails closed.
+
+A request-scoped decision serves one dispatch. The plugin cannot keep that
+promise in its own memory: a restarted gateway forgets every claim and two
+replicas keep two independent lists. The controller therefore owns the record
+of the consumption, and the plugin asks it to consume the decision before it
+dispatches. The session-scoped path keeps its own contract, where one decision
+of a session may serve several requests of that session, so the consumption is
+off unless it is asked for.
 """
 
 from __future__ import annotations
@@ -15,6 +23,7 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -53,6 +62,12 @@ READS_FILE = os.environ.get("ALIAS_READS_FILE", "/slice-out/reads.jsonl")
 CURRENT_FILE = os.environ.get("ALIAS_CURRENT_FILE", "/slice-out/current.json")
 REJECT_EMPTY = os.environ.get("ALIAS_REJECT_EMPTY", "1") == "1"
 FAIL_MODE = os.environ.get("ALIAS_FAIL_MODE", "fail_closed")
+# Single use of a decision. The request-scoped path (the Codex Router hook)
+# gives every dispatch its own decision, so the gateway consumes the decision
+# in the controller before it dispatches. The session-scoped path keeps its own
+# contract, where one decision of a session may serve several requests of that
+# session, so the consumption is off unless it is asked for.
+CONSUME_DECISION = os.environ.get("ALIAS_CONSUME_DECISION", "0") == "1"
 
 
 def _positive_seconds(value: object, default: float) -> float:
@@ -118,6 +133,67 @@ class DecisionSource:
     def remember(self, record: dict) -> None:
         with self.lock:
             self.audit.append(record)
+
+    def consume(self, decision_id: str, session_id: str) -> dict:
+        """Consumes one decision for one request in the controller.
+
+        The controller owns the record, so exactly one caller of many wins:
+        the losers are refused with a conflict and fail closed before any
+        provider is called. A restart of this gateway and another replica of
+        it share the record, because it does not live in their memory.
+
+        The answer is the authoritative selection. A refusal of the controller
+        itself is ambiguous: the consumption may have been written before the
+        answer was lost, so the decision is treated as possibly consumed and
+        the request fails closed without an upstream call.
+        """
+        if not self.go_url:
+            raise ValueError("the controller cannot consume a decision: no controller url")
+        url = (
+            self.go_url.rstrip("/")
+            + "/v1/alias/decisions/"
+            + urllib.parse.quote(decision_id, safe="")
+            + "/consume"
+        )
+        request = urllib.request.Request(
+            url, data=json.dumps({"session_id": session_id}).encode("utf-8"), method="POST"
+        )
+        request.add_header("Content-Type", "application/json")
+        if GO_TOKEN:
+            request.add_header("Authorization", "Bearer " + GO_TOKEN)
+        try:
+            with urllib.request.urlopen(request, timeout=GO_TIMEOUT_SECONDS) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            if exc.code == 409:
+                raise ValueError("the decision was already consumed or is not consumable") from exc
+            if exc.code == 404:
+                raise ValueError("the decision is unknown for this session") from exc
+            if exc.code == 400:
+                raise ValueError("the consumption request was refused as malformed") from exc
+            if exc.code == 401:
+                raise ValueError("the controller refused the consumption request") from exc
+            raise ValueError(f"the controller could not confirm the consumption: {exc.code} {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # The consumption may have been written before the answer was
+            # lost: the outcome is ambiguous, so the request fails closed.
+            raise ValueError(f"the controller could not confirm the consumption: {exc}") from exc
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        try:
+            answer = json.loads(text)
+        except ValueError as exc:
+            raise ValueError("the consumption answer is not json") from exc
+        if not isinstance(answer, dict):
+            raise ValueError("the consumption answer is not an object")
+        if answer.get("decision_id") != decision_id or answer.get("session_id") != session_id:
+            raise ValueError("the consumption answer names another decision")
+        if answer.get("consumed") is not True:
+            raise ValueError("the consumption answer does not prove the consumption")
+        return answer
 
     def flush(self) -> None:
         # current.json is best-effort "last completed" diagnostics, never a
@@ -201,12 +277,16 @@ class AliasSlicePlugin:
                     "rejected": {},
                     "reasons": ["empty_candidates"],
                     "request_file_reads": self.store.request_file_reads,
+                    "consumed": False,
+                    "consume_attempted": False,
                 }
             )
             await asyncio.to_thread(self.store.flush)
             raise ValueError("the request named no model group to filter")
 
         error = ""
+        consumed = False
+        consume_attempted = False
         state = None
         if not decision_id:
             decision = fail_closed(candidates, NO_DECISION_ID)
@@ -218,6 +298,17 @@ class AliasSlicePlugin:
             try:
                 state = await asyncio.to_thread(self.store.fetch, decision_id, session_id)
                 decision = evaluate(state, candidates)
+                # The decision is consumed only when it can be applied to this
+                # request. A request that the decision does not serve fails
+                # closed without consuming the decision, so it cannot take
+                # the decision of another dispatch away.
+                if decision["selected"] and CONSUME_DECISION:
+                    consume_attempted = True
+                    answer = await asyncio.to_thread(self.store.consume, decision_id, session_id)
+                    chosen = answer.get("selected_deployment")
+                    if chosen and chosen != state["chosen_deployment"]:
+                        raise ValueError("the consumed decision names another deployment")
+                    consumed = True
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)[:200]
                 with self.store.lock:
@@ -237,6 +328,8 @@ class AliasSlicePlugin:
             "rejected": decision["rejected"],
             "reasons": decision["reasons"],
             "request_file_reads": self.store.request_file_reads,
+            "consumed": consumed,
+            "consume_attempted": consume_attempted,
         }
         if error:
             audit["error"] = error

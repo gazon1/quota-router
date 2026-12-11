@@ -39,7 +39,7 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0009_poll_cycle.sql", readMigration(t, "0009_poll_cycle.sql"))
 	apply(t, mig, "0010_shadow_decisions.sql", readMigration(t, "0010_shadow_decisions.sql"))
 	apply(t, mig, "0011_performance_sessions.sql", readMigration(t, "0011_performance_sessions.sql"))
-	apply(t, mig, "0015_broken.sql", `
+	apply(t, mig, "0016_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -58,14 +58,14 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 15 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 16 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(14), v, "version after a failed migration")
+	assert.Equal(t, int64(15), v, "version after a failed migration")
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
 		"the database is not usable after a rolled-back migration")
 }
@@ -271,16 +271,27 @@ func TestMigration0013RollsBackAndKeepsTheDecisions(t *testing.T) {
 		ts(now))
 	require.NoError(t, err, "insert the decision record")
 
+	// The newest migrations are rolled back first: the consumption table of the
+	// durable single-use record and the budget admissions above it. The
+	// decision history is not touched by them.
+	last, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 15, last.Source.Version, "the rollback did not undo migration 15")
+
+	last, err = provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 14, last.Source.Version, "the rollback did not undo migration 14")
+
 	// The rollback drops the deployment column and nothing else. It rolls back
 	// to the version before migration 13, so the migrations above it stay
 	// applied.
-	result, err := provider.DownTo(ctx, 12)
+	rolledBack, err := provider.DownTo(ctx, 12)
 	require.NoError(t, err, "roll back to version 12")
-	var rolledBack []int64
-	for _, r := range result {
-		rolledBack = append(rolledBack, r.Source.Version)
+	var versions []int64
+	for _, r := range rolledBack {
+		versions = append(versions, r.Source.Version)
 	}
-	assert.Contains(t, rolledBack, int64(13), "the rollback did not undo migration 13")
+	assert.Contains(t, versions, int64(13), "the rollback did not undo migration 13")
 
 	columns := func() []string {
 		rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('routing_decisions')`)
@@ -321,6 +332,40 @@ func TestMigration0013RollsBackAndKeepsTheDecisions(t *testing.T) {
 	require.NoError(t, err, "read the records through the store")
 	require.Len(t, records, 1, "the record did not survive the rollback")
 	assert.Equal(t, `{"decision_id":"dec-1"}`, records[0].Payload, "the payload did not survive the rollback")
+}
+
+// TestMigration0015RollsBackAndKeepsTheDecisions asserts the rollback path of
+// the consumption table: the table goes away with the migration and the
+// decision history stays readable.
+func TestMigration0015RollsBackAndKeepsTheDecisions(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO routing_decisions (decision_id, policy_version, session_id, selected_alias,
+			selected_deployment, payload, created_at)
+			 VALUES ('dec-1', 'v1', 's1', 'cc-coding', 'commandcode/glyph:free', '{"decision_id":"dec-1"}', ?)`,
+		ts(now))
+	require.NoError(t, err, "insert the decision record")
+
+	// The rollback drops the consumption table and nothing else.
+	result, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 15, result.Source.Version, "the rollback did not undo migration 15")
+
+	var name string
+	err = s.db.QueryRowContext(ctx,
+		`SELECT name FROM sqlite_master WHERE name='routing_decision_consumptions'`).Scan(&name)
+	assert.Error(t, err, "the consumption table survived the rollback")
+
+	// The decision record is still there and still readable through the store
+	// the application uses.
+	records, err := s.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err, "read the records through the store")
+	require.Len(t, records, 1, "the record did not survive the rollback")
+	assert.Equal(t, "dec-1", records[0].DecisionID)
 }
 
 // TestMigrateReportsAFailureClearly asserts startup gets a real cause, not a
@@ -380,6 +425,13 @@ func TestMigration0014RollsBackAndReapplies(t *testing.T) {
 	assert.ElementsMatch(t,
 		[]string{"attempt_id", "provider", "model", "admitted_at"},
 		columns("budget_admissions"))
+
+	// The consumption table of the durable single-use record is the newer
+	// migration, so it is rolled back first. The ledger of this migration is
+	// the next one.
+	last, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 15, last.Source.Version, "the rollback did not undo migration 15")
 
 	result, err := provider.Down(ctx)
 	require.NoError(t, err, "roll back the last migration")

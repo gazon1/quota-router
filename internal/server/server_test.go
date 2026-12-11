@@ -243,6 +243,11 @@ func (f *fakeStore) SaveRoutingDecision(_ context.Context, r store.RoutingDecisi
 	if f.saveErr != nil {
 		return f.saveErr
 	}
+	// The store assigns the row id, and the decision readback serves the
+	// version of the document from it.
+	if r.ID == 0 {
+		r.ID = int64(len(f.decisions) + 1)
+	}
 	f.decisions = append(f.decisions, r)
 	return nil
 }

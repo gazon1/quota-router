@@ -16,6 +16,12 @@ This is a bounded compatibility spike. The production routing mode stays manual 
 
 The transport evidence is in [`codex-router-custom-endpoint-spike.md`](./codex-router-custom-endpoint-spike.md) and its [JSON fixture](./fixtures/codex-router/custom-endpoint-spike-report.json).
 
+The decision and session identifiers that this path lacks travel over the
+per-dispatch hook of [codex-router-hook.md](./codex-router-hook.md) (issue
+[#179](https://github.com/gazon1/quota-router/issues/179)), a public extension
+point of Codex Router that is still an open upstream pull request
+([duolahypercho/codex-router#1230](https://github.com/duolahypercho/codex-router/pull/1230)).
+
 ## Pinned versions
 
 | Component | Value |
@@ -267,6 +273,20 @@ to the original request.
   selected deployment from the decision and guarantees that the final upstream
   deployment equals it. A mismatch is rejected at the gateway before upstream I/O.
 
+The order of the calls is fixed, because a wrong order burns a decision that
+another dispatch may still use:
+
+1. the gateway reads the decision (the read-only endpoint above),
+2. it checks the freshness of the decision, the session binding and the
+   deployment the decision names against the candidates of the request,
+3. it consumes the decision,
+4. it narrows the candidates to the deployment of the answer,
+5. LiteLLM calls the provider.
+
+The consumption of step 3 is the only write. A request whose candidates do
+not hold the deployment of the decision fails closed before it, so it consumes
+nothing.
+
 ### Atomic consumption result table
 
 | Result | Meaning | Gateway action |
@@ -384,22 +404,26 @@ Controller. Two lifecycles must stay separate:
   deleted by request correlation.
 - **Time-bounded request correlation state**: a separate, TTL-bounded record in
   the same store (not a separate database or service) that tracks whether a
-  particular decision identity has been consumed. It is created when the
-  decision is issued and removed when its TTL expires.
+  particular decision identity has been consumed. The record is written by the
+  consumption operation and removed when its TTL expires; a decision without
+  such a record is a decision nobody consumed yet.
 
 The atomic operation acts on the time-bounded correlation record, not on the
 durable history:
 
-- Issuance consistency: the durable routing decision and its time-bounded
-  correlation record are created in one store transaction, or the decision is
-  not returned to the caller until both writes have succeeded. A failure between
-  the two writes must not leave a consumable decision without a correlation
-  record.
 - Operation: given `decision_id` + `session_id`, validate existence, session
-  binding and freshness against the durable decision, then atomically transition
-  the correlation record from `issued` to `consumed`. The Controller returns the
-  authoritative `selected_deployment` from the durable decision; it does not
-  receive or compare the gateway's intended deployment.
+  binding and freshness against the durable decision, then write the
+  correlation record in the same transaction. The decision id is the primary
+  key of that record, so the database itself refuses the second write: the
+  single-winner guarantee does not depend on the memory of one gateway
+  process. The Controller returns the authoritative `selected_deployment`
+  from the durable decision; it does not receive or compare the gateway's
+  intended deployment.
+- Issuance consistency: the durable routing decision is written when it is
+  issued, and the correlation record is written by the consumption operation
+  only after the existence, session binding and freshness checks passed. A
+  refused consumption writes no record, so it cannot take the decision of
+  another dispatch away.
 - Concurrency: exactly one presenter succeeds; every other presentation fails
   closed before any upstream I/O.
 - Restart: the consumed state is persisted, so a Controller or gateway restart

@@ -1,0 +1,9 @@
+{
+  "issue": "gazon1/quota-router#179",
+  "upstream_pull_request": "duolahypercho/codex-router#1230",
+  "codex_router_revision": "c2b371388acb9d77850087407863bde19254a427",
+  "controller_decisions": 7,
+  "upstream_dispatches": 7,
+  "refused_dispatch_status": 503,
+  "upstream_requests_after_the_refusal": 0
+}

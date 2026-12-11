@@ -107,6 +107,13 @@ type RoutingDecisionCandidate struct {
 	CreatedAt          string
 }
 
+type RoutingDecisionConsumption struct {
+	DecisionID string
+	SessionID  string
+	ConsumedAt string
+	ExpiresAt  string
+}
+
 type SessionAffinity struct {
 	SessionID string
 	Alias     string

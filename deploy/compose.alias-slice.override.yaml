@@ -52,6 +52,12 @@ services:
       # named by request metadata from the alias-publisher sidecar.
       ALIAS_GO_URL: ${ALIAS_GO_URL:-http://alias-publisher:8090}
       ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
+      # The Codex Router path gives every dispatch its own decision, so its
+      # gateway consumes the decision in the controller before it dispatches,
+      # and the controller refuses a decision that another request already
+      # consumed. The session-scoped path of the plugin keeps one decision for
+      # several requests of a session, so the consumption stays off there.
+      # ALIAS_CONSUME_DECISION: "1"
       ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
       ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
       ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json

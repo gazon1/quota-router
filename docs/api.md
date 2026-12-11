@@ -13,6 +13,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 |---|---|---|---|
 | GET | `/health` | none | Liveness. Returns `{"status":"ok"}`. |
 | GET | `/v1/alias/decisions/{decision_id}?session_id=...` | bearer | Request-scoped alias decision (`DecisionDoc`) for the LiteLLM alias-slice plugin. 404 when the id does not belong to the session. |
+| POST | `/v1/alias/decisions/{decision_id}/consume` | bearer | Consume one request-scoped decision for one dispatch. Body `{"session_id":"..."}`. 200 with the authoritative selection, 404 when the id does not belong to the session, 409 when it was consumed already, is stale or names no deployment identity. |
 | GET | `/v1/alias/state` | bearer | Diagnostic latest published alias decision (`DecisionDoc`); not an enforcement source. 503 when none is published or it is stale. |
 | GET | `/v1/status` | bearer | Latest quota and provider health per provider. |
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
