@@ -14,10 +14,10 @@ func budgetCatalogue() settings.Catalogue {
 	enabled := true
 	return settings.Catalogue{
 		ModelAliases: map[string]settings.Model{
-			"fast":   {Model: "provA/modelX", Enabled: &enabled},
-			"slow":   {Model: "provA/modelX", Enabled: &enabled},
-			"other":  {Model: "provA/modelY", Enabled: &enabled},
-			"provB":  {Model: "provB/modelZ", Enabled: &enabled},
+			"fast":  {Model: "provA/modelX", Enabled: &enabled},
+			"slow":  {Model: "provA/modelX", Enabled: &enabled},
+			"other": {Model: "provA/modelY", Enabled: &enabled},
+			"provB": {Model: "provB/modelZ", Enabled: &enabled},
 		},
 	}
 }
@@ -41,7 +41,7 @@ func TestSelectRequestBudget(t *testing.T) {
 	})
 
 	t.Run("provider exhausted", func(t *testing.T) {
-		pol := budget.Policy{Timezone: "UTC", Providers: map[string]int{ "provA": 1}, Models: map[string]int{}}
+		pol := budget.Policy{Timezone: "UTC", Providers: map[string]int{"provA": 1}, Models: map[string]int{}}
 		st := SelectState{Now: now, Quota: quotaSnapshots(), Health: healthSnapshots(), QuotaMaxAge: time.Hour, HealthMaxAge: time.Hour, RequestBudget: &RequestBudgetSnapshot{Policy: pol, Period: period, Counts: RequestBudgetCounts{Providers: map[string]int64{"provA": 1}, Models: map[string]int64{}}}}
 		d := sel.Select(req, st)
 		assert.Equal(t, "provB", d.SelectedAlias)
