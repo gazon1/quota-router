@@ -25,32 +25,44 @@ var httpSurface = map[string]bool{
 // whole surface of net/http is covered: every call of the package under any
 // alias, every call through a package-level client and every reference to a
 // method that sends a request.
-func httpCallSites(name string, src []byte) (map[string]bool, error) {
+func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 	parsed, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	callers := map[string]bool{}
-	for _, decl := range parsed.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
+	packageLevel := false
+	isHTTPSurface := func(node ast.Node) bool {
+		sel, ok := node.(*ast.SelectorExpr)
 		if !ok {
-			continue
+			return false
 		}
-		ast.Inspect(fn, func(node ast.Node) bool {
-			sel, ok := node.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			// A name of the HTTP surface: the method of a client, the
-			// function of the package under any alias, a method value or a
-			// package-level client.
-			if httpSurface[sel.Sel.Name] {
-				callers[fn.Name.Name] = true
-			}
-			return true
-		})
+		// A name of the HTTP surface: the method of a client, the function
+		// of the package under any alias, a method value or a package-level
+		// client.
+		return httpSurface[sel.Sel.Name]
 	}
-	return callers, nil
+	for _, decl := range parsed.Decls {
+		switch typed := decl.(type) {
+		case *ast.FuncDecl:
+			ast.Inspect(typed, func(node ast.Node) bool {
+				if isHTTPSurface(node) {
+					callers[typed.Name.Name] = true
+				}
+				return true
+			})
+		default:
+			// A package-level declaration, for example a method value of a
+			// client, is an HTTP call site outside of every function.
+			ast.Inspect(decl, func(node ast.Node) bool {
+				if isHTTPSurface(node) {
+					packageLevel = true
+				}
+				return true
+			})
+		}
+	}
+	return callers, packageLevel, nil
 }
 
 // The embedded module has exactly one usage writer. The check looks at the
@@ -95,9 +107,12 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 				return true
 			})
 		}
-		callers, err := httpCallSites(file, data)
+		callers, packageLevel, err := httpCallSites(file, data)
 		if err != nil {
 			t.Fatalf("read the call sites of %s: %v", file, err)
+		}
+		if packageLevel {
+			t.Fatalf("%s declares an HTTP call site outside of a function", file)
 		}
 		for name := range callers {
 			httpCallers[name] = true
@@ -170,14 +185,18 @@ func writer() { _, _ = http.NewRequest("POST", "http://example", nil) }`,
 		"method value": `package p
 import "net/http"
 func writer() { c := &http.Client{}; send := c.Do; _, _ = send(nil) }`,
+		"package level method value": `package p
+import "net/http"
+var send = http.DefaultClient.Do
+func writer() { _, _ = send(nil) }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
-			callers, err := httpCallSites("fixture.go", []byte(src))
+			callers, packageLevel, err := httpCallSites("fixture.go", []byte(src))
 			if err != nil {
 				t.Fatalf("parse the fixture: %v", err)
 			}
-			if !callers["writer"] {
+			if !callers["writer"] && !packageLevel {
 				t.Fatal("the analysis did not see the HTTP call of the fixture")
 			}
 		})
