@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,5 +268,141 @@ func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
 	}
 	if providerCalls != 0 {
 		t.Fatalf("a refused request reached the provider %d times", providerCalls)
+	}
+}
+
+// The gateway dispatch is exercised as it is: the hooks run first and the
+// upstream is only called when they let the request through. A request
+// without a decision identity must leave the upstream untouched.
+func TestRequestWithoutDecisionNeverReachesTheProvider(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	var controllerCalls atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		controllerCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	// The gateway: the hooks decide whether the request is dispatched.
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
+		req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
+		if err := plugin.PreRequestHook(ctx, req); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if shortCircuit != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		// The dispatch: the request reaches the provider.
+		call, err := http.Post(upstream.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_ = call.Body.Close()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	resp, err := gateway.Client().Post(gateway.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"placeholder"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatal("the gateway dispatched a request without a decision")
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("the provider was called %d times for a request without a decision", upstreamCalls.Load())
+	}
+	if controllerCalls.Load() != 0 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls.Load())
+	}
+}
+
+// The gateway has exactly one usage writer: the embedded plugin. The patch
+// registers no other plugin, the example configs name one plugin, and only
+// one file of the embedded module posts a usage event.
+func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
+	patch, err := os.ReadFile(repoFile(t, "plugins.patch"))
+	if err != nil {
+		t.Fatalf("read plugins.patch: %v", err)
+	}
+	if got := strings.Count(string(patch), "quota_decision.PluginName:"); got != 1 {
+		t.Fatalf("the patch registers %d plugins, want 1", got)
+	}
+	if !strings.Contains(string(patch), "case quota_decision.PluginName:") {
+		t.Fatal("the patch does not register the quota-decision plugin")
+	}
+
+	for _, name := range []string{"config.stub.example.json", "config.commandcode.example.json"} {
+		data, err := os.ReadFile(repoFile(t, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var cfg struct {
+			Plugins []struct {
+				Name   string         `json:"name"`
+				Config map[string]any `json:"config"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if len(cfg.Plugins) != 1 {
+			t.Fatalf("%s configures %d plugins, want 1", name, len(cfg.Plugins))
+		}
+		if cfg.Plugins[0].Name != PluginName {
+			t.Fatalf("%s configures the plugin %q, want %q", name, cfg.Plugins[0].Name, PluginName)
+		}
+		if usage, _ := cfg.Plugins[0].Config["usage_url"].(string); usage == "" {
+			t.Fatalf("%s has no usage endpoint", name)
+		}
+	}
+
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("the embedded module files are not readable: %v", err)
+	}
+	writers := 0
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		if strings.Contains(string(data), "cfg.UsageURL") {
+			writers++
+			if file != "plugin.go" {
+				t.Fatalf("%s posts usage events, want plugin.go only", file)
+			}
+		}
+	}
+	if writers != 1 {
+		t.Fatalf("the gateway has %d usage writers, want 1", writers)
 	}
 }
