@@ -301,26 +301,26 @@ test("the reference patch asks the hook before the upstream call of the pinned r
 
   const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
   if (applied.status !== 0) {
-    t.Fatalf("the reference patch does not apply to the pinned revision: %s", applied.stderr || applied.stdout);
+    assert.fail(`the reference patch does not apply to the pinned revision: ${applied.stderr || applied.stdout}`);
   }
 
   const patched = await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
   const hookAt = patched.indexOf("await acquireQuotaDecision(");
   if (hookAt < 0) {
-    t.Fatalf("the patched dispatch does not ask the hook");
+    assert.fail("the patched dispatch does not ask the hook");
   }
   const upstreamAt = patched.indexOf("requestGenericProvider(", hookAt);
   if (upstreamAt < 0) {
-    t.Fatalf("the patched dispatch does not call the provider");
+    assert.fail("the patched dispatch does not call the provider");
   }
   if (hookAt > upstreamAt) {
-    t.Fatalf("the patched dispatch calls the provider before it asks the hook");
+    assert.fail("the patched dispatch calls the provider before it asks the hook");
   }
   // The refusal of the hook has to reach the client: the dispatch may not
   // swallow the error of the hook between the hook and the provider.
   const between = patched.slice(hookAt, upstreamAt);
   if (/catch\s*\(/.test(between)) {
-    t.Fatalf("the patched dispatch swallows the refusal of the hook");
+    assert.fail("the patched dispatch swallows the refusal of the hook");
   }
   // The decision headers have to reach the request that is actually sent
   // upstream, not just some place in the file: the header argument of the
@@ -328,17 +328,17 @@ test("the reference patch asks the hook before the upstream call of the pinned r
   // the decision.
   const headersAt = patched.indexOf("upstreamHeaders(", upstreamAt);
   if (headersAt < 0) {
-    t.Fatalf("the patched dispatch does not build the headers of the upstream request");
+    assert.fail("the patched dispatch does not build the headers of the upstream request");
   }
   const headerArgs = patched.slice(headersAt, patched.indexOf(")", headersAt) + 1);
   if (!/quotaDecision\.headers/.test(headerArgs)) {
-    t.Fatalf("the upstream request headers do not carry the decision headers: %s", headerArgs);
+    assert.fail(`the upstream request headers do not carry the decision headers: ${headerArgs}`);
   }
 
   // The patched file has to be valid JavaScript.
   const check = spawnSync(process.execPath, ["--check", path.join(dir, "src", "api-forwarder.mjs")], { encoding: "utf8" });
   if (check.status !== 0) {
-    t.Fatalf("the patched dispatch does not parse: %s", check.stderr);
+    assert.fail(`the patched dispatch does not parse: ${check.stderr}`);
   }
 });
 
@@ -364,9 +364,56 @@ async function patchedDispatchSource(t) {
   const patchText = await readFile(new URL("./codex-router-dynamic-hook.patch", import.meta.url), "utf8");
   const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
   if (applied.status !== 0) {
-    t.Fatalf("the reference patch does not apply to the pinned revision: %s", applied.stderr || applied.stdout);
+    assert.fail(`the reference patch does not apply to the pinned revision: ${applied.stderr || applied.stdout}`);
   }
   return await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
+}
+
+// The real header construction of the pinned router: the function source is
+// taken from the patched file and bound to the real modules of the pinned
+// checkout, so the outbound headers of the test are built by the router code
+// and not by a mock of it.
+async function pinnedUpstreamHeaders(src, patched) {
+  const { pathToFileURL } = await import("node:url");
+  const start = patched.indexOf("function upstreamHeaders(");
+  if (start < 0) {
+    throw new Error("the pinned router has no upstreamHeaders()");
+  }
+  // The parameter list carries a default object, so the body starts after the
+  // closing parenthesis of the parameters.
+  const paramsEnd = patched.indexOf(")", start);
+  const bodyStart = patched.indexOf("{", paramsEnd);
+  let depth = 0;
+  let end = -1;
+  for (let i = bodyStart; i < patched.length; i += 1) {
+    if (patched[i] === "{") depth += 1;
+    if (patched[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) {
+    throw new Error("the upstreamHeaders() of the pinned router is not closed");
+  }
+  const source = patched.slice(start, end);
+  const module = (name) => import(pathToFileURL(path.join(src, "src", name)).href);
+  const [{ VERSION }, { HOP_BY_HOP_HEADERS }, { applyOpenCodeSessionHeaders }, { applyOpenCodeFreeLaneHeaders }] = await Promise.all([
+    module("version.mjs"),
+    module("http-utils.mjs"),
+    module("opencode-session.mjs"),
+    module("opencode-free-lane.mjs"),
+  ]);
+  const build = new Function(
+    "HOP_BY_HOP_HEADERS",
+    "VERSION",
+    "applyOpenCodeSessionHeaders",
+    "applyOpenCodeFreeLaneHeaders",
+    `${source}; return upstreamHeaders;`,
+  );
+  return build(HOP_BY_HOP_HEADERS, VERSION, applyOpenCodeSessionHeaders, applyOpenCodeFreeLaneHeaders);
 }
 
 // The dispatch block of the patched router: the hook call and the provider
@@ -426,13 +473,17 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   let upstreamHeadersSeen = null;
   let upstreamBody = null;
   const block = dispatchBlock(patched);
+  // The headers of the outbound request are built by the header construction
+  // of the pinned router itself, taken from the patched file and bound to the
+  // real modules of the pinned checkout.
+  const upstreamHeaders = await pinnedUpstreamHeaders(process.env.CODEX_ROUTER_SRC, patched);
   const dispatch = new Function(
     "acquireQuotaDecision", "normalized", "request", "response", "controller",
     "requestGenericProvider", "upstreamHeaders", "route", "requestUrl", "Buffer",
     `return (async () => { ${block} })();`,
   );
 
-  const run = async (providerID) => {
+  const run = async (providerID, headers = { "session-id": "sess-a" }) => {
     upstreamCalls = 0;
     upstreamHeadersSeen = null;
     upstreamBody = null;
@@ -440,7 +491,7 @@ test("the patched dispatch hands the decision headers to the upstream request", 
     const call = dispatch(
       acquireQuotaDecision,
       { provider: { id: providerID }, body: Buffer.from(JSON.stringify({ model: "alias-name" })), payload: {} },
-      { headers: { "session-id": "sess-a" }, method: "POST" },
+      { headers, method: "POST" },
       {},
       { signal: undefined },
       async (_id, _url, init) => {
@@ -449,7 +500,7 @@ test("the patched dispatch hands the decision headers to the upstream request", 
         upstreamBody = init.body;
         return { response: {}, dispatcher: null };
       },
-      (requestHeaders, _body, _key, _provider, extraHeaders) => ({ ...requestHeaders, ...extraHeaders }),
+      upstreamHeaders,
       "http://upstream",
       new URL("http://upstream/v1/chat/completions"),
       Buffer,
@@ -461,24 +512,31 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   // model of the request is the chosen deployment.
   await run("quota-bifrost-dyn");
   if (upstreamCalls !== 1) {
-    t.Fatalf("the upstream was called %d times, want 1", upstreamCalls);
+    assert.fail(`the upstream was called ${upstreamCalls} times, want 1`);
   }
   if (upstreamHeadersSeen[DECISION_HEADER] !== "dec-a" || upstreamHeadersSeen[SESSION_HEADER] !== "sess-a") {
-    t.Fatalf("the upstream request headers are %v", upstreamHeadersSeen);
+    assert.fail(`the upstream request headers are ${JSON.stringify(upstreamHeadersSeen)}`);
   }
   if (JSON.parse(upstreamBody.toString("utf8")).model !== "stub-account-a/anything") {
-    t.Fatalf("the upstream request body is %s", upstreamBody.toString("utf8"));
+    assert.fail(`the upstream request body is ${upstreamBody.toString("utf8")}`);
   }
 
-  // A refused provider: the dispatch stops before the provider is called.
-  await hookConfig(t, {
-    url: `http://127.0.0.1:${controller.address().port}`,
-    token: "token",
-    alias: "free-coding",
-    managed_providers: ["quota-bifrost-dyn"],
-  });
-  await assert.rejects(run("openai"), /neither managed nor explicitly unmanaged/);
-  if (upstreamCalls !== 0) {
-    t.Fatalf("a refused provider reached the upstream %d times", upstreamCalls);
+  // Every refused request stops the dispatch before the provider is called:
+  // the upstream count of the refused dispatch is zero on its own, and the
+  // Controller is not asked either.
+  const controllerCallsBefore = controllerCalls;
+  const refused = [
+    ["a provider in neither list", "openai", { "session-id": "sess-a" }, /neither managed nor explicitly unmanaged/],
+    ["a managed-looking provider that is not listed", "quota-bifrost-other", { "session-id": "sess-a" }, /not in the quota-router managed list/],
+    ["a managed provider without a session", "quota-bifrost-dyn", {}, /could not determine the session/],
+  ];
+  for (const [name, providerID, headers, expected] of refused) {
+    await assert.rejects(run(providerID, headers), expected, name);
+    if (upstreamCalls !== 0) {
+      assert.fail(`${name} reached the upstream ${upstreamCalls} times`);
+    }
+  }
+  if (controllerCalls !== controllerCallsBefore) {
+    assert.fail(`a refused request asked the Controller ${controllerCalls - controllerCallsBefore} times`);
   }
 });
