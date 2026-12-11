@@ -16,6 +16,7 @@ import (
 	"github.com/gazon1/quota-router/internal/store"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/budget"
 )
 
 // StateReader reads the latest persisted poll cycle per provider — snapshot,
@@ -25,6 +26,7 @@ import (
 // fresh again. Same zero value as an absent cycle: readers fail closed on it.
 type StateReader interface {
 	PollCycles(ctx context.Context) (map[string]store.PollCycle, error)
+	BudgetCounts(ctx context.Context, period budget.Period) (store.BudgetCounts, error)
 }
 
 // AffinityStore reads and writes session route pins.
@@ -410,11 +412,60 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	if ok && pin.ExpiresAt.After(now) {
 		state.Affinity = &routing.Affinity{SessionID: pin.SessionID, Alias: pin.Alias, ExpiresAt: pin.ExpiresAt}
 	}
+	// Budget state: one consistent snapshot for the whole catalogue.
+	policy := s.cfg.BudgetPolicy()
+	state.BudgetPolicy = policy
+	state.RequestBudgetPolicy = policy
+	if policy.Limited() {
+		loc, _ := time.LoadLocation(policy.Timezone)
+		if loc == nil {
+			loc = time.UTC
+		}
+		period := budget.PeriodAt(now, loc)
+		state.BudgetPeriod = period
+		state.RequestBudgetPeriod = period
+		counts, err := s.state.BudgetCounts(ctx, period)
+		if err != nil {
+			state.BudgetErr = err
+			state.RequestBudgetErr = err
+		} else {
+			state.BudgetProviderCounts = counts.Providers
+			state.BudgetModelCounts = counts.Models
+			state.RequestBudgetProviderCounts = counts.Providers
+			state.RequestBudgetModelCounts = counts.Models
+		}
+	} else {
+		// Unlimited: leave zero policy; period still useful.
+		loc := time.UTC
+		if policy.Timezone != "" {
+			if l, err := time.LoadLocation(policy.Timezone); err == nil {
+				loc = l
+			}
+		}
+		state.BudgetPeriod = budget.PeriodAt(now, loc)
+		state.RequestBudgetPeriod = state.BudgetPeriod
+	}
+
 	evidence := s.loadPerformance(ctx, sessionID, taskClass, now)
 	state.Performance = evidence.Records
 	state.PerformanceHysteresis = evidence.Hysteresis
 	state.PerformanceTruncated = evidence.Truncated
 	return state, nil
+}
+
+
+// budgetCounts reads the budget snapshot from the store when it supports it.
+func budgetCounts(ctx context.Context, s *RouteService, period budget.Period) (store.BudgetCounts, error) {
+	if st, ok := s.state.(interface {
+		BudgetCounts(context.Context, budget.Period) (store.BudgetCounts, error)
+	}); ok {
+		return st.BudgetCounts(ctx, period)
+	}
+	// Fallback: if state reader is a *store.Store.
+	if st, ok := s.state.(*store.Store); ok {
+		return st.BudgetCounts(ctx, period)
+	}
+	return store.BudgetCounts{}, fmt.Errorf("budget state store unavailable")
 }
 
 // QuotaAt maps one persisted quota row onto the actionable domain snapshot at

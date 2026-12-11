@@ -26,6 +26,7 @@ import (
 	"github.com/gazon1/quota-router/internal/store"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/budget"
 )
 
 // DecisionStore persists routing decisions for audit.
@@ -57,6 +58,7 @@ type StateStore interface {
 	// several providers at once. Same zero value as an absent cycle: readers fail
 	// closed on it.
 	PollCycles(ctx context.Context) (map[string]store.PollCycle, error)
+	BudgetCounts(ctx context.Context, period budget.Period) (store.BudgetCounts, error)
 	SessionAffinity(ctx context.Context, sessionID string) (store.SessionAffinity, bool, error)
 	SaveSessionAffinity(ctx context.Context, a store.SessionAffinity) error
 	DeleteSessionAffinity(ctx context.Context, sessionID string) error

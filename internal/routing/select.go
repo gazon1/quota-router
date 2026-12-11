@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/performance"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
@@ -13,7 +14,7 @@ import (
 
 // PolicyVersion identifies the selection policy. Decisions with identical
 // inputs, state, and policy version must produce identical output.
-const PolicyVersion = "routing.v1"
+const PolicyVersion = "routing.v2"
 
 // Decision is the result of one routing selection. It is machine-readable and
 // explains which stages eliminated candidates and what influenced the choice.
@@ -392,6 +393,10 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	d.addEliminations(&candidates, elim)
 	d.recordStage("temporary_exclusions", candidates, elim, "")
 
+	candidates, elim = filterRequestBudget(candidates, state)
+	d.addEliminations(&candidates, elim)
+	d.recordStage("request_budget", candidates, elim, "")
+
 	// Manual override is explicit and auditable, but bounded by hard
 	// constraints. Evaluate after hard constraints so it cannot bypass them.
 	//
@@ -541,6 +546,33 @@ type SelectState struct {
 	// HealthMaxAge bounds how old a provider health observation may be to be
 	// acted on. Zero defaults to QuotaMaxAge.
 	HealthMaxAge time.Duration
+
+	// BudgetPolicy is the configured local daily request budget policy. A zero
+	// value means no budgets are configured.
+	BudgetPolicy budget.Policy
+	// RequestBudgetPolicy is an alias for BudgetPolicy.
+	RequestBudgetPolicy budget.Policy
+
+	// BudgetPeriod is the current budget period.
+	BudgetPeriod budget.Period
+	// RequestBudgetPeriod is an alias for BudgetPeriod.
+	RequestBudgetPeriod budget.Period
+
+	// BudgetProviderCounts holds admitted counts keyed by canonical provider.
+	BudgetProviderCounts map[string]int64
+	// RequestBudgetProviderCounts is an alias.
+	RequestBudgetProviderCounts map[string]int64
+
+	// BudgetModelCounts holds admitted counts keyed by canonical provider/model.
+	BudgetModelCounts map[string]int64
+	// RequestBudgetModelCounts is an alias.
+	RequestBudgetModelCounts map[string]int64
+
+	// BudgetErr reports a read failure for the budget snapshot. A non-nil
+	// error means counts are unverifiable.
+	BudgetErr error
+	// RequestBudgetErr is an alias.
+	RequestBudgetErr error
 }
 
 type candidate struct {
@@ -611,4 +643,51 @@ func aliasesOf(cs []candidate) []string {
 		out = append(out, c.Alias)
 	}
 	return out
+}
+
+// requestBudgetPolicy returns the configured budget policy, checking aliases.
+func (s SelectState) requestBudgetPolicy() budget.Policy {
+	if s.BudgetPolicy.Limited() {
+		return s.BudgetPolicy
+	}
+	if s.RequestBudgetPolicy.Limited() {
+		return s.RequestBudgetPolicy
+	}
+	// Even an unlimited (empty) policy may be configured with zero caps? Limited()
+	// covers any caps. If neither limited, return whichever non-zero.
+	if len(s.BudgetPolicy.Providers) > 0 || len(s.BudgetPolicy.Models) > 0 || s.BudgetPolicy.Timezone != "" {
+		return s.BudgetPolicy
+	}
+	if len(s.RequestBudgetPolicy.Providers) > 0 || len(s.RequestBudgetPolicy.Models) > 0 || s.RequestBudgetPolicy.Timezone != "" {
+		return s.RequestBudgetPolicy
+	}
+	return s.BudgetPolicy
+}
+
+func (s SelectState) requestBudgetPeriod() budget.Period {
+	if !s.BudgetPeriod.Start.IsZero() {
+		return s.BudgetPeriod
+	}
+	return s.RequestBudgetPeriod
+}
+
+func (s SelectState) requestBudgetProviderCounts() map[string]int64 {
+	if s.BudgetProviderCounts != nil {
+		return s.BudgetProviderCounts
+	}
+	return s.RequestBudgetProviderCounts
+}
+
+func (s SelectState) requestBudgetModelCounts() map[string]int64 {
+	if s.BudgetModelCounts != nil {
+		return s.BudgetModelCounts
+	}
+	return s.RequestBudgetModelCounts
+}
+
+func (s SelectState) requestBudgetErr() error {
+	if s.BudgetErr != nil {
+		return s.BudgetErr
+	}
+	return s.RequestBudgetErr
 }

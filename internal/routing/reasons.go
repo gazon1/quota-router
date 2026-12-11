@@ -69,6 +69,14 @@ const (
 	// ReasonProviderCooldown means routing policy cooled the provider down.
 	ReasonProviderCooldown ReasonCode = "provider_cooldown"
 
+	// ReasonRequestBudgetExhausted means the local daily request budget is exhausted.
+	ReasonRequestBudgetExhausted ReasonCode = "request_budget_exhausted"
+	// ReasonRequestBudgetUnverifiable means a configured local daily request
+	// budget could not be verified.
+	ReasonRequestBudgetUnverifiable ReasonCode = "request_budget_unverifiable"
+	// ReasonRequestBudgetUnknown is an alias for the unverifiable outcome.
+	ReasonRequestBudgetUnknown ReasonCode = "request_budget_unverifiable"
+
 	// ReasonOverrideTargetUnknown means the manual override named an alias the
 	// catalogue does not have.
 	ReasonOverrideTargetUnknown ReasonCode = "override_target_unknown"
@@ -115,6 +123,7 @@ func (c ReasonCode) Known() bool {
 		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
 		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
 		ReasonQuotaIneligible, ReasonQuotaUnknownOptIn, ReasonProviderCooldown,
+		ReasonRequestBudgetExhausted, ReasonRequestBudgetUnverifiable,
 		ReasonOverrideTargetUnknown, ReasonOverrideProviderMismatch,
 		ReasonOverrideAffinityConflict, ReasonManualModeNoRoute, ReasonNoEligibleCandidate:
 		return true

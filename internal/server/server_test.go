@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
@@ -1468,4 +1469,9 @@ func TestConcurrentRouteAndReleaseHTTPHandlers(t *testing.T) {
 		st.mu.Unlock()
 		assert.False(t, ok, "pin survived serialized release after concurrent flood")
 	}
+}
+
+
+func (f *fakeStore) BudgetCounts(context.Context, budget.Period) (store.BudgetCounts, error) {
+	return store.BudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}, nil
 }
