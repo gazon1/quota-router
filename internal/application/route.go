@@ -726,6 +726,7 @@ func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.Decision
 		return aliasstate.DecisionDoc{}, err
 	}
 	doc := aliasstate.DecisionDoc{
+		DocumentVersion:  aliasstate.DecisionDocumentVersion,
 		ObservedAt:       time.Now().UTC(),
 		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
 		ChosenDeployment: chosen,

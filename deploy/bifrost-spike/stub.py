@@ -29,6 +29,7 @@ STATE = {
 def decision_for(decision_id, session_id):
     now = time.time()
     doc = {
+        "document_version": 1,
         "version": 1,
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "max_age_seconds": 600,

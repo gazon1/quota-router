@@ -3,6 +3,7 @@ package quota_decision
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -31,18 +32,21 @@ func TestFetchDecisionValidation(t *testing.T) {
 		doc     decisionDoc
 		wantErr bool
 	}{
-		{"valid", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"valid", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
 		{"unknown", http.StatusNotFound, decisionDoc{}, true},
-		{"expired", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(-time.Hour), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"mismatch", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-other", SessionID: "sess-a"}, true},
-		{"no route", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "__no_route__", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"expired", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(-time.Hour), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"mismatch", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-other", SessionID: "sess-a"}, true},
+		{"no route", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "__no_route__", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"zero version", http.StatusOK, decisionDoc{ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"negative version", http.StatusOK, decisionDoc{Version: -1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"published version", http.StatusOK, decisionDoc{Version: 42, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
-		{"version above the supported range", http.StatusOK, decisionDoc{Version: maxDecisionVersion + 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"future", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Minute), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"small clock skew", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
-		{"huge ttl", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: int((maxDecisionTTL + time.Hour).Seconds()), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"negative version", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: -1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"published version", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 42, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"version above the supported range", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: maxDecisionVersion + 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"missing document version", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"unknown document version", http.StatusOK, decisionDoc{DocumentVersion: supportedDecisionDocumentVersion + 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"ttl overflow", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: int(math.MaxInt64 / int64(time.Second)), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"future", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(time.Minute), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"small clock skew", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"huge ttl", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: int((maxDecisionTTL + time.Hour).Seconds()), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +114,7 @@ func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 			t.Errorf("session query = %q", r.URL.Query().Get("session_id"))
 		}
 		_ = json.NewEncoder(w).Encode(decisionDoc{
-			Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything",
+			DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything",
 			DecisionID: "dec-a", SessionID: "sess-a",
 		})
 	}))

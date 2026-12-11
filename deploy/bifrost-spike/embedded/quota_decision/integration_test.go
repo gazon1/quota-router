@@ -107,7 +107,7 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 			lookupAuth = r.Header.Get("Authorization")
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(decisionDoc{
-				Version: 7, ObservedAt: now, MaxAgeSeconds: 60,
+				DocumentVersion: 1, Version: 7, ObservedAt: now, MaxAgeSeconds: 60,
 				ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a",
 			})
 		default:

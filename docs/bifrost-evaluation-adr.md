@@ -118,11 +118,13 @@ The hook flow:
    and a contract test fails if the hook, the patch or a config drifts apart.
 2. Call `GET /v1/alias/decisions/{id}?session_id=...` on quota-controller with a
    bounded timeout and no retry.
-3. Verify `decision_id`, `session_id`, `version`, `observed_at`,
-   `max_age_seconds` and `chosen_deployment`. The supported version range is
-   `1..2^31-1`: the Controller publishes the version as the monotonic id of
-   the routing decision, so the range accepts every id the Controller can
-   issue and refuses a document outside it.
+3. Verify `document_version`, `decision_id`, `session_id`, `version`,
+   `observed_at`, `max_age_seconds` and `chosen_deployment`. The document
+   schema version is `1`: the Controller states it in every decision document
+   and the hook refuses any other one, because a document whose fields may
+   have changed is not half-understood. The separate `version` field is the
+   monotonic state version the Controller publishes as the id of the routing
+   decision; it is bounded to a positive int32.
 4. Rewrite the Bifrost request to the Go-selected provider instance/model and
    clear request fallbacks.
 5. Fail closed before dispatch if anything is missing, invalid, stale,

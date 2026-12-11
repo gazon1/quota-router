@@ -781,6 +781,7 @@ func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, aliasstate.DecisionDoc{
+		DocumentVersion:  aliasstate.DecisionDocumentVersion,
 		Version:          int(rec.ID),
 		ObservedAt:       rec.CreatedAt,
 		MaxAgeSeconds:    maxAge,

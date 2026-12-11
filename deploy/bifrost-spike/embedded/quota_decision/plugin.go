@@ -26,14 +26,18 @@ const (
 	defaultSessionHeader  = "x-quota-session-id"
 	defaultTimeout        = 5 * time.Second
 	// minDecisionVersion is the lowest decision-document version this hook
-	// understands. The Controller publishes the version as the monotonic id of
-	// the routing decision, so the supported range is "a positive id that fits
-	// in int32". Anything outside that range is a document this hook cannot
-	// interpret, and it is refused instead of being half-understood.
+	// understands for the state version. The Controller publishes the state
+	// version as the monotonic id of the routing decision, so the supported
+	// range is "a positive id that fits in int32".
 	minDecisionVersion = 1
 	maxDecisionVersion = math.MaxInt32
-	maxDecisionTTL     = 24 * time.Hour
-	maxClockSkew       = 5 * time.Second
+	// supportedDecisionDocumentVersion is the schema version of the decision
+	// document this hook understands. A document with any other schema version
+	// is refused: its fields are not necessarily the ones this hook reads, and
+	// a half-understood decision is worse than a refused one.
+	supportedDecisionDocumentVersion = 1
+	maxDecisionTTL                   = 24 * time.Hour
+	maxClockSkew                     = 5 * time.Second
 )
 
 type Config struct {
@@ -50,6 +54,7 @@ type Config struct {
 }
 
 type decisionDoc struct {
+	DocumentVersion  int       `json:"document_version"`
 	Version          int       `json:"version"`
 	ObservedAt       time.Time `json:"observed_at"`
 	MaxAgeSeconds    int       `json:"max_age_seconds"`
@@ -245,17 +250,23 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	if doc.DecisionID != id || doc.SessionID != session {
 		return decisionDoc{}, fmt.Errorf("quota decision identity mismatch")
 	}
+	if doc.DocumentVersion != supportedDecisionDocumentVersion {
+		return decisionDoc{}, fmt.Errorf("quota decision document version %d is not supported", doc.DocumentVersion)
+	}
 	if doc.Version < minDecisionVersion || doc.Version > maxDecisionVersion {
-		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported version %d", doc.Version)
+		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported state version %d", doc.Version)
 	}
 	now := time.Now()
 	if doc.ObservedAt.IsZero() || doc.ObservedAt.After(now.Add(maxClockSkew)) {
 		return decisionDoc{}, fmt.Errorf("quota decision timestamp is invalid")
 	}
-	maxAge := time.Duration(doc.MaxAgeSeconds) * time.Second
-	if doc.MaxAgeSeconds <= 0 || maxAge > maxDecisionTTL {
+	// The TTL is bounded in seconds before it becomes a duration: a duration
+	// built from an unbounded number of seconds overflows and would pass the
+	// comparison below.
+	if doc.MaxAgeSeconds <= 0 || int64(doc.MaxAgeSeconds) > int64(maxDecisionTTL/time.Second) {
 		return decisionDoc{}, fmt.Errorf("quota decision TTL is invalid")
 	}
+	maxAge := time.Duration(doc.MaxAgeSeconds) * time.Second
 	if now.After(doc.ObservedAt.Add(maxAge)) {
 		return decisionDoc{}, fmt.Errorf("quota decision is expired")
 	}
