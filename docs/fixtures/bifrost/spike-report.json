@@ -1,0 +1,362 @@
+{
+  "issue": 168,
+  "bifrost_transports": "transports/v2.9.0 (0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e)",
+  "bifrost_core": "core/v1.19.0 (9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1)",
+  "go": "1.27.4",
+  "static_binary_check": "/lib/ld-musl-x86_64.so.1: /app/main: Not a valid dynamic program",
+  "embedded_plugin": true,
+  "real_ui": true,
+  "valid_a": {
+    "status": 200,
+    "calls": [
+      {
+        "instance": "a",
+        "model": "anything",
+        "auth": "Bearer stub-secret-a",
+        "stream": false,
+        "fallbacks": null
+      }
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "not_streamed"
+      }
+    ]
+  },
+  "valid_b": {
+    "status": 200,
+    "calls": [
+      {
+        "instance": "b",
+        "model": "anything",
+        "auth": "Bearer stub-secret-b",
+        "stream": false,
+        "fallbacks": null
+      }
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-b",
+        "model": "anything",
+        "decision_id": "dec-b",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "not_streamed"
+      }
+    ]
+  },
+  "fail_closed": {
+    "missing_identity": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "unknown": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "expired": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "mismatch": {
+      "status": 403,
+      "upstream_calls": 0
+    },
+    "semantics": "real dispatches through the static Bifrost gateway: the request without a decision identity and the refused decisions are answered by the gateway and the upstream stub counts zero provider calls, so no request reaches a provider without a decision"
+  },
+  "concurrent_unique_decisions": {
+    "requests": 20,
+    "statuses": [
+      200
+    ],
+    "instances": {
+      "a": 10,
+      "b": 10
+    },
+    "models": [
+      "anything"
+    ],
+    "semantics": "one decision per dispatch: every dispatch carries a decision of its own, so the concurrency proof does not share a decision between the dispatches"
+  },
+  "concurrent_same_decision": {
+    "requests": 10,
+    "statuses": [
+      200,
+      403
+    ],
+    "instances": {
+      "a": 1,
+      "b": 0
+    },
+    "upstream_calls": 1,
+    "consumptions": [
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 200
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      }
+    ],
+    "semantics": "the dispatches of one decision race for it: exactly one of them consumes it and reaches the provider, the others are refused before any provider is called"
+  },
+  "decision_replay": {
+    "first_status": 200,
+    "second_status": 403,
+    "upstream_calls": 1,
+    "consumptions": [
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 200
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      }
+    ],
+    "semantics": "the decision is one-shot: the Controller consumes it for the first dispatch, so the replay is refused before any provider is called"
+  },
+  "fresh_decision_after_a_replay": {
+    "status": 200,
+    "upstream_calls": 1,
+    "semantics": "a new dispatch carries a new decision, so it is dispatched normally"
+  },
+  "ambiguous_consumption": {
+    "status": 403,
+    "upstream_calls": 0,
+    "consumptions": [
+      {
+        "id": "dec-ambiguous",
+        "session": "sess-ambiguous",
+        "status": 500
+      }
+    ],
+    "semantics": "the consumption of the Controller failed in a way the gateway cannot interpret: the request is refused, no provider is called and the consumption is not repeated"
+  },
+  "error_dispatch": {
+    "401": {
+      "status": 401,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "402": {
+      "status": 402,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "AMBIGUOUS",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "403": {
+      "status": 403,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "429": {
+      "status": 429,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "AMBIGUOUS",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "500": {
+      "status": 500,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "AMBIGUOUS",
+          "stream_state": "not_streamed"
+        }
+      ]
+    },
+    "timeout": {
+      "status": 504,
+      "upstream_calls": 1,
+      "instances": [
+        "a"
+      ],
+      "usage": [
+        {
+          "source": "bifrost.quota_decision",
+          "provider": "stub-account-a",
+          "model": "anything",
+          "decision_id": "dec-a",
+          "attempt": 1,
+          "input_tokens": null,
+          "output_tokens": null,
+          "outcome": "AMBIGUOUS",
+          "stream_state": "not_streamed"
+        }
+      ]
+    }
+  },
+  "successful_stream": {
+    "status": 200,
+    "has_done": true,
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "outcome": "SUCCESS",
+        "stream_state": "complete"
+      }
+    ]
+  },
+  "stream_error": {
+    "status": 200,
+    "body_has_error": true,
+    "upstream_calls": 1,
+    "instances": [
+      "a"
+    ],
+    "usage": [
+      {
+        "source": "bifrost.quota_decision",
+        "provider": "stub-account-a",
+        "model": "anything",
+        "decision_id": "dec-a",
+        "attempt": 1,
+        "input_tokens": null,
+        "output_tokens": null,
+        "outcome": "PARTIAL_STREAM",
+        "stream_state": "interrupted"
+      }
+    ]
+  },
+  "fallback": {
+    "status": 500,
+    "upstream_calls": 1,
+    "instances": [
+      "a"
+    ],
+    "fallbacks_seen_by_upstream": [
+      null
+    ]
+  }
+}

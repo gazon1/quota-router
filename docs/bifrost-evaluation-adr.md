@@ -1,0 +1,604 @@
+# ADR: Bifrost as the managed HTTP inference gateway
+
+Issue: [gazon1/quota-router#168](https://github.com/gazon1/quota-router/issues/168)
+Date checked: **2026-12-10**
+Status: **GO with constraints for the Bifrost HTTP gateway.** Production rollout is still gated; LiteLLM remains the current baseline and rollback.
+
+This is an architecture decision plus a spike, not a production migration. No
+Compose file, default routing mode, credential or production traffic is changed.
+The spike code is under [`deploy/bifrost-spike`](../deploy/bifrost-spike).
+
+## Verdict
+
+Bifrost's HTTP gateway is the primary candidate for the target integration:
+
+- Codex Router keeps the Codex protocol adapter and forwards the request-scoped
+  `decision_id` + `session_id`.
+- Bifrost is a statically compiled HTTP gateway with the quota-router
+  enforcement hook embedded in the binary.
+- One Bifrost provider instance represents one account and contains exactly one
+  key. Go selects the instance through the deployment identity.
+- LiteLLM remains the current working baseline and the rollback path until the
+  full Codex E2E and rollout gates pass.
+
+The earlier NO-GO was based on two limitations that now have simpler engineering
+answers:
+
+1. **Dynamic `.so` plugins are not required.** The spike builds a custom static
+   Bifrost binary with the hook compiled in. The official static image remains
+   the upstream baseline; the custom build is the delivery mechanism, not a
+   blocker.
+2. **Key rotation is not required.** Key rotation was a consequence of putting
+   multiple keys in one provider pool. In the target shape each provider instance
+   has exactly one key, so there is no key pool to rotate. Go selects the
+   instance, not Bifrost.
+
+Bifrost Go SDK embedded in quota-controller is **not** the target path. It is not
+an HTTP gateway for Codex Router; serving Codex Router through it would require
+a new HTTP transport/adapter owned by quota-router.
+
+## Pinned versions
+
+| Component | Pinned value |
+|---|---|
+| quota-router worktree | `09d506f3d3acfd12433f92e85b2c05ea81efffd4` (includes merged #156/#163) |
+| Bifrost HTTP tag | `transports/v2.9.0`, commit `0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e` |
+| Bifrost core module | `core/v1.19.0`, commit `9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1` |
+| Bifrost UI | built from the same `transports/v2.9.0` checkout |
+| Go toolchain | `go1.27.4` |
+| Platform | linux/amd64 |
+| LiteLLM baseline | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
+| Codex Router | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, from #156) |
+| Codex CLI | `0.174.0` |
+| Static Bifrost spike image (stream lifecycle build) | local build, manifest list `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` |
+| Node builder base | `node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4` |
+| Go builder base | `golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280` |
+| Runtime base | `alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63` |
+
+The static spike image is a local build; the manifest digest above identifies
+the build of the source of this pull request. A production image must be
+published with its own immutable digest.
+
+## Target architecture
+
+```text
+Codex CLI
+  -> Codex Router (protocol adapter; decision_id + session_id)
+  -> Bifrost HTTP gateway (static binary; embedded Go hook)
+  -> provider instance A (one key) / provider instance B (one key) / ...
+  -> CommandCode or another selected provider
+```
+
+Go quota-controller remains the only owner of:
+
+- account/provider/deployment selection;
+- quota snapshots and per-signal freshness;
+- budgets and routing policy;
+- durable session leases;
+- decision audit and usage accounting.
+
+Bifrost only executes the Go decision. It does not poll quota, choose an
+account, own a lease, run a second routing policy or retain a global latest
+decision.
+
+Bifrost provider/model configuration must be generated or checked as a
+projection of the canonical Go catalogue (#157). It is not a second editable
+source of truth.
+
+## Integration shapes
+
+| Shape | Decision | Why |
+|---|---|---|
+| Bifrost HTTP gateway + embedded hook | **GO with constraints** | Preserves the HTTP inference endpoint, supports streaming and provider instances, and can apply the exact Go decision without dynamic plugin loading. |
+| Bifrost Go SDK embedded in quota-controller | **NO-GO** | Not an HTTP gateway for Codex Router. Serving Codex Router would require a new HTTP transport/adapter owned by quota-router. |
+| Keep LiteLLM | **Current baseline / rollback** | Already passes the request-scoped LiteLLM E2E; remains the safe production path until the Bifrost gates pass. |
+
+Bifrost Relays are for non-LLM HTTP APIs and are not an LLM protocol adapter.
+Bifrost custom providers are configurations over supported base protocols, not a
+new protocol implementation.
+
+## Embedded hook, not `.so`
+
+The spike patch adds one embedded plugin to the Bifrost HTTP server:
+
+- [`deploy/bifrost-spike/embedded/quota_decision/plugin.go`](../deploy/bifrost-spike/embedded/quota_decision/plugin.go)
+- [`deploy/bifrost-spike/embedded/plugins.patch`](../deploy/bifrost-spike/embedded/plugins.patch)
+- [`deploy/bifrost-spike/Dockerfile.embedded`](../deploy/bifrost-spike/Dockerfile.embedded)
+
+The patch registers `quota-decision` through the existing built-in plugin switch.
+The plugin is compiled into the gateway. No `.so` is loaded, no dynamic plugin
+loader is used, and the gateway does not need the native-plugin ABI.
+
+The hook flow:
+
+1. Read the decision/session headers. The pair is `x-qr-did` / `x-qr-sid`:
+   the embedded plugin defaults, which the reference Codex Router hook also
+   emits. There is one identity contract on both sides of the transport, the
+   example gateway configs do not rename the headers, and a contract test
+   fails if the hook, the patch or a config drifts apart. The short names are
+   required by the transport itself: the Codex Router refuses to forward a
+   header whose name looks like a credential (`session`, `token`, `key`,
+   `auth`), so a longer name for the session identity never reaches the
+   gateway.
+2. Call `GET /v1/alias/decisions/{id}?session_id=...` on quota-controller with a
+   bounded timeout and no retry.
+3. Verify `document_version`, `decision_id`, `session_id`, `version`,
+   `observed_at`, `max_age_seconds` and `chosen_deployment`. The document
+   schema version is `1`: the Controller states it in every decision document
+   and the hook refuses any other one, because a document whose fields may
+   have changed is not half-understood. The separate `version` field is the
+   monotonic state version the Controller publishes as the id of the routing
+   decision; it is bounded to a positive int32. The `observed_at` stamp
+   of a decision is never accepted from the future, without a skew allowance:
+   the Controller stamps the document when it issues the decision and the
+   gateway reads it a moment later, so a future stamp means the two clocks
+   disagree. The hosts must be synchronised; a decision that cannot be trusted
+   is not used.
+4. Rewrite the Bifrost request to the Go-selected provider instance/model and
+   clear request fallbacks.
+5. Fail closed before dispatch if anything is missing, invalid, stale,
+   mismatched or outside the managed provider prefix.
+
+The dynamic hook classifies every provider explicitly. A provider in the
+managed list gets a Controller decision per dispatch and fails closed when
+that list, the Controller URL/token/alias, or the real request session is
+missing. A provider in the unmanaged list keeps the ordinary Codex Router
+path without calling the Controller. A provider in neither list is refused
+before the dispatch, so a configuration typo cannot open the managed path. The
+hook does not use a static session fallback: the session id comes from the
+request, so two concurrent sessions keep their own Controller decisions.
+
+The hook does not maintain quota snapshots, route leases, selector state or a
+latest-decision cache.
+
+### Why not `KeySelector` / `KeyPoolFilter`?
+
+`KeySelector` and `KeyPoolFilter` exist in the Bifrost core API, but the HTTP
+server in the researched `v2.9.0` does not pass them through its bootstrap path.
+They are not needed for the target shape: one provider instance has exactly one
+key, so there is no key-selection policy to own. Do not build a second
+key-routing subsystem before proving that the one-instance/one-key model is
+insufficient.
+
+## Multi-instance / one-key proof
+
+The spike uses two custom provider instances with the same base provider type,
+the same upstream model ID and different credentials:
+
+```json
+{
+  "providers": {
+    "stub-account-a": {
+      "keys": [{"name": "stub-key-a", "value": "stub-secret-a", "models": ["*"], "weight": 1.0}],
+      "network_config": {"base_url": "http://127.0.0.1:19090/a"},
+      "custom_provider_config": {"base_provider_type": "openai"}
+    },
+    "stub-account-b": {
+      "keys": [{"name": "stub-key-b", "value": "stub-secret-b", "models": ["*"], "weight": 1.0}],
+      "network_config": {"base_url": "http://127.0.0.1:19090/b"},
+      "custom_provider_config": {"base_provider_type": "openai"}
+    }
+  }
+}
+```
+
+The controller returns `stub-account-a/anything` or `stub-account-b/anything`.
+The hook rewrites the request to that instance; the upstream model string is
+identical (`anything`) for both. The provider instance, not the upstream model
+ID, is the routing identity.
+
+Measured:
+
+| Case | Result |
+|---|---|
+| Decision A | 200; instance A called; `Authorization: Bearer stub-secret-a` |
+| Decision B | 200; instance B called; `Authorization: Bearer stub-secret-b` |
+| 20 concurrent A/B requests | all 200; 10 A and 10 B; both used model `anything` |
+| 10 concurrent turns in one session | all 200; all instance A |
+| Shared key pool between instances | none observed |
+
+This proves the gateway can execute a Go-selected account/instance without
+Bifrost inventing a second route.
+
+## No hidden dispatch
+
+The error matrix uses a valid decision for instance A and one key per instance:
+
+| Upstream result | Client result | Upstream calls | Instance B called |
+|---|---|---|---|
+| 401 | 401 | 1 | no |
+| 402 | 402 | 1 | no |
+| 403 | 403 | 1 | no |
+| 429 | 429 | 1 | no |
+| 500 | 500 | 1 | no |
+| timeout | 504 | 1 | no |
+| stream error after partial output | partial stream + error event | 1 | no |
+| request fallback configured | original error | 1 | no |
+
+The managed request configuration is:
+
+- `max_retries: 0`;
+- exactly one key in each provider instance;
+- request `fallbacks` cleared by the hook;
+- no cross-instance fallback configured;
+- no separate Bifrost routing rule or model router for the managed path.
+
+The earlier key-rotation concern is a property of a multi-key provider pool, not
+of the one-instance/one-key architecture. If a future deployment wants multiple
+keys in one instance, it must re-run this proof and explicitly decide how to
+prevent post-dispatch rotation.
+
+## Decision reuse semantics
+
+A decision is a **one-shot authorization**: it authorizes exactly one dispatch.
+
+The Controller owns the consumption record, so the single-winner guarantee does
+not depend on the memory of the gateway: a restarted gateway forgets its
+claims, two gateway replicas keep two independent lists, and the database
+refuses the second consumption either way. The gateway therefore reads the
+decision, checks it, consumes it and only then dispatches:
+
+1. `GET /v1/alias/decisions/{id}?session_id=...` - the identity, the version
+   and the freshness of the decision are checked before anything is written, so
+   a decision that could never be dispatched is not burned. A decision stamped
+   in the future is refused here, without a skew allowance.
+2. `POST /v1/alias/decisions/{id}/consume` with `{"session_id":"..."}` - the
+   atomic consumption of the decision. The answer carries the authoritative
+   `selected_deployment`, and the request is bound to that deployment and not
+   to a newer mapping of the alias.
+3. the dispatch to the provider.
+
+The answers of the consumption are read as
+[`docs/codex-router-adapter.md`](./codex-router-adapter.md) states them:
+
+| Answer of the Controller | Meaning | The gateway |
+|---|---|---|
+| `200` | the decision is consumed | the request is dispatched to the returned `selected_deployment` |
+| `409` | the decision was consumed already, is stale or is not consumable | the request is refused before any provider is called |
+| `404` and the other `4xx` | the decision is unknown, belongs to another session or the request is malformed | the request is refused before any provider is called |
+| `5xx`, a timeout, a lost connection | ambiguous: the consumption may have been written before the answer was lost | the request is refused before any provider is called, and the decision is **not** consumed again |
+
+An ambiguous answer is not resolved by a second call with the same decision id:
+such a call can only prove that the decision is gone, not what the first call
+did. A new dispatch therefore needs a new decision, and the Codex Router hook
+already acquires one per dispatch.
+
+The proof is the behaviour of the gateway:
+
+- the first dispatch of a decision reaches the provider, the replay is refused
+  and the provider is called exactly once;
+- the concurrent dispatches of one decision have exactly one winner, the
+  losers are refused before any provider is called;
+- an ambiguous consumption is refused, no provider is called, and the
+  consumption is made exactly once;
+- a fresh decision is dispatched normally after a refused replay.
+
+The usage and audit rows keep the decision id, so a refused dispatch stays
+attributable to the decision it presented.
+
+The proof runs against the real Controller and the real provider: the first
+dispatch of a decision is answered by the provider, the replay of the same
+decision is refused with `403` and reaches no provider, and the next dispatch
+with a new decision is answered normally. The usage rows of that run are the
+two dispatched requests only. Evidence:
+[`consumption-e2e-report.json`](./fixtures/bifrost/consumption-e2e-report.json).
+The local double proves the same contract under concurrency and under an
+ambiguous consumption:
+[`spike-report.json`](./fixtures/bifrost/spike-report.json).
+
+## CommandCode compatibility
+
+The existing Chat/Responses/stream/tool results remain the compatibility
+baseline. The static embedded gateway was separately checked for the new gates
+(parallel tools, split streaming arguments, long request, timeout and
+cancellation), plus a basic chat/tool smoke check through the embedded hook. The
+sanitized real-provider evidence is
+[`commandcode-compatibility.json`](./fixtures/bifrost/commandcode-compatibility.json).
+
+| Operation | Result |
+|---|---|
+| Chat Completions, non-streaming | Supported |
+| Chat Completions, streaming | Supported; incremental SSE; `[DONE]`; usage |
+| Tool calls, non-streaming | Supported |
+| Parallel tool calls | Supported; 2 tool calls returned |
+| Tool arguments split across stream chunks | Supported; 5 argument fragments across 10 chunks |
+| Responses, non-streaming | Supported |
+| Responses, streaming | Supported for ordinary requests; the real Codex CLI tool echo exposes a provider framing defect, so the managed Codex route uses the Bifrost Responses-to-Chat stream adapter |
+| Long request | Supported; HTTP 200 |
+| Real provider timeout | 504 after the configured 1s timeout |
+| Client cancellation | Bifrost logged HTTP 499 and closed the request |
+| Real 429 envelope | Existing LiteLLM baseline captured `429 RATE_LIMITED` (free-tier cap); Bifrost local 429 matrix passed |
+| Real partial-stream failure | Not triggered; local stream-error matrix passed |
+| Anthropic Messages | Not measured; not in the selected Codex managed route |
+
+The commands were executed through the static embedded gateway with the
+controller double and `commandcode-account-a/stealth/glyph-cluster:free`. No
+prompts, tool payloads, reasoning text or credentials are stored in the fixture.
+
+The real Codex CLI request sends a large tool schema, and CommandCode's native
+Responses stream corrupts the event that echoes it: the JSON is cut and the
+next `event:` begins inside it. Bifrost correctly rejects that incomplete
+event. The managed route therefore disables `responses_stream` and uses
+Bifrost's Responses-to-Chat stream adapter, which sends the same request to the
+provider's working Chat Completions endpoint and re-emits a complete Responses
+stream to the CLI. The fallback is part of the provider configuration, not a
+second routing layer, retry policy or hidden provider switch. Native
+non-streaming Responses stays enabled.
+
+## Usage, budgets and single source of truth
+
+- Go remains the owner of usage accounting, budgets and quota snapshots.
+- Bifrost logging/telemetry is observational, not quota truth.
+- Bifrost's default logging stores prompt/output content. The spike sets
+  `client.disable_content_logging: true`; the tested row had `content_hidden: 1`
+  and empty content fields.
+- The two request paths have one writer each and never overlap: the Go agent
+  writes the events of the direct agent path, the Bifrost reporter writes the
+  events of the Codex Router path. A request of one path never produces an
+  event of the other path.
+- Bifrost logs are not forwarded to the Controller.
+- Bifrost provider/model configuration must be a generated projection of the Go
+  catalogue (#157), not an independently edited registry.
+
+The current no-double-accounting gate is satisfied by a single-writer rule and
+a working gateway reporter:
+
+- For the Codex Router path, the embedded hook posts one event per actual
+  provider attempt to `POST /v1/usage` with `source: bifrost.quota_decision`.
+- For the direct Go-agent path, the agent remains the only writer and the
+  gateway reporter must be disabled for those requests.
+- `request_id` is the Bifrost request identity and `attempt` is the Bifrost
+  attempt number; the Controller's `(request_id, attempt)` identity prevents a
+  retry of the same report from creating a second row.
+- Token counts retain `provider_reported` provenance; absent counts stay absent.
+- Every provider attempt is recorded. Tokens are extracted from Chat
+  Completions and Responses (non-streaming and streaming) response types; a
+  successful attempt with absent usage still records the attempt with missing
+  counts rather than inventing zeros.
+- Delivery is bounded to three attempts with short backoff and a detached
+  timeout, so client cancellation does not cancel the usage write. A delivered
+  attempt is not reported again; a failed or conflicting delivery is recorded
+  as failed and is not presented as success.
+- The delivery of one event is **not durable**: the event lives in the memory
+  of the gateway until it is acknowledged, and an event whose retry budget is
+  exhausted is lost with the process. The proven property is therefore the
+  single delivery and the idempotency of a confirmed event, not the guaranteed
+  delivery of every event. A durable outbox with a recovery after the restart
+  of the gateway and of the Controller is a production requirement of #182,
+  and until it exists this reporter must not be the only source of the quota
+  accounting of a production deployment.
+- A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN` only
+  when the contract of the provider proves it: for the provider of the spike
+  these are 400, 401 and 403, the statuses with which the provider rejects a
+  request before any work, so the attempt cost nothing. The list is explicit,
+  because an HTTP status alone is no proof: every other status is recorded as
+  `AMBIGUOUS`, a client error the contract does not name may follow work that
+  was already done, and a server error of the provider may have worked on the
+  request before it failed. A rate limit (429) is `AMBIGUOUS` as well: the
+  documentation of the provider calls it a rate limit of the upstream and
+  asks for a retry with a backoff, but it does not say that the request was
+  refused before it was billed. Timeouts are `AMBIGUOUS` as well, and
+  interrupted streams are `PARTIAL_STREAM`. `stream_state` is independent of
+  the outcome and follows actual delivery: a cancellation or timeout before the
+  first chunk is `not_streamed`, the same failure after a chunk is
+  `interrupted`, and a network failure is `PARTIAL_STREAM` only after the first
+  chunk.
+
+The real Controller accepted the gateway event (one row, correct provider/model/
+usage/decision ID). Re-posting `request_id + attempt` with different content is
+rejected as `409` and does not add a row. Evidence:
+[`usage-report.json`](./fixtures/bifrost/usage-report.json).
+
+## Operations and build
+
+The static spike image:
+
+- builds the real Bifrost UI from the pinned source;
+- embeds the quota-decision hook;
+- uses `CGO_ENABLED=1`, `-tags sqlite_static` and static link flags;
+- does not use the dynamic plugin loader;
+- serves the real Bifrost UI at `/`;
+- reports `/app/main` as a non-dynamic program under `ldd`.
+
+Measured build facts:
+
+- static binary: 168 MB;
+- image size: about 503 MB uncompressed;
+- real UI: served from `/` with the built assets;
+- hook: `plugin status: quota-decision - active`;
+- governance, logging, routing and telemetry plugins loaded normally.
+
+The embedded patch is a build-time integration seam until Bifrost exposes a
+supported embedded-hook registration API. A production implementation should
+either upstream that seam or carry the pinned patch and rebuild the gateway on
+every Bifrost upgrade.
+
+## Codex E2E evidence
+
+A real Codex CLI `0.174.0` request reached CommandCode through the running
+Codex Router `0.6.0` and the static embedded Bifrost gateway:
+
+```text
+Codex CLI -> Codex Router -> Bifrost (commandcode-account-a)
+          -> CommandCode /provider/v1
+```
+
+The Go controller issued a real manual `free-coding` decision selecting
+`commandcode-account-a/stealth/glyph-cluster:free`. The sanitized evidence is in
+[`codex-e2e-report.json`](./fixtures/bifrost/codex-e2e-report.json).
+
+- gateway response: `200`;
+- gateway user agent: `codex-router/0.6.0`;
+- Codex CLI response marker: `codex-bifrost-e2e-ok`.
+
+The transport uses the `x-qr-did` / `x-qr-sid` headers, the same pair the
+embedded gateway plugin reads. The automated contract tests cover that pair.
+This is a **single-dispatch proof with a
+pre-issued decision**. It proves the full transport and enforcement path, but
+it does not
+prove dynamic Codex Router decision acquisition: the merged #165 change is a
+specification, not an upstream hook. A production integration still needs the
+public per-dispatch hook to obtain a fresh Go decision and attach it to every
+managed outbound inference request.
+
+### Dynamic decision acquisition reference
+
+The missing Codex Router hook was implemented as a reference patch and exercised
+end to end:
+
+[`deploy/bifrost-spike/codex-router-dynamic-hook.patch`](../deploy/bifrost-spike/codex-router-dynamic-hook.patch)
+
+At the generic-provider outbound boundary the hook makes one call for that
+dispatch, `POST /v1/routing/select`, and attaches the returned decision id and
+the session id as `x-qr-did` / `x-qr-sid`. The hook does not read the decision
+document and does not rewrite the model: the gateway plugin reads the
+authoritative decision document itself, verifies it and installs the provider
+and the model of the chosen deployment. The deployment is therefore resolved
+in exactly one place, and the hook cannot disagree with it. No pre-issued
+decision header is used.
+
+The decision is acquired before the dispatch reaches an upstream, and the
+websocket transport of a managed provider is refused before the connection to
+the upstream is opened: the identity of the decision travels in the headers
+of an HTTP request, and a websocket handshake has no place for it yet. A
+managed websocket request is therefore refused instead of reaching an
+upstream without a decision, and the websocket transport of an unmanaged
+provider is untouched. The deadline of the hook covers the whole answer of
+the Controller, the body included, so a Controller that sends the headers and
+then hangs on the body does not hold the dispatch either.
+
+The complete Codex CLI run passed on the current image
+`sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167`.
+Codex CLI `0.174.0` exited 0, received `PONG`, and the gateway returned HTTP
+200 to the Router. The Controller issued exactly one decision for the session,
+consumed it once, and recorded exactly one usage event for the decision:
+`SUCCESS`, `complete`, 7260 input tokens and 15 output tokens, both
+`provider_reported`. Bifrost dispatched to the selected provider exactly once.
+
+CommandCode's native Responses stream still corrupts the large tool echo sent by
+the real Codex CLI: it cuts an event's JSON and begins the next event inside it.
+The managed streaming configuration therefore sets `responses_stream: false`
+and uses Bifrost's existing Responses-to-Chat stream adapter. The adapter sends
+the request to CommandCode's working Chat Completions endpoint and emits a
+complete Responses stream to Codex. This is a static provider capability, not a
+second router or a cross-provider fallback.
+
+The pinned Codex Router drops the session and the thread headers of the Codex
+CLI on the hop to the credential-owning forwarder, so the forwarder has no
+session to ask the Controller about. The patch forwards them on that hop only,
+and the generic provider boundary keeps them off the upstream request of a
+managed dispatch. An unmanaged provider keeps its headers and is not asked
+anything. Evidence:
+[`codex-dynamic-e2e-report.json`](./fixtures/bifrost/codex-dynamic-e2e-report.json).
+
+The patch is a reference implementation, not yet an upstream Codex Router
+release. Production must carry the patch or merge the equivalent public hook
+before rollout.
+
+## Partial-stream and operational gates
+
+**Real provider partial-stream failure.** A transparent HTTP CONNECT proxy cut
+the real CommandCode TLS stream after 4096 upstream bytes. Bifrost returned
+`502 provider_connection_failed` (`unexpected EOF`) after the partial stream,
+made no retry, and marked the stream truncated. Evidence:
+[`partial-stream-report.json`](./fixtures/bifrost/partial-stream-report.json).
+
+A second real case has the same shape on the side of the provider: a large
+event of the native Responses stream is cut in the middle of its JSON and the
+header of the next event is written into the incomplete event. Bifrost
+correctly rejects that event instead of fabricating a completion. The managed
+Codex route avoids the defect through the Responses-to-Chat adapter described
+above; native non-streaming Responses remains enabled.
+
+**Performance and graceful shutdown.** With the local two-instance stub and the
+embedded hook, 200 requests at concurrency 20 completed with zero errors at
+291.5 req/s; p50 82.72 ms, p95 85.7 ms, p99 90.2 ms. During an active stream,
+`SIGTERM` drained the request: the client received `[DONE]`, the container
+exited 0, and it was not OOM-killed. Evidence:
+[`performance-report.json`](./fixtures/bifrost/performance-report.json).
+
+**Tested images.** The complete routing and dispatch E2E ran on
+`bifrost-static-spike:v2.9.0-168f`, digest
+`sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167`.
+After the independent stream-classification fix, the current source was rebuilt
+as `bifrost-static-spike:v2.9.0-168g`, digest
+`sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6`.
+The embedded hook tests ran in both builds. The full E2E was not repeated on
+the latter digest because the hook, headers, decision and dispatch path did not
+change; its evidence remains tied to the digest that actually ran it. Evidence:
+[`image-publish.json`](./fixtures/bifrost/image-publish.json) and
+[`usage-report.json`](./fixtures/bifrost/usage-report.json).
+
+The image is not published to a permanent registry. Publication with
+provenance and a pull-by-digest contract stays the separate #180 rollout gate.
+The evidence therefore names local digests, not an earlier temporary registry
+publication.
+
+## Rollout
+
+Production is not changed by this ADR. The rollout sequence is:
+
+1. **Keep LiteLLM as the production gateway.** Manual routing remains the safe
+   default. LiteLLM is the rollback path.
+2. **Full Codex E2E gate.** The per-dispatch hook and the complete streaming
+   Codex path are proven. The remaining rollout work is to upstream the hook,
+   then exercise parallel sessions, tool continuation, cancellation, no direct
+   bypass, no hidden retries/fallback and a performance/resource comparison
+   against LiteLLM.
+3. **Generated configuration.** Generate/check Bifrost provider/model instances
+   from the Go catalogue (#157). Do not let the Bifrost UI/API become a second
+   editable routing truth.
+4. **Usage/telemetry integration.** The writer of every request path is fixed:
+   the Go agent writes the direct agent path, the Bifrost reporter writes the
+   Codex Router path, and the attempt-level identity `(request_id, attempt)`
+   makes a repeated delivery idempotent. What is still missing for production
+   is the durable delivery of the events of the gateway path: a durable outbox,
+   the recovery of its backlog after a restart and the alert on a backlog
+   (#182).
+5. **Canary and rollback.** Move managed traffic to Bifrost only after the E2E
+   gate; keep the LiteLLM alias-slice path available for immediate rollback.
+
+## Acceptance criteria
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Bifrost builds as a custom static HTTP gateway without `.so` | **PASS** | `Dockerfile.embedded`; `ldd` reports non-dynamic; plugin active |
+| Real UI is included | **PASS** | `/` serves the built Bifrost UI |
+| Multiple custom provider instances with the same base type work independently | **PASS** | A/B paths and distinct credentials |
+| Each instance uses exactly one key | **PASS** | `config.stub.example.json` |
+| Go can select the instance unambiguously | **PASS** | Deployment identity selects A or B |
+| No shared key pool between instances | **PASS** | Distinct auth headers; no cross-instance calls |
+| No hidden retry after 401/402/403/429/500/timeout/stream error | **PASS** | Error matrix: one upstream call each |
+| Cross-provider fallback disabled for managed requests | **PASS** | Fallback request reaches only instance A; upstream saw `fallbacks: null` |
+| Decision reuse semantics defined | **PASS** | The decision is consumed by the Controller before the dispatch: the replay of a decision is refused and the provider is called exactly once, the concurrent dispatches of one decision have exactly one winner, and an ambiguous consumption is refused without a provider call |
+| Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
+| Full Codex CLI -> Codex Router -> Bifrost -> CommandCode E2E | **PASS** | Codex CLI exited 0 and received `PONG`; one Controller decision and consumption, one provider call, one `SUCCESS/complete` usage row, and a refused replay with no additional provider call |
+| Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
+| Tested immutable image digests | **PASS for the local builds; publication remains separate** | `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` ran the passing full E2E; `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` is the current stream-lifecycle build with embedded tests run during build. Permanent registry publication remains #180 |
+| Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
+| Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
+| ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |
+| No production Compose, credentials, default routing mode or traffic changed | **PASS** | Spike only |
+
+## What this ADR does not prove
+
+- Upstream adoption of the reference Codex Router dynamic hook. The hook itself
+  is proven in the pinned checkout; the patch is not yet a released upstream
+  API.
+- Real CommandCode 429 was not re-triggered; the existing LiteLLM baseline fixture is used.
+- Performance under the real provider and realistic concurrency; the local-double gate passed, but real-provider performance is still unmeasured.
+- A production static image published in the project registry with provenance
+  and a pull-by-digest contract. The tested image is a local build; publication
+  remains #180.
+- A supported upstream Bifrost embedded-hook API (the current spike uses a small
+  build-time patch).
+- A combined deployment where both the Go agent and the gateway report for the same attempt. The single-writer rule keeps the two paths disjoint.
+- The durable delivery of the usage events of the gateway path. The delivery of
+  one event is confirmed and idempotent, but it lives in the memory of the
+  gateway until it is acknowledged; the outbox and its recovery are a
+  production gate (#182).
+- A full generated Bifrost config writer. The current gate is a deterministic projection/parity test over the canonical catalogue, not an automatic file generator.
+
+These are rollout gates, not reasons to return to the earlier NO-GO. The
+architecture is viable; the remaining work is integration proof and operational
+hardening.

@@ -1,0 +1,77 @@
+{
+  "client": {
+    "disable_content_logging": true,
+    "enforce_auth_on_inference": false
+  },
+  "plugins": [
+    {
+      "name": "quota-decision",
+      "enabled": true,
+      "config": {
+        "controller_url": "http://127.0.0.1:8080",
+        "controller_token": "env.QUOTA_ROUTER_TOKEN",
+        "provider_prefix": "commandcode-account-",
+        "timeout_seconds": 5,
+        "usage_delivery_timeout_seconds": 30,
+        "usage_url": "http://127.0.0.1:8080/v1/usage",
+        "usage_token": "env.QUOTA_ROUTER_TOKEN",
+        "decision_header": "x-qr-did",
+        "session_header": "x-qr-sid"
+      }
+    }
+  ],
+  "providers": {
+    "commandcode-account-a": {
+      "keys": [
+        {
+          "name": "commandcode-key-a",
+          "value": "env.COMMANDCODE_API_KEY_A",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.commandcode.ai/provider",
+        "default_request_timeout_in_seconds": 120
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": false,
+          "list_models": true
+        }
+      }
+    },
+    "commandcode-account-b": {
+      "keys": [
+        {
+          "name": "commandcode-key-b",
+          "value": "env.COMMANDCODE_API_KEY_B",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.commandcode.ai/provider",
+        "default_request_timeout_in_seconds": 120
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": false,
+          "list_models": true
+        }
+      }
+    }
+  }
+}

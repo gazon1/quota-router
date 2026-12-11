@@ -1,0 +1,26 @@
+{
+  "issue": 168,
+  "date": "2026-12-11",
+  "gateway": "static Bifrost transports/v2.9.0 with embedded quota-decision hook",
+  "upstream": "local two-instance stub, not a real provider",
+  "load": {
+    "requests": 200,
+    "concurrency": 20,
+    "ok": 200,
+    "errors": 0,
+    "elapsed_s": 0.686,
+    "throughput_rps": 291.5,
+    "p50_ms": 82.72,
+    "p95_ms": 85.7,
+    "p99_ms": 90.2,
+    "max_ms": 90.43
+  },
+  "graceful_shutdown": {
+    "active_stream": true,
+    "client_received_done": true,
+    "stream_bytes": 22458,
+    "container_exit_code": 0,
+    "oom_killed": false
+  },
+  "content_policy": "No prompt or provider content is stored."
+}

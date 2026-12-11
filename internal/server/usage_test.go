@@ -124,6 +124,32 @@ func TestUsageKeepsMissingValuesUnknown(t *testing.T) {
 	assert.Equal(t, 0, got.Attempt, "attempt = %d, want 0 (the store maps it to the first attempt)", got.Attempt)
 }
 
+// A successful non-streaming provider attempt may carry no usage. It is still
+// one attempt and its unknown counts stay nil, never zero.
+func TestUsageAcceptsSuccessfulAttemptWithoutCounts(t *testing.T) {
+	sink := &memSink{}
+	srv := New(nil, Options{Usage: sink, AuthToken: testToken})
+
+	w := post(t, srv, testToken, `{
+		"request_id": "req-no-usage",
+		"attempt": 1,
+		"provider": "commandcode-account-a",
+		"model": "meta/muse-ember-1.1:free",
+		"source": "bifrost.quota_decision",
+		"outcome": "SUCCESS",
+		"stream_state": "not_streamed",
+		"decision_id": "dec-no-usage"
+	}`)
+	assert.Equal(t, http.StatusAccepted, w.Code, "body: %s", w.Body)
+	require.Len(t, sink.records, 1)
+	got := sink.records[0]
+	assert.Equal(t, store.OutcomeSuccess, got.Outcome)
+	assert.Nil(t, got.InputTokens, "input_tokens = %v, want unknown", got.InputTokens)
+	assert.Nil(t, got.OutputTokens, "output_tokens = %v, want unknown", got.OutputTokens)
+	assert.Empty(t, got.InputProvenance)
+	assert.Empty(t, got.OutputProvenance)
+}
+
 // A caller sending a prompt or a conversation body must fail loudly instead of
 // having the field silently dropped and its content lost.
 func TestUsageRejectsUnknownFields(t *testing.T) {

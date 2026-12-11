@@ -42,6 +42,7 @@ func consumeTestStore(t *testing.T) (*store.Store, string) {
 	}
 	require.NoError(t, s.SaveRoutingDecision(context.Background(), decision("dec-a", now)), "save the decision")
 	require.NoError(t, s.SaveRoutingDecision(context.Background(), decision("dec-stale", now.Add(-time.Hour))), "save the stale decision")
+	require.NoError(t, s.SaveRoutingDecision(context.Background(), decision("dec-future", now.Add(time.Hour))), "save the future decision")
 	legacy := decision("dec-legacy", now)
 	legacy.SelectedDeployment = ""
 	require.NoError(t, s.SaveRoutingDecision(context.Background(), legacy), "save the legacy decision")
@@ -101,6 +102,11 @@ func TestAliasDecisionConsumeWinsOnce(t *testing.T) {
 
 	// A stale decision cannot be consumed at all.
 	w = consume(t, srv, "/v1/alias/decisions/dec-stale/consume", "session-a", testRoutingToken)
+	assert.Equal(t, http.StatusConflict, w.Code, "body=%s", w.Body.String())
+
+	// A decision of the future is not fresh either: the endpoint refuses it
+	// on its own, without the gateway reading the decision first.
+	w = consume(t, srv, "/v1/alias/decisions/dec-future/consume", "session-a", testRoutingToken)
 	assert.Equal(t, http.StatusConflict, w.Code, "body=%s", w.Body.String())
 
 	// A decision that names no deployment identity cannot be enforced by the

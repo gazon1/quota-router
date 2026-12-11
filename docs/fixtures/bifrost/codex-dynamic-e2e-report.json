@@ -1,0 +1,69 @@
+{
+  "issue": 168,
+  "date": "2026-12-12",
+  "codex_cli": "0.174.0",
+  "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7) with deploy/bifrost-spike/codex-router-dynamic-hook.patch applied",
+  "reference_patch": "deploy/bifrost-spike/codex-router-dynamic-hook.patch",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168f, a local static build of transports/v2.9.0 with the embedded quota_decision plugin",
+  "image_digest": "sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167",
+  "image_note": "This local image is the build of the current pull-request source used for the complete run below. Permanent registry publication remains the separate #180 gate.",
+  "flow": "Codex CLI -> Codex Router (patched dynamic hook) -> Bifrost -> real CommandCode",
+  "upstream_adapter": "The managed CommandCode config disables native Responses streaming and uses Bifrost's Responses-to-Chat stream adapter. Bifrost still returns a Responses stream to the CLI.",
+  "decision": {
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "session_id": "01a26759-8ca8-7d71-aaf0-f6bfaf131bdb",
+    "selected_alias": "free-coding",
+    "selected_provider": "commandcode-account-a",
+    "chosen_deployment": "commandcode-account-a/meta/muse-ember-1.1:free"
+  },
+  "codex_cli_run": {
+    "result": "PASS",
+    "exit_code": 0,
+    "http_status": 200,
+    "prompt": "Reply with exactly PONG",
+    "response": "PONG",
+    "gateway_request_duration_ms": 3355,
+    "controller_decisions_for_session": 1,
+    "controller_consumptions_for_session": 1,
+    "upstream_calls": 1,
+    "usage_rows": 1,
+    "usage": {
+      "request_id": "1af07d24-099f-4472-bfb3-b853711b51d1",
+      "attempt": 1,
+      "provider": "commandcode-account-a",
+      "model": "meta/muse-ember-1.1:free",
+      "input_tokens": 7260,
+      "output_tokens": 15,
+      "input_provenance": "provider_reported",
+      "output_provenance": "provider_reported",
+      "source": "bifrost.quota_decision",
+      "outcome": "SUCCESS",
+      "stream_state": "complete",
+      "latency_ms": 3134,
+      "decision_id": "c7a123d8d7afe7e1dadd5c7a"
+    }
+  },
+  "replayed_dispatch": {
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "http_status": 403,
+    "gateway_message": "quota decision was consumed already or is not consumable",
+    "upstream_calls_before": 1,
+    "upstream_calls_after": 1,
+    "usage_rows_before": 1,
+    "usage_rows_after": 1,
+    "semantics": "the Controller had already consumed the decision, so the replay was refused before any provider call"
+  },
+  "native_responses_stream_observation": {
+    "result": "the provider corrupts large Responses events for the Codex CLI tool echo",
+    "observed_error": "the provider cut an event's JSON and started the next event inside it; Bifrost could not parse the incomplete event",
+    "mitigation": "the managed config sets responses_stream=false and keeps chat_completion_stream=true, selecting Bifrost's existing Responses-to-Chat adapter",
+    "not_a_hidden_fallback": "the adapter is a static provider capability of the selected instance; there is no second router, no cross-provider fallback and no retry of a consumed decision"
+  },
+  "decision_acquisition": "The reference hook made exactly one Controller call for the outbound dispatch, POST /v1/routing/select, and attached the returned decision id and the session id as x-qr-did/x-qr-sid. The gateway plugin read the authoritative decision document itself, verified it and consumed it before the provider dispatch.",
+  "transport_headers": {
+    "decision": "x-qr-did",
+    "session": "x-qr-sid",
+    "note": "The names survive the Codex Router header filter and are shared by the hook, the gateway plugin and the checked-in configs."
+  },
+  "content_policy": "No prompt transcript, tool payload, reasoning text, credential or provider response content is stored."
+}

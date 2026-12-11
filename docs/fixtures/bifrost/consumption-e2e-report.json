@@ -1,0 +1,38 @@
+{
+  "issue": 168,
+  "date": "2026-12-12",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168f",
+  "image_digest": "sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167",
+  "controller": "the real quota-controller with the atomic one-shot consumption path, seeded with the manual free-coding alias",
+  "provider": "the real CommandCode provider",
+  "first_dispatch": {
+    "flow": "Codex CLI -> patched Codex Router dynamic hook -> Bifrost -> CommandCode",
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "session_id": "01a26759-8ca8-7d71-aaf0-f6bfaf131bdb",
+    "http_status": 200,
+    "codex_cli_exit_code": 0,
+    "upstream_calls": 1,
+    "usage_rows": 1,
+    "usage_outcome": "SUCCESS",
+    "usage_stream_state": "complete",
+    "selected_deployment": "commandcode-account-a/meta/muse-ember-1.1:free"
+  },
+  "replayed_dispatch": {
+    "flow": "the same decision sent directly to the same Bifrost image",
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "http_status": 403,
+    "gateway_message": "quota decision was consumed already or is not consumable",
+    "upstream_calls_before": 1,
+    "upstream_calls_after": 1,
+    "usage_rows_before": 1,
+    "usage_rows_after": 1,
+    "semantics": "the Controller consumed the decision before the first provider dispatch, so the replay was refused before any provider call and added no usage row"
+  },
+  "controller_state_for_session": {
+    "decisions": 1,
+    "consumptions": 1,
+    "usage_rows": 1
+  },
+  "semantics": "one decision authorizes exactly one dispatch; the replay is refused by the Controller-backed consumption record and reaches no provider",
+  "content_policy": "No prompt, transcript, provider response content, credential or tool payload is stored."
+}

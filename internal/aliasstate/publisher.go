@@ -12,6 +12,11 @@ import (
 // DecisionDoc is the narrow handoff document consumed by the LiteLLM alias-slice plugin.
 // It mirrors the contract used by deploy/litellm-alias-slice/goservice.
 type DecisionDoc struct {
+	// DocumentVersion is the schema version of this document. It is separate
+	// from Version, which is the monotonic state version of the alias state: a
+	// consumer that does not understand DocumentVersion must refuse the
+	// document instead of interpreting fields whose meaning may have changed.
+	DocumentVersion  int       `json:"document_version"`
 	Version          int       `json:"version"`
 	ObservedAt       time.Time `json:"observed_at"`
 	MaxAgeSeconds    int       `json:"max_age_seconds"`
@@ -21,6 +26,10 @@ type DecisionDoc struct {
 	SelectedReason   string    `json:"selected_reason_code,omitempty"`
 	NoRouteReason    string    `json:"no_route_reason_code,omitempty"`
 }
+
+// DecisionDocumentVersion is the schema version of the decision document this
+// Controller publishes. It changes only when the meaning of a field changes.
+const DecisionDocumentVersion = 1
 
 // StateKey is the controller_state key the latest DecisionDoc is persisted under.
 const StateKey = "alias_state"

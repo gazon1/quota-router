@@ -1,0 +1,169 @@
+# Bifrost #168 spike
+
+Spike evidence for [issue #168](https://github.com/gazon1/quota-router/issues/168).
+The architecture decision is recorded in
+[`docs/bifrost-evaluation-adr.md`](../../docs/bifrost-evaluation-adr.md); this
+directory is not production deployment configuration.
+
+The gateway is a **statically compiled Bifrost binary with the quota-decision
+hook embedded**. It does not load a dynamic `.so` plugin.
+
+| File | Purpose |
+|---|---|
+| `embedded/quota_decision/` | Embedded Go hook and its validation tests |
+| `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
+| `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
+| `stub.py` | Controller + two-instance upstream double; records routing metadata only |
+| `config.stub.example.json` | Two one-key provider instances for the local proof |
+| `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
+| `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
+| `run-spike.sh` | Builds the static image and runs the proof |
+| `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
+| `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
+| `codex-router-dynamic-hook.patch` | Patches the pinned Codex Router revision with the hook |
+
+The decision identity travels in two HTTP headers: `x-qr-did` and
+`x-qr-sid`. They are the embedded plugin defaults, the reference hook emits
+them, and the example gateway configs do not rename them. The short names are
+not cosmetic: the Codex Router refuses to forward a header whose name looks
+like a credential (`session`, `token`, `key`, `auth`), so a longer name for
+the session identity is rejected by the router before the gateway sees it.
+
+The hook performs one call per dispatch: `POST /v1/routing/select` returns the
+decision id, and the hook passes that id and the session id on to the
+gateway. The gateway reads the authoritative decision document itself and
+consumes the decision at the Controller, then installs the provider and the
+model of the chosen deployment, so the deployment is resolved in exactly one
+place.
+
+The decision is one-shot. The gateway checks the identity and the freshness of
+the decision, consumes it with `POST /v1/alias/decisions/{id}/consume` and only
+then dispatches. The Controller owns the consumption record, so a replayed
+decision and the loser of a race are refused before any provider is called. An
+ambiguous answer of the consumption (a `5xx`, a timeout, a lost connection)
+is refused the same way and the decision is not consumed again: a new dispatch
+needs a new decision, and the hook acquires one per dispatch.
+
+The hook is configured by one JSON file and by the environment:
+
+| Setting | Environment | File | Meaning |
+|---|---|---|---|
+| `QUOTA_ROUTER_HOOK_FILE` | yes | - | Path of the configuration file. Without it the hook reads `<home>/.codex/codex-router/quota-hook.json` |
+| `QUOTA_ROUTER_URL` | yes | `url` | Base URL of the Controller |
+| `QUOTA_ROUTER_TOKEN` | yes | `token` | Bearer token of the Controller |
+| `QUOTA_ROUTER_ALIAS` | yes | `alias` | The alias the dispatch asks the Controller for |
+| `QUOTA_ROUTER_MANAGED_PROVIDERS` | yes | `managed_providers` | The provider ids whose dispatch goes through the Controller |
+| `QUOTA_ROUTER_UNMANAGED_PROVIDERS` | yes | `unmanaged_providers` | The provider ids that keep the ordinary Codex Router path |
+| `QUOTA_ROUTER_TIMEOUT_MS` | yes | - | Deadline of one Controller call, 5000 ms by default |
+
+The deadline of the Controller call is bounded and the cancellation of the
+client stops it, so a hung Controller cannot hold a dispatch. The deadline
+covers the whole answer of the Controller, the body included: a Controller
+that sends the headers and then hangs on the body is not waited for either. A
+configuration that cannot be read or parsed is reported with its reason
+instead of becoming an empty configuration.
+
+The hook classifies every provider explicitly. A provider in
+`managed_providers` gets a Controller decision per dispatch; a provider in
+`unmanaged_providers` keeps the ordinary Codex Router path. A provider in
+neither list is refused before the dispatch, so a typo in the configuration
+cannot open the managed path. The lists come from the hook configuration file
+or from `QUOTA_ROUTER_MANAGED_PROVIDERS` and
+`QUOTA_ROUTER_UNMANAGED_PROVIDERS`.
+
+The decision is acquired before the dispatch of a generic provider reaches its
+upstream, and the websocket transport of a managed provider is refused before
+the connection is opened. The identity of the decision travels in the headers
+of an HTTP request, and a websocket handshake has no place for them yet, so a
+managed websocket request is refused instead of reaching an upstream without a
+decision. The websocket transport of an unmanaged provider is untouched.
+
+The patch changes the dispatch of a managed provider only. The session and the
+thread of the caller belong to the router, and the generic provider boundary
+refuses them, so they are kept off the upstream request of a managed
+dispatch, where the identity of the decision takes their place. An unmanaged
+provider keeps the ordinary passthrough: its headers are not changed, no
+decision governs it and the Controller is not asked for anything.
+
+The usage event of one provider attempt is delivered to the Controller by the
+embedded plugin alone. The contract of the delivery is explicit:
+
+- every attempt produces one event, including a successful non-streaming
+  attempt for which the provider reported no usage;
+- missing usage leaves the token counts and their provenance out of the event;
+  no count is invented and a missing count does not become zero;
+- a stream attempt and a failed attempt carry their outcome and stream state
+  even without counts;
+- the event is delivered on a budget of its own
+  (`usage_delivery_timeout_seconds`), not on the context of the inference, so
+  a cancelled request still reports the usage that the provider produced, and
+  the retries of one event share that budget;
+- a retryable failure (a network error, 429 or 5xx) is retried a bounded
+  number of times with the same request id, the same attempt and the same
+  payload, and every other failure is terminal and never reported as
+  delivered.
+
+CommandCode's native Responses stream has a provider-side framing defect for
+the large tool echo of a real Codex CLI request: it truncates an event's JSON
+and starts the next `event:` inside it. The managed streaming route therefore
+sets `responses_stream: false` and lets Bifrost adapt the upstream Chat
+Completions stream back into a Responses stream for Codex. Native non-streaming
+Responses remains enabled. This is the same Chat Completions capability already
+used by the LiteLLM baseline, not a second router or a hidden fallback.
+
+The outcome of a failed attempt says what is known about it. A refusal that
+the contract of the provider proves is a failure before the first token: the
+provider rejected the request before it worked on it. For the provider of the
+spike these statuses are 400, 401 and 403, and the list is explicit because a
+status alone is no proof. Every other status is ambiguous: a client error the
+contract does not name (408, 409, 499) may follow work that was already done,
+and a server error of the provider certainly may, so such an attempt proves
+nothing about the spend. A rate limit (429) is ambiguous as well: the
+documentation of the provider calls it a rate limit of the upstream and asks
+for a retry with a backoff, but it does not say that the request was refused
+before it was billed, so it stays a rate limit and not a proven refusal. A
+timeout and a broken connection are ambiguous as well, an interrupted stream
+is a partial stream, and a cancelled attempt is a cancellation. The
+`stream_state` is based on whether a chunk actually reached the caller, not on
+whether the request asked for streaming: a cancellation or timeout before the
+first chunk is `not_streamed`, while the same failure after a chunk is
+`interrupted`. A network failure becomes `PARTIAL_STREAM` only after that first
+chunk.
+
+The contracts are covered by tests that do not need Docker or a provider:
+
+```sh
+# the reference hook: managed providers fail closed, sessions stay separate
+node --test deploy/bifrost-spike/codex-router-hook.test.mjs
+
+# the gateway side: hook -> HTTP request -> plugin -> Controller -> deployment
+cd deploy/bifrost-spike/embedded && go test ./quota_decision/
+
+# the cross-boundary contract: hook, patch and gateway configs agree
+go test ./deploy/bifrost-spike/
+```
+
+The CI job `bifrost-contract` runs the three suites above and adds the pinned
+Codex Router revision the reference patch is written against, so the check
+that the router forwards the decision headers cannot be skipped.
+
+The embedded hook tests run during the image build with:
+
+Run:
+
+```sh
+git clone --depth 1 --branch transports/v2.9.0 \
+  https://github.com/maximhq/bifrost.git /tmp/bifrost-2.9.0
+BIFROST_SRC=/tmp/bifrost-2.9.0 sh deploy/bifrost-spike/run-spike.sh
+```
+
+The script requires Docker with Buildx, writes only
+`docs/fixtures/bifrost/spike-report.json`, and does not use the real CommandCode
+credential. The real-provider checks are recorded separately in
+`docs/fixtures/bifrost/commandcode-compatibility.json`.
+
+The embedded hook tests run during the image build with:
+
+```sh
+go test ./bifrost-http/quota_decision/
+```

@@ -1,0 +1,97 @@
+{
+  "issue": 168,
+  "date": "2026-12-12",
+  "writer": "bifrost.quota_decision",
+  "single_writer_rule": "Gateway writer for the Codex Router path; the Go agent path must not enable the gateway writer for the same attempt.",
+  "controller_ingestion": true,
+  "stream_lifecycle_build": {
+    "image": "bifrost-static-spike:v2.9.0-168g",
+    "digest": "sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6",
+    "embedded_tests": "passed during the static image build",
+    "static_binary": "confirmed with ldd: /app/main is not a valid dynamic program",
+    "full_e2e": "not repeated for this digest because the hook, headers, decision and dispatch path are unchanged; the routing E2E remains recorded on sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167"
+  },
+  "non_stream_success": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "not_streamed",
+    "input_tokens": 1,
+    "output_tokens": 1,
+    "input_provenance": "provider_reported",
+    "output_provenance": "provider_reported"
+  },
+  "success_without_provider_counts": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "not_streamed",
+    "input_tokens": null,
+    "output_tokens": null,
+    "input_provenance": null,
+    "output_provenance": null,
+    "semantics": "a successful non-streaming attempt without provider usage is still one event; absent counts stay absent and are not replaced with zero",
+    "verified_by": "gateway delivery tests and the Controller ingestion test"
+  },
+  "error_outcomes": {
+    "400": "FAILED_BEFORE_FIRST_TOKEN",
+    "401": "FAILED_BEFORE_FIRST_TOKEN",
+    "403": "FAILED_BEFORE_FIRST_TOKEN",
+    "429": "AMBIGUOUS",
+    "402": "AMBIGUOUS",
+    "408": "AMBIGUOUS",
+    "409": "AMBIGUOUS",
+    "499": "AMBIGUOUS",
+    "500": "AMBIGUOUS",
+    "502": "AMBIGUOUS",
+    "503": "AMBIGUOUS",
+    "504": "AMBIGUOUS",
+    "timeout": "AMBIGUOUS",
+    "stream_error": "PARTIAL_STREAM"
+  },
+  "error_outcomes_semantics": "Only the statuses of the contract of the provider (400, 401, 403) prove that the provider refused the request before it worked on it, so they are the only ones reported as a failure before the first token. A rate limit (429) is not one of them: the documentation of the provider calls it a rate limit of the upstream and asks for a retry with a backoff, but it does not say that the request was refused before it was billed, so it stays ambiguous. Every other status stays ambiguous as well: a status alone is no proof that the provider served nothing, and an accounting that claims it hides the spend of an attempt that really happened.",
+  "stream_success": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "complete"
+  },
+  "stream_lifecycle": {
+    "successful_stream": {
+      "outcome": "SUCCESS",
+      "stream_state": "complete"
+    },
+    "cancellation_before_first_chunk": {
+      "outcome": "CANCELLED",
+      "stream_state": "not_streamed"
+    },
+    "cancellation_after_first_chunk": {
+      "outcome": "CANCELLED",
+      "stream_state": "interrupted"
+    },
+    "timeout_before_first_chunk": {
+      "outcome": "AMBIGUOUS",
+      "stream_state": "not_streamed",
+      "error_class": "timeout"
+    },
+    "timeout_after_first_chunk": {
+      "outcome": "AMBIGUOUS",
+      "stream_state": "interrupted",
+      "error_class": "timeout"
+    },
+    "network_error_before_first_chunk": {
+      "outcome": "AMBIGUOUS",
+      "stream_state": "not_streamed",
+      "error_class": "network"
+    },
+    "network_error_after_first_chunk": {
+      "outcome": "PARTIAL_STREAM",
+      "stream_state": "interrupted",
+      "error_class": "network"
+    },
+    "semantics": "the terminal indicator says that the attempt ended; the request-scoped stream lifecycle records whether a chunk actually reached the caller"
+  },
+  "duplicate_report": {
+    "status": 409,
+    "rows": 1,
+    "meaning": "same request_id+attempt with different content is a conflict, never a second row"
+  },
+  "content_policy": "No prompt, transcript, reasoning, tool payload or provider response content is stored."
+}

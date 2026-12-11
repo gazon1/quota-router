@@ -1,0 +1,637 @@
+package quota_decision
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+// repoFile locates a file of the spike directory. The hook lives outside the
+// embedded module, so the integration test skips when the spike directory is
+// not next to it (for example inside the Bifrost image build).
+func repoFile(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Skipf("cannot resolve the working directory: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		candidate := filepath.Join(dir, name)
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	t.Skipf("%s is not next to the embedded module", name)
+	return ""
+}
+
+type hookResult struct {
+	Headers map[string]string `json:"headers"`
+}
+
+// runDynamicHook executes the reference Codex Router hook the same way the
+// router does: the hook returns the transport headers for one outbound
+// dispatch.
+func runDynamicHook(t *testing.T, hookPath, configPath, providerID, sessionID string) hookResult {
+	t.Helper()
+	runner := filepath.Join(t.TempDir(), "runner.mjs")
+	script := "import { acquireQuotaDecision } from " + quote(hookPath) + ";\n" +
+		"const result = await acquireQuotaDecision({\n" +
+		"  provider: { id: " + quote(providerID) + " },\n" +
+		"  headers: { \"session-id\": " + quote(sessionID) + " },\n" +
+		"  payload: { stream: false },\n" +
+		"});\n" +
+		"process.stdout.write(JSON.stringify(result));\n"
+	if err := os.WriteFile(runner, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("node", runner)
+	cmd.Env = append(os.Environ(), "QUOTA_ROUTER_HOOK_FILE="+configPath)
+	for _, name := range []string{"QUOTA_ROUTER_URL", "QUOTA_ROUTER_TOKEN", "QUOTA_ROUTER_ALIAS", "QUOTA_ROUTER_MANAGED_PROVIDERS"} {
+		cmd.Env = append(cmd.Env, name+"=")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the dynamic hook failed: %v", err)
+	}
+	var result hookResult
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatalf("the dynamic hook returned %q: %v", out, err)
+	}
+	return result
+}
+
+func quote(v string) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// TestDynamicHookRequestReachesTheGatewayPlugin is the per-dispatch proof:
+// the reference hook acquires a decision, the gateway receives the transport
+// headers over HTTP, the embedded plugin reads both of them, looks the
+// decision up on the Controller and binds the request to the chosen
+// deployment.
+func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+	hookPath := repoFile(t, "codex-router-hook.mjs")
+
+	now := time.Now().UTC()
+	// The handler of the Controller runs in another goroutine, so what it
+	// saw is published under a lock.
+	var lookup struct {
+		mu             sync.Mutex
+		decision       string
+		session        string
+		authorize      string
+		selects        int
+		documents      int
+		consumes       int
+		consumed       string
+		consumeSession string
+	}
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/routing/select":
+			lookup.mu.Lock()
+			lookup.selects++
+			lookup.mu.Unlock()
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"decision": map[string]any{"decision_id": "dec-a", "selected_alias": "free-coding"},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			lookup.mu.Lock()
+			lookup.consumes++
+			lookup.consumed = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/"), "/consume")
+			lookup.mu.Unlock()
+			session := answerConsumption(w, r, "stub-account-a/anything")
+			lookup.mu.Lock()
+			lookup.consumeSession = session
+			lookup.mu.Unlock()
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			lookup.mu.Lock()
+			lookup.documents++
+			lookup.decision = strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/")
+			lookup.session = r.URL.Query().Get("session_id")
+			lookup.authorize = r.Header.Get("Authorization")
+			lookup.mu.Unlock()
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 7, ObservedAt: now, MaxAgeSeconds: 60,
+				ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	configPath := filepath.Join(t.TempDir(), "quota-hook.json")
+	config, _ := json.Marshal(map[string]any{
+		"url":               controller.URL,
+		"token":             "token",
+		"alias":             "free-coding",
+		"managed_providers": []string{"quota-bifrost-dyn"},
+	})
+	if err := os.WriteFile(configPath, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hook := runDynamicHook(t, hookPath, configPath, "quota-bifrost-dyn", "sess-a")
+	if hook.Headers[defaultDecisionHeader] != "dec-a" || hook.Headers[defaultSessionHeader] != "sess-a" {
+		t.Fatalf("the hook returned headers %v, want the plugin defaults", hook.Headers)
+	}
+	// The hook asks the Controller for the routing decision only. The decision
+	// document is read by the gateway plugin, so the hook does not look it up.
+	lookup.mu.Lock()
+	selects, documents := lookup.selects, lookup.documents
+	lookup.mu.Unlock()
+	if selects != 1 || documents != 0 {
+		t.Fatalf("the hook made %d routing selections and %d decision document lookups, want 1 and 0", selects, documents)
+	}
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	// The gateway side: the request reaches Bifrost over HTTP and the plugin
+	// reads the transport headers out of the request headers.
+	// The handler of the gateway runs in another goroutine, so what the
+	// request was bound to is published under a lock.
+	var bound struct {
+		mu       sync.Mutex
+		provider schemas.ModelProvider
+		model    string
+	}
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := map[string]string{}
+		for name, values := range r.Header {
+			if len(values) > 0 {
+				headers[strings.ToLower(name)] = values[0]
+			}
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, headers)
+		req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
+		if err := plugin.PreRequestHook(ctx, req); err != nil {
+			t.Errorf("PreRequestHook failed: %v", err)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		provider, model, _ := req.GetRequestFields()
+		bound.mu.Lock()
+		bound.provider, bound.model = provider, model
+		bound.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	req, err := http.NewRequest(http.MethodPost, gateway.URL+"/v1/chat/completions", strings.NewReader(`{"model":"placeholder"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range hook.Headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := gateway.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the gateway answered %d", resp.StatusCode)
+	}
+	lookup.mu.Lock()
+	lookupDecisionID, lookupSessionID, lookupAuth := lookup.decision, lookup.session, lookup.authorize
+	consumes, consumed, consumeSession := lookup.consumes, lookup.consumed, lookup.consumeSession
+	lookup.mu.Unlock()
+	if lookupDecisionID != "dec-a" || lookupSessionID != "sess-a" {
+		t.Fatalf("the Controller lookup used %q/%q, want dec-a/sess-a", lookupDecisionID, lookupSessionID)
+	}
+	if consumes != 1 || consumed != "dec-a" {
+		t.Fatalf("the Controller was asked to consume %d times, for %q, want 1 for dec-a", consumes, consumed)
+	}
+	if consumeSession != "sess-a" {
+		t.Fatalf("the consumption carried the session %q, want sess-a", consumeSession)
+	}
+	if lookupAuth != "Bearer token" {
+		t.Fatalf("the Controller lookup used authorization %q", lookupAuth)
+	}
+	bound.mu.Lock()
+	boundProvider, boundModel := bound.provider, bound.model
+	bound.mu.Unlock()
+	if boundProvider != "stub-account-a" || boundModel != "anything" {
+		t.Fatalf("the request was bound to %q/%q, want stub-account-a/anything", boundProvider, boundModel)
+	}
+}
+
+// The gateway configs name the transport headers, and those names have to be
+// the ones the hook emits and the plugin reads. A renamed default or a
+// renamed config is a broken set, not a working pair.
+func TestGatewayConfigsNameThePluginTransportHeaders(t *testing.T) {
+	for _, name := range []string{"config.commandcode.example.json", "config.stub.example.json"} {
+		path := repoFile(t, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var cfg struct {
+			Plugins []struct {
+				Config map[string]any `json:"config"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if len(cfg.Plugins) == 0 {
+			t.Fatalf("%s has no plugin configuration", name)
+		}
+		if got := cfg.Plugins[0].Config["decision_header"]; got != defaultDecisionHeader {
+			t.Fatalf("%s decision_header = %v, want %s", name, got, defaultDecisionHeader)
+		}
+		if got := cfg.Plugins[0].Config["session_header"]; got != defaultSessionHeader {
+			t.Fatalf("%s session_header = %v, want %s", name, got, defaultSessionHeader)
+		}
+	}
+}
+
+// A request that carries no decision identity must never reach a provider:
+// the plugin refuses it before the dispatch, and the Controller is not even
+// asked for anything.
+func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
+	var controllerCalls atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		controllerCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook failed: %v", err)
+	}
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	}
+	if shortCircuit == nil || shortCircuit.Error == nil {
+		t.Fatal("a request without a decision identity was not refused")
+	}
+	if controllerCalls.Load() != 0 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls.Load())
+	}
+}
+
+// The gateway is the one that dispatches: the plugin is registered in a real
+// Bifrost instance, the request goes through the real dispatch path, and the
+// provider is called only when the plugin lets the request through. A request
+// without a decision identity must leave the upstream untouched, and a
+// request with one must reach it exactly once.
+func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	var controllerCalls atomic.Int32
+	var consumptions atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			consumptions.Add(1)
+			answerConsumption(w, r, "openai/gpt-4o")
+			return
+		}
+		controllerCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(decisionDoc{
+			DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+			ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+		})
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	defer instance.Shutdown()
+
+	// A request that carries a decision reaches the provider exactly once.
+	accepted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	accepted.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	if _, bifrostErr := instance.ChatCompletionRequest(accepted, chatRequest()); bifrostErr != nil {
+		t.Fatalf("the request with a decision failed: %v", bifrostErr)
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times for a request with a decision, want 1", upstreamCalls.Load())
+	}
+
+	// A request without a decision identity is refused by the gateway and
+	// never reaches the provider.
+	refused := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	refused.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
+	_, bifrostErr := instance.ChatCompletionRequest(refused, chatRequest())
+	if bifrostErr == nil {
+		t.Fatal("the gateway accepted a request without a decision")
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times for a request without a decision, want 1", upstreamCalls.Load())
+	}
+	if controllerCalls.Load() != 1 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision, want 1", controllerCalls.Load())
+	}
+	if consumptions.Load() != 1 {
+		t.Fatalf("the Controller was asked to consume %d times, want 1", consumptions.Load())
+	}
+}
+
+// gatewayAccount is the account of the gateway in the test: one provider with
+// one key, and the address of the upstream that stands for it.
+type gatewayAccount struct{ baseURL string }
+
+// A provider that breaks the connection after it received the request leaves
+// the work of the provider unknown: it may have served the request and
+// billed it, and the tokens may have been produced and lost with the
+// connection. The usage event of such an attempt is ambiguous, and it is
+// never a failure before the first token, which would claim that the provider
+// served nothing.
+//
+// The proof is the real path: the request goes through the real gateway, the
+// upstream reads it in full and closes the connection without an answer, and
+// the event that reaches the Controller says what is known.
+func TestTheGatewayReportsABrokenConnectionAsAmbiguous(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		// The request arrives in full, and the answer never comes.
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) == 0 {
+			t.Errorf("the upstream read %d bytes of the request: %v", len(body), err)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("the upstream cannot take the connection over")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("the upstream did not take the connection over: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+
+	// The Controller answers the lookup of the decision and records the usage
+	// event of the attempt. The handler runs in another goroutine, so what it
+	// saw is published under a lock.
+	var events struct {
+		mu      sync.Mutex
+		payload []map[string]any
+	}
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			answerConsumption(w, r, "openai/gpt-4o")
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		case r.URL.Path == "/v1/usage":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			events.mu.Lock()
+			events.payload = append(events.payload, payload)
+			events.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+	}
+
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	defer instance.Shutdown()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	if _, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest()); bifrostErr == nil {
+		t.Fatal("the gateway reported a success for a request whose provider broke the connection")
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times, want 1", upstreamCalls.Load())
+	}
+
+	events.mu.Lock()
+	payloads := append([]map[string]any(nil), events.payload...)
+	events.mu.Unlock()
+	if len(payloads) != 1 {
+		t.Fatalf("usage events = %d, want 1: %v", len(payloads), payloads)
+	}
+	event := payloads[0]
+	if event["outcome"] != outcomeAmbiguous {
+		t.Fatalf("the outcome of the event is %v, want %s: %v", event["outcome"], outcomeAmbiguous, event)
+	}
+	if event["error_class"] != classNetwork {
+		t.Fatalf("the error class of the event is %v, want %s: %v", event["error_class"], classNetwork, event)
+	}
+	if event["request_id"] == nil || event["decision_id"] != "dec-a" {
+		t.Fatalf("the event is not the event of the request: %v", event)
+	}
+}
+
+func (a *gatewayAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpenAI}, nil
+}
+
+func (a *gatewayAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{Value: *schemas.NewSecretVar("test-key"), Models: []string{"*"}, Weight: 1.0}}, nil
+}
+
+func (a *gatewayAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: a.baseURL}}, nil
+}
+
+// chatRequest is the request the gateway sends in the test.
+func chatRequest() *schemas.BifrostChatRequest {
+	text := "hello"
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
+	}
+}
+
+// The gateway has exactly one usage writer: the embedded plugin. The patch
+// registers no other plugin, the example configs name one plugin, and the
+// plugin of the deployment is the only one that posts a usage event.
+func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
+	patch, err := os.ReadFile(repoFile(t, "plugins.patch"))
+	if err != nil {
+		t.Fatalf("read plugins.patch: %v", err)
+	}
+	if got := strings.Count(string(patch), "quota_decision.PluginName:"); got != 1 {
+		t.Fatalf("the patch registers %d plugins, want 1", got)
+	}
+	if !strings.Contains(string(patch), "case quota_decision.PluginName:") {
+		t.Fatal("the patch does not register the quota-decision plugin")
+	}
+
+	for _, name := range []string{"config.stub.example.json", "config.commandcode.example.json"} {
+		data, err := os.ReadFile(repoFile(t, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var cfg struct {
+			Plugins []struct {
+				Name   string         `json:"name"`
+				Config map[string]any `json:"config"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if len(cfg.Plugins) != 1 {
+			t.Fatalf("%s configures %d plugins, want 1", name, len(cfg.Plugins))
+		}
+		if cfg.Plugins[0].Name != PluginName {
+			t.Fatalf("%s configures the plugin %q, want %q", name, cfg.Plugins[0].Name, PluginName)
+		}
+		if usage, _ := cfg.Plugins[0].Config["usage_url"].(string); usage == "" {
+			t.Fatalf("%s has no usage endpoint", name)
+		}
+	}
+}
+
+// The lookup of the decision and the delivery of the usage are two places of
+// the gateway that talk to the network, and they are not the same place: a
+// request that is bound to a deployment does not report a usage event, and
+// the lookup of the decision never writes one. The proof is the behaviour:
+// the lookup of the decision is executed, and the usage endpoint of the
+// plugin stays untouched.
+func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
+	var usageCalls atomic.Int32
+	usage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		usageCalls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer usage.Close()
+
+	var lookups atomic.Int32
+	var consumptions atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			consumptions.Add(1)
+			answerConsumption(w, r, "openai/gpt-4o")
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
+			lookups.Add(1)
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: usage.URL, AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "openai", Model: "placeholder"}}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("the lookup of the decision failed: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("the Controller was asked %d times for a decision, want 1", lookups.Load())
+	}
+	if consumptions.Load() != 1 {
+		t.Fatalf("the Controller was asked to consume %d times, want 1", consumptions.Load())
+	}
+	if usageCalls.Load() != 0 {
+		t.Fatalf("the lookup of the decision wrote %d usage events, want 0", usageCalls.Load())
+	}
+}

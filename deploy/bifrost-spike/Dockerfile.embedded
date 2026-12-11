@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1
+# Statically compiled Bifrost gateway with the quota-decision hook embedded.
+# Build from a Bifrost checkout at transports/v2.9.0:
+#   docker buildx build --load \
+#     --build-context quota=deploy/bifrost-spike \
+#     -f deploy/bifrost-spike/Dockerfile.embedded \
+#     -t bifrost-static-spike:v2.9.0 /path/to/bifrost
+#
+# The official image is static but has no embedded hook seam. The small patch
+# registers quota_decision through the existing built-in plugin switch; no
+# dynamic .so loading is used.
+
+FROM node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS ui-builder
+WORKDIR /app
+COPY ui/package*.json ./
+RUN npm ci
+COPY ui/ ./
+RUN npm run build-enterprise
+
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+WORKDIR /app
+# Package versions are pinned so the build does not depend on the repository
+# state at build time. A dependency refresh is a deliberate change of these
+# pins, not a side effect of a rebuild.
+RUN apk add --no-cache \
+    gcc=15.2.0-r5 \
+    musl-dev=1.2.6-r3 \
+    sqlite-dev=3.54.1-r0 \
+    binutils=2.45.1-r1 \
+    binutils-gold=2.45.1-r1 \
+    patch=2.8.1-r0
+ENV CGO_ENABLED=1 GOOS=linux
+COPY transports/go.mod transports/go.sum ./
+RUN go mod download
+COPY transports/ ./
+COPY --from=quota embedded/quota_decision ./bifrost-http/quota_decision
+COPY --from=quota embedded/plugins.patch /tmp/plugins.patch
+RUN patch -p2 < /tmp/plugins.patch
+COPY --from=ui-builder /app/out ./bifrost-http/ui
+ENV GOWORK=off
+RUN go test ./bifrost-http/quota_decision/
+RUN go build \
+    -ldflags="-w -s -X main.Version=v2.9.0-embedded -extldflags '-static'" \
+    -a -trimpath \
+    -tags "sqlite_static" \
+    -o /app/main \
+    ./bifrost-http
+RUN test -f /app/main
+
+FROM alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
+WORKDIR /app
+RUN apk add --no-cache \
+    musl=1.2.5-r24 \
+    libgcc=15.2.0-r2 \
+    ca-certificates=20261020-r0 \
+    zlib=1.3.2-r1
+COPY --from=builder /app/main .
+COPY --from=builder /app/docker-entrypoint.sh .
+ARG ARG_APP_PORT=8080
+ARG ARG_APP_HOST=0.0.0.0
+ARG ARG_LOG_LEVEL=info
+ARG ARG_LOG_STYLE=json
+ARG ARG_APP_DIR=/app/data
+ENV APP_PORT=$ARG_APP_PORT \
+    APP_HOST=$ARG_APP_HOST \
+    LOG_LEVEL=$ARG_LOG_LEVEL \
+    LOG_STYLE=$ARG_LOG_STYLE \
+    APP_DIR=$ARG_APP_DIR
+RUN mkdir -p "$APP_DIR/logs" && \
+    adduser -D -s /bin/sh appuser && \
+    chown -R appuser:appuser /app && \
+    chown -R appuser:0 "$APP_DIR" && \
+    { [ "$APP_DIR" = "/app" ] || chmod -R g=rwX "$APP_DIR"; } && \
+    chmod +x /app/docker-entrypoint.sh
+USER 1000:0
+VOLUME ["${APP_DIR}"]
+EXPOSE $APP_PORT
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:${APP_PORT}/health || exit 1
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["/app/main"]
