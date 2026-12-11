@@ -60,15 +60,11 @@ func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(data, &cfg))
 		require.NotEmpty(t, cfg.Plugins)
-		// The gateway uses its own defaults, so the examples must not rename the
-		// transport headers.
-		for _, name := range []string{"decision_header", "session_header"} {
-			value, ok := cfg.Plugins[0].Config[name]
-			if !ok {
-				continue
-			}
-			require.Equal(t, map[string]string{"decision_header": decisionHeader, "session_header": sessionHeader}[name], value, path)
-		}
+		// The gateway names the transport headers explicitly, so the config says
+		// which pair the hook has to emit instead of relying on a default that
+		// can change under it.
+		require.Equal(t, decisionHeader, cfg.Plugins[0].Config["decision_header"], path)
+		require.Equal(t, sessionHeader, cfg.Plugins[0].Config["session_header"], path)
 	}
 }
 

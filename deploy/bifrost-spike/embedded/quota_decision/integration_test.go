@@ -192,3 +192,33 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 		t.Fatalf("the request was bound to %q/%q, want stub-account-a/anything", boundProvider, boundModel)
 	}
 }
+
+// The gateway configs name the transport headers, and those names have to be
+// the ones the hook emits and the plugin reads. A renamed default or a
+// renamed config is a broken set, not a working pair.
+func TestGatewayConfigsNameThePluginTransportHeaders(t *testing.T) {
+	for _, name := range []string{"config.commandcode.example.json", "config.stub.example.json"} {
+		path := repoFile(t, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var cfg struct {
+			Plugins []struct {
+				Config map[string]any `json:"config"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if len(cfg.Plugins) == 0 {
+			t.Fatalf("%s has no plugin configuration", name)
+		}
+		if got := cfg.Plugins[0].Config["decision_header"]; got != defaultDecisionHeader {
+			t.Fatalf("%s decision_header = %v, want %s", name, got, defaultDecisionHeader)
+		}
+		if got := cfg.Plugins[0].Config["session_header"]; got != defaultSessionHeader {
+			t.Fatalf("%s session_header = %v, want %s", name, got, defaultSessionHeader)
+		}
+	}
+}
