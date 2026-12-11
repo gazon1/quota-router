@@ -369,6 +369,33 @@ func TestTheUsageRequestCarriesTheConfiguredSecret(t *testing.T) {
 	}
 }
 
+// The retries of one delivery share a single deadline, so the callback waits
+// for the budget of the delivery and not for the timeout of an attempt times
+// the number of the attempts.
+func TestTheUsageDeliveryHasOneDeadlineForAllItsAttempts(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		time.Sleep(2 * time.Second)
+		w.WriteHeader(http.StatusOK)
+	})
+	plugin.cfg.TimeoutSeconds = 0.2
+	ctx := usageContext()
+	started := time.Now()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	elapsed := time.Since(started)
+	if elapsed > 2*time.Second {
+		t.Fatalf("the delivery took %v, want the single deadline of the configuration", elapsed)
+	}
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if delivery.Delivered {
+		t.Fatalf("usage delivery = %+v, want a failed delivery", delivery)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("usage requests = %d, want the three bounded attempts", calls.Load())
+	}
+}
+
 // A redirect is not a delivery. The usage client does not follow the Location
 // header, so a 3xx answer of the usage endpoint stays a failed delivery and
 // the redirect target is never asked.

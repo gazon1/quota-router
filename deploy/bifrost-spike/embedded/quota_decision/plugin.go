@@ -33,6 +33,10 @@ const (
 	// it stays a small number of seconds: a larger one would hold the request
 	// open without a reason.
 	maxTimeout = 5 * time.Minute
+	// maxUsageDelivery is the bound of the whole delivery of one usage event,
+	// retries included. It is a constant, so the wait of the callback does not
+	// grow with the number of the attempts or with the configured timeout.
+	maxUsageDelivery = 30 * time.Second
 	// minDecisionVersion is the lowest decision-document version this hook
 	// understands for the state version. The Controller publishes the state
 	// version as the monotonic id of the routing decision, so the supported
@@ -173,6 +177,13 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.TimeoutSeconds > maxTimeout.Seconds() {
 		return nil, fmt.Errorf("timeout_seconds must not exceed %v", maxTimeout)
 	}
+	// The timeout becomes a duration, and a duration of zero is no timeout at
+	// all: a client without a timeout waits for the peer forever. A value that
+	// rounds down to zero is therefore refused instead of disabling the bound.
+	timeout := time.Duration(cfg.TimeoutSeconds * float64(time.Second))
+	if timeout <= 0 {
+		return nil, fmt.Errorf("timeout_seconds is below the resolution of a duration")
+	}
 	var err error
 	if cfg.ControllerToken, err = resolveSecret("controller_token", cfg.ControllerToken); err != nil {
 		return nil, err
@@ -189,7 +200,7 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	return &Plugin{
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: time.Duration(cfg.TimeoutSeconds * float64(time.Second)),
+			Timeout: timeout,
 			// A redirect is not the Controller: the lookup stays on the
 			// configured host instead of following a Location header.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -338,9 +349,10 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 //
 // The delivery runs on its own bounded timeout and not on the context of the
 // inference, so a cancelled request still reports the usage that the provider
-// already produced. The plugin does not keep a durable queue: the Controller
-// stays the only owner of the quota truth and a lost event is a visible loss,
-// not a silent one.
+// already produced. The retries share one deadline, so the wait of the
+// callback does not grow with the number of the attempts. The plugin does not
+// keep a durable queue: the Controller stays the only owner of the quota
+// truth and a lost event is a visible loss, not a silent one.
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	if p.cfg.UsageURL == "" {
 		return
@@ -485,8 +497,13 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		return false, true
 	}
 	const attempts = 3
+	// The whole delivery has one deadline: the retries share the budget of the
+	// delivery instead of getting the timeout of a call each, so the callback
+	// never waits for the attempts times the configured timeout.
+	deadline, stop := context.WithTimeout(context.Background(), maxUsageDelivery)
+	defer stop()
 	for i := 0; i < attempts; i++ {
-		usageCtx, cancel := context.WithTimeout(context.Background(), p.timeout())
+		usageCtx, cancel := context.WithTimeout(deadline, p.timeout())
 		req, err := http.NewRequestWithContext(usageCtx, http.MethodPost, p.cfg.UsageURL, bytes.NewReader(body))
 		if err != nil {
 			cancel()

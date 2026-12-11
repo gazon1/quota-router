@@ -181,6 +181,48 @@ func TestInitRejectsAnUnboundedTimeout(t *testing.T) {
 	}
 }
 
+// A timeout that rounds down to a zero duration is refused: a client without
+// a timeout waits for the peer forever, which is the opposite of the bound
+// the configuration asked for.
+func TestInitRejectsATimeoutThatRoundsToZero(t *testing.T) {
+	for _, value := range []float64{1e-12, 1e-10, 0.5e-9} {
+		_, err := Init(map[string]any{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true, "timeout_seconds": value,
+		})
+		if err == nil {
+			t.Fatalf("Init accepted the timeout %v", value)
+		}
+	}
+}
+
+// Every plugin that starts has a client with a real timeout.
+func TestInitAlwaysBuildsAClientWithAPositiveTimeout(t *testing.T) {
+	cases := []map[string]any{
+		{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true,
+		},
+		{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true, "timeout_seconds": 1.0,
+		},
+		{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true, "timeout_seconds": 0.001,
+		},
+	}
+	for _, cfg := range cases {
+		plugin, err := Init(cfg)
+		if err != nil {
+			t.Fatalf("Init rejected a valid timeout: %v", err)
+		}
+		if timeout := plugin.(*Plugin).client.Timeout; timeout <= 0 {
+			t.Fatalf("the client timeout is %v, want a positive bound", timeout)
+		}
+	}
+}
+
 // A secret that the environment holds as blanks is an empty secret: it is
 // refused like a missing one. A secret that the environment holds is resolved
 // to its value, for the controller and for the usage endpoint alike.
