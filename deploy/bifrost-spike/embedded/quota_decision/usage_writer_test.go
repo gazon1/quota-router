@@ -45,11 +45,15 @@ var allowedImports = map[string]bool{
 	"github.com/maximhq/bifrost/core/schemas": true,
 }
 
-// allowedFunctions is the list of the functions of the packages that the
-// plugin may call. A package of the list of the imports can be a way out of
-// the process: os starts a process, and a request of net/http is a request.
-// The functions that are not on this list are seen by the analysis and are
-// refused, so a way out of the process has to be named here first.
+// allowedFunctions is the list of the functions that the plugin may call of
+// the packages that are named here. A package of the list of the imports can
+// be a way out of the process: os starts a process, and a request of net/http
+// is a request. The functions of such a package that are not on this list are
+// seen by the analysis and are refused, so a way out of the process has to be
+// named here first. A package that is not named here has no restriction of
+// this kind: the imports of the plugin are the list of the packages it uses,
+// and the functions of a package that is not named here are not checked one
+// by one.
 var allowedFunctions = map[string]map[string]bool{
 	"os": {"Getenv": true},
 }
@@ -109,7 +113,9 @@ type packageAnalysis struct {
 //
 // A process that is started leaves the process as well, so the functions of
 // the packages that are allowed to be imported are on a list of their own:
-// a function that is not on it is seen by the analysis and refused.
+// a function that is not on it is seen by the analysis and refused. The
+// restriction is a restriction of the functions of the packages that are
+// named in allowedFunctions, which is the package os today.
 func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 	names := make([]string, 0, len(sources))
 	for name := range sources {
@@ -1028,7 +1034,8 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			},
 		},
 		{
-			name: "a process that is started",
+			name:         "a process that is started",
+			expectEscape: []string{"plugin.go:extra"},
 			apply: func(s map[string][]byte) error {
 				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { _ = os.StartProcess(\"/bin/sh\", nil, &os.ProcAttr{}) }\n")...)
 				return nil
@@ -1048,6 +1055,13 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			if completenessError(analysis) == nil {
 				t.Fatal("the analysis did not see the change of the package")
 			}
+			if changed.expectEscape != nil {
+				// The change is seen in the ways out of the process, and they
+				// are the ones the change asks for.
+				if got := sortedKeys(analysis.escapes); !equalStrings(got, changed.expectEscape) {
+					t.Fatalf("the ways out of the process are %v, want %v", got, changed.expectEscape)
+				}
+			}
 		})
 	}
 }
@@ -1062,7 +1076,9 @@ type mutation struct {
 	onlyReader bool
 	// expectWriters are the writers of the package after the change.
 	expectWriters []string
-	apply         func(map[string][]byte) error
+	// expectEscape are the ways out of the process after the change.
+	expectEscape []string
+	apply        func(map[string][]byte) error
 }
 
 // replaceIn changes the source of a file and says whether the change was
