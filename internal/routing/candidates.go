@@ -180,16 +180,7 @@ func fillRequestBudget(ev *CandidateEvaluation, cfg settings.Catalogue, state Se
 		return
 	}
 	id := m.Identity()
-	loc := time.UTC
-	if snap.Policy.Timezone != "" {
-		if l, err := time.LoadLocation(snap.Policy.Timezone); err == nil {
-			loc = l
-		}
-	}
 	period := snap.Period
-	if period.Start.IsZero() || period.End.IsZero() {
-		period = budget.PeriodAt(state.Now, loc)
-	}
 	providerCounts := snap.Counts.Providers
 	modelCounts := snap.Counts.Models
 
@@ -198,48 +189,47 @@ func fillRequestBudget(ev *CandidateEvaluation, cfg settings.Catalogue, state Se
 	if !hasProvider && !hasModel {
 		return
 	}
-
+	periodInvalid := snap.Period.Start.IsZero() || !snap.Period.Start.Before(snap.Period.End)
+	unknown := snap.ReadError != nil || periodInvalid
 	if hasProvider {
 		v := providerLimit
 		ev.RequestBudgetProviderLimit = &v
-		admitted := int64(0)
-		if providerCounts != nil {
-			admitted = providerCounts[id.Provider]
+		if !unknown && providerCounts != nil {
+			admitted := providerCounts[id.Provider]
+			ev.RequestBudgetProviderAdmitted = admitted
+			ev.RequestBudgetProviderRemaining = budget.Remaining(&v, admitted)
 		}
-		ev.RequestBudgetProviderAdmitted = admitted
-		ev.RequestBudgetProviderRemaining = budget.Remaining(&v, admitted)
 	}
 	if hasModel {
 		v := modelLimit
 		ev.RequestBudgetModelLimit = &v
-		admitted := int64(0)
-		if modelCounts != nil {
-			admitted = modelCounts[id.Key()]
+		if !unknown && modelCounts != nil {
+			admitted := modelCounts[id.Key()]
+			ev.RequestBudgetModelAdmitted = admitted
+			ev.RequestBudgetModelRemaining = budget.Remaining(&v, admitted)
 		}
-		ev.RequestBudgetModelAdmitted = admitted
-		ev.RequestBudgetModelRemaining = budget.Remaining(&v, admitted)
 	}
 
-	// Preserve existing single-scope fields as the limiting scope: model when
-	// configured, otherwise provider.
-	if hasModel {
-		v := modelLimit
-		ev.RequestBudgetLimit = &v
-		admitted := int64(0)
-		if modelCounts != nil {
-			admitted = modelCounts[id.Key()]
+	if !unknown {
+		if hasModel {
+			v := modelLimit
+			ev.RequestBudgetLimit = &v
+			admitted := int64(0)
+			if modelCounts != nil {
+				admitted = modelCounts[id.Key()]
+			}
+			ev.RequestBudgetAdmitted = admitted
+			ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
+		} else if hasProvider {
+			v := providerLimit
+			ev.RequestBudgetLimit = &v
+			admitted := int64(0)
+			if providerCounts != nil {
+				admitted = providerCounts[id.Provider]
+			}
+			ev.RequestBudgetAdmitted = admitted
+			ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
 		}
-		ev.RequestBudgetAdmitted = admitted
-		ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
-	} else if hasProvider {
-		v := providerLimit
-		ev.RequestBudgetLimit = &v
-		admitted := int64(0)
-		if providerCounts != nil {
-			admitted = providerCounts[id.Provider]
-		}
-		ev.RequestBudgetAdmitted = admitted
-		ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
 	}
 	t := period.End.UTC()
 	ev.RequestBudgetResetAt = &t

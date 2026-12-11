@@ -527,3 +527,46 @@ func TestAdmitFailsClosedWhenTheLedgerIsMissing(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, res.Admitted)
 }
+
+func TestBudgetCountsAggregatesAndRespectsPeriod(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+
+	p := testPeriod()
+	id1 := settings.Identity{Provider: "minimax", Model: "MiniMax-M2.7"}
+	id2 := settings.Identity{Provider: "minimax", Model: "MiniMax-M3"}
+	id3 := settings.Identity{Provider: "openai", Model: "gpt-4o"}
+
+	for _, a := range []budget.Admission{
+		{AttemptID: "a1", Identity: id1, At: p.Start.Add(time.Hour), Period: p},
+		{AttemptID: "a2", Identity: id1, At: p.Start.Add(2 * time.Hour), Period: p},
+		{AttemptID: "a3", Identity: id2, At: p.Start.Add(3 * time.Hour), Period: p},
+		{AttemptID: "a4", Identity: id3, At: p.Start.Add(4 * time.Hour), Period: p},
+	} {
+		res, err := s.Admit(ctx, a)
+		require.NoError(t, err)
+		require.True(t, res.Admitted)
+	}
+	// outside period
+	outside := budget.Admission{AttemptID: "a5", Identity: id1, At: p.End.Add(time.Hour), Period: budget.PeriodAt(p.End.Add(time.Hour), time.UTC)}
+	_, _ = s.Admit(ctx, outside)
+
+	counts, err := s.BudgetCounts(ctx, p)
+	require.NoError(t, err)
+	require.NotNil(t, counts.Providers)
+	require.NotNil(t, counts.Models)
+	assert.EqualValues(t, 3, counts.Providers["minimax"])
+	assert.EqualValues(t, 1, counts.Providers["openai"])
+	assert.EqualValues(t, 2, counts.Models["minimax/MiniMax-M2.7"])
+	assert.EqualValues(t, 1, counts.Models["minimax/MiniMax-M3"])
+	assert.EqualValues(t, 1, counts.Models["openai/gpt-4o"])
+}
+
+func TestBudgetCountsEmptyResultHasNonNilMaps(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	counts, err := s.BudgetCounts(ctx, testPeriod())
+	require.NoError(t, err)
+	assert.NotNil(t, counts.Providers)
+	assert.NotNil(t, counts.Models)
+}
