@@ -16,6 +16,7 @@ import (
 	sqlitelib "modernc.org/sqlite/lib"
 
 	"github.com/gazon1/quota-router/internal/budget"
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // The store is the ledger the budget service counts against.
@@ -150,4 +151,36 @@ func isUniqueViolation(err error) bool {
 // a transaction or on the pool.
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// BudgetCounts reports admitted counts for every scope in the period in one
+// query, so the selector never issues one query per candidate.
+type BudgetCounts struct {
+	Providers map[string]int64
+	Models    map[string]int64
+}
+
+// BudgetCounts reads all admitted counts of the period in a single query.
+func (s *Store) BudgetCounts(ctx context.Context, period budget.Period) (BudgetCounts, error) {
+	out := BudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}
+	rows, err := s.db.QueryContext(ctx, `SELECT provider, model, COUNT(*) FROM budget_admissions WHERE admitted_at >= ? AND admitted_at < ? GROUP BY provider, model`, ts(period.Start), ts(period.End))
+	if err != nil {
+		return BudgetCounts{}, fmt.Errorf("read budget counts: %w", classify(err))
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var provider, model string
+		var n int64
+		if err := rows.Scan(&provider, &model, &n); err != nil {
+			return BudgetCounts{}, fmt.Errorf("read budget counts: %w", classify(err))
+		}
+		out.Providers[provider] += n
+		if model != "" {
+			out.Models[settings.Identity{Provider: provider, Model: model}.Key()] += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return BudgetCounts{}, fmt.Errorf("read budget counts: %w", classify(err))
+	}
+	return out, nil
 }

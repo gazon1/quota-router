@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/performance"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
@@ -13,7 +14,7 @@ import (
 
 // PolicyVersion identifies the selection policy. Decisions with identical
 // inputs, state, and policy version must produce identical output.
-const PolicyVersion = "routing.v1"
+const PolicyVersion = "routing.v2"
 
 // Decision is the result of one routing selection. It is machine-readable and
 // explains which stages eliminated candidates and what influenced the choice.
@@ -392,6 +393,10 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	d.addEliminations(&candidates, elim)
 	d.recordStage("temporary_exclusions", candidates, elim, "")
 
+	candidates, elim = filterRequestBudget(candidates, state)
+	d.addEliminations(&candidates, elim)
+	d.recordStage("request_budget", candidates, elim, "")
+
 	// Manual override is explicit and auditable, but bounded by hard
 	// constraints. Evaluate after hard constraints so it cannot bypass them.
 	//
@@ -541,12 +546,32 @@ type SelectState struct {
 	// HealthMaxAge bounds how old a provider health observation may be to be
 	// acted on. Zero defaults to QuotaMaxAge.
 	HealthMaxAge time.Duration
+
+	// RequestBudget is the local daily request budget snapshot for this decision.
+	// A nil snapshot means no budgets are configured.
+	RequestBudget *RequestBudgetSnapshot
 }
 
 type candidate struct {
 	Alias    string
 	Provider string
 	Model    settings.Model
+}
+
+// RequestBudgetCounts holds admitted counts for budget scopes.
+type RequestBudgetCounts struct {
+	// Providers holds admitted counts keyed by canonical provider.
+	Providers map[string]int64
+	// Models holds admitted counts keyed by canonical provider/model.
+	Models map[string]int64
+}
+
+// RequestBudgetSnapshot is the immutable budget state used by the selector.
+type RequestBudgetSnapshot struct {
+	Policy    budget.Policy
+	Period    budget.Period
+	Counts    RequestBudgetCounts
+	ReadError error
 }
 
 func normalizeNow(now time.Time) time.Time {
