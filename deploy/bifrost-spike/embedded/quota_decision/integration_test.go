@@ -157,8 +157,13 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 
 	// The gateway side: the request reaches Bifrost over HTTP and the plugin
 	// reads the transport headers out of the request headers.
-	var boundProvider schemas.ModelProvider
-	var boundModel string
+	// The handler of the gateway runs in another goroutine, so what the
+	// request was bound to is published under a lock.
+	var bound struct {
+		mu       sync.Mutex
+		provider schemas.ModelProvider
+		model    string
+	}
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := map[string]string{}
 		for name, values := range r.Header {
@@ -174,7 +179,10 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		boundProvider, boundModel, _ = req.GetRequestFields()
+		provider, model, _ := req.GetRequestFields()
+		bound.mu.Lock()
+		bound.provider, bound.model = provider, model
+		bound.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer gateway.Close()
@@ -203,6 +211,9 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	if lookupAuth != "Bearer token" {
 		t.Fatalf("the Controller lookup used authorization %q", lookupAuth)
 	}
+	bound.mu.Lock()
+	boundProvider, boundModel := bound.provider, bound.model
+	bound.mu.Unlock()
 	if boundProvider != "stub-account-a" || boundModel != "anything" {
 		t.Fatalf("the request was bound to %q/%q, want stub-account-a/anything", boundProvider, boundModel)
 	}
@@ -242,9 +253,9 @@ func TestGatewayConfigsNameThePluginTransportHeaders(t *testing.T) {
 // the plugin refuses it before the dispatch, and the Controller is not even
 // asked for anything.
 func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
-	var controllerCalls int
+	var controllerCalls atomic.Int32
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		controllerCalls++
+		controllerCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer controller.Close()
@@ -270,8 +281,8 @@ func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
 	if shortCircuit == nil || shortCircuit.Error == nil {
 		t.Fatal("a request without a decision identity was not refused")
 	}
-	if controllerCalls != 0 {
-		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls)
+	if controllerCalls.Load() != 0 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls.Load())
 	}
 }
 
