@@ -67,8 +67,12 @@ type resolved struct {
 	model      string
 	decisionID string
 	sessionID  string
-	started    time.Time
-	err        *schemas.BifrostError
+	// requestID is the identity of the request for the usage report. It is
+	// fixed when the decision is resolved, so every attempt of the same
+	// request carries the same identity.
+	requestID string
+	started   time.Time
+	err       *schemas.BifrostError
 }
 
 type resolvedKey struct{}
@@ -210,7 +214,10 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 
-	ctx.SetValue(resolvedKey{}, &resolved{provider: provider, model: model, decisionID: decisionID, sessionID: sessionID, started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{
+		provider: provider, model: model, decisionID: decisionID, sessionID: sessionID,
+		requestID: requestIdentity(ctx, decisionID), started: time.Now(),
+	})
 	req.SetProvider(provider)
 	req.SetModel(model)
 	req.SetFallbacks(nil)
@@ -498,11 +505,22 @@ func (p *Plugin) timeout() time.Duration {
 	return time.Duration(p.cfg.TimeoutSeconds * float64(time.Second))
 }
 
+// requestIdentity is the identity of the request: the one Bifrost supplies, or
+// a generated one that is fixed for the lifetime of the request. The fallback
+// is not regenerated per attempt: the Controller correlates the attempts of
+// one request by their identity.
+func requestIdentity(ctx *schemas.BifrostContext, decisionID string) string {
+	if id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string); id != "" {
+		return id
+	}
+	return fmt.Sprintf("%s-%d", decisionID, time.Now().UnixNano())
+}
+
 func requestID(ctx *schemas.BifrostContext, v *resolved) string {
 	if id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string); id != "" {
 		return id
 	}
-	return fmt.Sprintf("%s-%d", v.decisionID, time.Now().UnixNano())
+	return v.requestID
 }
 
 func attempt(ctx *schemas.BifrostContext) int {

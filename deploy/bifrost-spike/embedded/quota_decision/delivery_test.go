@@ -246,3 +246,41 @@ func TestUsageRedirectIsNotFollowed(t *testing.T) {
 		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
 	}
 }
+
+// A request without a request id of its own keeps one identity for all its
+// attempts: the Controller correlates the attempts of a request by it. The
+// attempt number is what tells the attempts apart.
+func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		payloads = append(payloads, payload)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{
+		provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a",
+		requestID: requestIdentity(ctx, "dec-a"), started: time.Now(),
+	})
+	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 1)
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("usage events = %d, want 2", len(payloads))
+	}
+	if payloads[0]["request_id"] == "" || payloads[0]["request_id"] != payloads[1]["request_id"] {
+		t.Fatalf("the attempts use different request ids: %v and %v", payloads[0]["request_id"], payloads[1]["request_id"])
+	}
+	if payloads[0]["attempt"] != float64(1) || payloads[1]["attempt"] != float64(2) {
+		t.Fatalf("the attempts are numbered %v and %v", payloads[0]["attempt"], payloads[1]["attempt"])
+	}
+}
