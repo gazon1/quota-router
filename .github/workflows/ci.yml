@@ -109,3 +109,32 @@ jobs:
           go-version-file: go.mod
       - name: Request-scoped alias handoff on the pinned LiteLLM image
         run: sh deploy/litellm-alias-slice/run-request-scoped-e2e.sh
+
+  bifrost-contract:
+    # The Bifrost spike ships a reference Codex Router hook and an embedded
+    # gateway hook. The two sides share one identity contract, so both are
+    # tested here on every change, including the pinned Codex Router revision
+    # the reference patch is written against.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: The cross-boundary contract
+        run: go test ./deploy/bifrost-spike/ -count=1
+      - name: The embedded gateway hook
+        working-directory: deploy/bifrost-spike/embedded
+        run: go test ./quota_decision/ -count=1
+      - name: The pinned Codex Router forwards the decision headers
+        # The pinned revision is the one the reference patch applies to. The
+        # checkout is the check: a router that stopped forwarding the extra
+        # headers fails the job instead of skipping the test.
+        run: |
+          git clone --filter=blob:none https://github.com/duolahypercho/codex-router.git /tmp/codex-router
+          git -C /tmp/codex-router checkout eb47686
+          CODEX_ROUTER_SRC=/tmp/codex-router node --test deploy/bifrost-spike/codex-router-hook.test.mjs

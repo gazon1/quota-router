@@ -129,9 +129,42 @@ test("two parallel sessions keep their own Controller decisions", async (t) => {
   assert.deepEqual(seen.sort(), ["sess-1", "sess-2"]);
 });
 
-test("unmanaged provider passes through without a Controller call", async () => {
+test("an explicitly unmanaged provider passes through without a Controller call", async (t) => {
+  await hookConfig(t, { unmanaged_providers: ["openai"] });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
   assert.deepEqual(result, { headers: {}, model: "" });
+});
+
+test("a provider that is in neither list fails closed", async (t) => {
+  await hookConfig(t, {
+    url: "http://127.0.0.1:1",
+    token: "t",
+    alias: "a",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "openai" }, headers: { "session-id": "s" }, payload: {} }),
+    /neither managed nor explicitly unmanaged/,
+  );
+});
+
+test("an unmanaged provider never reaches the Controller", async (t) => {
+  let calls = 0;
+  const controller = await listen((req, res) => {
+    calls += 1;
+    res.end("{}");
+  });
+  t.after(() => controller.close());
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "t",
+    alias: "a",
+    managed_providers: ["quota-bifrost-dyn"],
+    unmanaged_providers: ["openai"],
+  });
+  const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
+  assert.deepEqual(result, { headers: {}, model: "" });
+  assert.equal(calls, 0);
 });
 
 test("managed-looking provider without a managed list fails closed", async (t) => {

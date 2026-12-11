@@ -39,6 +39,7 @@ func TestFetchDecisionValidation(t *testing.T) {
 		{"zero version", http.StatusOK, decisionDoc{ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"negative version", http.StatusOK, decisionDoc{Version: -1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"published version", http.StatusOK, decisionDoc{Version: 42, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"version above the supported range", http.StatusOK, decisionDoc{Version: maxDecisionVersion + 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"future", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Minute), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"small clock skew", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
 		{"huge ttl", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: int((maxDecisionTTL + time.Hour).Seconds()), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},

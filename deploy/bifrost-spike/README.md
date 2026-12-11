@@ -19,11 +19,20 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `probe.py` | Multi-instance, retry, fallback and decision-reuse matrix |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
+| `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
 | `codex-router-dynamic-hook.patch` | Patches the pinned Codex Router revision with the hook |
 
 The decision identity travels in two HTTP headers: `x-quota-decision-id` and
 `x-quota-session-id`. They are the embedded plugin defaults, the reference
 hook emits them, and the example gateway configs do not rename them.
+
+The hook classifies every provider explicitly. A provider in
+`managed_providers` gets a Controller decision per dispatch; a provider in
+`unmanaged_providers` keeps the ordinary Codex Router path. A provider in
+neither list is refused before the dispatch, so a typo in the configuration
+cannot open the managed path. The lists come from the hook configuration file
+or from `QUOTA_ROUTER_MANAGED_PROVIDERS` and
+`QUOTA_ROUTER_UNMANAGED_PROVIDERS`.
 
 The contracts are covered by tests that do not need Docker or a provider:
 
@@ -37,6 +46,10 @@ cd deploy/bifrost-spike/embedded && go test ./quota_decision/
 # the cross-boundary contract: hook, patch and gateway configs agree
 go test ./deploy/bifrost-spike/
 ```
+
+The CI job `bifrost-contract` runs the three suites above and adds the pinned
+Codex Router revision the reference patch is written against, so the check
+that the router forwards the decision headers cannot be skipped.
 
 The embedded hook tests run during the image build with:
 

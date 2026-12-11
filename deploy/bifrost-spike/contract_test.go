@@ -29,6 +29,7 @@ func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 		`"` + sessionHeader + `"`,
 		"quotaDecision.headers",
 		"managed_providers",
+		"unmanaged_providers",
 		"could not determine the session",
 		"/v1/routing/select",
 		"/v1/alias/decisions/",
@@ -120,4 +121,28 @@ func TestHookFailsClosedForManagedProviders(t *testing.T) {
 	require.Contains(t, text, "QUOTA_ROUTER_MANAGED_PROVIDERS")
 	require.NotContains(t, text, "QUOTA_ROUTER_SESSION_ID")
 	require.NotRegexp(t, regexp.MustCompile(`fileConfig\.session_id`), text)
+}
+
+// Only an explicitly unmanaged provider may reach an upstream without a
+// Controller decision. A provider that is in neither list is refused before
+// the dispatch, so a typo in the configuration cannot open the managed path.
+func TestHookClassifiesEveryProviderExplicitly(t *testing.T) {
+	hook, err := os.ReadFile("codex-router-hook.mjs")
+	require.NoError(t, err)
+	text := string(hook)
+	require.Contains(t, text, "unmanaged_providers")
+	require.Contains(t, text, "QUOTA_ROUTER_UNMANAGED_PROVIDERS")
+	require.Contains(t, text, "neither managed nor explicitly unmanaged")
+
+	// The example configuration names both lists, so a deployment starts from
+	// a classification instead of discovering it at the first request.
+	var cfg struct {
+		Managed   []string `json:"managed_providers"`
+		Unmanaged []string `json:"unmanaged_providers"`
+	}
+	data, err := os.ReadFile("codex-router-hook.config.example.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &cfg))
+	require.NotEmpty(t, cfg.Managed)
+	require.NotEmpty(t, cfg.Unmanaged)
 }

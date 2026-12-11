@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,9 +26,12 @@ const (
 	defaultSessionHeader  = "x-quota-session-id"
 	defaultTimeout        = 5 * time.Second
 	// minDecisionVersion is the lowest decision-document version this hook
-	// understands. The Controller publishes a monotonic version per decision,
-	// so every version from this one up is supported.
+	// understands. The Controller publishes the version as the monotonic id of
+	// the routing decision, so the supported range is "a positive id that fits
+	// in int32". Anything outside that range is a document this hook cannot
+	// interpret, and it is refused instead of being half-understood.
 	minDecisionVersion = 1
+	maxDecisionVersion = math.MaxInt32
 	maxDecisionTTL     = 24 * time.Hour
 	maxClockSkew       = 5 * time.Second
 )
@@ -71,7 +75,11 @@ type usageState struct {
 	mu        sync.Mutex
 	delivered map[int]bool
 	failed    map[int]bool
+	inflight  map[int]bool
 }
+
+// usageStateMu guards the creation of the per-request usage state.
+var usageStateMu sync.Mutex
 
 type usageDelivery struct {
 	Delivered bool
@@ -237,7 +245,7 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	if doc.DecisionID != id || doc.SessionID != session {
 		return decisionDoc{}, fmt.Errorf("quota decision identity mismatch")
 	}
-	if doc.Version < minDecisionVersion {
+	if doc.Version < minDecisionVersion || doc.Version > maxDecisionVersion {
 		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported version %d", doc.Version)
 	}
 	now := time.Now()
@@ -274,12 +282,20 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 
 	attemptNo := attempt(ctx)
 	state := p.usageState(ctx)
+	// The attempt is reserved under one lock before the delivery starts: two
+	// concurrent callbacks for the same attempt must not both post the event.
 	state.mu.Lock()
-	if state.delivered[attemptNo] || state.failed[attemptNo] {
+	if state.delivered[attemptNo] || state.failed[attemptNo] || state.inflight[attemptNo] {
 		state.mu.Unlock()
 		return
 	}
+	state.inflight[attemptNo] = true
 	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		delete(state.inflight, attemptNo)
+		state.mu.Unlock()
+	}()
 
 	prompt, completion := extractUsage(resp)
 	report := map[string]any{
@@ -342,7 +358,15 @@ func (p *Plugin) usageState(ctx *schemas.BifrostContext) *usageState {
 	if state, _ := ctx.Value(usageStateKey{}).(*usageState); state != nil {
 		return state
 	}
-	state := &usageState{delivered: map[int]bool{}, failed: map[int]bool{}}
+	// Two concurrent callbacks for one request must end up on the same state:
+	// the context lookup and the creation are one critical section, otherwise
+	// each callback would own its own state and post the same event twice.
+	usageStateMu.Lock()
+	defer usageStateMu.Unlock()
+	if state, _ := ctx.Value(usageStateKey{}).(*usageState); state != nil {
+		return state
+	}
+	state := &usageState{delivered: map[int]bool{}, failed: map[int]bool{}, inflight: map[int]bool{}}
 	ctx.SetValue(usageStateKey{}, state)
 	return state
 }

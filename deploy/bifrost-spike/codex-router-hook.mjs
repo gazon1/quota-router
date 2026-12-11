@@ -10,9 +10,10 @@ import { readFileSync } from "node:fs";
 export const DECISION_HEADER = "x-quota-decision-id";
 export const SESSION_HEADER = "x-quota-session-id";
 
-// A provider whose id starts with this prefix belongs to the managed path.
-// It is the safety net for a missing managed-provider list: a managed provider
-// must never reach its upstream without a Controller decision.
+// A provider whose id starts with this prefix belongs to the managed path by
+// convention. It is the safety net for a missing managed-provider list: a
+// managed provider must never reach its upstream without a Controller
+// decision.
 const MANAGED_PREFIX = "quota-";
 
 function readHookConfig() {
@@ -25,18 +26,32 @@ function readHookConfig() {
   }
 }
 
-// managedProviders is the explicit list of provider ids whose dispatch goes
-// through the Go Controller. There is no implicit fallback to "all providers":
-// an unmanaged provider keeps the ordinary Codex Router path.
-function managedProviders(fileConfig) {
-  const fromFile = Array.isArray(fileConfig.managed_providers)
-    ? fileConfig.managed_providers.map((value) => String(value).trim()).filter(Boolean)
+// providerList reads one explicit list of provider ids from the hook config
+// and from the environment. Both sources are explicit: there is no implicit
+// "everything else" bucket.
+function providerList(fileConfig, key, envName) {
+  const fromFile = Array.isArray(fileConfig[key])
+    ? fileConfig[key].map((value) => String(value).trim()).filter(Boolean)
     : [];
-  const fromEnv = String(process.env.QUOTA_ROUTER_MANAGED_PROVIDERS || "")
+  const fromEnv = String(process.env[envName] || "")
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
   return [...new Set([...fromEnv, ...fromFile])];
+}
+
+// managedProviders is the explicit list of provider ids whose dispatch goes
+// through the Go Controller.
+function managedProviders(fileConfig) {
+  return providerList(fileConfig, "managed_providers", "QUOTA_ROUTER_MANAGED_PROVIDERS");
+}
+
+// unmanagedProviders is the explicit list of provider ids that keep the
+// ordinary Codex Router path. A provider that is in neither list is refused:
+// only an explicitly unmanaged provider may reach an upstream without a
+// Controller decision.
+function unmanagedProviders(fileConfig) {
+  return providerList(fileConfig, "unmanaged_providers", "QUOTA_ROUTER_UNMANAGED_PROVIDERS");
 }
 
 // sessionID reads the identity of the request itself. There is no static
@@ -78,6 +93,7 @@ function fail(status, message) {
 export async function acquireQuotaDecision({ provider, headers, payload, signal }) {
   const fileConfig = readHookConfig();
   const managed = managedProviders(fileConfig);
+  const unmanaged = unmanagedProviders(fileConfig);
   const providerID = String(provider?.id || "");
   if (!providerID) {
     fail(503, "quota-router hook could not determine the outbound provider id");
@@ -85,6 +101,9 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
   if (!managed.includes(providerID)) {
     if (providerID.startsWith(MANAGED_PREFIX)) {
       fail(503, `managed provider ${providerID} is not in the quota-router managed list`);
+    }
+    if (!unmanaged.includes(providerID)) {
+      fail(503, `provider ${providerID} is neither managed nor explicitly unmanaged for quota-router`);
     }
     // A genuinely unmanaged provider keeps the ordinary Codex Router path.
     return { headers: {}, model: "" };

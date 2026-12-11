@@ -118,18 +118,24 @@ The hook flow:
    and a contract test fails if the hook, the patch or a config drifts apart.
 2. Call `GET /v1/alias/decisions/{id}?session_id=...` on quota-controller with a
    bounded timeout and no retry.
-3. Verify `decision_id`, `session_id`, `observed_at`, `max_age_seconds` and
-   `chosen_deployment`.
+3. Verify `decision_id`, `session_id`, `version`, `observed_at`,
+   `max_age_seconds` and `chosen_deployment`. The supported version range is
+   `1..2^31-1`: the Controller publishes the version as the monotonic id of
+   the routing decision, so the range accepts every id the Controller can
+   issue and refuses a document outside it.
 4. Rewrite the Bifrost request to the Go-selected provider instance/model and
    clear request fallbacks.
 5. Fail closed before dispatch if anything is missing, invalid, stale,
    mismatched or outside the managed provider prefix.
 
-The dynamic hook fails closed for managed providers when its managed-provider
-list, Controller URL/token/alias, or real request session is missing. It does
-not use a static session fallback: the session id comes from the request, so
-two concurrent sessions keep their own Controller decisions. An unmanaged
-provider keeps the ordinary Codex Router path without calling the Controller.
+The dynamic hook classifies every provider explicitly. A provider in the
+managed list gets a Controller decision per dispatch and fails closed when
+that list, the Controller URL/token/alias, or the real request session is
+missing. A provider in the unmanaged list keeps the ordinary Codex Router
+path without calling the Controller. A provider in neither list is refused
+before the dispatch, so a configuration typo cannot open the managed path. The
+hook does not use a static session fallback: the session id comes from the
+request, so two concurrent sessions keep their own Controller decisions.
 
 The hook does not maintain quota snapshots, route leases, selector state or a
 latest-decision cache.
