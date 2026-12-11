@@ -430,7 +430,7 @@ The published digest above is the last image that was pushed and pulled back
 by digest. It was built before the decision document gained its explicit
 `document_version`, so it refuses every current decision and must not be used
 to run traffic. The image of the current source was rebuilt locally
-(`sha256:399482a1cb1d40d737b74a24ddc0aaad8554cd1ce4cb63fdfa1f5d53161a67d7`,
+(`sha256:4ec6722ac10fe2465b2a06a1872e624db0395a7c76ef6a33f477e733e21ac0db`,
 the embedded hook tests pass inside that build), but its upload could not be
 completed: the temporary registry stopped answering the blob and manifest
 endpoints from the build host. The published evidence therefore names a stale

@@ -216,3 +216,33 @@ func TestUsageExtractionMatrix(t *testing.T) {
 		})
 	}
 }
+
+// A redirect is not a delivery. The usage client does not follow the Location
+// header, so a 3xx answer of the usage endpoint stays a failed delivery and
+// the redirect target is never asked.
+func TestUsageRedirectIsNotFollowed(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer target.Close()
+
+	var originCalls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		http.Redirect(w, r, target.URL, http.StatusMovedPermanently)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if originCalls.Load() != 1 {
+		t.Fatalf("usage endpoint requests = %d, want 1", originCalls.Load())
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("the redirect target was asked %d times", targetCalls.Load())
+	}
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if delivery.Delivered || !delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	}
+}

@@ -96,6 +96,11 @@ type Plugin struct {
 	// clock is the source of the current time. It is a field so that the
 	// freshness boundary can be tested exactly instead of approximately.
 	clock func() time.Time
+	// usageClient is the client of the usage delivery. It never follows a
+	// redirect: a redirect is a failed delivery, not a delivery to the place
+	// the redirect points at.
+	usageClient *http.Client
+	usageOnce   sync.Once
 }
 
 func resolveSecret(name, value string) (string, error) {
@@ -161,8 +166,13 @@ func Init(raw any) (schemas.BasePlugin, error) {
 		return nil, fmt.Errorf("usage_token is required unless allow_unauthenticated_usage is true")
 	}
 	return &Plugin{
-		cfg:    cfg,
-		client: &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds * float64(time.Second))},
+		cfg: cfg,
+		client: &http.Client{
+			Timeout: time.Duration(cfg.TimeoutSeconds * float64(time.Second)),
+			// A redirect is not the Controller: the lookup stays on the
+			// configured host instead of following a Location header.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}, nil
 }
 
@@ -445,7 +455,7 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		if p.cfg.UsageToken != "" {
 			req.Header.Set("Authorization", "Bearer "+p.cfg.UsageToken)
 		}
-		resp, err := p.client.Do(req)
+		resp, err := p.usageHTTPClient().Do(req)
 		if err != nil {
 			cancel()
 			if i+1 < attempts {
@@ -470,6 +480,18 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		return false, true
 	}
 	return false, true
+}
+
+// usageHTTPClient returns the client of the usage delivery. It is a copy
+// of the plugin client that refuses to follow redirects, so a 3xx answer of
+// the usage endpoint stays a failed delivery.
+func (p *Plugin) usageHTTPClient() *http.Client {
+	p.usageOnce.Do(func() {
+		clone := *p.client
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		p.usageClient = &clone
+	})
+	return p.usageClient
 }
 
 func (p *Plugin) timeout() time.Duration {

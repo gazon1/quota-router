@@ -8,11 +8,11 @@
   "ttl_hours": 24,
   "ghcr_push": "denied: token lacks write:packages scope",
   "current_source_build": {
-    "local_manifest_list_digest": "sha256:399482a1cb1d40d737b74a24ddc0aaad8554cd1ce4cb63fdfa1f5d53161a67d7",
-    "local_image_id": "sha256:d37293a96e6bc8f2715372fb786af3252d62bd3051dd0258e3e36ec519b916e6",
-    "size_bytes": 492405808,
-    "built_at": "2026-12-11T04:30:06+03:00",
-    "contains": "the explicit document_version of the decision document, the bounded TTL and the strict future-timestamp refusal",
+    "local_manifest_list_digest": "sha256:4ec6722ac10fe2465b2a06a1872e624db0395a7c76ef6a33f477e733e21ac0db",
+    "local_image_id": "sha256:4ec6722ac10fe2465b2a06a1872e624db0395a7c76ef6a33f477e733e21ac0db",
+    "size_bytes": 492421994,
+    "built_at": "2026-12-11T05:52:28+03:00",
+    "contains": "the explicit document_version of the decision document, the bounded TTL, the strict future-timestamp refusal and the redirect-free usage delivery",
     "published": false,
     "publish_error": "the ttl.sh blob and manifest endpoints time out from the build host (15 retries, HEAD and GET); the upload of the current build could not be completed"
   },
