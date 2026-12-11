@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -543,68 +544,19 @@ func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
 	}
 
 	// The production code of the plugin has exactly one usage writer and
-	// exactly one decision lookup. The check is on the shape of the code and
-	// not on the text of it, so a request that is built in another way is seen
-	// as well.
-	paths := readProductionPaths(t)
+	// exactly one decision lookup. The shape of the code is checked in the
+	// architecture test of the package, and the behaviour of the writer is
+	// checked by the delivery tests: here the gateway itself is checked, so
+	// the plugin of the deployment is the only writer of the usage.
+	writers := []string{}
+	for name, text := range productionFunctions(t) {
+		if httpCall.MatchString(text) {
+			writers = append(writers, name)
+		}
+	}
+	sort.Strings(writers)
 	want := []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage"}
-	if got := sortedKeys(paths.builders); !equalStrings(got, want) {
-		t.Fatalf("the declarations that build a request are %v, want %v", got, want)
+	if strings.Join(writers, ", ") != strings.Join(want, ", ") {
+		t.Fatalf("the declarations that send a request are %v, want %v", writers, want)
 	}
-	if got := sortedKeys(paths.senders); !equalStrings(got, want) {
-		t.Fatalf("the declarations that send a request are %v, want %v", got, want)
-	}
-	if got := sortedKeys(paths.usageReaders); !equalStrings(got, []string{"config.go:Init", "delivery.go:(*Plugin).postUsage", "usage.go:(*Plugin).reportUsage"}) {
-		t.Fatalf("the declarations that read the usage endpoint are %v", got)
-	}
-	if got := sortedKeys(paths.controllerUsers); !equalStrings(got, []string{"config.go:Init", "decision.go:(*Plugin).fetch"}) {
-		t.Fatalf("the declarations that read the controller endpoint are %v", got)
-	}
-}
-
-// productionPaths is what the production code of the package does with the
-// network: the declarations that build a request of net/http, the ones that
-// send one and the ones that read one of the two endpoints of the plugin.
-type productionPaths struct {
-	builders        map[string]bool
-	senders         map[string]bool
-	usageReaders    map[string]bool
-	controllerUsers map[string]bool
-}
-
-// readProductionPaths reads the production files of the package and says
-// where the requests of the gateway are built and sent. The names of the
-// calls are resolved to the functions they really are, so a client of another
-// package is not a request of net/http and a request is seen no matter how the
-// receiver of the call is named.
-func readProductionPaths(t *testing.T) productionPaths {
-	t.Helper()
-	analysis, err := analyzePackage(productionSources(t))
-	if err != nil {
-		t.Fatalf("read the package: %v", err)
-	}
-	if err := completenessError(analysis); err != nil {
-		t.Fatalf("the analysis could not settle the package: %v", err)
-	}
-	paths := productionPaths{
-		builders:        map[string]bool{},
-		senders:         map[string]bool{},
-		usageReaders:    map[string]bool{},
-		controllerUsers: map[string]bool{},
-	}
-	for declaration, names := range analysis.httpFuncs {
-		if names["NewRequest"] || names["NewRequestWithContext"] {
-			paths.builders[declaration] = true
-		}
-		if names["Do"] || names["Get"] || names["Head"] || names["Post"] || names["PostForm"] || names["RoundTrip"] {
-			paths.senders[declaration] = true
-		}
-	}
-	for declaration := range analysis.usageReaders {
-		paths.usageReaders[declaration] = true
-	}
-	for declaration := range analysis.controllerReaders {
-		paths.controllerUsers[declaration] = true
-	}
-	return paths
 }

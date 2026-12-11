@@ -139,10 +139,12 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 // ambiguous, and it is never reported as a failure before the first token,
 // which would claim that the provider served nothing.
 //
-// A failure that carries an answer, a request that Bifrost refused before the
-// dispatch and a request that Bifrost dropped all prove that the provider did
-// not work on the request, so they are a failure before the first token. A
-// cancellation is a cancellation: the caller stopped the attempt.
+// A refusal of the request proves that the provider did not work on it: the
+// request was rejected before any work, so the attempt is a failure before the
+// first token. Not every answer is such a refusal. A server error of the
+// provider is an answer of a request that the provider may have worked on
+// already, so it proves nothing about the spend of the attempt and stays
+// ambiguous. A cancellation is a cancellation: the caller stopped the attempt.
 func classify(err *schemas.BifrostError, streamEnd bool) (outcome string, streamState string, class string) {
 	if err == nil {
 		if streamEnd {
@@ -164,7 +166,7 @@ func classify(err *schemas.BifrostError, streamEnd bool) (outcome string, stream
 		// The caller stopped the attempt: no failure class applies to it.
 		return outcomeCancelled, "not_streamed", ""
 	}
-	if answered(err) {
+	if refusedBeforeWork(err) {
 		return outcomeFailedBeforeFirstToken, "not_streamed", reportedClass(err)
 	}
 	// Nothing in the failure proves that the provider did not work on the
@@ -218,11 +220,23 @@ func reportedClass(err *schemas.BifrostError) string {
 	return class
 }
 
-// answered reports whether the failure carries an answer: a status that the
-// provider or Bifrost answered the request with. A request that was answered
-// and refused was not worked on, so the attempt is a failure and not a maybe.
-func answered(err *schemas.BifrostError) bool {
-	return err != nil && err.StatusCode != nil
+// refusedBeforeWork reports whether the failure proves that the provider did
+// not work on the request.
+//
+// A client error is a refusal of the request itself: a rejected credential, a
+// malformed request, a rate limit. The provider answers such a request
+// without serving it, so the attempt is a failure before the first token.
+//
+// A server error is not a proof. The provider may have worked on the request
+// and failed afterwards, and the work it did may have cost. Such a failure is
+// reported as ambiguous, because an accounting that claims the provider
+// served nothing hides the spend of an attempt that really happened.
+func refusedBeforeWork(err *schemas.BifrostError) bool {
+	if err == nil || err.StatusCode == nil {
+		return false
+	}
+	status := *err.StatusCode
+	return status >= http.StatusBadRequest && status < http.StatusInternalServerError
 }
 
 // wireType is the type of the error as the layer that produced it stamped it.

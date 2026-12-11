@@ -312,7 +312,10 @@ func TestAFailedAttemptIsReportedWithoutCounts(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())
 	}
-	if last.get()["outcome"] != "FAILED_BEFORE_FIRST_TOKEN" || last.get()["error_class"] != "provider_error" {
+	// A server error of the provider is not a proof that the provider did not
+	// work on the request, so the attempt stays a maybe. The class of the
+	// failure is still reported, so that the Controller can see what happened.
+	if last.get()["outcome"] != "AMBIGUOUS" || last.get()["error_class"] != "provider_error" {
 		t.Fatalf("usage payload = %#v", last.get())
 	}
 	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {

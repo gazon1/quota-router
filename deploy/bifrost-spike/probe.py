@@ -53,7 +53,10 @@ def chat(decision, session, body=None, stream=False, timeout=15):
     }
     if stream:
         payload["stream"] = True
-    headers = {"x-quota-decision-id": decision, "x-quota-session-id": session}
+    # The transport headers of the identity contract of the gateway. They are
+    # the names the example config of the gateway names, so the proof and the
+    # gateway cannot disagree about them.
+    headers = {"x-qr-did": decision, "x-qr-sid": session}
     return http("POST", GATEWAY + "/v1/chat/completions", payload, headers, timeout)
 
 

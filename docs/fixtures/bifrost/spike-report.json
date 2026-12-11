@@ -201,7 +201,7 @@
           "attempt": 1,
           "input_tokens": null,
           "output_tokens": null,
-          "outcome": "FAILED_BEFORE_FIRST_TOKEN",
+          "outcome": "AMBIGUOUS",
           "stream_state": "not_streamed"
         }
       ]

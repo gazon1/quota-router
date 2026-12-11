@@ -48,9 +48,11 @@ The hook is configured by one JSON file and by the environment:
 | `QUOTA_ROUTER_TIMEOUT_MS` | yes | - | Deadline of one Controller call, 5000 ms by default |
 
 The deadline of the Controller call is bounded and the cancellation of the
-client stops it, so a hung Controller cannot hold a dispatch. A configuration
-that cannot be read or parsed is reported with its reason instead of becoming
-an empty configuration.
+client stops it, so a hung Controller cannot hold a dispatch. The deadline
+covers the whole answer of the Controller, the body included: a Controller
+that sends the headers and then hangs on the body is not waited for either. A
+configuration that cannot be read or parsed is reported with its reason
+instead of becoming an empty configuration.
 
 The hook classifies every provider explicitly. A provider in
 `managed_providers` gets a Controller decision per dispatch; a provider in
@@ -59,6 +61,13 @@ neither list is refused before the dispatch, so a typo in the configuration
 cannot open the managed path. The lists come from the hook configuration file
 or from `QUOTA_ROUTER_MANAGED_PROVIDERS` and
 `QUOTA_ROUTER_UNMANAGED_PROVIDERS`.
+
+The decision is acquired before the dispatch of a generic provider reaches its
+upstream, and the websocket transport of a managed provider is refused before
+the connection is opened. The identity of the decision travels in the headers
+of an HTTP request, and a websocket handshake has no place for them yet, so a
+managed websocket request is refused instead of reaching an upstream without a
+decision. The websocket transport of an unmanaged provider is untouched.
 
 The usage event of one provider attempt is delivered to the Controller by the
 embedded plugin alone. The contract of the delivery is explicit:
@@ -78,6 +87,14 @@ embedded plugin alone. The contract of the delivery is explicit:
   number of times with the same request id, the same attempt and the same
   payload, and every other failure is terminal and never reported as
   delivered.
+
+The outcome of a failed attempt says what is known about it. A refusal of the
+request (a client error of the provider) is a failure before the first token:
+the provider rejected the request before it worked on it. A server error of the
+provider is ambiguous: the provider may have worked on the request before it
+failed, and such an attempt proves nothing about the spend. A timeout and a
+broken connection are ambiguous as well, an interrupted stream is a partial
+stream, and a cancelled attempt is a cancellation.
 
 The contracts are covered by tests that do not need Docker or a provider:
 

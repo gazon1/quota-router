@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { acquireQuotaDecision, DECISION_HEADER, SESSION_HEADER } from "./codex-router-hook.mjs";
+import {
+  acquireQuotaDecision,
+  DECISION_HEADER,
+  refuseUnsupportedManagedTransport,
+  SESSION_HEADER,
+} from "./codex-router-hook.mjs";
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -268,7 +273,7 @@ test("the turn metadata wins over the identity headers", async (t) => {
 test("an explicitly unmanaged provider passes through without a Controller call", async (t) => {
   await hookConfig(t, { unmanaged_providers: ["openai"] });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
-  assert.deepEqual(result, { headers: {} });
+  assert.deepEqual(result, { headers: {}, managed: false });
 });
 
 test("a provider that is in neither list fails closed", async (t) => {
@@ -299,7 +304,7 @@ test("an unmanaged provider never reaches the Controller", async (t) => {
     unmanaged_providers: ["openai"],
   });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
-  assert.deepEqual(result, { headers: {} });
+  assert.deepEqual(result, { headers: {}, managed: false });
   assert.equal(calls, 0);
 });
 
@@ -442,6 +447,43 @@ test("a hung Controller does not hold the dispatch", async (t) => {
     acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
     /did not get a routing decision within 200ms/,
   );
+});
+
+// The deadline of the hook covers the whole answer of the Controller, not
+// only the moment its headers arrive. A Controller that sends the headers and
+// then hangs on the body must not hold the dispatch for as long as the client
+// is willing to wait.
+test("a Controller that hangs on the body does not hold the dispatch", async (t) => {
+  const sockets = [];
+  const controller = await listen((req, res) => {
+    sockets.push(req.socket);
+    // The headers of the answer arrive, the body never ends.
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write('{"decision":{"decision_id":"dec-a"');
+  });
+  t.after(() => {
+    controller.close();
+    for (const socket of sockets) socket.destroy();
+  });
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  process.env.QUOTA_ROUTER_TIMEOUT_MS = "200";
+
+  const started = Date.now();
+  await assert.rejects(
+    acquireQuotaDecision({ provider: { id: "quota-bifrost-dyn" }, headers: { "session-id": "sess-a" }, payload: {} }),
+    /did not get a routing decision within 200ms/,
+  );
+  // The hook waited for the deadline and not for the body of the answer.
+  const elapsed = Date.now() - started;
+  if (elapsed > 3000) {
+    assert.fail(`the hook waited ${elapsed}ms for the body of the answer`);
+  }
 });
 
 // The cancellation of the client stops the call to the Controller as well.
@@ -751,6 +793,79 @@ function managedGenericHeadersSource(patched) {
   return patched.slice(start, end);
 }
 
+// The dispatch of the patched router, executed with the reference hook. The
+// state of the run is published, so a test can see what the dispatch reached:
+// the upstream request, the websocket connection or nothing at all.
+async function patchedDispatch(patched) {
+  const upstreamHeaders = await pinnedUpstreamHeaders(process.env.CODEX_ROUTER_SRC, patched);
+  const block = dispatchBlock(patched);
+  const state = {
+    upstreamCalls: 0,
+    upstreamHeaders: null,
+    upstreamBody: null,
+    wsCalls: 0,
+    relayed: 0,
+  };
+  const dispatch = new Function(
+    "acquireQuotaDecision",
+    "refuseUnsupportedManagedTransport",
+    "acquireGenericWebSocketResponses",
+    "relayUpstreamResponse",
+    "normalized",
+    "request",
+    "response",
+    "controller",
+    "requestGenericProvider",
+    "upstreamHeaders",
+    "route",
+    "requestUrl",
+    "startedAt",
+    "Buffer",
+    `${managedGenericHeadersSource(patched)}\nreturn (async () => { ${block} })();`,
+  );
+  const hook = await import("./codex-router-hook.mjs");
+  const call = ({
+    provider = { id: "quota-bifrost-dyn" },
+    headers = { "session-id": "sess-a" },
+    route = "/chat/completions",
+  } = {}) => {
+    // The state belongs to one dispatch: a refused dispatch is counted on its
+    // own, not on the dispatch that ran before it.
+    state.upstreamCalls = 0;
+    state.upstreamHeaders = null;
+    state.upstreamBody = null;
+    state.wsCalls = 0;
+    state.relayed = 0;
+    return dispatch(
+      hook.acquireQuotaDecision,
+      hook.refuseUnsupportedManagedTransport,
+      async () => {
+        state.wsCalls += 1;
+        return { result: {} };
+      },
+      async () => {
+        state.relayed += 1;
+      },
+      { provider, body: Buffer.from(JSON.stringify({ model: "alias-name" })), payload: {} },
+      { headers, method: "POST" },
+      {},
+      { signal: undefined },
+      async (_id, _url, init) => {
+        state.upstreamCalls += 1;
+        state.upstreamHeaders = init.headers;
+        state.upstreamBody = init.body;
+        return { response: {}, dispatcher: null };
+      },
+      upstreamHeaders,
+      route,
+      new URL(`http://upstream/v1${route}`),
+      Date.now(),
+      Buffer,
+    );
+  };
+  return { call, state };
+}
+
 test("the patched dispatch hands the decision headers to the upstream request", async (t) => {
   const patched = await patchedDispatchSource(t);
   if (!patched) return;
@@ -775,64 +890,26 @@ test("the patched dispatch hands the decision headers to the upstream request", 
     managed_providers: ["quota-bifrost-dyn"],
   });
 
-  let upstreamCalls = 0;
-  let upstreamHeadersSeen = null;
-  let upstreamBody = null;
-  const block = dispatchBlock(patched);
-  // The headers of the outbound request are built by the header construction
-  // of the pinned router itself, taken from the patched file and bound to the
-  // real modules of the pinned checkout.
-  const upstreamHeaders = await pinnedUpstreamHeaders(process.env.CODEX_ROUTER_SRC, patched);
-  const dispatch = new Function(
-    "acquireQuotaDecision", "managedGenericHeaders", "normalized", "request", "response", "controller",
-    "requestGenericProvider", "upstreamHeaders", "route", "requestUrl", "Buffer",
-    `${managedGenericHeadersSource(patched)}\nreturn (async () => { ${block} })();`,
-  );
-
-  const run = async (providerID, headers = { "session-id": "sess-a" }) => {
-    upstreamCalls = 0;
-    upstreamHeadersSeen = null;
-    upstreamBody = null;
-    const { acquireQuotaDecision } = await import("./codex-router-hook.mjs");
-    const call = dispatch(
-      acquireQuotaDecision,
-      new Function(`return (${managedGenericHeadersSource(patched)});`)(),
-      { provider: { id: providerID }, body: Buffer.from(JSON.stringify({ model: "alias-name" })), payload: {} },
-      { headers, method: "POST" },
-      {},
-      { signal: undefined },
-      async (_id, _url, init) => {
-        upstreamCalls += 1;
-        upstreamHeadersSeen = init.headers;
-        upstreamBody = init.body;
-        return { response: {}, dispatcher: null };
-      },
-      upstreamHeaders,
-      "http://upstream",
-      new URL("http://upstream/v1/chat/completions"),
-      Buffer,
-    );
-    return call;
-  };
+  const { call, state } = await patchedDispatch(patched);
 
   // A managed provider: the decision headers reach the upstream request and the
   // model of the request is left to the gateway, which reads the decision
   // document of the Controller itself.
-  await run("quota-bifrost-dyn");
-  if (upstreamCalls !== 1) {
-    assert.fail(`the upstream was called ${upstreamCalls} times, want 1`);
+  await call();
+  if (state.upstreamCalls !== 1) {
+    assert.fail(`the upstream was called ${state.upstreamCalls} times, want 1`);
   }
-  if (upstreamHeadersSeen[DECISION_HEADER] !== "dec-a" || upstreamHeadersSeen[SESSION_HEADER] !== "sess-a") {
-    assert.fail(`the upstream request headers are ${JSON.stringify(upstreamHeadersSeen)}`);
+  if (state.upstreamHeaders[DECISION_HEADER] !== "dec-a" || state.upstreamHeaders[SESSION_HEADER] !== "sess-a") {
+    assert.fail(`the upstream request headers are ${JSON.stringify(state.upstreamHeaders)}`);
   }
   // The session of the caller stays in the router: the generic provider
   // boundary refuses it, and the gateway gets the identity of the decision
   // in the transport headers of the hook.
-  if (upstreamHeadersSeen["session-id"] !== undefined) {
-    assert.fail(`the session of the caller reached the upstream request: ${JSON.stringify(upstreamHeadersSeen)}`);
+  if (state.upstreamHeaders["session-id"] !== undefined) {
+    assert.fail(`the session of the caller reached the upstream request: ${JSON.stringify(state.upstreamHeaders)}`);
   }
-  if (JSON.parse(upstreamBody.toString("utf8")).model !== "alias-name") {
-    assert.fail(`the upstream request body is ${upstreamBody.toString("utf8")}`);
+  if (JSON.parse(state.upstreamBody.toString("utf8")).model !== "alias-name") {
+    assert.fail(`the upstream request body is ${state.upstreamBody.toString("utf8")}`);
   }
   // One Controller call per dispatch: the routing decision. The decision
   // document is not fetched twice.
@@ -850,12 +927,135 @@ test("the patched dispatch hands the decision headers to the upstream request", 
     ["a managed provider without a session", "quota-bifrost-dyn", {}, /could not determine the session/],
   ];
   for (const [name, providerID, headers, expected] of refused) {
-    await assert.rejects(run(providerID, headers), expected, name);
-    if (upstreamCalls !== 0) {
-      assert.fail(`${name} reached the upstream ${upstreamCalls} times`);
+    await assert.rejects(call({ provider: { id: providerID }, headers }), expected, name);
+    if (state.upstreamCalls !== 0) {
+      assert.fail(`${name} reached the upstream ${state.upstreamCalls} times`);
     }
   }
   if (controllerCalls !== controllerCallsBefore) {
     assert.fail(`a refused request asked the Controller ${controllerCalls - controllerCallsBefore} times`);
   }
+});
+
+// The websocket transport of a managed provider is refused before the
+// connection to the upstream is opened. The identity of the decision travels
+// in the headers of an HTTP request, and a websocket handshake has no place
+// for it yet, so a managed websocket request may not reach an upstream.
+test("a managed websocket provider is refused before the upstream is opened", async (t) => {
+  const patched = await patchedDispatchSource(t);
+  if (!patched) return;
+
+  let controllerCalls = 0;
+  const controller = await listen((req, res) => {
+    controllerCalls += 1;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision: { decision_id: "dec-a", selected_alias: "free-coding" } }));
+  });
+  t.after(() => controller.close());
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  const { call, state } = await patchedDispatch(patched);
+  await assert.rejects(
+    call({
+      provider: { id: "quota-bifrost-dyn", transport: "websocket", protocol: "openai-responses" },
+      route: "/responses",
+    }),
+    /does not support the websocket transport/,
+  );
+  // No websocket connection and no HTTP request: the refusal happens before
+  // the dispatch reaches an upstream.
+  assert.equal(state.wsCalls, 0);
+  assert.equal(state.upstreamCalls, 0);
+  // The decision of the Controller was acquired before the refusal, so the
+  // managed request is known to the Controller even though it never reaches
+  // an upstream.
+  assert.equal(controllerCalls, 1);
+});
+
+// An unmanaged provider keeps the ordinary path of the router: its websocket
+// transport works as it did before the hook.
+test("an unmanaged websocket provider keeps the ordinary path", async (t) => {
+  const patched = await patchedDispatchSource(t);
+  if (!patched) return;
+
+  let controllerCalls = 0;
+  const controller = await listen((req, res) => {
+    controllerCalls += 1;
+    res.end("{}");
+  });
+  t.after(() => controller.close());
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+    unmanaged_providers: ["openai"],
+  });
+
+  const { call, state } = await patchedDispatch(patched);
+  await call({
+    provider: { id: "openai", transport: "websocket", protocol: "openai-responses" },
+    route: "/responses",
+  });
+  // The websocket connection was opened and its answer was relayed, and the
+  // Controller was not asked: an unmanaged provider needs no decision.
+  assert.equal(state.wsCalls, 1);
+  assert.equal(state.relayed, 1);
+  assert.equal(state.upstreamCalls, 0);
+  assert.equal(controllerCalls, 0);
+});
+
+// No managed websocket request reaches an upstream without a decision: both
+// the refusal of the hook and the refusal of the transport happen before the
+// connection to an upstream is opened.
+test("no managed websocket request reaches an upstream without a decision", async (t) => {
+  const patched = await patchedDispatchSource(t);
+  if (!patched) return;
+
+  const sockets = [];
+  const controller = await listen((req, res) => {
+    sockets.push(req.socket);
+    // The request is received and never answered.
+  });
+  t.after(() => {
+    controller.close();
+    for (const socket of sockets) socket.destroy();
+  });
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  process.env.QUOTA_ROUTER_TIMEOUT_MS = "200";
+
+  const { call, state } = await patchedDispatch(patched);
+  // A managed provider whose decision the Controller does not give: the
+  // dispatch is refused and no websocket connection is opened.
+  await assert.rejects(
+    call({
+      provider: { id: "quota-bifrost-dyn", transport: "websocket", protocol: "openai-responses" },
+      route: "/responses",
+    }),
+    /did not get a routing decision within 200ms/,
+  );
+  assert.equal(state.wsCalls, 0);
+  assert.equal(state.upstreamCalls, 0);
+
+  // A managed-looking provider that is not in the managed list: the refusal of
+  // the hook happens before the decision and before the connection.
+  await assert.rejects(
+    call({
+      provider: { id: "quota-bifrost-other", transport: "websocket", protocol: "openai-responses" },
+      route: "/responses",
+    }),
+    /not in the quota-router managed list/,
+  );
+  assert.equal(state.wsCalls, 0);
+  assert.equal(state.upstreamCalls, 0);
 });

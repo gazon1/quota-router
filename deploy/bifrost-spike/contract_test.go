@@ -133,6 +133,36 @@ func TestPatchKeepsTheCallerSessionHeadersOffTheUpstreamRequest(t *testing.T) {
 	require.Contains(t, after, "managedGenericHeaders(")
 }
 
+// The managed dispatch must not open a websocket connection before the
+// Controller decided. The identity of the decision travels in the headers of
+// an HTTP request, and a websocket handshake has no place for it yet, so a
+// managed provider over the websocket transport is refused before the
+// connection to the upstream is opened.
+func TestThePatchedDispatchDecidesBeforeItOpensAWebsocket(t *testing.T) {
+	patch, err := os.ReadFile("codex-router-dynamic-hook.patch")
+	require.NoError(t, err)
+	after := patchedFile(string(patch), "src/api-forwarder.mjs")
+	hookAt := strings.Index(after, "await acquireQuotaDecision(")
+	require.NotEqual(t, -1, hookAt, "the patched dispatch does not ask the hook")
+	websocketAt := strings.Index(after, "await acquireGenericWebSocketResponses(normalized")
+	require.NotEqual(t, -1, websocketAt, "the patched dispatch does not open a websocket")
+	require.Less(t, hookAt, websocketAt, "the patched dispatch opens a websocket before it asks the Controller for a decision")
+	require.Contains(t, after, "refuseUnsupportedManagedTransport(", "the patched dispatch does not refuse a managed websocket")
+}
+
+// The refusal of a managed websocket lives in the hook, so the reference hook
+// and the patched router refuse the same transport with the same reason.
+func TestTheHookRefusesTheWebsocketOfAManagedProvider(t *testing.T) {
+	hook, err := os.ReadFile("codex-router-hook.mjs")
+	require.NoError(t, err)
+	text := string(hook)
+	require.Contains(t, text, "refuseUnsupportedManagedTransport")
+	require.Contains(t, text, "does not support the websocket transport for a managed provider")
+	// The transport of the provider is read from the provider itself, so the
+	// refusal cannot be turned off by the configuration of the hook.
+	require.Contains(t, text, `provider?.transport`)
+}
+
 // patchedFile rebuilds the patched content of one file from the patch hunks:
 // context and added lines stay, removed lines go.
 func patchedFile(patch, path string) string {

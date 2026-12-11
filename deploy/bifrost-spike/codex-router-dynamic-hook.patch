@@ -1,52 +1,16 @@
 diff --git a/src/api-forwarder.mjs b/src/api-forwarder.mjs
-index ef6eb96..a93cae2 100644
+index ef6eb96..7176f98 100644
 --- a/src/api-forwarder.mjs
 +++ b/src/api-forwarder.mjs
-@@ -101,30 +101,31 @@ import {
-   effectiveProviderCredentialStatus,
-   providerApiKeyAuthoritySnapshot,
-   recordProviderApiKeyRequestOutcome,
-   resolveProviderApiKeyForRequest,
-   resolveStoredCredential,
- } from "./provider-api-key-routing.mjs";
- import {
-   runProviderApiKeyAttempts,
- } from "./provider-api-key-pool.mjs";
- import {
-   inlineDanglingNestedDefsRefs,
-   nonRecursiveToolSchema,
+@@ -113,6 +113,7 @@ import {
    stripCodexEncryptedSchemaAnnotation,
  } from "./tool-schema-root.mjs";
  import { requestGenericProvider } from "./generic-providers.mjs";
-+import { acquireQuotaDecision } from "./quota-router-hook.mjs";
++import { acquireQuotaDecision, refuseUnsupportedManagedTransport } from "./quota-router-hook.mjs";
  import { genericProviderWebSocketTarget } from "./generic-providers.mjs";
  import { genericProviderConfigured } from "./generic-provider-readiness.mjs";
  import { withoutInputMessagePhase } from "./message-phase.mjs";
- import {
-   WsUpgradeRefusedError,
-   collectResponsesRequest,
-   markWsTransportFailure,
-   responsesWebSocketTransportUsable,
-   wsTransportAvailable,
- } from "./responses-ws-client.mjs";
- import { providerPoolRegistry } from "./provider-ws-pool.mjs";
- import { providerTransportError } from "./transport-failure.mjs";
- import {
-   endpointCapabilityError,
-   supportsOpenAIModelEndpoint,
-@@ -1982,30 +1983,42 @@ async function acquireGenericWebSocketResponses(normalized, controller, requestP
-   }
-   let result;
-   try {
-     result = await collectResponsesRequest(lease.connection, payload, {
-       signal: controller.signal,
-       onSettled: () => lease.release(),
-     });
-   } catch (error) {
-     lease.connection.abort();
-     lease.release();
-     throw error;
-   }
+@@ -1994,6 +1995,18 @@ async function acquireGenericWebSocketResponses(normalized, controller, requestP
    return { result };
  }
  
@@ -65,42 +29,26 @@ index ef6eb96..a93cae2 100644
  async function handleRequest(request, response) {
    const startedAt = Date.now();
    const requestUrl = new URL(
-     request.url || "/",
-     `http://${request.headers.host || LISTEN_HOST}`,
-   );
-   if (!requireInternalAuth(request, response, INTERNAL_KEY)) return;
-   if (request.method === "GET" && requestUrl.pathname === "/health") {
-     const health = healthPayload();
-     writeJson(response, health.ok ? 200 : 503, health);
-     return;
-   }
- 
-   const route = requestUrl.pathname.replace(/^\/v1(?=\/|$)/, "");
-   if (request.method === "GET" && route === "/models") {
-@@ -2032,40 +2045,49 @@ async function handleRequest(request, response) {
-   });
- 
-   // Generic providers own a stricter request boundary than checked-in routes:
-   // it re-reads the operator descriptor, revalidates DNS, rejects redirects,
-   // and injects only the credential reference bound to that provider. Do not
+@@ -2037,6 +2050,18 @@ async function handleRequest(request, response) {
    // resolve it through the built-in credential path or construct its URL here;
    // either would bypass the confinement #404 established.
    if (normalized.provider.generic === true) {
-     if (normalized.provider.transport === "websocket" && normalized.provider.protocol === "openai-responses" && route === "/responses") {
-       const ws = await acquireGenericWebSocketResponses(normalized, controller, `${route}${requestUrl.search}`);
-       if (ws) {
-         await relayUpstreamResponse(normalized, ws.result, response, startedAt);
-         return;
-       }
-     }
 +    const quotaDecision = await acquireQuotaDecision({
 +      provider: normalized.provider,
 +      headers: request.headers,
 +      payload: normalized.payload,
 +      signal: controller.signal,
 +    });
-     const { response: upstream, dispatcher } = await requestGenericProvider(
-       normalized.provider.id,
++    // A managed provider over the websocket transport is refused here, before
++    // the connection to the upstream is opened: the identity of the decision
++    // travels in the headers of an HTTP request, and a websocket handshake
++    // has no place for it yet. A managed request must never reach an upstream
++    // without the decision of the Controller.
++    refuseUnsupportedManagedTransport(normalized.provider, quotaDecision);
+     if (normalized.provider.transport === "websocket" && normalized.provider.protocol === "openai-responses" && route === "/responses") {
+       const ws = await acquireGenericWebSocketResponses(normalized, controller, `${route}${requestUrl.search}`);
+       if (ws) {
+@@ -2049,11 +2074,14 @@ async function handleRequest(request, response) {
        `${route}${requestUrl.search}`,
        {
          method: request.method,
@@ -120,24 +68,12 @@ index ef6eb96..a93cae2 100644
          ),
          body: normalized.body,
          signal: controller.signal,
-         // A model generation lives as long as its caller. Discovery and the
-         // explicit provider test remain separately bounded.
-         timeoutMs: 0,
-       },
-     );
-     try {
-       await relayUpstreamResponse(normalized, upstream, response, startedAt);
-     } finally {
-       await dispatcher?.close().catch(() => undefined);
-     }
-     return;
-   }
 diff --git a/src/quota-router-hook.mjs b/src/quota-router-hook.mjs
 new file mode 100644
-index 0000000..a1ad2e9
+index 0000000..436f13c
 --- /dev/null
 +++ b/src/quota-router-hook.mjs
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,297 @@
 +import { readFileSync } from "node:fs";
 +import { homedir } from "node:os";
 +import path from "node:path";
@@ -330,7 +266,7 @@ index 0000000..a1ad2e9
 +      fail(503, `provider ${providerID} is neither managed nor explicitly unmanaged for quota-router`);
 +    }
 +    // A genuinely unmanaged provider keeps the ordinary Codex Router path.
-+    return { headers: {} };
++    return { headers: {}, managed: false };
 +  }
 +
 +  const base = process.env.QUOTA_ROUTER_URL || fileConfig.url;
@@ -346,12 +282,29 @@ index 0000000..a1ad2e9
 +  const timeoutMs = Number(process.env.QUOTA_ROUTER_TIMEOUT_MS || CONTROLLER_TIMEOUT_MS);
 +  const deadline = controllerSignal(signal, timeoutMs > 0 ? timeoutMs : CONTROLLER_TIMEOUT_MS);
 +  let select;
++  let selected;
 +  try {
 +    select = await fetch(`${base.replace(/\/$/, "")}/v1/routing/select`, {
 +      method: "POST",
 +      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
 +      body: JSON.stringify({ version: 1, session_id: session, capabilities: capabilities(payload), override: { model_alias: alias } }),
 +      signal: deadline.signal,
++    });
++    // The body of the answer is read under the same deadline as the headers.
++    // A Controller that sends the headers and then hangs on the body must not
++    // hold the dispatch for as long as the client is willing to wait: the
++    // deadline of the hook covers the whole answer of the Controller, not
++    // only the moment its headers arrive.
++    selected = await select.json().catch((error) => {
++      if (deadline.signal.aborted) {
++        // An abort is not a broken answer: it is the deadline of the hook or
++        // the client that stopped the call, and it has to be reported as
++        // such instead of as a decision that could not be read.
++        throw error;
++      }
++      // A body that is not JSON is not a decision. The check of the decision
++      // below refuses the request with the status of the answer.
++      return {};
 +    });
 +  } catch (error) {
 +    if (deadline.signal.aborted) {
@@ -364,7 +317,6 @@ index 0000000..a1ad2e9
 +  } finally {
 +    deadline.done();
 +  }
-+  const selected = await select.json().catch(() => ({}));
 +  const decision = selected.decision || selected;
 +  if (!select.ok || !decision.decision_id || !decision.selected_alias) {
 +    fail(503, `quota-router routing/select failed with status ${select.status}`);
@@ -392,5 +344,30 @@ index 0000000..a1ad2e9
 +      [DECISION_HEADER]: decision.decision_id,
 +      [SESSION_HEADER]: session,
 +    },
++    managed: true,
 +  };
++}
++
++// refuseUnsupportedManagedTransport refuses a transport that a managed
++// provider may not use.
++//
++// The identity of the decision travels in the headers of the HTTP request of
++// the dispatch, and the websocket handshake of the router has no place for
++// them yet. A managed provider over the websocket transport is therefore
++// refused before the connection to the upstream is opened: a managed request
++// must never reach an upstream without the decision of the Controller, and a
++// decision that cannot be handed over is not a decision.
++//
++// The refusal happens after the decision was acquired, so the managed request
++// is known to the Controller, and before any connection to an upstream is
++// opened, so no upstream ever sees it.
++export function refuseUnsupportedManagedTransport(provider, decision) {
++  if (!decision || decision.managed !== true) {
++    // An unmanaged provider keeps the ordinary path of the router.
++    return;
++  }
++  if (String(provider?.transport || "") !== "websocket") {
++    return;
++  }
++  fail(503, "quota-router hook does not support the websocket transport for a managed provider");
 +}

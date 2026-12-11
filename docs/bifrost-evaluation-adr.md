@@ -325,8 +325,12 @@ a working gateway reporter:
   of the gateway and of the Controller is a production requirement of #182,
   and until it exists this reporter must not be the only source of the quota
   accounting of a production deployment.
-- Failures are recorded as `FAILED_BEFORE_FIRST_TOKEN`, timeouts as `AMBIGUOUS`,
-  and interrupted streams as `PARTIAL_STREAM`.
+- A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN`: a
+  client error of the provider is a rejection before any work, so the attempt
+  cost nothing. A server error of the provider is recorded as `AMBIGUOUS`,
+  because the provider may have worked on the request before it failed and
+  such an attempt proves nothing about the spend. Timeouts are `AMBIGUOUS` as
+  well, and interrupted streams are `PARTIAL_STREAM`.
 
 The real Controller accepted the gateway event (one row, correct provider/model/
 usage/decision ID). Re-posting `request_id + attempt` with different content is
@@ -400,6 +404,16 @@ authoritative decision document itself, verifies it and installs the provider
 and the model of the chosen deployment. The deployment is therefore resolved
 in exactly one place, and the hook cannot disagree with it. No pre-issued
 decision header is used.
+
+The decision is acquired before the dispatch reaches an upstream, and the
+websocket transport of a managed provider is refused before the connection to
+the upstream is opened: the identity of the decision travels in the headers
+of an HTTP request, and a websocket handshake has no place for it yet. A
+managed websocket request is therefore refused instead of reaching an
+upstream without a decision, and the websocket transport of an unmanaged
+provider is untouched. The deadline of the hook covers the whole answer of
+the Controller, the body included, so a Controller that sends the headers and
+then hangs on the body does not hold the dispatch either.
 
 One real run reached CommandCode with decision
 `6c88380a5add6690fc65cc5c` and returned HTTP 200; the Controller recorded exactly

@@ -63,13 +63,26 @@ func TestTheOutcomeOfAFailureTellsWhatIsKnown(t *testing.T) {
 			wantClass:   classTimeout,
 		},
 		{
-			name: "the provider answered with an error",
+			name: "the provider failed with a server error",
 			err: &schemas.BifrostError{
 				StatusCode: intPtr(http.StatusInternalServerError),
 				Error:      &schemas.ErrorField{Message: "the provider failed"},
 			},
-			wantOutcome: outcomeFailedBeforeFirstToken,
+			// A server error is not a proof that the provider did not work on
+			// the request: it may have served it partly and failed afterwards.
+			// The attempt stays a maybe, so that the spend of an attempt that
+			// really happened is not hidden.
+			wantOutcome: outcomeAmbiguous,
 			wantClass:   classProviderError,
+		},
+		{
+			name: "the provider refused the request with a client error",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusUnauthorized),
+				Error:      &schemas.ErrorField{Message: "the credential was refused"},
+			},
+			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantClass:   classAuth,
 		},
 		{
 			name: "the provider refused the request",
@@ -102,6 +115,38 @@ func TestTheOutcomeOfAFailureTellsWhatIsKnown(t *testing.T) {
 				t.Fatalf("stream state = %q, want not_streamed", streamState)
 			}
 		})
+	}
+}
+
+// A server error of the provider is an answer, and an answer is not a proof
+// that the provider did not work on the request: the provider may have served
+// it partly and failed afterwards. Such an attempt is ambiguous, and it is
+// never reported as a failure before the first token, which would claim that
+// the provider served nothing and hide the spend of the attempt.
+func TestAServerErrorIsNeverAProvenRefusal(t *testing.T) {
+	for _, status := range []int{
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	} {
+		err := &schemas.BifrostError{
+			StatusCode: intPtr(status),
+			Error:      &schemas.ErrorField{Message: "the provider failed"},
+		}
+		outcome, streamState, class := classify(err, false)
+		if outcome != outcomeAmbiguous {
+			t.Fatalf("the outcome of the status %d is %q, want %q", status, outcome, outcomeAmbiguous)
+		}
+		if outcome == outcomeFailedBeforeFirstToken {
+			t.Fatalf("the status %d is reported as a proven refusal", status)
+		}
+		if streamState != "not_streamed" {
+			t.Fatalf("the stream state of the status %d is %q, want not_streamed", status, streamState)
+		}
+		if class == "" {
+			t.Fatalf("the status %d is reported without an error class", status)
+		}
 	}
 }
 

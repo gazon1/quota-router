@@ -190,7 +190,7 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
       fail(503, `provider ${providerID} is neither managed nor explicitly unmanaged for quota-router`);
     }
     // A genuinely unmanaged provider keeps the ordinary Codex Router path.
-    return { headers: {} };
+    return { headers: {}, managed: false };
   }
 
   const base = process.env.QUOTA_ROUTER_URL || fileConfig.url;
@@ -206,12 +206,29 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
   const timeoutMs = Number(process.env.QUOTA_ROUTER_TIMEOUT_MS || CONTROLLER_TIMEOUT_MS);
   const deadline = controllerSignal(signal, timeoutMs > 0 ? timeoutMs : CONTROLLER_TIMEOUT_MS);
   let select;
+  let selected;
   try {
     select = await fetch(`${base.replace(/\/$/, "")}/v1/routing/select`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ version: 1, session_id: session, capabilities: capabilities(payload), override: { model_alias: alias } }),
       signal: deadline.signal,
+    });
+    // The body of the answer is read under the same deadline as the headers.
+    // A Controller that sends the headers and then hangs on the body must not
+    // hold the dispatch for as long as the client is willing to wait: the
+    // deadline of the hook covers the whole answer of the Controller, not
+    // only the moment its headers arrive.
+    selected = await select.json().catch((error) => {
+      if (deadline.signal.aborted) {
+        // An abort is not a broken answer: it is the deadline of the hook or
+        // the client that stopped the call, and it has to be reported as
+        // such instead of as a decision that could not be read.
+        throw error;
+      }
+      // A body that is not JSON is not a decision. The check of the decision
+      // below refuses the request with the status of the answer.
+      return {};
     });
   } catch (error) {
     if (deadline.signal.aborted) {
@@ -224,7 +241,6 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
   } finally {
     deadline.done();
   }
-  const selected = await select.json().catch(() => ({}));
   const decision = selected.decision || selected;
   if (!select.ok || !decision.decision_id || !decision.selected_alias) {
     fail(503, `quota-router routing/select failed with status ${select.status}`);
@@ -252,5 +268,30 @@ export async function acquireQuotaDecision({ provider, headers, payload, signal 
       [DECISION_HEADER]: decision.decision_id,
       [SESSION_HEADER]: session,
     },
+    managed: true,
   };
+}
+
+// refuseUnsupportedManagedTransport refuses a transport that a managed
+// provider may not use.
+//
+// The identity of the decision travels in the headers of the HTTP request of
+// the dispatch, and the websocket handshake of the router has no place for
+// them yet. A managed provider over the websocket transport is therefore
+// refused before the connection to the upstream is opened: a managed request
+// must never reach an upstream without the decision of the Controller, and a
+// decision that cannot be handed over is not a decision.
+//
+// The refusal happens after the decision was acquired, so the managed request
+// is known to the Controller, and before any connection to an upstream is
+// opened, so no upstream ever sees it.
+export function refuseUnsupportedManagedTransport(provider, decision) {
+  if (!decision || decision.managed !== true) {
+    // An unmanaged provider keeps the ordinary path of the router.
+    return;
+  }
+  if (String(provider?.transport || "") !== "websocket") {
+    return;
+  }
+  fail(503, "quota-router hook does not support the websocket transport for a managed provider");
 }

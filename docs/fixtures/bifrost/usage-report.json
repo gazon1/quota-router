@@ -18,7 +18,10 @@
     "402": "FAILED_BEFORE_FIRST_TOKEN",
     "403": "FAILED_BEFORE_FIRST_TOKEN",
     "429": "FAILED_BEFORE_FIRST_TOKEN",
-    "500": "FAILED_BEFORE_FIRST_TOKEN",
+    "500": "AMBIGUOUS",
+    "502": "AMBIGUOUS",
+    "503": "AMBIGUOUS",
+    "504": "AMBIGUOUS",
     "timeout": "AMBIGUOUS",
     "stream_error": "PARTIAL_STREAM"
   },
