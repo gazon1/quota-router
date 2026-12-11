@@ -129,6 +129,61 @@ test("two parallel sessions keep their own Controller decisions", async (t) => {
   assert.deepEqual(seen.sort(), ["sess-1", "sess-2"]);
 });
 
+// The Codex thread header is an identity source of the pinned router: a
+// request that carries only that header still gets a decision, and the
+// identity is the one of the request itself.
+test("a request with only the Codex thread header gets its own decision", async (t) => {
+  const seen = [];
+  const controller = await listen((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/v1/routing/select") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const session = JSON.parse(body).session_id;
+        seen.push(session);
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ decision: { decision_id: `dec-${session}`, selected_alias: "free-coding" } }));
+      });
+      return;
+    }
+    const session = url.searchParams.get("session_id");
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision_id: `dec-${session}`, session_id: session, chosen_deployment: `stub-account-${session}/anything` }));
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  const [first, second] = await Promise.all([
+    acquireQuotaDecision({
+      provider: { id: "quota-bifrost-dyn" },
+      headers: { "x-codex-thread-id": "thread-1" },
+      payload: {},
+      signal: undefined,
+    }),
+    acquireQuotaDecision({
+      provider: { id: "quota-bifrost-dyn" },
+      headers: { "x-codex-thread-id": "thread-2" },
+      payload: {},
+      signal: undefined,
+    }),
+  ]);
+
+  assert.equal(first.headers[SESSION_HEADER], "thread-1");
+  assert.equal(second.headers[SESSION_HEADER], "thread-2");
+  assert.equal(first.headers[DECISION_HEADER], "dec-thread-1");
+  assert.equal(second.headers[DECISION_HEADER], "dec-thread-2");
+  assert.equal(first.model, "stub-account-thread-1/anything");
+  assert.equal(second.model, "stub-account-thread-2/anything");
+  assert.deepEqual(seen.sort(), ["thread-1", "thread-2"]);
+});
+
 test("an explicitly unmanaged provider passes through without a Controller call", async (t) => {
   await hookConfig(t, { unmanaged_providers: ["openai"] });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });

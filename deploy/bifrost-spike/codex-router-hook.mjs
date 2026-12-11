@@ -68,7 +68,17 @@ function sessionID(headers, payload) {
       // fall through to plain session headers
     }
   }
-  for (const name of ["x-codex-session-id", "session-id", "session_id", "thread-id", "thread_id"]) {
+  // The identity headers of the pinned router: the Codex session and thread
+  // headers and the generic session and thread headers.
+  for (const name of [
+    "x-codex-session-id",
+    "x-codex-thread-id",
+    "session-id",
+    "session_id",
+    "thread-id",
+    "thread_id",
+    "x-thread-id",
+  ]) {
     if (headers[name]) return String(headers[name]);
   }
   const fromBody = payload?.client_metadata?.session_id || payload?.client_metadata?.sessionId;
