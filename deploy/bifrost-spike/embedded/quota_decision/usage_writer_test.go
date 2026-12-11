@@ -9,7 +9,9 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -72,11 +74,11 @@ type packageAnalysis struct {
 	unknownCalls map[string]bool
 	// usageReaders holds the declarations that read the usage endpoint.
 	usageReaders map[string]bool
+	// httpPlaces holds the places of the package that reach the surface of
+	// net/http, so a check that fails can say where it saw the request.
+	httpPlaces map[string][]string
 	// typeErrors holds the errors of the type check of the package.
 	typeErrors []string
-	// stubQualifiers holds the names of the packages that are stubbed out. The
-	// errors of the stubbed packages are the only ones the analysis tolerates.
-	stubQualifiers []string
 }
 
 // analyzePackage reads a package out of its sources and says which
@@ -107,13 +109,12 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 		return nil, fmt.Errorf("the package has no file")
 	}
 
-	stubs, qualifiers := stubbedImports(files)
 	analysis := &packageAnalysis{
-		httpCallers:    map[string]bool{},
-		packageLevel:   map[string]bool{},
-		unknownCalls:   map[string]bool{},
-		usageReaders:   map[string]bool{},
-		stubQualifiers: qualifiers,
+		httpCallers:  map[string]bool{},
+		packageLevel: map[string]bool{},
+		unknownCalls: map[string]bool{},
+		usageReaders: map[string]bool{},
+		httpPlaces:   map[string][]string{},
 	}
 
 	info := &types.Info{
@@ -121,11 +122,15 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 		Uses:  map[*ast.Ident]types.Object{},
 		Types: map[ast.Expr]types.TypeAndValue{},
 	}
+	lookup, err := compiledPackages()
+	if err != nil {
+		return nil, err
+	}
 	conf := types.Config{
-		Importer: &analysisImporter{stdlib: sharedImporter(), stubs: stubs},
-		// The errors of the stubbed packages are expected: the stub knows the
-		// name of a type and not its fields. The errors of the package itself
-		// are collected and looked at by the caller.
+		Importer: &analysisImporter{lookup: lookup},
+		// The errors of the package are collected and looked at by the caller:
+		// the analysis does not claim to be complete while a name of the
+		// package is not resolved.
 		Error:                    func(err error) { analysis.typeErrors = append(analysis.typeErrors, err.Error()) },
 		DisableUnusedImportCheck: true,
 	}
@@ -141,8 +146,17 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 				// A package-level declaration, for example a method value of a
 				// client, is an HTTP call site outside of every function.
 				ast.Inspect(decl, func(node ast.Node) bool {
-					if reachesHTTP(node, info) {
-						analysis.packageLevel[name] = true
+					switch typed := node.(type) {
+					case *ast.SelectorExpr, *ast.Ident:
+						if reachesHTTP(node, info) {
+							analysis.packageLevel[name] = true
+						}
+					case *ast.CallExpr:
+						// A call the analysis could not resolve cannot be cleared,
+						// not even outside of a function.
+						if unresolvedCall(typed, info, pkg) {
+							analysis.unknownCalls[name+":<package level>"] = true
+						}
 					}
 					return true
 				})
@@ -154,6 +168,7 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 				case *ast.SelectorExpr, *ast.Ident:
 					if reachesHTTP(node, info) {
 						analysis.httpCallers[key] = true
+						analysis.httpPlaces[key] = append(analysis.httpPlaces[key], fset.Position(node.Pos()).String())
 					}
 				case *ast.CallExpr:
 					// A call the analysis cannot resolve cannot be cleared: it is
@@ -252,105 +267,78 @@ func receiverKey(expr ast.Expr) string {
 	return buf.String()
 }
 
-// stubbedImports returns the packages that are not on the list of the
-// imports of the plugin as empty packages, with the names the package uses.
-// The names of the standard library are resolved for real: the analysis has to
-// tell a method of net/http from a method that carries the same name.
-func stubbedImports(files []*ast.File) (map[string]*types.Package, []string) {
-	stubs := map[string]*types.Package{}
-	qualifiers := []string{}
-	local := map[string]string{}
-	for _, file := range files {
-		for _, spec := range file.Imports {
-			path, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				continue
-			}
-			if isStandardLibrary(path) {
-				continue
-			}
-			name := path
-			if index := strings.LastIndex(path, "/"); index >= 0 {
-				name = path[index+1:]
-			}
-			if spec.Name != nil {
-				name = spec.Name.Name
-			}
-			if name == "." || name == "_" {
-				continue
-			}
-			local[path] = name
+// exportLookup opens the compiled form of a package. The dependencies of the
+// plugin are read as they are compiled, so the analysis sees the real types
+// of the plugin and not a copy of them: a name of a dependency that cannot be
+// resolved is an error of the analysis and not a detail that is skipped.
+type exportLookup struct {
+	files map[string]string
+	mu    sync.Mutex
+}
+
+// Open returns the compiled form of a package.
+func (l *exportLookup) Open(path string) (io.ReadCloser, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	file, ok := l.files[path]
+	if !ok {
+		// A package that the module does not depend on is asked for on its own.
+		out, err := exec.Command("go", "list", "-export", "-f", "{{.Export}}", path).Output()
+		if err != nil {
+			return nil, fmt.Errorf("the compiled form of %s is not available: %w", path, err)
 		}
+		file = strings.TrimSpace(string(out))
+		if file == "" {
+			return nil, fmt.Errorf("the compiled form of %s is not available", path)
+		}
+		l.files[path] = file
 	}
-	for path, name := range local {
-		pkg := types.NewPackage(path, name)
-		pkg.MarkComplete()
-		stubs[path] = pkg
-		qualifiers = append(qualifiers, name)
-	}
-	// The names that the package uses of a stubbed package are added to the
-	// stub, so the analysis does not report them as undefined.
-	for _, file := range files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			sel, ok := node.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			ident, ok := sel.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			for path, name := range local {
-				if name != ident.Name {
-					continue
-				}
-				pkg := stubs[path]
-				if pkg.Scope().Lookup(sel.Sel.Name) == nil {
-					// The name is a named type of the stub, so the errors of the
-					// package name the package they come from.
-					obj := types.NewTypeName(token.NoPos, pkg, sel.Sel.Name, nil)
-					types.NewNamed(obj, types.NewStruct(nil, nil), nil)
-					pkg.Scope().Insert(obj)
-				}
-			}
-			return true
-		})
-	}
-	sort.Strings(qualifiers)
-	return stubs, qualifiers
+	return os.Open(file)
 }
 
-// isStandardLibrary reports whether an import path belongs to the standard
-// library, which is resolved for real by the analysis.
-func isStandardLibrary(path string) bool {
-	first := path
-	if index := strings.Index(path, "/"); index >= 0 {
-		first = path[:index]
+var (
+	exportFilesOnce sync.Once
+	exportFilesMap  map[string]string
+	exportFilesErr  error
+)
+
+// compiledPackages returns the compiled form of every package the module depends
+// on. It is read once for the whole test binary.
+func compiledPackages() (*exportLookup, error) {
+	exportFilesOnce.Do(func() {
+		out, err := exec.Command("go", "list", "-export", "-deps", "-f", "{{.ImportPath}} {{.Export}}", "./...").Output()
+		if err != nil {
+			exportFilesErr = fmt.Errorf("the compiled form of the dependencies is not available: %w", err)
+			return
+		}
+		files := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			parts := strings.Fields(line)
+			if len(parts) == 2 && parts[1] != "" {
+				files[parts[0]] = parts[1]
+			}
+		}
+		exportFilesMap = files
+	})
+	if exportFilesErr != nil {
+		return nil, exportFilesErr
 	}
-	return !strings.Contains(first, ".")
+	return &exportLookup{files: exportFilesMap}, nil
 }
 
-// analysisImporter resolves the imports of the package that is read: the
-// standard library for real, the other packages as the stubs that were built
-// for them.
+// analysisImporter resolves the imports of the package that is read from the
+// compiled form of the dependencies.
 type analysisImporter struct {
-	stdlib types.Importer
-	stubs  map[string]*types.Package
+	lookup *exportLookup
+	imp    types.Importer
 }
 
 func (i *analysisImporter) Import(path string) (*types.Package, error) {
-	if pkg, ok := i.stubs[path]; ok {
-		return pkg, nil
+	if i.imp == nil {
+		i.imp = importer.ForCompiler(token.NewFileSet(), "gc", i.lookup.Open)
 	}
-	return i.stdlib.Import(path)
+	return i.imp.Import(path)
 }
-
-// sharedImporter resolves the standard library from its source. It is
-// compiled once for the whole test binary, so the analysis does not pay for
-// it on every package.
-var sharedImporter = sync.OnceValue(func() types.Importer {
-	return importer.ForCompiler(token.NewFileSet(), "source", nil)
-})
 
 // analyzeFile reads a package out of a single file. It is the shape of the
 // fixtures of the analysis.
@@ -363,22 +351,9 @@ func analyzeFile(name string, src []byte) (*packageAnalysis, error) {
 // module that sends an HTTP request is listed, and the usage endpoint is only
 // read by the functions of the writer.
 func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("the embedded module files are not readable: %v", err)
-	}
-
-	sources := map[string][]byte{}
+	sources := productionSources(t)
 	usageFiles := map[string]bool{}
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		sources[file] = data
+	for file, data := range sources {
 		if strings.Contains(string(data), "UsageURL") {
 			usageFiles[file] = true
 		}
@@ -389,28 +364,20 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 		t.Fatalf("read the package: %v", err)
 	}
 
-	// The package is read as a whole, so the only errors it may carry are the
-	// ones of the stubbed packages: the stub knows the name of a type of the
-	// plugin and not its fields. An error of the package itself means that a
-	// name was not resolved, and the analysis cannot claim to be complete.
-	for _, message := range analysis.typeErrors {
-		if !mentionsAny(message, analysis.stubQualifiers) {
-			t.Fatalf("the package does not type check: %s", message)
-		}
-	}
-
-	// A call the analysis could not resolve cannot be cleared, so it is a
-	// writer as well. The package has none.
-	if got := sortedKeys(analysis.unknownCalls); len(got) != 0 {
-		t.Fatalf("the calls the analysis could not resolve are %v", got)
+	// The package is read with the real types of its dependencies, so it has
+	// to type check without a single error, and every call of it has to be
+	// resolved: a name that is not resolved means that the analysis cannot
+	// claim to be complete, and the error of the package is never passed over
+	// in silence.
+	if err := completenessError(analysis); err != nil {
+		t.Fatalf("the analysis could not settle the package: %v", err)
 	}
 
 	// The declarations of the module that send an HTTP request: the decision
 	// lookup and the usage delivery. A second writer would have to be one of
 	// them, and it is counted by its own declaration, not by its name.
-	wantHTTPCallers := []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"}
-	if got := sortedKeys(analysis.httpCallers); !equalStrings(got, wantHTTPCallers) {
-		t.Fatalf("the functions that talk HTTP are %v, want %v", got, wantHTTPCallers)
+	if err := shapeError(analysis); err != nil {
+		t.Fatalf("the package does not have the expected shape: %v", err)
 	}
 
 	// The package sends its requests with net/http and nothing else. The
@@ -435,23 +402,9 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 
 	// The usage endpoint is read by the writer and by the configuration of
 	// the plugin, and by nothing else.
-	wantUsageCallers := []string{"plugin.go:(*Plugin).postUsage", "plugin.go:(*Plugin).reportUsage", "plugin.go:Init"}
-	if got := sortedKeys(analysis.usageReaders); !equalStrings(got, wantUsageCallers) {
-		t.Fatalf("the functions that read the usage endpoint are %v, want %v", got, wantUsageCallers)
-	}
 	if got := sortedKeys(usageFiles); !equalStrings(got, []string{"plugin.go"}) {
 		t.Fatalf("the files that name the usage endpoint are %v, want [plugin.go]", got)
 	}
-}
-
-// mentionsAny reports whether a message names one of the given names.
-func mentionsAny(message string, names []string) bool {
-	for _, name := range names {
-		if strings.Contains(message, name+".") || strings.Contains(message, name+" ") {
-			return true
-		}
-	}
-	return false
 }
 
 // The check above has to see a writer that uses another HTTP API, otherwise it
@@ -634,6 +587,183 @@ func writer() { var client unknownClient; _, _ = client.Post("http://example") }
 	if !analysis.unknownCalls["fixture.go:writer"] {
 		t.Fatal("the analysis cleared a call it could not resolve")
 	}
+}
+
+// The same holds outside of a function: a request that leaves the package
+// outside of a function is a writer that no declaration carries.
+func TestTheUsageWriterAnalysisSeesTheWritersOutsideOfAFunction(t *testing.T) {
+	cases := map[string]string{
+		"a method value of a client": `package p
+import "net/http"
+var send = http.DefaultClient.Do`,
+		"a call of a package function": `package p
+import "net/http"
+var _ = http.Get("http://example")`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			analysis, err := analyzeFile("fixture.go", []byte(src))
+			if err != nil {
+				t.Fatalf("parse the fixture: %v", err)
+			}
+			if !analysis.packageLevel["fixture.go"] {
+				t.Fatal("the analysis did not see the HTTP call outside of a function")
+			}
+		})
+	}
+}
+
+// A call outside of a function that the analysis cannot resolve is not
+// cleared either.
+func TestTheUsageWriterAnalysisDoesNotTrustAnUnresolvedCallOutsideOfAFunction(t *testing.T) {
+	src := `package p
+var _ = client.Post("http://example")`
+	analysis, err := analyzeFile("fixture.go", []byte(src))
+	if err != nil {
+		t.Fatalf("parse the fixture: %v", err)
+	}
+	if !analysis.unknownCalls["fixture.go:<package level>"] {
+		t.Fatal("the analysis cleared a call it could not resolve outside of a function")
+	}
+}
+
+// The shape of the production package: the declarations that reach the
+// surface of net/http and the declarations that read the usage endpoint. The
+// sets are written out here, so a change of the package has to be a change of
+// this list.
+var productionWriters = []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"}
+
+var productionReaders = []string{"plugin.go:(*Plugin).postUsage", "plugin.go:(*Plugin).reportUsage", "plugin.go:Init"}
+
+// shapeError says how the analysis of a package differs from the shape of the
+// production package.
+func shapeError(analysis *packageAnalysis) error {
+	if got := sortedKeys(analysis.httpCallers); !equalStrings(got, productionWriters) {
+		return fmt.Errorf("the functions that talk HTTP are %v, want %v, at %v", got, productionWriters, analysis.httpPlaces)
+	}
+	if got := sortedKeys(analysis.usageReaders); !equalStrings(got, productionReaders) {
+		return fmt.Errorf("the functions that read the usage endpoint are %v, want %v", got, productionReaders)
+	}
+	return nil
+}
+
+// completenessError says what the analysis could not settle: a name that is
+// not resolved, a call that cannot be cleared or a request that leaves the
+// package outside of a function.
+func completenessError(analysis *packageAnalysis) error {
+	if len(analysis.typeErrors) != 0 {
+		return fmt.Errorf("the package does not type check: %v", analysis.typeErrors)
+	}
+	if got := sortedKeys(analysis.unknownCalls); len(got) != 0 {
+		return fmt.Errorf("the calls the analysis could not resolve are %v", got)
+	}
+	if got := sortedKeys(analysis.packageLevel); len(got) != 0 {
+		return fmt.Errorf("the files that talk HTTP outside of a function are %v", got)
+	}
+	return nil
+}
+
+// The production package has the expected shape.
+func TestTheProductionPackageHasTheExpectedShape(t *testing.T) {
+	sources := productionSources(t)
+	analysis, err := analyzePackage(sources)
+	if err != nil {
+		t.Fatalf("read the package: %v", err)
+	}
+	if err := shapeError(analysis); err != nil {
+		t.Fatalf("the package does not have the expected shape: %v", err)
+	}
+	if err := completenessError(analysis); err != nil {
+		t.Fatalf("the analysis could not settle the package: %v", err)
+	}
+}
+
+// Every change of the package that touches the writers has to break the
+// checks above. The mutations below are the changes that the checks have to
+// see: a writer that is added, a writer that is taken away, a writer that
+// leaves the package outside of a function and a call that cannot be
+// resolved.
+func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
+	sources := productionSources(t)
+
+	shape := map[string]func(map[string][]byte){
+		"a writer that is added": func(s map[string][]byte) {
+			s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
+		},
+		"a writer that is taken away": func(s map[string][]byte) {
+			s["plugin.go"] = bytes.Replace(s["plugin.go"], []byte("http.NewRequestWithContext(usageCtx"), []byte("buildRequest(usageCtx"), 1)
+			s["plugin.go"] = bytes.Replace(s["plugin.go"], []byte("p.usageHTTPClient().Do(req)"), []byte("sendRequest(req)"), 1)
+		},
+		"a writer in another file": func(s map[string][]byte) {
+			s["other.go"] = []byte("package quota_decision\n\nimport \"net/http\"\n\nfunc extra() { _, _ = http.Get(\"http://example\") }\n")
+		},
+	}
+	for name, mutate := range shape {
+		t.Run(name, func(t *testing.T) {
+			mutated := copySources(sources)
+			mutate(mutated)
+			analysis, err := analyzePackage(mutated)
+			if err != nil {
+				t.Fatalf("read the package: %v", err)
+			}
+			if shapeError(analysis) == nil {
+				t.Fatal("the analysis did not see the change of the package")
+			}
+		})
+	}
+
+	completeness := map[string]func(map[string][]byte){
+		"a request outside of a function": func(s map[string][]byte) {
+			s["plugin.go"] = append(s["plugin.go"], []byte("\nvar send = http.DefaultClient.Do\n")...)
+		},
+		"a call that cannot be resolved": func(s map[string][]byte) {
+			s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
+		},
+	}
+	for name, mutate := range completeness {
+		t.Run(name, func(t *testing.T) {
+			mutated := copySources(sources)
+			mutate(mutated)
+			analysis, err := analyzePackage(mutated)
+			if err != nil {
+				t.Fatalf("read the package: %v", err)
+			}
+			if completenessError(analysis) == nil {
+				t.Fatal("the analysis did not see the change of the package")
+			}
+		})
+	}
+}
+
+// productionSources reads the sources of the embedded module.
+func productionSources(t *testing.T) map[string][]byte {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("the embedded module files are not readable: %v", err)
+	}
+	sources := map[string][]byte{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		sources[file] = data
+	}
+	return sources
+}
+
+// copySources copies the sources of a package, so a mutation of them does not
+// touch the sources of the module.
+func copySources(sources map[string][]byte) map[string][]byte {
+	copy := map[string][]byte{}
+	for file, data := range sources {
+		copy[file] = append([]byte{}, data...)
+	}
+	return copy
 }
 
 func sortedKeys(set map[string]bool) []string {
