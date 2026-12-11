@@ -184,6 +184,61 @@ test("a request with only the Codex thread header gets its own decision", async 
   assert.deepEqual(seen.sort(), ["thread-1", "thread-2"]);
 });
 
+// The identity sources have one fixed order: the turn metadata of the request
+// wins over the identity headers, and malformed metadata falls through to the
+// next identity source instead of failing the request.
+test("the turn metadata wins over the identity headers", async (t) => {
+  let selected = null;
+  const controller = await listen((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/v1/routing/select") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        selected = JSON.parse(body).session_id;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ decision: { decision_id: "dec-a", selected_alias: "free-coding" } }));
+      });
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision_id: "dec-a", session_id: selected, chosen_deployment: "stub-account-a/anything" }));
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  const result = await acquireQuotaDecision({
+    provider: { id: "quota-bifrost-dyn" },
+    headers: {
+      "x-codex-turn-metadata": JSON.stringify({ session_id: "session-from-metadata" }),
+      "x-codex-thread-id": "thread-from-header",
+      "session-id": "session-from-header",
+    },
+    payload: {},
+    signal: undefined,
+  });
+  assert.equal(selected, "session-from-metadata");
+  assert.equal(result.headers[SESSION_HEADER], "session-from-metadata");
+
+  // Malformed metadata falls through to the next identity source.
+  const fallback = await acquireQuotaDecision({
+    provider: { id: "quota-bifrost-dyn" },
+    headers: {
+      "x-codex-turn-metadata": "{not json",
+      "x-codex-thread-id": "thread-from-header",
+    },
+    payload: {},
+    signal: undefined,
+  });
+  assert.equal(fallback.headers[SESSION_HEADER], "thread-from-header");
+});
+
 test("an explicitly unmanaged provider passes through without a Controller call", async (t) => {
   await hookConfig(t, { unmanaged_providers: ["openai"] });
   const result = await acquireQuotaDecision({ provider: { id: "openai" }, headers: {}, payload: {} });
