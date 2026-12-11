@@ -58,21 +58,82 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 // A network error is a delivery failure, not a delivery. It is retried a
 // bounded number of times and never counted as delivered.
 func TestUsageDeliveryFailsOnANetworkError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	url := srv.URL
-	srv.Close()
-	plugin := &Plugin{
-		cfg:    Config{UsageURL: url, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
-		client: &http.Client{Timeout: time.Second},
-	}
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		breakConnection(w)
+	})
 	ctx := usageContext()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
 	if delivery.Delivered || !delivery.Terminal {
 		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
 	}
+	if calls.Load() != 3 {
+		t.Fatalf("usage requests = %d, want the three bounded attempts", calls.Load())
+	}
+}
+
+// A transient network error is not a lost event: the delivery is retried and
+// the event that the Controller acknowledges is the event of the request.
+func TestUsageDeliveryRecoversFromATransientNetworkError(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			breakConnection(w)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if !delivery.Delivered {
+		t.Fatalf("usage delivery = %+v, want a delivered event", delivery)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("usage requests = %d, want 2", calls.Load())
+	}
+}
+
+// The delivery of the usage event does not depend on the request that caused
+// it: a cancelled inference context must not cancel the report of the usage
+// that the provider already produced.
+func TestUsageDeliverySurvivesACancelledInferenceContext(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if !delivery.Delivered {
+		t.Fatalf("usage delivery = %+v, want a delivered event", delivery)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want 1", calls.Load())
+	}
+}
+
+// breakConnection closes the connection of the request without an answer, so
+// the client sees a network error instead of a status.
+func breakConnection(w http.ResponseWriter) {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	conn, _, err := hijacker.Hijack()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_ = conn.Close()
 }
 
 // The retry is the same event: the request id, the attempt and the payload
@@ -214,6 +275,97 @@ func TestUsageExtractionMatrix(t *testing.T) {
 				t.Fatalf("usage payload invented token counts: %#v", last)
 			}
 		})
+	}
+}
+
+// An interrupted stream is reported as what it was: the attempt is visible
+// with its outcome, and the usage of a response that never carried any is not
+// invented.
+func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	status := http.StatusInternalServerError
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{}, &schemas.BifrostError{
+		IsBifrostError: true, StatusCode: &status, Error: &schemas.ErrorField{Message: "stream interrupted"},
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("usage events = %d, want 1", calls.Load())
+	}
+	if last["outcome"] != "PARTIAL_STREAM" || last["stream_state"] != "interrupted" {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	if _, ok := last["input_tokens"]; ok {
+		t.Fatalf("usage payload invented token counts: %#v", last)
+	}
+}
+
+// A stream that ended without a final usage is an attempt that is visible
+// without token counts: the Controller learns about the attempt, the plugin
+// does not make up a number.
+func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
+	if calls.Load() != 1 {
+		t.Fatalf("usage events = %d, want 1", calls.Load())
+	}
+	if last["outcome"] != "SUCCESS" {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	if _, ok := last["input_tokens"]; ok {
+		t.Fatalf("usage payload invented token counts: %#v", last)
+	}
+}
+
+// Two concurrent requests of the same decision do not share the generated
+// identity of their usage events.
+func TestGeneratedRequestIDsAreDistinct(t *testing.T) {
+	first := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	second := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	one := requestIdentity(first, "dec-a")
+	two := requestIdentity(second, "dec-a")
+	if one == two {
+		t.Fatalf("two requests share the generated request id %q", one)
+	}
+	if one == "dec-a" || two == "dec-a" {
+		t.Fatalf("the generated request id is not distinct from the decision: %q and %q", one, two)
+	}
+}
+
+// The usage request carries the secret of the usage endpoint. The secret is
+// the one the configuration resolved, so a secret of the environment and a
+// secret of the configuration reach the Controller in the same way.
+func TestTheUsageRequestCarriesTheConfiguredSecret(t *testing.T) {
+	var authorization string
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	plugin.cfg.UsageToken = "usage-secret"
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if authorization != "Bearer usage-secret" {
+		t.Fatalf("authorization = %q, want the bearer of the configured secret", authorization)
 	}
 }
 

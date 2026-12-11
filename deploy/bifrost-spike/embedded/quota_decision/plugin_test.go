@@ -143,6 +143,72 @@ func TestInitEnvSecrets(t *testing.T) {
 	}
 }
 
+// The timeout of the plugin is a bound, not a wish. A value that is not a
+// finite number, or one that is larger than the bound, is a configuration
+// error: it is not silently repaired.
+func TestInitRejectsAnUnboundedTimeout(t *testing.T) {
+	base := func() map[string]any {
+		return map[string]any{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true,
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"not a number", math.NaN()},
+		{"infinity", math.Inf(1)},
+		{"negative infinity", math.Inf(-1)},
+		{"above the bound", maxTimeout.Seconds() + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg["timeout_seconds"] = tc.value
+			if _, err := Init(cfg); err == nil {
+				t.Fatalf("Init accepted the timeout %v", tc.value)
+			}
+		})
+	}
+	cfg := base()
+	cfg["timeout_seconds"] = 60.0
+	plugin, err := Init(cfg)
+	if err != nil {
+		t.Fatalf("Init rejected a bounded timeout: %v", err)
+	}
+	if got := plugin.(*Plugin).cfg.TimeoutSeconds; got != 60 {
+		t.Fatalf("timeout = %v, want 60", got)
+	}
+}
+
+// A secret that the environment holds as blanks is an empty secret: it is
+// refused like a missing one. A secret that the environment holds is resolved
+// to its value, for the controller and for the usage endpoint alike.
+func TestInitResolvesTheSecretsOfTheEnvironment(t *testing.T) {
+	t.Setenv("QUOTA_TOKEN", "   ")
+	if _, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.QUOTA_TOKEN",
+	}); err == nil {
+		t.Fatal("Init accepted a blank controller env token")
+	}
+	t.Setenv("QUOTA_TOKEN", "secret")
+	t.Setenv("QUOTA_USAGE_TOKEN", "usage-secret")
+	plugin, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+		"controller_token": "env.QUOTA_TOKEN", "usage_url": "http://127.0.0.1:1/v1/usage", "usage_token": "env.QUOTA_USAGE_TOKEN",
+	})
+	if err != nil {
+		t.Fatalf("Init rejected the environment secrets: %v", err)
+	}
+	p := plugin.(*Plugin)
+	if p.cfg.ControllerToken != "secret" {
+		t.Fatalf("controller token = %q, want the value of the environment", p.cfg.ControllerToken)
+	}
+	if p.cfg.UsageToken != "usage-secret" {
+		t.Fatalf("usage token = %q, want the value of the environment", p.cfg.UsageToken)
+	}
+}
+
 func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 	now := time.Now().UTC()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

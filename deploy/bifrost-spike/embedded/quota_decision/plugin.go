@@ -6,6 +6,8 @@ package quota_decision
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +28,11 @@ const (
 	defaultDecisionHeader = "x-quota-decision-id"
 	defaultSessionHeader  = "x-quota-session-id"
 	defaultTimeout        = 5 * time.Second
+	// maxTimeout bounds every timeout of the plugin. A configured timeout is
+	// the bound of a network call the gateway makes on behalf of a request, so
+	// it stays a small number of seconds: a larger one would hold the request
+	// open without a reason.
+	maxTimeout = 5 * time.Minute
 	// minDecisionVersion is the lowest decision-document version this hook
 	// understands for the state version. The Controller publishes the state
 	// version as the monotonic id of the routing decision, so the supported
@@ -153,8 +161,17 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.SessionHeader == "" {
 		cfg.SessionHeader = defaultSessionHeader
 	}
+	// A timeout that is not a finite number, or one that is larger than the
+	// bound, is a configuration error: it is not silently repaired, because a
+	// repaired timeout is not the timeout the operator asked for.
+	if math.IsNaN(cfg.TimeoutSeconds) || math.IsInf(cfg.TimeoutSeconds, 0) {
+		return nil, fmt.Errorf("timeout_seconds is not a finite number")
+	}
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = defaultTimeout.Seconds()
+	}
+	if cfg.TimeoutSeconds > maxTimeout.Seconds() {
+		return nil, fmt.Errorf("timeout_seconds must not exceed %v", maxTimeout)
 	}
 	var err error
 	if cfg.ControllerToken, err = resolveSecret("controller_token", cfg.ControllerToken); err != nil {
@@ -307,6 +324,23 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	return doc, nil
 }
 
+// reportUsage sends the usage event of one provider attempt to the Controller.
+//
+// The delivery contract of an event is explicit:
+//   - an acknowledged delivery is a 2xx answer of the usage endpoint;
+//   - a retryable failure (a network error, 429 or 5xx) is retried a bounded
+//     number of times with the same request id, the same attempt and the same
+//     payload, so the Controller can deduplicate it;
+//   - a terminal failure (a 409 conflict, any other non-2xx status, or a
+//     delivery that ran out of attempts) is never reported as delivered. The
+//     attempt stays unrecorded on the Controller side and the loss is written
+//     to the gateway log.
+//
+// The delivery runs on its own bounded timeout and not on the context of the
+// inference, so a cancelled request still reports the usage that the provider
+// already produced. The plugin does not keep a durable queue: the Controller
+// stays the only owner of the quota truth and a lost event is a visible loss,
+// not a silent one.
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	if p.cfg.UsageURL == "" {
 		return
@@ -513,7 +547,20 @@ func requestIdentity(ctx *schemas.BifrostContext, decisionID string) string {
 	if id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string); id != "" {
 		return id
 	}
-	return fmt.Sprintf("%s-%d", decisionID, time.Now().UnixNano())
+	return fmt.Sprintf("%s-%s", decisionID, randomToken())
+}
+
+// randomToken is the collision resistant part of a generated request
+// identity. Two concurrent requests of the same decision must not share it.
+func randomToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		// The random source of the operating system is unavailable: the
+		// timestamp is the last resort. The identity stays unique in practice
+		// and the failure is visible in the identity itself.
+		return strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 func requestID(ctx *schemas.BifrostContext, v *resolved) string {
