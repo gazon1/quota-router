@@ -307,28 +307,178 @@ test("the reference patch asks the hook before the upstream call of the pinned r
   const patched = await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
   const hookAt = patched.indexOf("await acquireQuotaDecision(");
   if (hookAt < 0) {
-    t.Fatal("the patched dispatch does not ask the hook");
+    t.Fatalf("the patched dispatch does not ask the hook");
   }
   const upstreamAt = patched.indexOf("requestGenericProvider(", hookAt);
   if (upstreamAt < 0) {
-    t.Fatal("the patched dispatch does not call the provider");
+    t.Fatalf("the patched dispatch does not call the provider");
   }
   if (hookAt > upstreamAt) {
-    t.Fatal("the patched dispatch calls the provider before it asks the hook");
+    t.Fatalf("the patched dispatch calls the provider before it asks the hook");
   }
   // The refusal of the hook has to reach the client: the dispatch may not
   // swallow the error of the hook between the hook and the provider.
   const between = patched.slice(hookAt, upstreamAt);
   if (/catch\s*\(/.test(between)) {
-    t.Fatal("the patched dispatch swallows the refusal of the hook");
+    t.Fatalf("the patched dispatch swallows the refusal of the hook");
   }
-  if (!/quotaDecision\.headers/.test(patched)) {
-    t.Fatal("the patched dispatch does not hand the decision headers to the upstream request");
+  // The decision headers have to reach the request that is actually sent
+  // upstream, not just some place in the file: the header argument of the
+  // upstreamHeaders() call of the provider request has to be the headers of
+  // the decision.
+  const headersAt = patched.indexOf("upstreamHeaders(", upstreamAt);
+  if (headersAt < 0) {
+    t.Fatalf("the patched dispatch does not build the headers of the upstream request");
+  }
+  const headerArgs = patched.slice(headersAt, patched.indexOf(")", headersAt) + 1);
+  if (!/quotaDecision\.headers/.test(headerArgs)) {
+    t.Fatalf("the upstream request headers do not carry the decision headers: %s", headerArgs);
   }
 
   // The patched file has to be valid JavaScript.
   const check = spawnSync(process.execPath, ["--check", path.join(dir, "src", "api-forwarder.mjs")], { encoding: "utf8" });
   if (check.status !== 0) {
     t.Fatalf("the patched dispatch does not parse: %s", check.stderr);
+  }
+});
+
+// The patched dispatch is executed with the reference hook: the dispatch code
+// of the pinned router runs, the refusal of the hook is not swallowed and the
+// decision headers reach the upstream request.
+async function patchedDispatchSource(t) {
+  const src = process.env.CODEX_ROUTER_SRC;
+  if (!src) {
+    t.skip("CODEX_ROUTER_SRC does not point at a Codex Router checkout");
+    return null;
+  }
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtemp, mkdir, copyFile, readFile } = await import("node:fs/promises");
+  if (spawnSync("patch", ["--version"], { encoding: "utf8" }).error) {
+    t.skip("patch is not installed");
+    return null;
+  }
+
+  const dir = await mkdtemp(path.join(tmpdir(), "quota-dispatch-"));
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await copyFile(path.join(src, "src", "api-forwarder.mjs"), path.join(dir, "src", "api-forwarder.mjs"));
+  const patchText = await readFile(new URL("./codex-router-dynamic-hook.patch", import.meta.url), "utf8");
+  const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
+  if (applied.status !== 0) {
+    t.Fatalf("the reference patch does not apply to the pinned revision: %s", applied.stderr || applied.stdout);
+  }
+  return await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
+}
+
+// The dispatch block of the patched router: the hook call and the provider
+// call that follows it.
+function dispatchBlock(patched) {
+  const start = patched.indexOf("const quotaDecision = await acquireQuotaDecision(");
+  if (start < 0) {
+    throw new Error("the patched dispatch does not ask the hook");
+  }
+  const callAt = patched.indexOf("await requestGenericProvider(", start);
+  if (callAt < 0) {
+    throw new Error("the patched dispatch does not call the provider");
+  }
+  let depth = 0;
+  let end = -1;
+  for (let i = patched.indexOf("(", callAt); i < patched.length; i += 1) {
+    if (patched[i] === "(") depth += 1;
+    if (patched[i] === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) {
+    throw new Error("the provider call of the patched dispatch is not closed");
+  }
+  return patched.slice(start, end) + ";";
+}
+
+test("the patched dispatch hands the decision headers to the upstream request", async (t) => {
+  const patched = await patchedDispatchSource(t);
+  if (!patched) return;
+
+  let controllerCalls = 0;
+  const controller = await listen((req, res) => {
+    controllerCalls += 1;
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/v1/routing/select") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ decision: { decision_id: "dec-a", selected_alias: "free-coding" } }));
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision_id: "dec-a", session_id: "sess-a", chosen_deployment: "stub-account-a/anything" }));
+  });
+  t.after(() => controller.close());
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  let upstreamCalls = 0;
+  let upstreamHeadersSeen = null;
+  let upstreamBody = null;
+  const block = dispatchBlock(patched);
+  const dispatch = new Function(
+    "acquireQuotaDecision", "normalized", "request", "response", "controller",
+    "requestGenericProvider", "upstreamHeaders", "route", "requestUrl", "Buffer",
+    `return (async () => { ${block} })();`,
+  );
+
+  const run = async (providerID) => {
+    upstreamCalls = 0;
+    upstreamHeadersSeen = null;
+    upstreamBody = null;
+    const { acquireQuotaDecision } = await import("./codex-router-hook.mjs");
+    const call = dispatch(
+      acquireQuotaDecision,
+      { provider: { id: providerID }, body: Buffer.from(JSON.stringify({ model: "alias-name" })), payload: {} },
+      { headers: { "session-id": "sess-a" }, method: "POST" },
+      {},
+      { signal: undefined },
+      async (_id, _url, init) => {
+        upstreamCalls += 1;
+        upstreamHeadersSeen = init.headers;
+        upstreamBody = init.body;
+        return { response: {}, dispatcher: null };
+      },
+      (requestHeaders, _body, _key, _provider, extraHeaders) => ({ ...requestHeaders, ...extraHeaders }),
+      "http://upstream",
+      new URL("http://upstream/v1/chat/completions"),
+      Buffer,
+    );
+    return call;
+  };
+
+  // A managed provider: the decision headers reach the upstream request and the
+  // model of the request is the chosen deployment.
+  await run("quota-bifrost-dyn");
+  if (upstreamCalls !== 1) {
+    t.Fatalf("the upstream was called %d times, want 1", upstreamCalls);
+  }
+  if (upstreamHeadersSeen[DECISION_HEADER] !== "dec-a" || upstreamHeadersSeen[SESSION_HEADER] !== "sess-a") {
+    t.Fatalf("the upstream request headers are %v", upstreamHeadersSeen);
+  }
+  if (JSON.parse(upstreamBody.toString("utf8")).model !== "stub-account-a/anything") {
+    t.Fatalf("the upstream request body is %s", upstreamBody.toString("utf8"));
+  }
+
+  // A refused provider: the dispatch stops before the provider is called.
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+  await assert.rejects(run("openai"), /neither managed nor explicitly unmanaged/);
+  if (upstreamCalls !== 0) {
+    t.Fatalf("a refused provider reached the upstream %d times", upstreamCalls);
   }
 });
