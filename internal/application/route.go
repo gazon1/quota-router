@@ -16,6 +16,7 @@ import (
 	"github.com/gazon1/quota-router/internal/store"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/budget"
 )
 
 // StateReader reads the latest persisted poll cycle per provider — snapshot,
@@ -25,6 +26,7 @@ import (
 // fresh again. Same zero value as an absent cycle: readers fail closed on it.
 type StateReader interface {
 	PollCycles(ctx context.Context) (map[string]store.PollCycle, error)
+	BudgetCounts(ctx context.Context, period budget.Period) (store.BudgetCounts, error)
 }
 
 // AffinityStore reads and writes session route pins.
@@ -410,6 +412,31 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	if ok && pin.ExpiresAt.After(now) {
 		state.Affinity = &routing.Affinity{SessionID: pin.SessionID, Alias: pin.Alias, ExpiresAt: pin.ExpiresAt}
 	}
+	// Budget state: one consistent snapshot for the whole catalogue.
+	policy := s.cfg.BudgetPolicy()
+	loc := time.UTC
+	if policy.Timezone != "" {
+		if l, err := time.LoadLocation(policy.Timezone); err == nil {
+			loc = l
+		}
+	}
+	period := budget.PeriodAt(now, loc)
+	snap := routing.RequestBudgetSnapshot{Policy: policy, Period: period, Counts: routing.RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}}
+	if policy.Limited() {
+		counts, err := s.state.BudgetCounts(ctx, period)
+		if err != nil {
+			snap.ReadError = err
+		} else {
+			if counts.Providers == nil || counts.Models == nil {
+				snap.ReadError = fmt.Errorf("budget count snapshot incomplete")
+			} else {
+				snap.Counts.Providers = counts.Providers
+				snap.Counts.Models = counts.Models
+			}
+		}
+	}
+	state.RequestBudget = &snap
+
 	evidence := s.loadPerformance(ctx, sessionID, taskClass, now)
 	state.Performance = evidence.Records
 	state.PerformanceHysteresis = evidence.Hysteresis

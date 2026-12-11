@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/quota"
 	"github.com/gazon1/quota-router/internal/settings"
 )
@@ -246,6 +247,75 @@ func filterCooldown(cs []candidate, state SelectState) ([]candidate, []RejectedC
 		if h.CooldownActive(state.Now) {
 			until := h.CooldownUntil.UTC().Format(time.RFC3339)
 			elim = append(elim, RejectedCandidate{Alias: c.Alias, Provider: c.Provider, Stage: "temporary_exclusions", Code: ReasonProviderCooldown, Reason: "provider in cooldown until " + until})
+		}
+	}
+	return cs, elim
+}
+
+func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []RejectedCandidate) {
+	snap := state.RequestBudget
+	if snap == nil {
+		return cs, nil
+	}
+	policy := snap.Policy
+	if !policy.Limited() {
+		return cs, nil
+	}
+	period := snap.Period
+	reset := period.End
+	readErr := snap.ReadError
+	providerCounts := snap.Counts.Providers
+	modelCounts := snap.Counts.Models
+	periodInvalid := snap.Period.Start.IsZero() || !snap.Period.Start.Before(snap.Period.End)
+	countsUnknown := providerCounts == nil || modelCounts == nil || periodInvalid
+
+	var elim []RejectedCandidate
+	for _, c := range cs {
+		id := c.Model.Identity()
+		providerLimit, hasProvider := policy.ProviderLimit(id.Provider)
+		modelLimit, hasModel := policy.ModelLimit(id)
+		if !hasProvider && !hasModel {
+			continue
+		}
+		unverifiable := readErr != nil || countsUnknown
+		if unverifiable {
+			reason := "request budget unverifiable: count snapshot unavailable"
+			elim = append(elim, RejectedCandidate{
+				Alias:    c.Alias,
+				Provider: c.Provider,
+				Stage:    "request_budget",
+				Code:     ReasonRequestBudgetUnverifiable,
+				Reason:   fmt.Sprintf("%s (resets %s)", reason, reset.UTC().Format(time.RFC3339)),
+			})
+			continue
+		}
+		var providerPtr, modelPtr *int
+		if hasProvider {
+			v := providerLimit
+			providerPtr = &v
+		}
+		if hasModel {
+			v := modelLimit
+			modelPtr = &v
+		}
+		pc := providerCounts[id.Provider]
+		mc := modelCounts[id.Key()]
+		res := budget.Decide(pc, mc, providerPtr, modelPtr)
+		if !res.Admitted {
+			code := ReasonRequestBudgetExhausted
+			stageReason := "request budget exhausted"
+			if res.Reason == budget.ReasonModelLimit {
+				stageReason = "request budget exhausted: model daily limit"
+			} else if res.Reason == budget.ReasonProviderLimit {
+				stageReason = "request budget exhausted: provider daily limit"
+			}
+			elim = append(elim, RejectedCandidate{
+				Alias:    c.Alias,
+				Provider: c.Provider,
+				Stage:    "request_budget",
+				Code:     code,
+				Reason:   fmt.Sprintf("%s (resets %s)", stageReason, reset.UTC().Format(time.RFC3339)),
+			})
 		}
 	}
 	return cs, elim

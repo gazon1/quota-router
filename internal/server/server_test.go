@@ -17,6 +17,7 @@ import (
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/application"
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/routing"
 	"github.com/gazon1/quota-router/internal/settings"
@@ -241,6 +242,11 @@ func (f *fakeStore) SaveRoutingDecision(_ context.Context, r store.RoutingDecisi
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
 		return f.saveErr
+	}
+	// The store assigns the row id, and the decision readback serves the
+	// version of the document from it.
+	if r.ID == 0 {
+		r.ID = int64(len(f.decisions) + 1)
 	}
 	f.decisions = append(f.decisions, r)
 	return nil
@@ -1468,4 +1474,8 @@ func TestConcurrentRouteAndReleaseHTTPHandlers(t *testing.T) {
 		st.mu.Unlock()
 		assert.False(t, ok, "pin survived serialized release after concurrent flood")
 	}
+}
+
+func (f *fakeStore) BudgetCounts(context.Context, budget.Period) (store.BudgetCounts, error) {
+	return store.BudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}, nil
 }

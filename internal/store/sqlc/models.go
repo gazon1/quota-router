@@ -4,6 +4,13 @@
 
 package sqlc
 
+type BudgetAdmission struct {
+	AttemptID  string
+	Provider   string
+	Model      string
+	AdmittedAt string
+}
+
 type ControllerState struct {
 	Key       string
 	Value     string
@@ -98,6 +105,13 @@ type RoutingDecisionCandidate struct {
 	HealthObservedAt   *string
 	CooldownUntil      *string
 	CreatedAt          string
+}
+
+type RoutingDecisionConsumption struct {
+	DecisionID string
+	SessionID  string
+	ConsumedAt string
+	ExpiresAt  string
 }
 
 type SessionAffinity struct {

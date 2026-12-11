@@ -145,6 +145,88 @@ jobs:
           git -C /tmp/codex-router checkout eb47686
           CODEX_ROUTER_SRC=/tmp/codex-router node --test deploy/bifrost-spike/codex-router-hook.test.mjs
 
+  codex-router-hook:
+    # The Codex Router hook (issue #179) is a public extension point of the
+    # router: the router asks the controller for one decision per managed
+    # dispatch and carries the decision identity on the outbound request. The
+    # proof runs the real router, the real controller and an upstream that
+    # enforces the chosen deployment, so the router revision is a checkout
+    # and not a local patch.
+    #
+    # The revision is pinned by its full commit sha: a branch name would let
+    # the next push change what CI proves, and the run would no longer be
+    # reproducible from the sha of this pull request alone. The sha is
+    # updated on purpose when the upstream contract changes, and it is
+    # replaced by a released upstream tag once the hook ships there.
+    env:
+      CODEX_ROUTER_REVISION: c2b371388acb9d77850087407863bde19254a427
+      CODEX_ROUTER_SRC: /tmp/codex-router
+      LITELLM_IMAGE: ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: The Codex Router revision that carries the hook
+        # The pinned commit is the revision that carries the hook while the
+        # upstream pull request is open. The checkout must carry the hook
+        # itself, so the job fails when the pinned revision does not.
+        run: |
+          git clone --filter=blob:none https://github.com/gazon1/codex-router.git /tmp/codex-router
+          git -C /tmp/codex-router checkout "$CODEX_ROUTER_REVISION"
+          test "$(git -C /tmp/codex-router rev-parse HEAD)" = "$CODEX_ROUTER_REVISION"
+          test -f /tmp/codex-router/src/quota-router-hook.mjs
+          npm --prefix /tmp/codex-router ci --no-audit --no-fund
+      - name: The Codex Router hook suite of the pinned revision
+        # The hook is upstream code: its own suite must pass at the pinned
+        # revision, or the integration is proved against a broken contract.
+        working-directory: /tmp/codex-router
+        run: node --test test/quota-router-hook.test.mjs
+      - name: One decision per managed dispatch
+        run: |
+          QUOTA_ROUTER_HOOK_REPORT=/tmp/hook-e2e-report.json \
+            go test ./deploy/codex-router-hook/ -count=1 -v
+      - name: The report of this run matches the committed evidence
+        # The committed fixture must describe the pinned revision and the
+        # results this run produced. A stale fixture is a failure, not a
+        # proof, and CI never rewrites it.
+        run: |
+          test "$(jq -r .codex_router_revision /tmp/hook-e2e-report.json)" = "$CODEX_ROUTER_REVISION"
+          diff -u docs/fixtures/codex-router/hook-e2e-report.json /tmp/hook-e2e-report.json
+      - name: The report of this run
+        # The artifact is the evidence of this run. The committed fixture
+        # stays the reviewable copy of the same run.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-router-hook-report
+          path: /tmp/hook-e2e-report.json
+          if-no-files-found: warn
+      - name: The pinned LiteLLM image
+        run: docker pull "$LITELLM_IMAGE"
+      - name: The alias-slice plugin's own suite on the pinned image
+        # The plugin resolves a decision and consumes it in the controller
+        # before it dispatches. Its suite runs in the pinned image, because
+        # the routing context of LiteLLM is its own type: the unit tests must
+        # pass against the image the gateway runs, not against a stand-in of
+        # it.
+        run: |
+          docker run --rm --entrypoint /app/.venv/bin/python \
+            -v "$PWD:/repo" -w /repo/deploy/litellm-alias-slice \
+            -e PYTHONPATH=plugin -e LITELLM_LOCAL_MODEL_COST_MAP=True "$LITELLM_IMAGE" \
+            -m unittest discover -s tests -p 'test_*.py'
+      - name: The gateway enforces the decision on the pinned image
+        # The transport proof above shows the decision on the request. This
+        # one shows the real gateway: the alias-slice plugin resolves the
+        # deployment the decision names and refuses a substituted identity
+        # before the provider is called.
+        run: go test -tags e2e -count=1 -timeout 10m ./deploy/litellm-alias-slice/e2e/ -run TestCodexRouterHookEnforcesTheDecisionAtTheGateway -v
+
   ui:
     # The operator UI is served from assets embedded in the Go binary, so the
     # sources in web/ and the committed bundle in internal/server/static must

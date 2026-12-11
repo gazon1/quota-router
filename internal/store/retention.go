@@ -17,6 +17,9 @@ type Retention struct {
 	ProviderHealth   time.Duration
 	UsageRecords     time.Duration
 	RoutingDecisions time.Duration
+	// BudgetAdmissions bounds the admission ledger of the local daily
+	// request budgets.
+	BudgetAdmissions time.Duration
 }
 
 // maxUsageRetention is the hard upper bound on how long request/outcome events
@@ -28,6 +31,13 @@ const maxUsageRetention = 365 * 24 * time.Hour
 // without being touched. It bounds the table: a row nobody updated for a week
 // describes a session nobody is using.
 const performanceSessionTTL = 7 * 24 * time.Hour
+
+// minBudgetRetention is the shortest age the admission ledger may be pruned
+// to. A budget period is one local calendar day, which is 23 or 25 hours on a
+// DST day, so an age below that could delete a record that still counts
+// towards the running period. The bound is a floor, not a default: a longer
+// configured age keeps more history.
+const minBudgetRetention = 48 * time.Hour
 
 // pruneBatch is how many rows one cleanup statement deletes, and
 // maxPruneBatches bounds how many batches one run performs. Pruning in batches
@@ -93,6 +103,22 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 			deleted["performance_sessions"] = n
 		}
 
+		// The record of a consumed decision is time-bounded with the decision
+		// it protects: a stale decision cannot be consumed at all, so the
+		// record of its consumption stops meaning anything at the same moment.
+		// The durable decision history is not touched by this.
+		res, err = tx.ExecContext(ctx, `DELETE FROM routing_decision_consumptions WHERE expires_at <= ?`, ts(now))
+		if err != nil {
+			return classify(err)
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return classify(err)
+		}
+		if n > 0 {
+			deleted["routing_decision_consumptions"] = n
+		}
+
 		for _, p := range []struct {
 			table string
 			age   time.Duration
@@ -134,7 +160,7 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 		if age > maxUsageRetention {
 			age = maxUsageRetention
 		}
-		n, err := s.deleteBatched(ctx, "usage_records", "observed_at < ?", ts(now.Add(-age)))
+		n, err := s.deleteBatched(ctx, "usage_records", "id", "observed_at < ?", ts(now.Add(-age)))
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +169,7 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 		// are about is gone, not when the conflicting report ages out. A
 		// conflict whose event survived stays readable, and a conflict
 		// never outlives the observation it is about.
-		n, err = s.deleteBatched(ctx, "usage_conflicts",
+		n, err = s.deleteBatched(ctx, "usage_conflicts", "id",
 			`NOT EXISTS (SELECT 1 FROM usage_records u
 			            WHERE u.request_id = usage_conflicts.request_id
 			              AND u.attempt = usage_conflicts.attempt)`)
@@ -153,7 +179,7 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 		deleted["usage_conflicts"] = n
 	}
 	if age := r.RoutingDecisions; age > 0 {
-		n, err := s.deleteBatched(ctx, "routing_decisions", "created_at < ?", ts(now.Add(-age)))
+		n, err := s.deleteBatched(ctx, "routing_decisions", "id", "created_at < ?", ts(now.Add(-age)))
 		if err != nil {
 			return nil, err
 		}
@@ -161,11 +187,21 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 		// Shadow evaluations are routing history as well: they age out with
 		// the decisions they belong to, so a report never mixes evaluations
 		// of a configuration that is no longer stored.
-		n, err = s.deleteBatched(ctx, "shadow_decisions", "created_at < ?", ts(now.Add(-age)))
+		n, err = s.deleteBatched(ctx, "shadow_decisions", "id", "created_at < ?", ts(now.Add(-age)))
 		if err != nil {
 			return nil, err
 		}
 		deleted["shadow_decisions"] = n
+	}
+	if age := r.BudgetAdmissions; age > 0 {
+		if age < minBudgetRetention {
+			age = minBudgetRetention
+		}
+		n, err := s.deleteBatched(ctx, "budget_admissions", "attempt_id", "admitted_at < ?", ts(now.Add(-age)))
+		if err != nil {
+			return nil, err
+		}
+		deleted["budget_admissions"] = n
 	}
 	return deleted, nil
 }
@@ -180,8 +216,8 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 // lock for the whole run and make an incoming report wait for all of it; a
 // transaction per batch releases the lock between batches, and a report that
 // arrives meanwhile is stored instead of queued behind the whole cleanup.
-func (s *Store) deleteBatched(ctx context.Context, table, where string, args ...any) (int64, error) {
-	stmt := `DELETE FROM ` + table + ` WHERE id IN (SELECT id FROM ` + table + ` WHERE ` + where + ` LIMIT ?)`
+func (s *Store) deleteBatched(ctx context.Context, table, key, where string, args ...any) (int64, error) {
+	stmt := `DELETE FROM ` + table + ` WHERE ` + key + ` IN (SELECT ` + key + ` FROM ` + table + ` WHERE ` + where + ` LIMIT ?)`
 	params := make([]any, 0, len(args)+1)
 	params = append(params, args...)
 	params = append(params, int64(pruneBatch))

@@ -10,6 +10,37 @@ import (
 	"strings"
 )
 
+const countRoutingDecisionConsumptions = `-- name: CountRoutingDecisionConsumptions :one
+SELECT COUNT(*) FROM routing_decision_consumptions
+`
+
+func (q *Queries) CountRoutingDecisionConsumptions(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRoutingDecisionConsumptions)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const getRoutingDecisionConsumption = `-- name: GetRoutingDecisionConsumption :one
+;
+
+SELECT decision_id, session_id, consumed_at, expires_at
+FROM routing_decision_consumptions
+WHERE decision_id = ?
+`
+
+func (q *Queries) GetRoutingDecisionConsumption(ctx context.Context, decisionID string) (RoutingDecisionConsumption, error) {
+	row := q.db.QueryRowContext(ctx, getRoutingDecisionConsumption, decisionID)
+	var i RoutingDecisionConsumption
+	err := row.Scan(
+		&i.DecisionID,
+		&i.SessionID,
+		&i.ConsumedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
 const getRoutingDecisionForSession = `-- name: GetRoutingDecisionForSession :one
 SELECT id, decision_id, policy_version, session_id, selected_alias, selected_provider, selected_deployment,
        task_class, explicit, requested_alias, requested_provider, selected_reason_code, selected_reason,
@@ -173,6 +204,35 @@ func (q *Queries) InsertRoutingDecisionCandidate(ctx context.Context, arg Insert
 		arg.CreatedAt,
 	)
 	return err
+}
+
+const insertRoutingDecisionConsumption = `-- name: InsertRoutingDecisionConsumption :execrows
+INSERT INTO routing_decision_consumptions (decision_id, session_id, consumed_at, expires_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (decision_id) DO NOTHING
+`
+
+type InsertRoutingDecisionConsumptionParams struct {
+	DecisionID string
+	SessionID  string
+	ConsumedAt string
+	ExpiresAt  string
+}
+
+// The consumption is written once and never updated: the primary key of the
+// table is the decision id, so a second consumption of the same decision
+// writes no row and the caller learns that it lost the race.
+func (q *Queries) InsertRoutingDecisionConsumption(ctx context.Context, arg InsertRoutingDecisionConsumptionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertRoutingDecisionConsumption,
+		arg.DecisionID,
+		arg.SessionID,
+		arg.ConsumedAt,
+		arg.ExpiresAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const listDecisionCandidates = `-- name: ListDecisionCandidates :many

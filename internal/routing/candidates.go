@@ -4,7 +4,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/quota"
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // CandidateEvaluation is what the selector did with one candidate: the order it
@@ -64,6 +66,21 @@ type CandidateEvaluation struct {
 	HealthObservedAt *time.Time `json:"health_observed_at,omitempty"`
 	// CooldownUntil is when the provider's cooldown expires, when it has one.
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
+
+	// Request budget fields.
+	RequestBudgetLimit     *int       `json:"request_budget_limit,omitempty"`
+	RequestBudgetAdmitted  int64      `json:"request_budget_admitted,omitempty"`
+	RequestBudgetRemaining *int       `json:"request_budget_remaining,omitempty"`
+	RequestBudgetResetAt   *time.Time `json:"request_budget_reset_at,omitempty"`
+	RequestBudgetTimezone  string     `json:"request_budget_timezone,omitempty"`
+
+	RequestBudgetProviderLimit     *int  `json:"request_budget_provider_limit,omitempty"`
+	RequestBudgetProviderAdmitted  int64 `json:"request_budget_provider_admitted,omitempty"`
+	RequestBudgetProviderRemaining *int  `json:"request_budget_provider_remaining,omitempty"`
+
+	RequestBudgetModelLimit     *int  `json:"request_budget_model_limit,omitempty"`
+	RequestBudgetModelAdmitted  int64 `json:"request_budget_model_admitted,omitempty"`
+	RequestBudgetModelRemaining *int  `json:"request_budget_model_remaining,omitempty"`
 }
 
 // stageEligibility says what an elimination at one stage means for the
@@ -78,7 +95,7 @@ type CandidateEvaluation struct {
 func stageEligibility(stage string) (eligible bool, known bool) {
 	switch stage {
 	case "configuration", "capabilities", "model_availability", "provider_health",
-		"subscription_quota", "temporary_exclusions":
+		"subscription_quota", "temporary_exclusions", "request_budget":
 		return false, true
 	case "manual_override", "session_affinity":
 		return true, true
@@ -142,6 +159,7 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 			}
 		}
 		fillObservations(&ev, state)
+		fillRequestBudget(&ev, s.Catalogue, state)
 		out = append(out, ev)
 	}
 	return out
@@ -150,6 +168,77 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 // fillObservations copies the quota and health values the decision acted on.
 // A provider with no observation keeps empty fields: absent is not zero and
 // not healthy.
+
+// fillRequestBudget copies the local request budget values the decision acted on.
+func fillRequestBudget(ev *CandidateEvaluation, cfg settings.Catalogue, state SelectState) {
+	snap := state.RequestBudget
+	if snap == nil || !snap.Policy.Limited() {
+		return
+	}
+	m, ok := cfg.ModelAliases[ev.Alias]
+	if !ok {
+		return
+	}
+	id := m.Identity()
+	period := snap.Period
+	providerCounts := snap.Counts.Providers
+	modelCounts := snap.Counts.Models
+
+	providerLimit, hasProvider := snap.Policy.ProviderLimit(id.Provider)
+	modelLimit, hasModel := snap.Policy.ModelLimit(id)
+	if !hasProvider && !hasModel {
+		return
+	}
+	periodInvalid := snap.Period.Start.IsZero() || !snap.Period.Start.Before(snap.Period.End)
+	unknown := snap.ReadError != nil || periodInvalid
+	if hasProvider {
+		v := providerLimit
+		ev.RequestBudgetProviderLimit = &v
+		if !unknown && providerCounts != nil {
+			admitted := providerCounts[id.Provider]
+			ev.RequestBudgetProviderAdmitted = admitted
+			ev.RequestBudgetProviderRemaining = budget.Remaining(&v, admitted)
+		}
+	}
+	if hasModel {
+		v := modelLimit
+		ev.RequestBudgetModelLimit = &v
+		if !unknown && modelCounts != nil {
+			admitted := modelCounts[id.Key()]
+			ev.RequestBudgetModelAdmitted = admitted
+			ev.RequestBudgetModelRemaining = budget.Remaining(&v, admitted)
+		}
+	}
+
+	if !unknown {
+		if hasModel {
+			v := modelLimit
+			ev.RequestBudgetLimit = &v
+			admitted := int64(0)
+			if modelCounts != nil {
+				admitted = modelCounts[id.Key()]
+			}
+			ev.RequestBudgetAdmitted = admitted
+			ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
+		} else if hasProvider {
+			v := providerLimit
+			ev.RequestBudgetLimit = &v
+			admitted := int64(0)
+			if providerCounts != nil {
+				admitted = providerCounts[id.Provider]
+			}
+			ev.RequestBudgetAdmitted = admitted
+			ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
+		}
+	}
+	t := period.End.UTC()
+	ev.RequestBudgetResetAt = &t
+	ev.RequestBudgetTimezone = snap.Policy.Timezone
+	if ev.RequestBudgetTimezone == "" {
+		ev.RequestBudgetTimezone = "UTC"
+	}
+}
+
 func fillObservations(ev *CandidateEvaluation, state SelectState) {
 	if snap, ok := state.Quota[ev.Provider]; ok {
 		st, reason := snap.StateAt(state.Now, quotaFreshness(state))

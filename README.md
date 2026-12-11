@@ -31,6 +31,7 @@ The server listens on `:8080` by default and exposes:
 |---|---|---|
 | `GET /health` | none | Liveness, `{"status":"ok"}` |
 | `GET /v1/alias/decisions/{id}?session_id=...` | `QUOTA_ROUTER_AUTH__TOKEN` | Request-scoped alias decision for the LiteLLM alias-slice plugin; bound to the session. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
+| `POST /v1/alias/decisions/{id}/consume` | `QUOTA_ROUTER_AUTH__TOKEN` | Consume one request-scoped decision for one dispatch; the decision is used once. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
 | `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` | Diagnostic latest alias decision; not used for plugin enforcement. |
 | `GET /v1/status` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest quota and provider health per provider. See [docs/api.md](./docs/api.md) |
 | `POST /v1/route` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision (the issue-named alias of `POST /v1/routing/select`). |
@@ -118,6 +119,51 @@ instant, so a model returns to normal selection as soon as its window ends with 
 scheduler or restart. It is file-configured only.
 [docs/model-catalogue.md](./docs/model-catalogue.md#recurring-unavailability-windows)
 has the fields, the overnight and DST rules, and the decision explanation.
+
+## Canonical provider and model registry
+
+The typed configuration is the only source of a provider or model identity.
+`litellm.model_aliases` names every model, the provider id is the prefix of
+its model name and the upstream model id is the rest; the client alias, the
+LiteLLM model name and the LiteLLM deployment identity are three different
+names for the same model and are kept apart. Nothing is discovered at runtime
+and no second catalogue exists — the proxy `model_list` is a projection of the
+Go catalogue, checked by a deterministic parity test.
+
+[docs/canonical-registry.md](./docs/canonical-registry.md) has the identity
+table, the disabled-state rules, what fails at startup and where the boundary
+to the other consumers (Codex Router, Bifrost) lies.
+
+## Local request budgets
+
+`budgets` caps the requests this installation routes, per local day, for a
+canonical provider and for a canonical provider and model:
+
+```yaml
+budgets:
+  timezone: Europe/Moscow
+  providers:
+    minimax:
+      daily_requests: 1000
+  models:
+    minimax/MiniMax-M2.7:
+      daily_requests: 500
+```
+
+A cap is absent (unlimited), `0` (every request is refused) or a positive
+maximum, and the provider and the model cap are checked together. The keys are
+canonical identities, never client aliases, so two aliases that reach the same
+upstream model share one counter. The period is one local calendar day in the
+configured zone, so the cap resets at local midnight and a DST day is 23 or 25
+hours long.
+
+The admission ledger is durable and authoritative for the cap: it is written
+before the upstream call, a failed or cancelled attempt stays charged, and a
+database that cannot be read refuses the request instead of admitting an
+over-budget one. Usage telemetry stays observational. The gateway hook that
+admits a request is [#173](https://github.com/gazon1/quota-router/issues/173);
+the domain and the persistence layer are
+[docs/daily-request-budgets.md](./docs/daily-request-budgets.md).
 
 ## MiniMax Code (MCode)
 
