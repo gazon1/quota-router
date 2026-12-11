@@ -35,7 +35,8 @@ func newValidator() *validator.Validate {
 	mustRegisterValidation(v, "http_url", validateHTTPURL)
 	mustRegisterValidation(v, "sqlite_path", validateSQLitePath)
 	mustRegisterValidation(v, "model_id", validateModelID)
-	mustRegisterValidation(v, "alias_name", validateAliasName)
+	mustRegisterValidation(v, "alias_name", validatePlainName)
+	mustRegisterValidation(v, "provider_id", validatePlainName)
 	mustRegisterValidation(v, "iana_timezone", validateIANATimezone)
 	mustRegisterValidation(v, "weekday", validateWeekday)
 	mustRegisterValidation(v, "clock_hhmm", validateClockHHMM)
@@ -85,7 +86,10 @@ func validateModelID(fl validator.FieldLevel) bool {
 	return found && provider != "" && name != ""
 }
 
-func validateAliasName(fl validator.FieldLevel) bool {
+// validatePlainName checks a name that is a single word: an alias and a
+// provider id are both such a name, so a slash or whitespace in one is a
+// mistake rather than a shape the loader has to interpret.
+func validatePlainName(fl validator.FieldLevel) bool {
 	name := fl.Field().String()
 	return name != "" && !strings.ContainsAny(name, "/ \t")
 }

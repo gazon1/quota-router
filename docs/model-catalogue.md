@@ -43,6 +43,27 @@ litellm:
 | `tasks` | Task classes this model suits, for example `coding`. |
 | `unavailable` | Optional recurring weekly windows during which routing must not select the model. Absent or empty = no time-based restriction. |
 
+## Canonical identity
+
+The catalogue entry names one model in three namespaces, and the controller
+keeps them apart:
+
+| Namespace | Example | Field |
+|---|---|---|
+| Client alias | `fast` | the map key |
+| LiteLLM model name | `minimax/MiniMax-M2.7` | `model` |
+| LiteLLM deployment identity | `openai/MiniMax-M2.7` | `deployment` |
+| Canonical provider id | `minimax` | the prefix of `model` |
+| Canonical upstream model id | `MiniMax-M2.7` | the rest of `model` |
+
+The canonical provider and upstream model ids are derived, not configured a
+second time, so an entry cannot name two providers at once. They are the key
+every local request budget is counted against, so two aliases that reach the
+same upstream model share one counter.
+
+The full identity rules, the disabled-state rules and the consumer projections
+are in [canonical-registry.md](./canonical-registry.md).
+
 ## Migration note: explicit deployment identity
 
 The request-scoped alias-slice plugin compares `chosen_deployment` with

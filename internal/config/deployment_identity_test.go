@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +17,7 @@ type controllerCatalogueDoc struct {
 		ModelAliases map[string]struct {
 			Model      string `yaml:"model"`
 			Deployment string `yaml:"deployment"`
+			Enabled    *bool  `yaml:"enabled"`
 		} `yaml:"model_aliases"`
 	} `yaml:"litellm"`
 }
@@ -128,4 +130,44 @@ litellm:
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Empty(t, cfg.LiteLLM.ModelAliases["retired"].Deployment)
+}
+
+// The whole catalogue is a projection of the Go configuration, and the proxy
+// must serve it exactly: every model name is served under the deployment the
+// catalogue names, and every enabled alias is served under the same one. The
+// parity test is what keeps the projection honest, so it covers every entry
+// and not only the two the routing decisions use.
+func TestProductionCatalogueMatchesLiteLLM(t *testing.T) {
+	root := repositoryRoot(t)
+	main := readControllerCatalogue(t, filepath.Join(root, "config.example.yaml"))
+	template := readControllerCatalogue(t, filepath.Join(root, "cmd", "quota-controller", "templates", "config.example.yaml"))
+	liteLLMModels := readLiteLLMDeployments(t, filepath.Join(root, "deploy", "litellm-config.yaml"))
+
+	assert.Equal(t, main.LiteLLM.ModelAliases, template.LiteLLM.ModelAliases,
+		"the shipped catalogue and the installed template disagree")
+
+	aliases := make([]string, 0, len(main.LiteLLM.ModelAliases))
+	for alias := range main.LiteLLM.ModelAliases {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		entry := main.LiteLLM.ModelAliases[alias]
+		t.Run(alias, func(t *testing.T) {
+			deployment, ok := liteLLMModels[entry.Model]
+			require.True(t, ok, "LiteLLM does not serve the model %q", entry.Model)
+			assert.Equal(t, entry.Deployment, deployment,
+				"the catalogue and LiteLLM name different deployments for %q", entry.Model)
+
+			if entry.Enabled != nil && !*entry.Enabled {
+				// A disabled entry is kept in the catalogue and stays
+				// configured, but the proxy need not serve its alias.
+				return
+			}
+			aliasDeployment, ok := liteLLMModels[alias]
+			require.True(t, ok, "LiteLLM does not serve the enabled alias %q", alias)
+			assert.Equal(t, entry.Deployment, aliasDeployment,
+				"the alias %q and the model %q point at different deployments", alias, entry.Model)
+		})
+	}
 }

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-playground/validator/v10"
+
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // Validate applies the typed configuration validation rules to c. It is the
@@ -31,6 +33,7 @@ func (c Config) validate() error {
 	errs = append(errs, validateDeploymentIdentity(c)...)
 	errs = append(errs, validateUnknownQuotaOptIn(c)...)
 	errs = append(errs, validateStoragePathSeparation(c)...)
+	errs = append(errs, validateBudgets(c)...)
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
@@ -139,6 +142,9 @@ func formatValidationError(fe validator.FieldError) error {
 		if fe.Field() == "context_limit" {
 			return fmt.Errorf("%s must be >= 0 (0 means unverified), got %v", path, fe.Value())
 		}
+		if fe.Field() == "daily_requests" {
+			return fmt.Errorf("%s must be >= 0 (0 denies every request), got %v", path, fe.Value())
+		}
 		if strings.HasPrefix(path, "sqlite.retention.") {
 			return fmt.Errorf("%s must be >= 0 (0 keeps everything), got %v", path, fe.Value())
 		}
@@ -182,6 +188,8 @@ func formatValidationError(fe validator.FieldError) error {
 		return fmt.Errorf("%s must be a file path", path)
 	case "model_id":
 		return fmt.Errorf("%s must be <provider>/<model>, got %q", path, fe.Value())
+	case "provider_id":
+		return fmt.Errorf("%s must be a provider id without a slash or whitespace", path)
 	case "alias_name":
 		if strings.TrimSpace(fmt.Sprint(fe.Value())) == "" {
 			if strings.HasPrefix(path, "litellm.model_aliases") {
@@ -483,6 +491,74 @@ func validateUnknownQuotaOptIn(c Config) []error {
 		errs = append(errs, fmt.Errorf("routing.unknown_quota_opt_in names %q, which is neither a configured provider nor a configured model", entry))
 	}
 	return errs
+}
+
+// validateBudgets reports every cap that names an identity the installation
+// does not have. A cap for an unknown provider or an unknown model would
+// never match a request, so it would silently read as a configured limit that
+// nothing enforces — the one outcome a budget must never have.
+//
+// A disabled provider or model is a known identity: the catalogue keeps the
+// entry, so its cap stays configured and takes effect again when the entry is
+// enabled. Disabling something never deletes its configuration.
+func validateBudgets(c Config) []error {
+	var errs []error
+	// An empty timezone is not the default: the default is UTC, and an empty
+	// zone names no period at all. It is refused here so a configuration that
+	// passes validation is a configuration the budget service can use.
+	if strings.TrimSpace(c.Budgets.Timezone) == "" {
+		errs = append(errs, fmt.Errorf("budgets.timezone must name an IANA time zone, got %q", c.Budgets.Timezone))
+	}
+	if len(c.Budgets.Providers) == 0 && len(c.Budgets.Models) == 0 {
+		return errs
+	}
+	cat := c.Catalogue()
+	providers := map[string]bool{}
+	models := map[string]bool{}
+	for _, m := range cat.ModelAliases {
+		id := m.Identity()
+		providers[id.Provider] = true
+		models[id.Key()] = true
+	}
+	// A provider the controller polls is known even when no catalogue entry
+	// routes to it yet.
+	for provider := range c.Providers {
+		providers[provider] = true
+	}
+
+	for _, provider := range sortedKeys(c.Budgets.Providers) {
+		if !providers[provider] {
+			errs = append(errs, fmt.Errorf("budgets.providers.%s names a provider this installation does not have", provider))
+		}
+	}
+	for _, key := range sortedKeys(c.Budgets.Models) {
+		id, ok := settings.ParseIdentity(key)
+		if !ok {
+			// The key shape is checked by the field validation; this is the
+			// reference check.
+			continue
+		}
+		where := "budgets.models." + key
+		if !providers[id.Provider] {
+			errs = append(errs, fmt.Errorf("%s names a provider this installation does not have", where))
+			continue
+		}
+		if !models[id.Key()] {
+			errs = append(errs, fmt.Errorf("%s names a model the catalogue does not have", where))
+		}
+	}
+	return errs
+}
+
+// sortedKeys returns the keys of a map in a stable order, so the validation
+// errors are reported the same way every time.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sortedProviderRouting(m map[string]ProviderRouting) []string {

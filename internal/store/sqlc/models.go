@@ -4,6 +4,13 @@
 
 package sqlc
 
+type BudgetAdmission struct {
+	AttemptID  string
+	Provider   string
+	Model      string
+	AdmittedAt string
+}
+
 type ControllerState struct {
 	Key       string
 	Value     string

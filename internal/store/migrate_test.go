@@ -39,7 +39,7 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0009_poll_cycle.sql", readMigration(t, "0009_poll_cycle.sql"))
 	apply(t, mig, "0010_shadow_decisions.sql", readMigration(t, "0010_shadow_decisions.sql"))
 	apply(t, mig, "0011_performance_sessions.sql", readMigration(t, "0011_performance_sessions.sql"))
-	apply(t, mig, "0014_broken.sql", `
+	apply(t, mig, "0015_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -58,14 +58,14 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 14 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 15 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(13), v, "version after a failed migration")
+	assert.Equal(t, int64(14), v, "version after a failed migration")
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
 		"the database is not usable after a rolled-back migration")
 }
@@ -271,10 +271,16 @@ func TestMigration0013RollsBackAndKeepsTheDecisions(t *testing.T) {
 		ts(now))
 	require.NoError(t, err, "insert the decision record")
 
-	// The rollback drops the deployment column and nothing else.
-	result, err := provider.Down(ctx)
-	require.NoError(t, err, "roll back the last migration")
-	assert.EqualValues(t, 13, result.Source.Version, "the rollback did not undo migration 13")
+	// The rollback drops the deployment column and nothing else. It rolls back
+	// to the version before migration 13, so the migrations above it stay
+	// applied.
+	result, err := provider.DownTo(ctx, 12)
+	require.NoError(t, err, "roll back to version 12")
+	var rolledBack []int64
+	for _, r := range result {
+		rolledBack = append(rolledBack, r.Source.Version)
+	}
+	assert.Contains(t, rolledBack, int64(13), "the rollback did not undo migration 13")
 
 	columns := func() []string {
 		rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_table_info('routing_decisions')`)
@@ -344,4 +350,55 @@ func readMigration(t *testing.T, name string) string {
 func apply(t *testing.T, dir, name, body string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600), "write %s", name)
+}
+
+// TestMigration0014RollsBackAndReapplies asserts the rollback path of the
+// admission ledger: the table goes away with the migration and comes back
+// whole, and the ledger holds nothing but the identity and the instant of an
+// admission.
+func TestMigration0014RollsBackAndReapplies(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	columns := func(table string) []string {
+		rows, err := s.db.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+		require.NoError(t, err, "read the columns")
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name), "scan the column")
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err(), "iterate the columns")
+		return names
+	}
+
+	// The ledger stores the attempt identity, the canonical identity and the
+	// instant, and nothing else: no prompt, no payload, no credential.
+	assert.ElementsMatch(t,
+		[]string{"attempt_id", "provider", "model", "admitted_at"},
+		columns("budget_admissions"))
+
+	result, err := provider.Down(ctx)
+	require.NoError(t, err, "roll back the last migration")
+	assert.EqualValues(t, 14, result.Source.Version, "the rollback did not undo migration 14")
+
+	var tables int
+	require.NoError(t, s.db.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='budget_admissions'").Scan(&tables),
+		"table check")
+	assert.Equal(t, 0, tables, "the ledger table survives the rollback")
+
+	// The rest of the schema is still whole.
+	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{Source: "test", Provider: "p", ObservedAt: time.Now()}),
+		"the database is not usable after the rollback")
+
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "apply the migration again")
+	assert.ElementsMatch(t,
+		[]string{"attempt_id", "provider", "model", "admitted_at"},
+		columns("budget_admissions"),
+		"the ledger table did not come back whole")
 }

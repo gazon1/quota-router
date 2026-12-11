@@ -49,6 +49,7 @@ type Config struct {
 	// no quota API has nothing to configure. A provider that does need a URL
 	// or a credential is refused at startup, by its own adapter.
 	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required"`
+	Budgets       Budgets             `koanf:"budgets"`
 	Polling       Polling             `koanf:"polling"`
 	Routing       Routing             `koanf:"routing"`
 	Performance   Performance         `koanf:"performance"`
@@ -57,6 +58,34 @@ type Config struct {
 	Auth          Auth                `koanf:"auth"`
 	Observability Observability       `koanf:"observability"`
 	Admin         Admin               `koanf:"admin"`
+}
+
+// Budgets configures the local daily request caps: how many requests this
+// installation may route to a provider and to a canonical model per local
+// day. They are local caps, not provider subscription quotas, and nothing
+// subtracts from a provider's quota because of them.
+//
+// The keys are canonical identities, never client aliases: a provider id and
+// the canonical model key "<provider>/<upstream model>". Two aliases that
+// reach the same upstream model therefore share one counter.
+type Budgets struct {
+	// Timezone is the IANA zone whose local calendar day is the budget period.
+	// The default is UTC. A day in that zone is 23 or 25 hours on a DST
+	// transition, and the cap resets at local midnight, not 24 hours after the
+	// first request.
+	Timezone string `koanf:"timezone" validate:"omitempty,iana_timezone"`
+	// Providers caps every request for one canonical provider.
+	Providers map[string]Budget `koanf:"providers" validate:"dive,keys,provider_id,endkeys"`
+	// Models caps every request for one canonical provider and model.
+	Models map[string]Budget `koanf:"models" validate:"dive,keys,model_id,endkeys"`
+}
+
+// Budget is one local daily request cap.
+type Budget struct {
+	// DailyRequests is the hard maximum of admitted attempts per local day.
+	// Absent means unlimited, 0 denies every request, and a positive value is
+	// the maximum.
+	DailyRequests *int `koanf:"daily_requests" validate:"omitempty,gte=0"`
 }
 
 // Server configures the controller's own HTTP server.
@@ -125,6 +154,10 @@ type Retention struct {
 	ProviderHealth   time.Duration `koanf:"provider_health" validate:"gte=0"`
 	UsageRecords     time.Duration `koanf:"usage_records" validate:"gte=0"`
 	RoutingDecisions time.Duration `koanf:"routing_decisions" validate:"gte=0"`
+	// BudgetAdmissions bounds the admission ledger of the local daily request
+	// budgets. It is never shorter than two days, so a record that still
+	// counts towards the running period is not pruned.
+	BudgetAdmissions time.Duration `koanf:"budget_admissions" validate:"gte=0"`
 }
 
 // Auth holds the bearer token for the controller's own HTTP API.
@@ -181,7 +214,10 @@ func Default() Config {
 		},
 		LiteLLM:   LiteLLM{BaseURL: "http://127.0.0.1:4000", APIKey: "", ModelAliases: map[string]Model{}},
 		Providers: map[string]Provider{},
-		Polling:   Polling{Interval: 30 * time.Second, RequestTimeout: 10 * time.Second},
+		// The budget period is a local calendar day in UTC until an operator
+		// names another zone. No cap is configured, so nothing is limited.
+		Budgets: Budgets{Timezone: "UTC", Providers: map[string]Budget{}, Models: map[string]Budget{}},
+		Polling: Polling{Interval: 30 * time.Second, RequestTimeout: 10 * time.Second},
 		Routing: Routing{
 			// Manual is the safe default: the controller makes no automatic
 			// selection until an operator names a mode. A fresh installation and
@@ -224,6 +260,10 @@ func Default() Config {
 				ProviderHealth:   30 * 24 * time.Hour,
 				UsageRecords:     90 * 24 * time.Hour,
 				RoutingDecisions: 30 * 24 * time.Hour,
+				// The admission ledger is the authority for a daily cap, so it
+				// is kept for a month: long enough to diagnose a cap that ran
+				// out, and never shorter than the period it counts.
+				BudgetAdmissions: 30 * 24 * time.Hour,
 			},
 		},
 		Observability: Observability{Level: "info", MetricsAddr: "127.0.0.1:9100"},

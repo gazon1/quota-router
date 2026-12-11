@@ -1,6 +1,9 @@
 package config
 
-import "github.com/gazon1/quota-router/internal/settings"
+import (
+	"github.com/gazon1/quota-router/internal/budget"
+	"github.com/gazon1/quota-router/internal/settings"
+)
 
 // Catalogue returns the runtime catalogue view of this config: the configured
 // entries and policy converted to the tag-free types routing consumes. It is
@@ -26,4 +29,27 @@ func (c Config) Catalogue() settings.Catalogue {
 		Performance:  c.Performance.runtime(),
 		Providers:    providers,
 	}
+}
+
+// BudgetPolicy returns the runtime budget policy of the configuration: the
+// daily caps of the canonical providers and models, and the zone the budget
+// period runs in. A cap that is not configured is absent from the policy,
+// which is unlimited; a cap of zero is present and denies every request.
+func (c Config) BudgetPolicy() budget.Policy {
+	policy := budget.Policy{
+		Timezone:  c.Budgets.Timezone,
+		Providers: map[string]int{},
+		Models:    map[string]int{},
+	}
+	for provider, b := range c.Budgets.Providers {
+		if b.DailyRequests != nil {
+			policy.Providers[provider] = *b.DailyRequests
+		}
+	}
+	for key, b := range c.Budgets.Models {
+		if b.DailyRequests != nil {
+			policy.Models[key] = *b.DailyRequests
+		}
+	}
+	return policy
 }
