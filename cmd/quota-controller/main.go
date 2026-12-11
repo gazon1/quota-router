@@ -297,6 +297,7 @@ func prune(ctx context.Context, log *slog.Logger, st *store.Store, r config.Rete
 		ProviderHealth:   r.ProviderHealth,
 		UsageRecords:     r.UsageRecords,
 		RoutingDecisions: r.RoutingDecisions,
+		BudgetAdmissions: r.BudgetAdmissions,
 	}, time.Now())
 	if err != nil {
 		return err

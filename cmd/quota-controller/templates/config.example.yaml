@@ -125,6 +125,36 @@ providers:
   # The quota verdict is UNKNOWN either way - a probe never produces a quota.
   # commandcode: {}
 
+# Local daily request budgets: caps on the requests this installation routes
+# (#172). Uncommented, they limit the provider and the canonical model by the
+# number of admitted attempts per local day. They are local caps, not provider
+# subscription quotas: nothing is subtracted from a provider's quota because
+# of them.
+#
+# The keys are canonical identities, never client aliases: the provider id and
+# the catalogue's model name "<provider>/<model>". Two aliases that reach the
+# same upstream model share one counter, so an alias cannot buy a second
+# budget. A cap for a provider or a model this installation does not have is a
+# startup error.
+#
+# A cap is absent (unlimited), 0 (every request is refused) or a positive
+# maximum. The provider and the model cap are checked together: a request is
+# admitted only when both have capacity left.
+#
+# The period is one local calendar day in the configured zone, so the cap
+# resets at local midnight and not 24 hours after the first request. The model
+# keys hold a slash and are therefore file-configured only; the timezone can
+# also come from QUOTA_ROUTER_BUDGETS__TIMEZONE.
+# See docs/daily-request-budgets.md.
+# budgets:
+#   timezone: UTC
+#   providers:
+#     minimax:
+#       daily_requests: 1000
+#   models:
+#     minimax/MiniMax-M2.7:
+#       daily_requests: 500
+
 polling:
   interval: 30s
   request_timeout: 10s

@@ -51,7 +51,7 @@ func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 
 	v, err := s.Version(context.Background())
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(13), v)
+	assert.Equal(t, int64(14), v)
 
 	// A restart must not re-apply or fail: this is the existing-database path.
 	require.NoError(t, s.Migrate(context.Background()), "second Migrate")
@@ -921,7 +921,7 @@ func TestMigrationLockIsExclusiveAcrossHandles(t *testing.T) {
 	// Both ran, the schema exists once, and the version is recorded once.
 	v, err := first.Version(context.Background())
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(13), v)
+	assert.Equal(t, int64(14), v)
 	var applied int
 	require.NoError(t, first.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 1 AND is_applied = 1").Scan(&applied),
 		"count versions")

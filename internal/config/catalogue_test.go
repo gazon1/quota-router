@@ -212,3 +212,22 @@ func TestLoadEnvSetsCatalogueFields(t *testing.T) {
 	}
 	assert.Equal(t, want, cfg.LiteLLM.ModelAliases["fast"])
 }
+
+// A duplicate alias in the file is a configuration with two truths about one
+// alias, so it is refused before anything is deployed. The YAML parser reports
+// it, and the loader does not pick a winner.
+func TestLoadRejectsADuplicateAlias(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(ConfigFileEnv, writeConfig(t, `
+litellm:
+  model_aliases:
+    fast:
+      model: minimax/MiniMax-M2.7
+    fast:
+      model: minimax/MiniMax-M3
+`))
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "already defined")
+}

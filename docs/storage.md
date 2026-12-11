@@ -63,6 +63,7 @@ dynamic queries stay handwritten.
 | `session_affinity` | one row per session: the route it is pinned to and its `created_at` / `updated_at` / `expires_at`. Rows past `expires_at` are deleted by every retention run regardless of the configured ages, because the TTL is what says they stopped being routing state ([docs/session-affinity.md](./session-affinity.md)) |
 | `performance_sessions` | one row per session: the route the performance preference currently prefers, when it last switched because of performance and until when the cooldown blocks another switch. It holds no measurement — the summary is derived from the events on every decision — and the rows are removed after 7 days. Releasing a session deletes its row together with its route pin ([docs/performance-analysis.md](./performance-analysis.md)) |
 
+| `budget_admissions` | one row per admitted attempt of the local daily request budgets (issue #172): the opaque attempt identity, the canonical provider and upstream model, and the UTC instant of the admission. It is the authority for a cap, it holds no prompt, payload or credential, and it is never removed because the attempt afterwards failed ([docs/daily-request-budgets.md](./daily-request-budgets.md)) |
 `UNKNOWN` states are constrained by the schema: `unknown_reason` is required
 exactly when `state = 'UNKNOWN'` and must be one of the documented reasons, so a
 missing or stale observation cannot be stored as `AVAILABLE`.
@@ -81,6 +82,21 @@ routing history) plus `helpers.go` (the shared timestamp format, NULL
 conversion and transaction wrapper). The typed queries stay in
 [internal/store/queries](../internal/store/queries) and their generated code in
 [internal/store/sqlc](../internal/store/sqlc).
+
+### The admission ledger is authoritative for a daily cap (issue #172)
+
+`budget_admissions` is not telemetry. It is the record of the attempts that
+were admitted, and it is the only thing a local daily cap is counted from:
+the callback that fills `usage_records` is best-effort and drops reports when
+the controller is down, so a missing usage row never means zero requests.
+
+The check and the insert happen in one transaction that starts with
+`BEGIN IMMEDIATE` (the `_txlock=immediate` DSN parameter), so the write lock
+is taken before the count is read. Concurrent requests, in one process and in
+another controller process on the same database file, are therefore serialized
+and the cap holds at the boundary. A refused attempt is not recorded, and a
+failed or cancelled attempt stays charged: the admission is committed before
+the upstream call and an ambiguous outcome is never refunded.
 
 ### Poll cycles are written in one place (issue #94)
 
@@ -251,6 +267,7 @@ retention failure is not, unless it is `ErrFull` — see [Retention](#retention)
 | `retention.provider_health` | 30 days |
 | `retention.usage_records` | 90 days (hard-capped at 365 days) |
 | `retention.routing_decisions` | 30 days (also bounds the shadow evaluations) |
+| `retention.budget_admissions` | 30 days, never shorter than two days |
 
 Cleanup runs at startup and then **hourly while the controller serves**, so a
 long-running process cannot accumulate history the configuration says it dropped;
@@ -278,6 +295,11 @@ the configuration asks for more history than the controller holds. The conflict
 rows are removed with the events they belong to: a conflict is deleted when
 the event it is about is deleted, not when the conflicting report ages out, so
 it never outlives the observation it is about.
+
+The admission ledger is never pruned below two days, however short the
+configured age is: a budget period is one local calendar day, which is 23 or
+25 hours on a DST day, and a record that still counts towards the running
+period must not be deleted.
 
 The shadow evaluations are removed with the routing decisions they belong to:
 they are routing history, so a report never mixes evaluations of a
