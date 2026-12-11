@@ -2,10 +2,10 @@
   "issue": 168,
   "date": "2026-12-11",
   "image": "ttl.sh/quota-router-bifrost-168:24h",
-  "digest": "sha256:c851d3b4e107351f2dbc6c0182127b5fdaca3dd6981c05d5a141d831f367e6b8",
-  "size_bytes": 503140174,
+  "digest": "sha256:f871c8e0ce20f98558a0aed06c1728b1d3013f63006e4e7cb0217643c869945c",
+  "size_bytes": 492404155,
   "pulled_by_digest": true,
   "ttl_hours": 24,
   "ghcr_push": "denied: token lacks write:packages scope",
-  "note": "The digest is immutable but the ttl.sh tag expires; production must publish to the project registry with a permanent immutable digest."
+  "note": "Rebuilt from the current source: the build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. The digest is immutable but the ttl.sh tag expires; production must publish to the project registry with a permanent immutable digest."
 }

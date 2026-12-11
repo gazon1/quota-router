@@ -402,7 +402,10 @@ exited 0, and it was not OOM-killed. Evidence:
 
 **Published image.** The static image was pushed to an external registry and
 pulled back by digest:
-`sha256:c851d3b4e107351f2dbc6c0182127b5fdaca3dd6981c05d5a141d831f367e6b8`.
+`sha256:f871c8e0ce20f98558a0aed06c1728b1d3013f63006e4e7cb0217643c869945c`.
+It was rebuilt from the current source: the build installs pinned package
+versions from the digest-pinned base images and no longer upgrades packages
+at build time, and the embedded hook tests run inside the image build.
 GHCR rejected the push because the available token lacks `write:packages`; the
 current published tag is a temporary `ttl.sh` tag. A production publish must use
 the project registry with a permanent immutable digest. Evidence:
