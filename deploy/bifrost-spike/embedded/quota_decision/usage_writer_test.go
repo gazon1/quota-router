@@ -76,6 +76,28 @@ func isHTTPFunc(obj types.Object) bool {
 	return httpSurface[fn.Name()]
 }
 
+// httpSurfaceName returns the name of the function of the surface of net/http
+// that an expression reaches. The name is the name the function really has,
+// so a method of another package with the same name is not a request of
+// net/http, and the name of the receiver does not matter.
+func httpSurfaceName(node ast.Node, info *types.Info) string {
+	var obj types.Object
+	switch typed := node.(type) {
+	case *ast.SelectorExpr:
+		obj = info.Uses[typed.Sel]
+	case *ast.Ident:
+		obj = info.Uses[typed]
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" {
+		return ""
+	}
+	if !httpSurface[fn.Name()] {
+		return ""
+	}
+	return fn.Name()
+}
+
 // packageAnalysis is what the analysis of a package says about it.
 type packageAnalysis struct {
 	// httpCallers holds the declarations that reach the surface of net/http.
@@ -88,6 +110,14 @@ type packageAnalysis struct {
 	unknownCalls map[string]bool
 	// usageReaders holds the declarations that read the usage endpoint.
 	usageReaders map[string]bool
+	// controllerReaders holds the declarations that read the endpoint of the
+	// Controller.
+	controllerReaders map[string]bool
+	// httpFuncs holds the functions of the surface of net/http that a
+	// declaration reaches, by the name they really have. The name says what
+	// the declaration does: a request that is built is not a request that is
+	// sent, and a client of another package is not a request of net/http.
+	httpFuncs map[string]map[string]bool
 	// escapes holds the declarations that call a function of an allowed
 	// package that the plugin may not call, for example a function that
 	// starts a process.
@@ -141,12 +171,14 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 	}
 
 	analysis := &packageAnalysis{
-		httpCallers:  map[string]bool{},
-		packageLevel: map[string]bool{},
-		unknownCalls: map[string]bool{},
-		usageReaders: map[string]bool{},
-		escapes:      map[string]bool{},
-		httpPlaces:   map[string][]string{},
+		httpCallers:       map[string]bool{},
+		packageLevel:      map[string]bool{},
+		unknownCalls:      map[string]bool{},
+		usageReaders:      map[string]bool{},
+		controllerReaders: map[string]bool{},
+		httpFuncs:         map[string]map[string]bool{},
+		escapes:           map[string]bool{},
+		httpPlaces:        map[string][]string{},
 	}
 
 	info := &types.Info{
@@ -210,6 +242,12 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 						analysis.httpCallers[key] = true
 						analysis.httpPlaces[key] = append(analysis.httpPlaces[key], fset.Position(node.Pos()).String())
 					}
+					if name := httpSurfaceName(node, info); name != "" {
+						if analysis.httpFuncs[key] == nil {
+							analysis.httpFuncs[key] = map[string]bool{}
+						}
+						analysis.httpFuncs[key][name] = true
+					}
 					if escape(info, node) {
 						analysis.escapes[key] = true
 					}
@@ -222,8 +260,13 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 				}
 				// Every mention of the usage endpoint is counted, no matter how
 				// the field is reached.
-				if sel, ok := node.(*ast.SelectorExpr); ok && sel.Sel.Name == "UsageURL" {
-					analysis.usageReaders[key] = true
+				if sel, ok := node.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "UsageURL":
+						analysis.usageReaders[key] = true
+					case "ControllerURL":
+						analysis.controllerReaders[key] = true
+					}
 				}
 				return true
 			})

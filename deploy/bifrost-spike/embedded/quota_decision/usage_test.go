@@ -221,7 +221,9 @@ func TestUsageWithoutProviderCountsSendsNoEvent(t *testing.T) {
 // place where the end of the stream is visible.
 func TestUsageWithoutProviderCountsOfAStreamRecordsTheAttempt(t *testing.T) {
 	var last map[string]any
+	var calls atomic.Int32
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		_ = json.NewDecoder(r.Body).Decode(&last)
 		w.WriteHeader(http.StatusAccepted)
 	})
@@ -229,6 +231,11 @@ func TestUsageWithoutProviderCountsOfAStreamRecordsTheAttempt(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
+	// A second callback of the same attempt does not report it again.
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
+	if calls.Load() != 1 {
+		t.Fatalf("usage events = %d, want 1", calls.Load())
+	}
 	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["outcome"] != "SUCCESS" {
 		t.Fatalf("usage payload = %#v", last)
 	}
