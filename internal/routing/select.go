@@ -547,38 +547,33 @@ type SelectState struct {
 	// acted on. Zero defaults to QuotaMaxAge.
 	HealthMaxAge time.Duration
 
-	// BudgetPolicy is the configured local daily request budget policy. A zero
-	// value means no budgets are configured.
-	BudgetPolicy budget.Policy
-	// RequestBudgetPolicy is an alias for BudgetPolicy.
-	RequestBudgetPolicy budget.Policy
-
-	// BudgetPeriod is the current budget period.
-	BudgetPeriod budget.Period
-	// RequestBudgetPeriod is an alias for BudgetPeriod.
-	RequestBudgetPeriod budget.Period
-
-	// BudgetProviderCounts holds admitted counts keyed by canonical provider.
-	BudgetProviderCounts map[string]int64
-	// RequestBudgetProviderCounts is an alias.
-	RequestBudgetProviderCounts map[string]int64
-
-	// BudgetModelCounts holds admitted counts keyed by canonical provider/model.
-	BudgetModelCounts map[string]int64
-	// RequestBudgetModelCounts is an alias.
-	RequestBudgetModelCounts map[string]int64
-
-	// BudgetErr reports a read failure for the budget snapshot. A non-nil
-	// error means counts are unverifiable.
-	BudgetErr error
-	// RequestBudgetErr is an alias.
-	RequestBudgetErr error
+	// RequestBudget is the local daily request budget snapshot for this decision.
+	// A nil snapshot means no budgets are configured.
+	RequestBudget *RequestBudgetSnapshot
 }
 
 type candidate struct {
 	Alias    string
 	Provider string
 	Model    settings.Model
+}
+
+
+
+// RequestBudgetCounts holds admitted counts for budget scopes.
+type RequestBudgetCounts struct {
+	// Providers holds admitted counts keyed by canonical provider.
+	Providers map[string]int64
+	// Models holds admitted counts keyed by canonical provider/model.
+	Models map[string]int64
+}
+
+// RequestBudgetSnapshot is the immutable budget state used by the selector.
+type RequestBudgetSnapshot struct {
+	Policy    budget.Policy
+	Period    budget.Period
+	Counts    RequestBudgetCounts
+	ReadError error
 }
 
 func normalizeNow(now time.Time) time.Time {
@@ -645,49 +640,3 @@ func aliasesOf(cs []candidate) []string {
 	return out
 }
 
-// requestBudgetPolicy returns the configured budget policy, checking aliases.
-func (s SelectState) requestBudgetPolicy() budget.Policy {
-	if s.BudgetPolicy.Limited() {
-		return s.BudgetPolicy
-	}
-	if s.RequestBudgetPolicy.Limited() {
-		return s.RequestBudgetPolicy
-	}
-	// Even an unlimited (empty) policy may be configured with zero caps? Limited()
-	// covers any caps. If neither limited, return whichever non-zero.
-	if len(s.BudgetPolicy.Providers) > 0 || len(s.BudgetPolicy.Models) > 0 || s.BudgetPolicy.Timezone != "" {
-		return s.BudgetPolicy
-	}
-	if len(s.RequestBudgetPolicy.Providers) > 0 || len(s.RequestBudgetPolicy.Models) > 0 || s.RequestBudgetPolicy.Timezone != "" {
-		return s.RequestBudgetPolicy
-	}
-	return s.BudgetPolicy
-}
-
-func (s SelectState) requestBudgetPeriod() budget.Period {
-	if !s.BudgetPeriod.Start.IsZero() {
-		return s.BudgetPeriod
-	}
-	return s.RequestBudgetPeriod
-}
-
-func (s SelectState) requestBudgetProviderCounts() map[string]int64 {
-	if s.BudgetProviderCounts != nil {
-		return s.BudgetProviderCounts
-	}
-	return s.RequestBudgetProviderCounts
-}
-
-func (s SelectState) requestBudgetModelCounts() map[string]int64 {
-	if s.BudgetModelCounts != nil {
-		return s.BudgetModelCounts
-	}
-	return s.RequestBudgetModelCounts
-}
-
-func (s SelectState) requestBudgetErr() error {
-	if s.BudgetErr != nil {
-		return s.BudgetErr
-	}
-	return s.RequestBudgetErr
-}

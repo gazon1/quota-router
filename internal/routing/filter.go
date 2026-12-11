@@ -254,7 +254,11 @@ func filterCooldown(cs []candidate, state SelectState) ([]candidate, []RejectedC
 
 
 func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []RejectedCandidate) {
-	policy := state.requestBudgetPolicy()
+	snap := state.RequestBudget
+	if snap == nil {
+		return cs, nil
+	}
+	policy := snap.Policy
 	if !policy.Limited() {
 		return cs, nil
 	}
@@ -264,7 +268,7 @@ func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []Reje
 			loc = l
 		}
 	}
-	period := state.requestBudgetPeriod()
+	period := snap.Period
 	if period.Start.IsZero() || period.End.IsZero() {
 		period = budget.PeriodAt(state.Now, loc)
 	}
@@ -272,9 +276,9 @@ func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []Reje
 	if reset.IsZero() {
 		reset = budget.PeriodAt(state.Now, loc).End
 	}
-	readErr := state.requestBudgetErr()
-	providerCounts := state.requestBudgetProviderCounts()
-	modelCounts := state.requestBudgetModelCounts()
+	readErr := snap.ReadError
+	providerCounts := snap.Counts.Providers
+	modelCounts := snap.Counts.Models
 	countsUnknown := providerCounts == nil || modelCounts == nil
 
 	var elim []RejectedCandidate

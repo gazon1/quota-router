@@ -73,6 +73,14 @@ type CandidateEvaluation struct {
 	RequestBudgetRemaining *int   `json:"request_budget_remaining,omitempty"`
 	RequestBudgetResetAt   *time.Time `json:"request_budget_reset_at,omitempty"`
 	RequestBudgetTimezone  string `json:"request_budget_timezone,omitempty"`
+
+	RequestBudgetProviderLimit      *int   `json:"request_budget_provider_limit,omitempty"`
+	RequestBudgetProviderAdmitted  int64  `json:"request_budget_provider_admitted,omitempty"`
+	RequestBudgetProviderRemaining *int   `json:"request_budget_provider_remaining,omitempty"`
+
+	RequestBudgetModelLimit      *int   `json:"request_budget_model_limit,omitempty"`
+	RequestBudgetModelAdmitted  int64  `json:"request_budget_model_admitted,omitempty"`
+	RequestBudgetModelRemaining *int   `json:"request_budget_model_remaining,omitempty"`
 }
 
 // stageEligibility says what an elimination at one stage means for the
@@ -163,8 +171,8 @@ func (s Selector) evaluateCandidates(d Decision, state SelectState) []CandidateE
 
 // fillRequestBudget copies the local request budget values the decision acted on.
 func fillRequestBudget(ev *CandidateEvaluation, cfg settings.Catalogue, state SelectState) {
-	policy := state.requestBudgetPolicy()
-	if !policy.Limited() {
+	snap := state.RequestBudget
+	if snap == nil || !snap.Policy.Limited() {
 		return
 	}
 	m, ok := cfg.ModelAliases[ev.Alias]
@@ -173,47 +181,72 @@ func fillRequestBudget(ev *CandidateEvaluation, cfg settings.Catalogue, state Se
 	}
 	id := m.Identity()
 	loc := time.UTC
-	if policy.Timezone != "" {
-		if l, err := time.LoadLocation(policy.Timezone); err == nil {
+	if snap.Policy.Timezone != "" {
+		if l, err := time.LoadLocation(snap.Policy.Timezone); err == nil {
 			loc = l
 		}
 	}
-	period := state.requestBudgetPeriod()
+	period := snap.Period
 	if period.Start.IsZero() || period.End.IsZero() {
 		period = budget.PeriodAt(state.Now, loc)
 	}
-	providerCounts := state.requestBudgetProviderCounts()
-	modelCounts := state.requestBudgetModelCounts()
-	providerLimit, hasProvider := policy.ProviderLimit(id.Provider)
-	modelLimit, hasModel := policy.ModelLimit(id)
+	providerCounts := snap.Counts.Providers
+	modelCounts := snap.Counts.Models
+
+	providerLimit, hasProvider := snap.Policy.ProviderLimit(id.Provider)
+	modelLimit, hasModel := snap.Policy.ModelLimit(id)
 	if !hasProvider && !hasModel {
 		return
 	}
-	var limit *int
-	var admitted int64
-	if hasModel {
-		v := modelLimit
-		limit = &v
-		if modelCounts != nil {
-			admitted = modelCounts[id.Key()]
-		}
-	} else if hasProvider {
+
+	if hasProvider {
 		v := providerLimit
-		limit = &v
+		ev.RequestBudgetProviderLimit = &v
+		admitted := int64(0)
 		if providerCounts != nil {
 			admitted = providerCounts[id.Provider]
 		}
+		ev.RequestBudgetProviderAdmitted = admitted
+		ev.RequestBudgetProviderRemaining = budget.Remaining(&v, admitted)
 	}
-	ev.RequestBudgetLimit = limit
-	ev.RequestBudgetAdmitted = admitted
-	ev.RequestBudgetRemaining = budget.Remaining(limit, admitted)
+	if hasModel {
+		v := modelLimit
+		ev.RequestBudgetModelLimit = &v
+		admitted := int64(0)
+		if modelCounts != nil {
+			admitted = modelCounts[id.Key()]
+		}
+		ev.RequestBudgetModelAdmitted = admitted
+		ev.RequestBudgetModelRemaining = budget.Remaining(&v, admitted)
+	}
+
+	// Preserve existing single-scope fields as the limiting scope: model when
+	// configured, otherwise provider.
+	if hasModel {
+		v := modelLimit
+		ev.RequestBudgetLimit = &v
+		admitted := int64(0)
+		if modelCounts != nil {
+			admitted = modelCounts[id.Key()]
+		}
+		ev.RequestBudgetAdmitted = admitted
+		ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
+	} else if hasProvider {
+		v := providerLimit
+		ev.RequestBudgetLimit = &v
+		admitted := int64(0)
+		if providerCounts != nil {
+			admitted = providerCounts[id.Provider]
+		}
+		ev.RequestBudgetAdmitted = admitted
+		ev.RequestBudgetRemaining = budget.Remaining(&v, admitted)
+	}
 	t := period.End.UTC()
 	ev.RequestBudgetResetAt = &t
-	ev.RequestBudgetTimezone = policy.Timezone
+	ev.RequestBudgetTimezone = snap.Policy.Timezone
 	if ev.RequestBudgetTimezone == "" {
 		ev.RequestBudgetTimezone = "UTC"
 	}
-	_ = loc
 }
 
 func fillObservations(ev *CandidateEvaluation, state SelectState) {

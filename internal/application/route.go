@@ -414,37 +414,30 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	}
 	// Budget state: one consistent snapshot for the whole catalogue.
 	policy := s.cfg.BudgetPolicy()
-	state.BudgetPolicy = policy
-	state.RequestBudgetPolicy = policy
-	if policy.Limited() {
-		loc, _ := time.LoadLocation(policy.Timezone)
-		if loc == nil {
-			loc = time.UTC
+	loc := time.UTC
+	if policy.Timezone != "" {
+		if l, err := time.LoadLocation(policy.Timezone); err == nil {
+			loc = l
 		}
-		period := budget.PeriodAt(now, loc)
-		state.BudgetPeriod = period
-		state.RequestBudgetPeriod = period
+	}
+	period := budget.PeriodAt(now, loc)
+	snap := routing.RequestBudgetSnapshot{Policy: policy, Period: period, Counts: routing.RequestBudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}}
+	if policy.Limited() {
 		counts, err := s.state.BudgetCounts(ctx, period)
 		if err != nil {
-			state.BudgetErr = err
-			state.RequestBudgetErr = err
+			snap.ReadError = err
 		} else {
-			state.BudgetProviderCounts = counts.Providers
-			state.BudgetModelCounts = counts.Models
-			state.RequestBudgetProviderCounts = counts.Providers
-			state.RequestBudgetModelCounts = counts.Models
-		}
-	} else {
-		// Unlimited: leave zero policy; period still useful.
-		loc := time.UTC
-		if policy.Timezone != "" {
-			if l, err := time.LoadLocation(policy.Timezone); err == nil {
-				loc = l
+			snap.Counts.Providers = counts.Providers
+			snap.Counts.Models = counts.Models
+			if snap.Counts.Providers == nil {
+				snap.Counts.Providers = map[string]int64{}
+			}
+			if snap.Counts.Models == nil {
+				snap.Counts.Models = map[string]int64{}
 			}
 		}
-		state.BudgetPeriod = budget.PeriodAt(now, loc)
-		state.RequestBudgetPeriod = state.BudgetPeriod
 	}
+	state.RequestBudget = &snap
 
 	evidence := s.loadPerformance(ctx, sessionID, taskClass, now)
 	state.Performance = evidence.Records
@@ -453,20 +446,6 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	return state, nil
 }
 
-
-// budgetCounts reads the budget snapshot from the store when it supports it.
-func budgetCounts(ctx context.Context, s *RouteService, period budget.Period) (store.BudgetCounts, error) {
-	if st, ok := s.state.(interface {
-		BudgetCounts(context.Context, budget.Period) (store.BudgetCounts, error)
-	}); ok {
-		return st.BudgetCounts(ctx, period)
-	}
-	// Fallback: if state reader is a *store.Store.
-	if st, ok := s.state.(*store.Store); ok {
-		return st.BudgetCounts(ctx, period)
-	}
-	return store.BudgetCounts{}, fmt.Errorf("budget state store unavailable")
-}
 
 // QuotaAt maps one persisted quota row onto the actionable domain snapshot at
 // now, applying the freshness bound. The bound is anchored to the last poll
