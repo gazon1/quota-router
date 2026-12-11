@@ -37,7 +37,6 @@ const (
 	// a half-understood decision is worse than a refused one.
 	supportedDecisionDocumentVersion = 1
 	maxDecisionTTL                   = 24 * time.Hour
-	maxClockSkew                     = 5 * time.Second
 )
 
 type Config struct {
@@ -94,6 +93,9 @@ type usageDelivery struct {
 type Plugin struct {
 	cfg    Config
 	client *http.Client
+	// clock is the source of the current time. It is a field so that the
+	// freshness boundary can be tested exactly instead of approximately.
+	clock func() time.Time
 }
 
 func resolveSecret(name, value string) (string, error) {
@@ -166,6 +168,13 @@ func Init(raw any) (schemas.BasePlugin, error) {
 
 func (p *Plugin) GetName() string { return PluginName }
 func (p *Plugin) Cleanup() error  { return nil }
+
+func (p *Plugin) now() time.Time {
+	if p.clock != nil {
+		return p.clock()
+	}
+	return time.Now()
+}
 
 func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
@@ -256,8 +265,13 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	if doc.Version < minDecisionVersion || doc.Version > maxDecisionVersion {
 		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported state version %d", doc.Version)
 	}
-	now := time.Now()
-	if doc.ObservedAt.IsZero() || doc.ObservedAt.After(now.Add(maxClockSkew)) {
+	now := p.now()
+	// A decision stamped in the future is refused, without a skew allowance:
+	// the Controller stamps the document when it issues the decision and the
+	// gateway reads it a moment later, so a future stamp means the two clocks
+	// disagree. The hosts must be synchronised; a decision that cannot be
+	// trusted is not used.
+	if doc.ObservedAt.IsZero() || doc.ObservedAt.After(now) {
 		return decisionDoc{}, fmt.Errorf("quota decision timestamp is invalid")
 	}
 	// The TTL is bounded in seconds before it becomes a duration: a duration

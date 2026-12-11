@@ -124,7 +124,12 @@ The hook flow:
    and the hook refuses any other one, because a document whose fields may
    have changed is not half-understood. The separate `version` field is the
    monotonic state version the Controller publishes as the id of the routing
-   decision; it is bounded to a positive int32.
+   decision; it is bounded to a positive int32. The `observed_at` stamp
+   of a decision is never accepted from the future, without a skew allowance:
+   the Controller stamps the document when it issues the decision and the
+   gateway reads it a moment later, so a future stamp means the two clocks
+   disagree. The hosts must be synchronised; a decision that cannot be trusted
+   is not used.
 4. Rewrite the Bifrost request to the Go-selected provider instance/model and
    clear request fallbacks.
 5. Fail closed before dispatch if anything is missing, invalid, stale,
@@ -421,6 +426,16 @@ current published tag is a temporary `ttl.sh` tag. A production publish must use
 the project registry with a permanent immutable digest. Evidence:
 [`image-publish.json`](./fixtures/bifrost/image-publish.json).
 
+The published digest above is the last image that was pushed and pulled back
+by digest. It was built before the decision document gained its explicit
+`document_version`, so it refuses every current decision and must not be used
+to run traffic. The image of the current source was rebuilt locally
+(`sha256:399482a1cb1d40d737b74a24ddc0aaad8554cd1ce4cb63fdfa1f5d53161a67d7`,
+the embedded hook tests pass inside that build), but its upload could not be
+completed: the temporary registry stopped answering the blob and manifest
+endpoints from the build host. The published evidence therefore names a stale
+digest on purpose, and the permanent publish stays an open rollout gate.
+
 ## Rollout
 
 Production is not changed by this ADR. The rollout sequence is:
@@ -456,7 +471,7 @@ Production is not changed by this ADR. The rollout sequence is:
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
 | Codex CLI -> Codex Router -> Bifrost -> CommandCode transport | **PASS** | Pre-issued transport proof and per-dispatch dynamic-hook proof both succeeded against real CommandCode |
 | Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Published immutable image digest | **PARTIAL** | Digest published and pullable at `ttl.sh`; permanent project-registry publish blocked by missing `write:packages` scope |
+| Published immutable image digest | **PARTIAL** | A digest was published and pulled back by digest at `ttl.sh`, but it predates the current source and its upload can no longer be completed; the permanent project-registry publish is blocked by the missing `write:packages` scope |
 | Go owns usage, budgets, quota and registry | **PASS for single-writer** | Go agent is the only usage writer; Bifrost content logging is disabled and the spike has no gateway usage writer |
 | Gateway usage reporting for Codex Router traffic | **PASS** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |

@@ -45,7 +45,7 @@ func TestFetchDecisionValidation(t *testing.T) {
 		{"unknown document version", http.StatusOK, decisionDoc{DocumentVersion: supportedDecisionDocumentVersion + 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"ttl overflow", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: int(math.MaxInt64 / int64(time.Second)), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"future", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(time.Minute), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
-		{"small clock skew", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"one second ahead", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"huge ttl", http.StatusOK, decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: int((maxDecisionTTL + time.Hour).Seconds()), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 	}
 	for _, tc := range cases {
@@ -60,6 +60,42 @@ func TestFetchDecisionValidation(t *testing.T) {
 			p := &Plugin{
 				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 				client: srv.Client(),
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			_, err := p.fetch(ctx, "dec-a", "sess-a")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("fetch() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A decision stamped in the future is refused without a skew allowance. The
+// boundary is checked exactly, so the rule is not "a future timestamp is
+// probably fine".
+func TestFetchRejectsAnyFutureTimestamp(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name     string
+		observed time.Time
+		wantErr  bool
+	}{
+		{"exactly now", now, false},
+		{"one nanosecond ahead", now.Add(time.Nanosecond), true},
+		{"one nanosecond behind", now.Add(-time.Nanosecond), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(decisionDoc{
+					DocumentVersion: 1, Version: 1, ObservedAt: tc.observed, MaxAgeSeconds: 60,
+					ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a",
+				})
+			}))
+			defer srv.Close()
+			p := &Plugin{
+				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+				client: srv.Client(),
+				clock:  func() time.Time { return now },
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			_, err := p.fetch(ctx, "dec-a", "sess-a")

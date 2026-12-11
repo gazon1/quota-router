@@ -241,3 +241,36 @@ test("the pinned Codex Router applies the extra headers it is handed", async (t)
   assert.match(forwarder, /function upstreamHeaders\([^)]*extraHeaders/);
   assert.match(forwarder, /Object\.assign\(headers, extraHeaders\)/);
 });
+
+// A refused request must not reach the Controller and must not reach any
+// upstream: the refusal happens before the dispatch.
+test("a refused request never reaches the Controller or an upstream", async (t) => {
+  let calls = 0;
+  const controller = await listen((req, res) => {
+    calls += 1;
+    res.end("{}");
+  });
+  t.after(() => controller.close());
+
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "t",
+    alias: "a",
+    managed_providers: ["quota-bifrost-dyn"],
+  });
+
+  const refused = [
+    ["a provider in neither list", { id: "openai" }, { "session-id": "s" }, /neither managed nor explicitly unmanaged/],
+    ["a managed-looking provider that is not listed", { id: "quota-bifrost-other" }, { "session-id": "s" }, /not in the quota-router managed list/],
+    ["a missing provider id", {}, { "session-id": "s" }, /could not determine the outbound provider id/],
+    ["a managed provider without a session", { id: "quota-bifrost-dyn" }, {}, /could not determine the session/],
+  ];
+  for (const [name, provider, headers, expected] of refused) {
+    await assert.rejects(
+      acquireQuotaDecision({ provider, headers, payload: {} }),
+      expected,
+      name,
+    );
+  }
+  assert.equal(calls, 0);
+});

@@ -7,5 +7,14 @@
   "pulled_by_digest": true,
   "ttl_hours": 24,
   "ghcr_push": "denied: token lacks write:packages scope",
-  "note": "Rebuilt from the current source, including the explicit provider classification and the exactly-once usage delivery: the build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. The image was pushed under a second temporary ttl.sh name because the first repository stopped accepting the upload with registry timeouts; both tags expire, so production must publish to the project registry with a permanent immutable digest."
+  "current_source_build": {
+    "local_manifest_list_digest": "sha256:399482a1cb1d40d737b74a24ddc0aaad8554cd1ce4cb63fdfa1f5d53161a67d7",
+    "local_image_id": "sha256:d37293a96e6bc8f2715372fb786af3252d62bd3051dd0258e3e36ec519b916e6",
+    "size_bytes": 492405808,
+    "built_at": "2026-12-11T04:30:06+03:00",
+    "contains": "the explicit document_version of the decision document, the bounded TTL and the strict future-timestamp refusal",
+    "published": false,
+    "publish_error": "the ttl.sh blob and manifest endpoints time out from the build host (15 retries, HEAD and GET); the upload of the current build could not be completed"
+  },
+  "note": "The published digest above is the last image that was pushed and pulled back by digest; it was built before the decision document gained its explicit document_version, so it refuses every current decision and must not be used to run traffic. The image of the current source was rebuilt locally (see current_source_build) and its embedded hook tests pass inside the build, but the upload could not be completed because the temporary registry stopped answering the blob and manifest endpoints from this host. The build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. Both ttl.sh tags expire, so production must publish to the project registry with a permanent immutable digest (rollout gate #180)."
 }

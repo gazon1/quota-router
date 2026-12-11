@@ -222,3 +222,40 @@ func TestGatewayConfigsNameThePluginTransportHeaders(t *testing.T) {
 		}
 	}
 }
+
+// A request that carries no decision identity must never reach a provider:
+// the plugin refuses it before the dispatch, and the Controller is not even
+// asked for anything.
+func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
+	var controllerCalls int
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		controllerCalls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook failed: %v", err)
+	}
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	}
+	if shortCircuit == nil || shortCircuit.Error == nil {
+		t.Fatal("a request without a decision identity was not refused")
+	}
+	if controllerCalls != 0 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls)
+	}
+}
