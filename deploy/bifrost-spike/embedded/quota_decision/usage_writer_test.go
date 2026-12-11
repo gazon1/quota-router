@@ -45,6 +45,15 @@ var allowedImports = map[string]bool{
 	"github.com/maximhq/bifrost/core/schemas": true,
 }
 
+// allowedFunctions is the list of the functions of the packages that the
+// plugin may call. A package of the list of the imports can be a way out of
+// the process: os starts a process, and a request of net/http is a request.
+// The functions that are not on this list are seen by the analysis and are
+// refused, so a way out of the process has to be named here first.
+var allowedFunctions = map[string]map[string]bool{
+	"os": {"Getenv": true},
+}
+
 // isHTTPFunc reports whether an object is a function of net/http that belongs
 // to the surface that sends a request. The name is resolved to the function
 // it really is, so a method of another package with the same name is not a
@@ -75,6 +84,10 @@ type packageAnalysis struct {
 	unknownCalls map[string]bool
 	// usageReaders holds the declarations that read the usage endpoint.
 	usageReaders map[string]bool
+	// escapes holds the declarations that call a function of an allowed
+	// package that the plugin may not call, for example a function that
+	// starts a process.
+	escapes map[string]bool
 	// httpPlaces holds the places of the package that reach the surface of
 	// net/http, so a check that fails can say where it saw the request.
 	httpPlaces map[string][]string
@@ -93,6 +106,10 @@ type packageAnalysis struct {
 // that leaves the package through a value of a function type that the package
 // does not build itself is not seen; the package does not build one, and the
 // imports of the package are the list of the ways out of the process.
+//
+// A process that is started leaves the process as well, so the functions of
+// the packages that are allowed to be imported are on a list of their own:
+// a function that is not on it is seen by the analysis and refused.
 func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 	names := make([]string, 0, len(sources))
 	for name := range sources {
@@ -122,6 +139,7 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 		packageLevel: map[string]bool{},
 		unknownCalls: map[string]bool{},
 		usageReaders: map[string]bool{},
+		escapes:      map[string]bool{},
 		httpPlaces:   map[string][]string{},
 	}
 
@@ -164,6 +182,9 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 						if reachesHTTP(node, info, httpTypes) {
 							analysis.packageLevel[name] = true
 						}
+						if escape(info, node) {
+							analysis.escapes[name+":<package level>"] = true
+						}
 					case *ast.CallExpr:
 						// A call the analysis could not resolve cannot be cleared,
 						// not even outside of a function.
@@ -182,6 +203,9 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 					if reachesHTTP(node, info, httpTypes) {
 						analysis.httpCallers[key] = true
 						analysis.httpPlaces[key] = append(analysis.httpPlaces[key], fset.Position(node.Pos()).String())
+					}
+					if escape(info, node) {
+						analysis.escapes[key] = true
 					}
 				case *ast.CallExpr:
 					// A call the analysis cannot resolve cannot be cleared: it is
@@ -292,6 +316,30 @@ func interfaceOf(typ types.Type) *types.Interface {
 		return nil
 	}
 	return iface
+}
+
+// escape reports whether an expression calls a function of an allowed package
+// that the plugin may not call. A function of the package os that starts a
+// process leaves the process as well, and the analysis has to see it.
+func escape(info *types.Info, node ast.Node) bool {
+	var obj types.Object
+	switch typed := node.(type) {
+	case *ast.SelectorExpr:
+		obj = info.Uses[typed.Sel]
+	case *ast.Ident:
+		obj = info.Uses[typed]
+	default:
+		return false
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil {
+		return false
+	}
+	allowed, ok := allowedFunctions[fn.Pkg().Path()]
+	if !ok {
+		return false
+	}
+	return !allowed[fn.Name()]
 }
 
 // unresolvedCall reports whether the target of a call could not be resolved.
@@ -794,6 +842,40 @@ var _ = client.Post("http://example")`
 	}
 }
 
+// A function of an allowed package that the plugin may not call is a way out
+// of the process, and the analysis has to see it: a process that is started
+// leaves the process as well.
+func TestTheUsageWriterAnalysisSeesTheWaysOutOfTheProcess(t *testing.T) {
+	src := `package p
+import "os"
+func writer() { _ = os.StartProcess("/bin/sh", []string{"-c", "true"}, &os.ProcAttr{}) }`
+	analysis, err := analyzeFile("fixture.go", []byte(src))
+	if err != nil {
+		t.Fatalf("parse the fixture: %v", err)
+	}
+	if !analysis.escapes["fixture.go:writer"] {
+		t.Fatal("the analysis did not see the process that the fixture starts")
+	}
+	if completenessError(analysis) == nil {
+		t.Fatal("the completeness of the analysis did not fail on the process")
+	}
+}
+
+// The function of the package os that the plugin is allowed to call is not a
+// way out of the process.
+func TestTheUsageWriterAnalysisAllowsTheFunctionsOfThePlugin(t *testing.T) {
+	src := `package p
+import "os"
+func writer() { _ = os.Getenv("HOME") }`
+	analysis, err := analyzeFile("fixture.go", []byte(src))
+	if err != nil {
+		t.Fatalf("parse the fixture: %v", err)
+	}
+	if analysis.escapes["fixture.go:writer"] {
+		t.Fatal("the analysis took a function of the plugin for a way out of the process")
+	}
+}
+
 // The shape of the production package: the declarations that reach the
 // surface of net/http and the declarations that read the usage endpoint. The
 // sets are written out here, so a change of the package has to be a change of
@@ -826,6 +908,9 @@ func completenessError(analysis *packageAnalysis) error {
 	}
 	if got := sortedKeys(analysis.packageLevel); len(got) != 0 {
 		return fmt.Errorf("the files that talk HTTP outside of a function are %v", got)
+	}
+	if got := sortedKeys(analysis.escapes); len(got) != 0 {
+		return fmt.Errorf("the declarations that call a function that is not allowed are %v", got)
 	}
 	return nil
 }
@@ -939,6 +1024,13 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			name: "a call that cannot be resolved",
 			apply: func(s map[string][]byte) error {
 				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
+				return nil
+			},
+		},
+		{
+			name: "a process that is started",
+			apply: func(s map[string][]byte) error {
+				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { _ = os.StartProcess(\"/bin/sh\", nil, &os.ProcAttr{}) }\n")...)
 				return nil
 			},
 		},
