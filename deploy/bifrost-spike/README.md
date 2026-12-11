@@ -69,6 +69,13 @@ of an HTTP request, and a websocket handshake has no place for them yet, so a
 managed websocket request is refused instead of reaching an upstream without a
 decision. The websocket transport of an unmanaged provider is untouched.
 
+The patch changes the dispatch of a managed provider only. The session and the
+thread of the caller belong to the router, and the generic provider boundary
+refuses them, so they are kept off the upstream request of a managed
+dispatch, where the identity of the decision takes their place. An unmanaged
+provider keeps the ordinary passthrough: its headers are not changed, no
+decision governs it and the Controller is not asked for anything.
+
 The usage event of one provider attempt is delivered to the Controller by the
 embedded plugin alone. The contract of the delivery is explicit:
 
@@ -88,13 +95,16 @@ embedded plugin alone. The contract of the delivery is explicit:
   payload, and every other failure is terminal and never reported as
   delivered.
 
-The outcome of a failed attempt says what is known about it. A refusal of the
-request (a client error of the provider) is a failure before the first token:
-the provider rejected the request before it worked on it. A server error of the
-provider is ambiguous: the provider may have worked on the request before it
-failed, and such an attempt proves nothing about the spend. A timeout and a
-broken connection are ambiguous as well, an interrupted stream is a partial
-stream, and a cancelled attempt is a cancellation.
+The outcome of a failed attempt says what is known about it. A refusal that
+the contract of the provider proves is a failure before the first token: the
+provider rejected the request before it worked on it. For the provider of the
+spike these statuses are 400, 401, 403 and 429, and the list is explicit
+because a status alone is no proof. Every other status is ambiguous: a client
+error the contract does not name (408, 409, 499) may follow work that was
+already done, and a server error of the provider certainly may, so such an
+attempt proves nothing about the spend. A timeout and a broken connection are
+ambiguous as well, an interrupted stream is a partial stream, and a cancelled
+attempt is a cancellation.
 
 The contracts are covered by tests that do not need Docker or a provider:
 

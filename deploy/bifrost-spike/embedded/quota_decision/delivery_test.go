@@ -343,9 +343,12 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-	status := http.StatusInternalServerError
+	// The connection of the provider broke in the middle of the stream: the
+	// answer the provider had already started was cut off.
+	status := http.StatusBadGateway
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{}, &schemas.BifrostError{
-		IsBifrostError: true, StatusCode: &status, Error: &schemas.ErrorField{Message: "stream interrupted"},
+		IsBifrostError: true, StatusCode: &status,
+		Error: &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed), Message: "stream interrupted"},
 	})
 	if calls.Load() != 1 {
 		t.Fatalf("usage events = %d, want 1", calls.Load())

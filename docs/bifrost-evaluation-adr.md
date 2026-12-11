@@ -325,11 +325,14 @@ a working gateway reporter:
   of the gateway and of the Controller is a production requirement of #182,
   and until it exists this reporter must not be the only source of the quota
   accounting of a production deployment.
-- A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN`: a
-  client error of the provider is a rejection before any work, so the attempt
-  cost nothing. A server error of the provider is recorded as `AMBIGUOUS`,
-  because the provider may have worked on the request before it failed and
-  such an attempt proves nothing about the spend. Timeouts are `AMBIGUOUS` as
+- A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN` only
+  when the contract of the provider proves it: for the provider of the spike
+  these are 400, 401, 403 and 429, the statuses with which the provider
+  rejects a request before any work, so the attempt cost nothing. The list is
+  explicit, because an HTTP status alone is no proof: every other status is
+  recorded as `AMBIGUOUS`, a client error the contract does not name may
+  follow work that was already done, and a server error of the provider may
+  have worked on the request before it failed. Timeouts are `AMBIGUOUS` as
   well, and interrupted streams are `PARTIAL_STREAM`.
 
 The real Controller accepted the gateway event (one row, correct provider/model/
@@ -415,12 +418,24 @@ provider is untouched. The deadline of the hook covers the whole answer of
 the Controller, the body included, so a Controller that sends the headers and
 then hangs on the body does not hold the dispatch either.
 
-One real run reached CommandCode with decision
-`6c88380a5add6690fc65cc5c` and returned HTTP 200; the Controller recorded exactly
-one usage row for that decision (12,383 input tokens, 63 output tokens,
-`SUCCESS`, `complete`). Later dispatches received the real CommandCode 429 after
-the free-tier budget was exhausted, and each still acquired a fresh Go decision.
-Evidence:
+One real run of the current image reached CommandCode with decision
+`84dece196fdfe134871558ac` and returned HTTP 200; the Controller recorded the
+usage of that decision (13 input tokens, 106 output tokens, `SUCCESS`,
+`not_streamed`, both provenances `provider_reported`). The dispatch of the
+Codex CLI itself reaches the provider as well, but the provider cuts a large
+event of the Responses stream in the middle of its JSON, so the gateway cannot
+read the answer and answers `502`; the plugin records each of those attempts
+as `PARTIAL_STREAM` with the error class `network` and no token, which is what
+an interrupted answer is worth. The cut is in the answer of the provider and
+not in the plugin: the same image records a request as `SUCCESS` as soon as
+the provider answers one it can parse.
+
+The pinned Codex Router drops the session and the thread headers of the Codex
+CLI on the hop to the credential-owning forwarder, so the forwarder has no
+session to ask the Controller about. The patch forwards them on that hop only,
+and the generic provider boundary keeps them off the upstream request of a
+managed dispatch. An unmanaged provider keeps its headers and is not asked
+anything. Evidence:
 [`codex-dynamic-e2e-report.json`](./fixtures/bifrost/codex-dynamic-e2e-report.json).
 
 The patch is a reference implementation, not yet an upstream Codex Router
@@ -434,6 +449,13 @@ the real CommandCode TLS stream after 4096 upstream bytes. Bifrost returned
 `502 provider_connection_failed` (`unexpected EOF`) after the partial stream,
 made no retry, and marked the stream truncated. Evidence:
 [`partial-stream-report.json`](./fixtures/bifrost/partial-stream-report.json).
+
+A second real case has the same shape on the side of the provider: a large
+event of the Responses stream is cut in the middle of its JSON and the header
+of the next event is written onto the same line. The gateway cannot read the
+answer and returns `502 provider closed the stream before sending a completion
+marker`; the plugin records the attempt as `PARTIAL_STREAM` with the error
+class `network` and no token.
 
 **Performance and graceful shutdown.** With the local two-instance stub and the
 embedded hook, 200 requests at concurrency 20 completed with zero errors at

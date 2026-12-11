@@ -1,5 +1,5 @@
 diff --git a/src/api-forwarder.mjs b/src/api-forwarder.mjs
-index ef6eb96..7176f98 100644
+index ef6eb96..136cff1 100644
 --- a/src/api-forwarder.mjs
 +++ b/src/api-forwarder.mjs
 @@ -113,6 +113,7 @@ import {
@@ -10,17 +10,30 @@ index ef6eb96..7176f98 100644
  import { genericProviderWebSocketTarget } from "./generic-providers.mjs";
  import { genericProviderConfigured } from "./generic-provider-readiness.mjs";
  import { withoutInputMessagePhase } from "./message-phase.mjs";
-@@ -1994,6 +1995,18 @@ async function acquireGenericWebSocketResponses(normalized, controller, requestP
+@@ -1994,6 +1995,31 @@ async function acquireGenericWebSocketResponses(normalized, controller, requestP
    return { result };
  }
  
 +// managedGenericHeaders keeps the headers of the caller that the generic
-+// provider boundary refuses off the upstream request. The session and the
-+// thread of the caller belong to the router; the gateway gets the identity of
-+// the decision in the transport headers of the hook.
-+function managedGenericHeaders(headers) {
++// provider boundary refuses off the upstream request of a managed provider.
++// The session and the thread of the caller belong to the router; the gateway
++// gets the identity of the decision in the transport headers of the hook.
++//
++// An unmanaged provider keeps the ordinary passthrough: the headers of a
++// request that no decision governs are not changed here.
++function managedGenericHeaders(headers, quotaDecision) {
++  if (!quotaDecision || quotaDecision.managed !== true) return headers;
 +  const out = { ...headers };
-+  for (const name of ["session-id", "session_id", "thread-id", "thread_id"]) {
++  for (const name of [
++    "x-codex-turn-metadata",
++    "x-codex-session-id",
++    "x-codex-thread-id",
++    "session-id",
++    "session_id",
++    "thread-id",
++    "thread_id",
++    "x-thread-id",
++  ]) {
 +    delete out[name];
 +  }
 +  return out;
@@ -29,7 +42,7 @@ index ef6eb96..7176f98 100644
  async function handleRequest(request, response) {
    const startedAt = Date.now();
    const requestUrl = new URL(
-@@ -2037,6 +2050,18 @@ async function handleRequest(request, response) {
+@@ -2037,6 +2063,18 @@ async function handleRequest(request, response) {
    // resolve it through the built-in credential path or construct its URL here;
    // either would bypass the confinement #404 established.
    if (normalized.provider.generic === true) {
@@ -48,7 +61,7 @@ index ef6eb96..7176f98 100644
      if (normalized.provider.transport === "websocket" && normalized.provider.protocol === "openai-responses" && route === "/responses") {
        const ws = await acquireGenericWebSocketResponses(normalized, controller, `${route}${requestUrl.search}`);
        if (ws) {
-@@ -2049,11 +2074,14 @@ async function handleRequest(request, response) {
+@@ -2049,11 +2087,15 @@ async function handleRequest(request, response) {
        `${route}${requestUrl.search}`,
        {
          method: request.method,
@@ -65,6 +78,7 @@ index ef6eb96..7176f98 100644
 +            normalized.provider,
 +            quotaDecision.headers,
 +          ),
++          quotaDecision,
          ),
          body: normalized.body,
          signal: controller.signal,
@@ -371,3 +385,71 @@ index 0000000..436f13c
 +  }
 +  fail(503, "quota-router hook does not support the websocket transport for a managed provider");
 +}
+diff --git a/src/router.mjs b/src/router.mjs
+index 5b4abed..f0ddcbb 100644
+--- a/src/router.mjs
++++ b/src/router.mjs
+@@ -1076,15 +1076,53 @@ function normalizeNativeEffortCompatibility(payload) {
+   return payload;
+ }
+ 
+-function routedHeaders() {
++function routedHeaders(extraHeaders = {}) {
+   return {
+     Authorization: `Bearer ${INTERNAL_KEY}`,
+     "Content-Type": "application/json",
+     "Accept-Encoding": "identity",
+     "User-Agent": `codex-router/${VERSION}`,
++    ...extraHeaders,
+   };
+ }
+ 
++// The identity of the Codex session travels with the routed request to the
++// credential-owning forwarder. The forwarder asks the Controller for a
++// decision on every dispatch of a generic provider, and the Controller binds
++// that decision to one session: without the identity of the caller the
++// forwarder cannot ask, and a request that cannot ask is refused.
++//
++// The identity travels on the hop to the forwarder only, and the forwarder
++// keeps it off the upstream request: the gateway receives the identity of the
++// decision in the transport headers of the hook, not the session of the
++// caller.
++const SESSION_IDENTITY_HEADERS = [
++  "x-codex-turn-metadata",
++  "x-codex-session-id",
++  "x-codex-thread-id",
++  "session-id",
++  "session_id",
++  "thread-id",
++  "thread_id",
++  "x-thread-id",
++];
++
++function routedSessionIdentityHeaders(request, route) {
++  const provider = providerForModel(route);
++  if (provider?.generic !== true) return {};
++  // The forwarder is the only hop that asks the Controller for a decision.
++  // A route that leaves through the compatibility gateway never reaches it.
++  if (!routedResponsesTarget(route).startsWith(API_BASE)) return {};
++  const headers = {};
++  for (const name of SESSION_IDENTITY_HEADERS) {
++    const value = request?.headers?.[name];
++    if (value === undefined || value === null) continue;
++    const text = Array.isArray(value) ? value.join(", ") : String(value);
++    if (text) headers[name] = text;
++  }
++  return headers;
++}
++
+ // DeepSeek's current model already speaks Codex's wire protocol. The shared
+ // API forwarder still owns credentials and upstream transport; bypass only
+ // LiteLLM, whose unknown-model fallback simulates native Responses streaming.
+@@ -4088,7 +4126,7 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
+     usageDiagnostics,
+     providerTools: routed.tools,
+     target: routedResponsesTarget(route),
+-    headers: routedHeaders(),
++    headers: routedHeaders(routedSessionIdentityHeaders(request, route)),
+     // The exact mode used while constructing this body. Failover compares it
+     // with the immutable source contract as well as live state immediately
+     // before send, so transient sidecar changes cannot validate stale bytes.

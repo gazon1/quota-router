@@ -74,6 +74,11 @@ func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 	start := strings.Index(patchText, "+++ b/src/quota-router-hook.mjs\n")
 	require.NotEqual(t, -1, start)
 	section := patchText[start+len("+++ b/src/quota-router-hook.mjs\n"):]
+	// The patch holds more than one file, so the section of the hook ends
+	// where the next file begins.
+	if next := strings.Index(section, "diff --git "); next != -1 {
+		section = section[:next]
+	}
 	var added []string
 	for _, line := range strings.Split(section, "\n") {
 		if strings.HasPrefix(line, "+") {
@@ -123,6 +128,12 @@ func TestPatchForwardsTheDecisionHeadersToTheUpstreamRequest(t *testing.T) {
 // dispatch has to keep them off the upstream request: the identity of the
 // decision travels in the transport headers of the hook, not in the session
 // headers of the caller.
+//
+// The filter applies to the managed dispatch only: an unmanaged provider
+// keeps the ordinary passthrough of the router, and its headers are not
+// changed by this patch. The behaviour of both is proven by the dispatch
+// test of the reference hook, which runs the patched dispatch and reads the
+// headers of the upstream request.
 func TestPatchKeepsTheCallerSessionHeadersOffTheUpstreamRequest(t *testing.T) {
 	patch, err := os.ReadFile("codex-router-dynamic-hook.patch")
 	require.NoError(t, err)
@@ -131,6 +142,37 @@ func TestPatchKeepsTheCallerSessionHeadersOffTheUpstreamRequest(t *testing.T) {
 		require.Contains(t, after, `"`+name+`"`, "the patch does not drop the header %q", name)
 	}
 	require.Contains(t, after, "managedGenericHeaders(")
+	require.Contains(t, after, "quotaDecision.managed !== true", "the filter of the headers is not bound to the managed dispatch")
+}
+
+// The forwarder asks the Controller for a decision on every dispatch of a
+// managed provider, and the Controller binds that decision to one session.
+// The pinned router drops the Codex identity headers on the hop to the
+// forwarder, so without the forwarding of the patch the forwarder cannot ask
+// and every managed request is refused. The identity therefore has to travel
+// on that hop, and only on that hop: the upstream request keeps the identity
+// of the decision and not the session of the caller.
+func TestThePatchCarriesTheSessionIdentityToTheForwarderHop(t *testing.T) {
+	patch, err := os.ReadFile("codex-router-dynamic-hook.patch")
+	require.NoError(t, err)
+	text := string(patch)
+	router := patchedFile(text, "src/router.mjs")
+	require.Contains(t, router, "routedSessionIdentityHeaders(")
+	require.Contains(t, router, "routedHeaders(routedSessionIdentityHeaders(request, route))")
+	forwarder := patchedFile(text, "src/api-forwarder.mjs")
+	for _, name := range []string{
+		"x-codex-turn-metadata",
+		"x-codex-session-id",
+		"x-codex-thread-id",
+		"session-id",
+		"session_id",
+		"thread-id",
+		"thread_id",
+		"x-thread-id",
+	} {
+		require.Contains(t, router, `"`+name+`"`, "the router does not forward the header %q", name)
+		require.Contains(t, forwarder, `"`+name+`"`, "the forwarder does not drop the header %q", name)
+	}
 }
 
 // The managed dispatch must not open a websocket connection before the

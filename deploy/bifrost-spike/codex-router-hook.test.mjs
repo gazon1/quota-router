@@ -615,15 +615,7 @@ test("the reference patch asks the hook before the upstream call of the pinned r
     return;
   }
 
-  const dir = await mkdtemp(path.join(tmpdir(), "quota-patch-"));
-  await mkdir(path.join(dir, "src"), { recursive: true });
-  await copyFile(path.join(src, "src", "api-forwarder.mjs"), path.join(dir, "src", "api-forwarder.mjs"));
-  const patchText = await readFile(new URL("./codex-router-dynamic-hook.patch", import.meta.url), "utf8");
-
-  const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
-  if (applied.status !== 0) {
-    assert.fail(`the reference patch does not apply to the pinned revision: ${applied.stderr || applied.stdout}`);
-  }
+  const dir = await applyPinnedPatch(src);
 
   const patched = await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
   const hookAt = patched.indexOf("await acquireQuotaDecision(");
@@ -679,15 +671,27 @@ async function patchedDispatchSource(t) {
     return null;
   }
 
-  const dir = await mkdtemp(path.join(tmpdir(), "quota-dispatch-"));
+  const dir = await applyPinnedPatch(src);
+  return await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
+}
+
+// The patch is applied to a copy of the pinned revision. The copy holds every
+// file the patch touches, so the patch applies the way it applies to the
+// checkout itself.
+async function applyPinnedPatch(src) {
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtemp, mkdir, copyFile, readFile } = await import("node:fs/promises");
+  const dir = await mkdtemp(path.join(tmpdir(), "quota-patch-"));
   await mkdir(path.join(dir, "src"), { recursive: true });
-  await copyFile(path.join(src, "src", "api-forwarder.mjs"), path.join(dir, "src", "api-forwarder.mjs"));
+  for (const file of ["api-forwarder.mjs", "router.mjs"]) {
+    await copyFile(path.join(src, "src", file), path.join(dir, "src", file));
+  }
   const patchText = await readFile(new URL("./codex-router-dynamic-hook.patch", import.meta.url), "utf8");
   const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
   if (applied.status !== 0) {
     assert.fail(`the reference patch does not apply to the pinned revision: ${applied.stderr || applied.stdout}`);
   }
-  return await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
+  return dir;
 }
 
 // The real header construction of the pinned router: the function source is
@@ -934,6 +938,52 @@ test("the patched dispatch hands the decision headers to the upstream request", 
   }
   if (controllerCalls !== controllerCallsBefore) {
     assert.fail(`a refused request asked the Controller ${controllerCalls - controllerCallsBefore} times`);
+  }
+});
+
+// The patch changes the dispatch of a managed provider only. An unmanaged
+// provider keeps the ordinary passthrough of the router: the headers of the
+// caller stay on the upstream request, and the Controller is not asked at
+// all, because no decision governs the request.
+test("an unmanaged provider keeps its own headers and asks no Controller", async (t) => {
+  const patched = await patchedDispatchSource(t);
+  if (!patched) return;
+
+  let controllerCalls = 0;
+  const controller = await listen((req, res) => {
+    controllerCalls += 1;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ decision: { decision_id: "dec-a", selected_alias: "free-coding" } }));
+  });
+  t.after(() => controller.close());
+  await hookConfig(t, {
+    url: `http://127.0.0.1:${controller.address().port}`,
+    token: "token",
+    alias: "free-coding",
+    managed_providers: ["quota-bifrost-dyn"],
+    unmanaged_providers: ["openai-unmanaged"],
+  });
+
+  const { call, state } = await patchedDispatch(patched);
+  await call({
+    provider: { id: "openai-unmanaged", generic: true },
+    headers: { "session-id": "sess-a", "thread-id": "thread-a" },
+  });
+  if (state.upstreamCalls !== 1) {
+    assert.fail(`the upstream was called ${state.upstreamCalls} times, want 1`);
+  }
+  // The headers of the caller stay on the upstream request: the patch does
+  // not change the dispatch of a provider that no decision governs.
+  if (state.upstreamHeaders["session-id"] !== "sess-a" || state.upstreamHeaders["thread-id"] !== "thread-a") {
+    assert.fail(`the upstream request headers are ${JSON.stringify(state.upstreamHeaders)}`);
+  }
+  // No decision governs the request, so no identity of a decision is sent
+  // upstream and the Controller is not asked.
+  if (state.upstreamHeaders[DECISION_HEADER] !== undefined || state.upstreamHeaders[SESSION_HEADER] !== undefined) {
+    assert.fail(`the upstream request headers carry a decision identity: ${JSON.stringify(state.upstreamHeaders)}`);
+  }
+  if (controllerCalls !== 0) {
+    assert.fail(`the Controller was asked ${controllerCalls} times for an unmanaged provider, want 0`);
   }
 });
 

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -504,8 +503,8 @@ func chatRequest() *schemas.BifrostChatRequest {
 }
 
 // The gateway has exactly one usage writer: the embedded plugin. The patch
-// registers no other plugin, the example configs name one plugin, and only
-// one file of the embedded module posts a usage event.
+// registers no other plugin, the example configs name one plugin, and the
+// plugin of the deployment is the only one that posts a usage event.
 func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
 	patch, err := os.ReadFile(repoFile(t, "plugins.patch"))
 	if err != nil {
@@ -542,21 +541,58 @@ func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
 			t.Fatalf("%s has no usage endpoint", name)
 		}
 	}
+}
 
-	// The production code of the plugin has exactly one usage writer and
-	// exactly one decision lookup. The shape of the code is checked in the
-	// architecture test of the package, and the behaviour of the writer is
-	// checked by the delivery tests: here the gateway itself is checked, so
-	// the plugin of the deployment is the only writer of the usage.
-	writers := []string{}
-	for name, text := range productionFunctions(t) {
-		if httpCall.MatchString(text) {
-			writers = append(writers, name)
+// The lookup of the decision and the delivery of the usage are two places of
+// the gateway that talk to the network, and they are not the same place: a
+// request that is bound to a deployment does not report a usage event, and
+// the lookup of the decision never writes one. The proof is the behaviour:
+// the lookup of the decision is executed, and the usage endpoint of the
+// plugin stays untouched.
+func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
+	var usageCalls atomic.Int32
+	usage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		usageCalls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer usage.Close()
+
+	var lookups atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
+			lookups.Add(1)
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+			return
 		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: usage.URL, AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
 	}
-	sort.Strings(writers)
-	want := []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage"}
-	if strings.Join(writers, ", ") != strings.Join(want, ", ") {
-		t.Fatalf("the declarations that send a request are %v, want %v", writers, want)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "openai", Model: "placeholder"}}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("the lookup of the decision failed: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("the Controller was asked %d times for a decision, want 1", lookups.Load())
+	}
+	if usageCalls.Load() != 0 {
+		t.Fatalf("the lookup of the decision wrote %d usage events, want 0", usageCalls.Load())
 	}
 }

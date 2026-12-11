@@ -152,22 +152,35 @@ func classify(err *schemas.BifrostError, streamEnd bool) (outcome string, stream
 		}
 		return outcomeSuccess, "not_streamed", ""
 	}
-	if streamEnd {
-		// The provider answered and the answer stopped in the middle: the
-		// attempt produced part of the response.
-		return outcomePartialStream, "interrupted", reportedClass(err)
-	}
 	switch errorClass(err) {
-	case classTimeout, classNetwork:
-		// The transport failed after the request was dispatched. The provider
-		// may have served it, so the attempt is a maybe and not a failure.
-		return outcomeAmbiguous, "not_streamed", reportedClass(err)
 	case classCancelled:
 		// The caller stopped the attempt: no failure class applies to it.
 		return outcomeCancelled, "not_streamed", ""
+	case classTimeout:
+		// The provider did not answer in time. It may have worked on the
+		// request before the deadline, so the attempt is a maybe and not a
+		// failure.
+		return outcomeAmbiguous, "not_streamed", reportedClass(err)
+	case classNetwork:
+		// The transport broke after the request was dispatched. A broken
+		// connection in the middle of a stream interrupts the answer that the
+		// provider had already started, so the attempt produced part of it.
+		// Without a stream the same failure is a plain maybe.
+		if streamEnd {
+			return outcomePartialStream, "interrupted", reportedClass(err)
+		}
+		return outcomeAmbiguous, "not_streamed", reportedClass(err)
 	}
 	if refusedBeforeWork(err) {
+		// The provider refused the request with a client error. It answered
+		// with an error instead of with an answer, so nothing was streamed
+		// and the attempt produced no token.
 		return outcomeFailedBeforeFirstToken, "not_streamed", reportedClass(err)
+	}
+	if streamEnd && errorClass(err) == classUnknown {
+		// The provider answered and the answer stopped in the middle, and
+		// nothing in the failure says more about it.
+		return outcomePartialStream, "interrupted", reportedClass(err)
 	}
 	// Nothing in the failure proves that the provider did not work on the
 	// request, so the attempt stays a maybe.
@@ -220,23 +233,43 @@ func reportedClass(err *schemas.BifrostError) string {
 	return class
 }
 
+// provenRefusalStatuses are the answers of a provider that prove the provider
+// refused the request before it did any work on it.
+//
+// An HTTP status alone is not such a proof. A provider may answer a request
+// it already started to work on, so every status that is not named here stays
+// ambiguous: an accounting that claims the provider served nothing without a
+// contract behind it hides the spend of an attempt that really happened.
+//
+// The list holds the statuses of the contract of the provider of the spike, an
+// OpenAI compatible provider (CommandCode), which rejects a request before it
+// reaches the model:
+//   - 400: the request is malformed and is rejected on the way in;
+//   - 401 and 403: the credential is rejected before the request is served;
+//   - 429: the rate limit is checked before the request is dispatched.
+//
+// Every other client error (408, 409, 499 and the like) says nothing about
+// the work of the provider, and every server error may follow work that was
+// already done. Both stay ambiguous.
+var provenRefusalStatuses = map[int]bool{
+	http.StatusBadRequest:      true,
+	http.StatusUnauthorized:    true,
+	http.StatusForbidden:       true,
+	http.StatusTooManyRequests: true,
+}
+
 // refusedBeforeWork reports whether the failure proves that the provider did
 // not work on the request.
 //
-// A client error is a refusal of the request itself: a rejected credential, a
-// malformed request, a rate limit. The provider answers such a request
-// without serving it, so the attempt is a failure before the first token.
-//
-// A server error is not a proof. The provider may have worked on the request
-// and failed afterwards, and the work it did may have cost. Such a failure is
-// reported as ambiguous, because an accounting that claims the provider
-// served nothing hides the spend of an attempt that really happened.
+// A proven refusal is a failure before the first token: the provider
+// answered with an error instead of with an answer, so nothing was streamed
+// and the attempt produced no token. Everything else is a maybe, and a maybe
+// is reported as ambiguous.
 func refusedBeforeWork(err *schemas.BifrostError) bool {
 	if err == nil || err.StatusCode == nil {
 		return false
 	}
-	status := *err.StatusCode
-	return status >= http.StatusBadRequest && status < http.StatusInternalServerError
+	return provenRefusalStatuses[*err.StatusCode]
 }
 
 // wireType is the type of the error as the layer that produced it stamped it.

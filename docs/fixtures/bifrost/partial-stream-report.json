@@ -16,5 +16,27 @@
     "stream_truncated": true,
     "retry_observed": false
   },
+  "plugin_outcome": {
+    "outcome": "PARTIAL_STREAM",
+    "error_class": "network",
+    "stream_state": "interrupted",
+    "tokens_reported": null,
+    "meaning": "the attempt started an answer of the provider and was cut in the middle of it, so the spend of the attempt is unknown and no token is reported"
+  },
+  "provider_side_truncation": {
+    "observation": "the real provider cuts a large event of the Responses stream in the middle of its JSON and writes the header of the next event onto the same line; Bifrost core v1.19.0 cannot parse such an event and closes the stream",
+    "recorded": "the raw upstream SSE was recorded by a forwarding proxy, and the cut is visible in it",
+    "gateway_result": {
+      "http_status": 502,
+      "message": "provider closed the stream before sending a completion marker"
+    },
+    "plugin_outcome": {
+      "outcome": "PARTIAL_STREAM",
+      "error_class": "network",
+      "stream_state": "interrupted",
+      "rows_observed": 13
+    },
+    "scope": "a defect of the answer of the provider and not of the plugin: the same image and the same plugin record a request as SUCCESS as soon as the provider answers one it can parse"
+  },
   "content_policy": "No prompt or provider response content is stored."
 }

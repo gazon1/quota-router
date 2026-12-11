@@ -64,6 +64,19 @@ docker buildx build --load \
   "$BIFROST_SRC" >/dev/null
 
 cp "$SPIKE/config.stub.example.json" "$WORK/config.json"
+# The example config names the port of the stub, so the copy of the config
+# names the port of this run. Without it the gateway would talk to a stub of
+# another run and the proof would measure the wrong thing.
+python3 - "$WORK/config.json" "$STUB_PORT" <<'PY'
+import re
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path) as handle:
+    config = handle.read()
+with open(path, "w") as handle:
+    handle.write(re.sub(r"127\.0\.0\.1:19090", f"127.0.0.1:{port}", config))
+PY
 
 STUB_PORT=$STUB_PORT python3 "$SPIKE/stub.py" &
 STUB_PID=$!

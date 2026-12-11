@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +148,126 @@ func TestAServerErrorIsNeverAProvenRefusal(t *testing.T) {
 		if class == "" {
 			t.Fatalf("the status %d is reported without an error class", status)
 		}
+	}
+}
+
+// Only a status that the contract of the provider names is a proof that the
+// provider refused the request before it worked on it. Every other status of
+// the provider is a maybe, because an unknown client error may follow work
+// that was already done, and a server error certainly may.
+//
+// The accounting depends on this: a status that is reported as a proven
+// refusal tells the Controller that the attempt cost nothing, and a wrong
+// answer there hides a spend that really happened.
+func TestOnlyTheStatusesOfTheProviderContractAreProvenRefusals(t *testing.T) {
+	cases := []struct {
+		status      int
+		wantOutcome string
+	}{
+		{status: http.StatusBadRequest, wantOutcome: outcomeFailedBeforeFirstToken},
+		{status: http.StatusUnauthorized, wantOutcome: outcomeFailedBeforeFirstToken},
+		{status: http.StatusForbidden, wantOutcome: outcomeFailedBeforeFirstToken},
+		{status: http.StatusTooManyRequests, wantOutcome: outcomeFailedBeforeFirstToken},
+		{status: http.StatusRequestTimeout, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusConflict, wantOutcome: outcomeAmbiguous},
+		{status: 499, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusPaymentRequired, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusInternalServerError, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusBadGateway, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusServiceUnavailable, wantOutcome: outcomeAmbiguous},
+		{status: http.StatusGatewayTimeout, wantOutcome: outcomeAmbiguous},
+	}
+	for _, tc := range cases {
+		name := strconv.Itoa(tc.status)
+		t.Run(name, func(t *testing.T) {
+			err := &schemas.BifrostError{
+				StatusCode: intPtr(tc.status),
+				Error:      &schemas.ErrorField{Message: "the provider answered with an error"},
+			}
+			outcome, streamState, class := classify(err, false)
+			if outcome != tc.wantOutcome {
+				t.Fatalf("the outcome of the status %d is %q, want %q", tc.status, outcome, tc.wantOutcome)
+			}
+			if streamState != "not_streamed" {
+				t.Fatalf("the stream state of the status %d is %q, want not_streamed", tc.status, streamState)
+			}
+			if class == "" {
+				t.Fatalf("the status %d is reported without an error class", tc.status)
+			}
+		})
+	}
+}
+
+// A stream that ends with an error is classified by the error itself, not by
+// the fact that the request was a stream. The gateway marks the end of a
+// stream when the request fails, so the indicator alone would call every
+// refusal of a streaming request a partial answer: a rate limit that the
+// provider refused before it streamed anything would be reported as a
+// delivered part of an answer, and the Controller would account a spend that
+// never happened.
+func TestTheOutcomeOfAStreamingFailureIsTheOutcomeOfTheError(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         *schemas.BifrostError
+		wantOutcome string
+		wantClass   string
+	}{
+		{
+			name: "the provider refused the request with a rate limit",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusTooManyRequests),
+				Error:      &schemas.ErrorField{Message: "the provider is rate limited"},
+			},
+			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantClass:   classRateLimited,
+		},
+		{
+			name: "the provider refused the request with a client error",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusBadRequest),
+				Error:      &schemas.ErrorField{Message: "the request was malformed"},
+			},
+			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantClass:   classInvalidRequest,
+		},
+		{
+			name: "the provider failed with a server error",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusInternalServerError),
+				Error:      &schemas.ErrorField{Message: "the provider failed"},
+			},
+			wantOutcome: outcomeAmbiguous,
+			wantClass:   classProviderError,
+		},
+		{
+			name: "the connection broke in the middle of the stream",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusBadGateway),
+				Error:      &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed), Message: "the connection broke"},
+			},
+			wantOutcome: outcomePartialStream,
+			wantClass:   classNetwork,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, streamState, class := classify(tc.err, true)
+			if outcome != tc.wantOutcome {
+				t.Fatalf("outcome = %q, want %q", outcome, tc.wantOutcome)
+			}
+			if class != tc.wantClass {
+				t.Fatalf("error class = %q, want %q", class, tc.wantClass)
+			}
+			if tc.wantOutcome == outcomePartialStream {
+				if streamState != "interrupted" {
+					t.Fatalf("stream state = %q, want interrupted", streamState)
+				}
+				return
+			}
+			if streamState != "not_streamed" {
+				t.Fatalf("stream state = %q, want not_streamed", streamState)
+			}
+		})
 	}
 }
 
