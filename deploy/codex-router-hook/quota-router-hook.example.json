@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "controllerUrl": "http://127.0.0.1:8080",
+  "alias": "commandcode",
+  "managedProviders": ["managed-gateway"],
+  "unmanagedProviders": ["local-vllm"],
+  "tokenEnv": "QUOTA_ROUTER_TOKEN",
+  "timeoutMs": 5000
+}

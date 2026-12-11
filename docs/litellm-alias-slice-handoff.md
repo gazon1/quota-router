@@ -68,6 +68,25 @@ The request-scoped decision is durable in `routing_decisions`. The controller do
 - The controller catalogue entry has no `deployment` identity: the routing decision cannot be persisted or published; fail closed.
 - No global or last-known decision is used as a fallback.
 
+## The single use of a decision
+
+`ALIAS_CONSUME_DECISION=1` makes the plugin consume a decision in the
+controller when it resolves the decision and the decision can serve the
+request. The controller writes the consumption in one transaction, and the
+decision id is the primary key of that record, so exactly one caller of many
+wins: the losers are refused and fail closed before a provider is called.
+The record lives in the controller database, not in the gateway, so a
+restarted gateway and several workers or replicas of the gateway share the
+one winner. A request that the decision does not serve fails closed without
+consuming the decision, so it cannot take the decision of another dispatch
+away. The consumption of a stale decision is refused by the controller.
+
+The consumption is off by default, because the session-scoped path of the
+plugin serves several requests of one session with one decision. The
+request-scoped path of the Codex Router hook
+([codex-router-hook.md](./codex-router-hook.md)) gives every dispatch its own
+decision and therefore asks for the consumption.
+
 ## Authentication and operations
 
 `GET /v1/alias/decisions/{id}` requires the same bearer token as the rest of the controller API. The plugin sends `ALIAS_GO_TOKEN` or the value read from `ALIAS_GO_TOKEN_FILE`; the file is used only when the environment token is empty.

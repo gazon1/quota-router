@@ -37,3 +37,20 @@ SELECT id, decision_row_id, decision_id, ordinal, alias, provider, selected, eli
 FROM routing_decision_candidates
 WHERE decision_id IN (sqlc.slice('decision_ids'))
 ORDER BY decision_id, ordinal;
+
+-- name: InsertRoutingDecisionConsumption :execrows
+-- The consumption is written once and never updated: the primary key of the
+-- table is the decision id, so a second consumption of the same decision
+-- writes no row and the caller learns that it lost the race.
+INSERT INTO routing_decision_consumptions (decision_id, session_id, consumed_at, expires_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (decision_id) DO NOTHING
+;
+
+-- name: GetRoutingDecisionConsumption :one
+SELECT decision_id, session_id, consumed_at, expires_at
+FROM routing_decision_consumptions
+WHERE decision_id = ?;
+
+-- name: CountRoutingDecisionConsumptions :one
+SELECT COUNT(*) FROM routing_decision_consumptions;

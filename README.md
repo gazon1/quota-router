@@ -31,6 +31,7 @@ The server listens on `:8080` by default and exposes:
 |---|---|---|
 | `GET /health` | none | Liveness, `{"status":"ok"}` |
 | `GET /v1/alias/decisions/{id}?session_id=...` | `QUOTA_ROUTER_AUTH__TOKEN` | Request-scoped alias decision for the LiteLLM alias-slice plugin; bound to the session. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
+| `POST /v1/alias/decisions/{id}/consume` | `QUOTA_ROUTER_AUTH__TOKEN` | Consume one request-scoped decision for one dispatch; the decision is used once. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
 | `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` | Diagnostic latest alias decision; not used for plugin enforcement. |
 | `GET /v1/status` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest quota and provider health per provider. See [docs/api.md](./docs/api.md) |
 | `POST /v1/route` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision (the issue-named alias of `POST /v1/routing/select`). |

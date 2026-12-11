@@ -103,6 +103,22 @@ func (s *Store) Prune(ctx context.Context, r Retention, now time.Time) (deleted 
 			deleted["performance_sessions"] = n
 		}
 
+		// The record of a consumed decision is time-bounded with the decision
+		// it protects: a stale decision cannot be consumed at all, so the
+		// record of its consumption stops meaning anything at the same moment.
+		// The durable decision history is not touched by this.
+		res, err = tx.ExecContext(ctx, `DELETE FROM routing_decision_consumptions WHERE expires_at <= ?`, ts(now))
+		if err != nil {
+			return classify(err)
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return classify(err)
+		}
+		if n > 0 {
+			deleted["routing_decision_consumptions"] = n
+		}
+
 		for _, p := range []struct {
 			table string
 			age   time.Duration

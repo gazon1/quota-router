@@ -41,6 +41,14 @@ type DecisionReader interface {
 	RoutingDecisionForSession(ctx context.Context, decisionID, sessionID string) (store.RoutingDecisionRecord, bool, error)
 }
 
+// DecisionConsumer is the durable single-winner consumption of a decision.
+// The gateway cannot keep that promise in its own memory: a restarted gateway
+// forgets every claim, and two replicas keep two independent lists. The
+// controller owns the record, so exactly one caller consumes a decision.
+type DecisionConsumer interface {
+	ConsumeRoutingDecision(ctx context.Context, decisionID, sessionID string, maxAge time.Duration) (store.DecisionConsumption, error)
+}
+
 // UsageReader reads bounded request-attempt history. store.Store implements it.
 // Pagination is part of the contract: a reader must be able to return one
 // bounded page and say whether a further page exists.
@@ -82,11 +90,14 @@ type Server struct {
 	// decisionReader serves the request-scoped alias handoff. It is optional:
 	// without it the per-decision endpoint returns 503.
 	decisionReader DecisionReader
-	usage          UsageSink
-	usageReader    UsageReader
-	admin          *admin.Service
-	adminToken     string
-	routes         *application.RouteService
+	// decisionConsumer serves the durable consumption of a decision. It is
+	// optional: without it the consume endpoint returns 503.
+	decisionConsumer DecisionConsumer
+	usage            UsageSink
+	usageReader      UsageReader
+	admin            *admin.Service
+	adminToken       string
+	routes           *application.RouteService
 	// metrics receives the operational events. Nil records nothing.
 	metrics MetricsObserver
 	// shadowReport builds the bounded shadow comparison report. It is nil when
@@ -175,6 +186,11 @@ func New(log *slog.Logger, opts Options) *Server {
 	} else if dr, ok := opts.Store.(DecisionReader); ok {
 		s.decisionReader = dr
 	}
+	if dc, ok := opts.Decisions.(DecisionConsumer); ok {
+		s.decisionConsumer = dc
+	} else if dc, ok := opts.Store.(DecisionConsumer); ok {
+		s.decisionConsumer = dc
+	}
 	var (
 		state    application.StateReader
 		affinity application.AffinityStore
@@ -204,6 +220,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/alias/state", s.handleAliasState)
 	s.mux.HandleFunc("GET /v1/alias/decisions/{id}", s.handleAliasDecision)
+	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/consume", s.handleAliasDecisionConsume)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
@@ -875,13 +892,127 @@ func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxConsumeBody bounds the body of a consumption request. The body carries
+// one session identifier, so anything larger is not a request the controller
+// needs to read.
+const maxConsumeBody = 4096
+
+// aliasConsumeRequest is the body of a consumption request: the session that
+// presents the decision.
+type aliasConsumeRequest struct {
+	SessionID string `json:"session_id"`
+}
+
+// aliasConsumeResponse proves that the caller won the single consumption of
+// the decision and names the deployment it must dispatch to.
+type aliasConsumeResponse struct {
+	DecisionID         string `json:"decision_id"`
+	SessionID          string `json:"session_id"`
+	Consumed           bool   `json:"consumed"`
+	SelectedAlias      string `json:"selected_alias"`
+	SelectedProvider   string `json:"selected_provider"`
+	SelectedDeployment string `json:"selected_deployment"`
+}
+
+// handleAliasDecisionConsume consumes one decision for one request and
+// reports the route the decision names.
+//
+// The decision is consumed in the controller database, so exactly one caller
+// of many wins: the losers learn it from the conflict answer and fail closed
+// before any provider is called. The answer is the authoritative selection —
+// the gateway dispatches to the deployment the controller consumed, not to a
+// newer catalogue mapping of the alias.
+//
+// A refusal is a definitive answer: the decision is unknown, belongs to
+// another session, was consumed already or is stale. A failure of the
+// controller itself is not: the consumption may have been written before the
+// answer was lost, so the caller must treat the decision as potentially
+// consumed and fail closed without an upstream call.
+func (s *Server) handleAliasDecisionConsume(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
+	decisionID := strings.TrimSpace(r.PathValue("id"))
+	if decisionID == "" || len(decisionID) > maxSessionIDLength {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "decision_id must be at most 256 bytes", false)
+		return
+	}
+	if s.decisionConsumer == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxConsumeBody)
+	var req aliasConsumeRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if isMaxBytesError(err) {
+			s.writeError(w, r, http.StatusRequestEntityTooLarge, errorCodePayloadTooLarge, "consume request body too large", false)
+			return
+		}
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "invalid request body: "+err.Error(), false)
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "invalid request body: unexpected content after JSON object", false)
+		return
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeValidation, "session_id is required", false)
+		return
+	}
+	if len(sessionID) > maxSessionIDLength {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "session_id must be at most 256 bytes", false)
+		return
+	}
+
+	// The freshness window is the one the read of the decision hands to the
+	// gateway, so both ends of the contract agree on it to the second.
+	maxAge := int(staleAfter(s.cfg.Polling.Interval).Seconds())
+	if maxAge <= 0 {
+		maxAge = 600
+	}
+	consumption, err := s.decisionConsumer.ConsumeRoutingDecision(r.Context(), decisionID, sessionID, time.Duration(maxAge)*time.Second)
+	switch {
+	case errors.Is(err, store.ErrDecisionNotFound):
+		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
+		return
+	case errors.Is(err, store.ErrDecisionConsumed):
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision already consumed", false)
+		return
+	case errors.Is(err, store.ErrDecisionStale):
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision is stale", false)
+		return
+	case errors.Is(err, store.ErrDecisionNoDeployment):
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision has no deployment identity", false)
+		return
+	case err != nil:
+		s.log.ErrorContext(r.Context(), "consume alias decision", "error", err, "decision_id", decisionID, "session_id", sessionID)
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to consume decision", false)
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, aliasConsumeResponse{
+		DecisionID:         consumption.DecisionID,
+		SessionID:          consumption.SessionID,
+		Consumed:           true,
+		SelectedAlias:      consumption.SelectedAlias,
+		SelectedProvider:   consumption.SelectedProvider,
+		SelectedDeployment: consumption.SelectedDeployment,
+	})
+}
+
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || isAliasDecisionConsumePath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
@@ -895,6 +1026,18 @@ func isAliasDecisionPath(path string) bool {
 	const prefix = "/v1/alias/decisions/"
 	id := strings.TrimPrefix(path, prefix)
 	return strings.HasPrefix(path, prefix) && id != "" && !strings.Contains(id, "/")
+}
+
+// isAliasDecisionConsumePath reports whether path names the consumption of
+// one request-scoped decision.
+func isAliasDecisionConsumePath(path string) bool {
+	const prefix = "/v1/alias/decisions/"
+	const suffix = "/consume"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
+	return id != "" && !strings.Contains(id, "/")
 }
 
 // isSessionReleasePath reports whether path names a session release resource

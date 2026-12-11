@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +59,21 @@ def make_plugin(source):
     return plugin
 
 
+def make_context(candidates, metadata=None):
+    """Builds a routing context the pinned LiteLLM accepts.
+
+    The routing context of LiteLLM carries the messages of the request; the
+    plugin reads only the candidate models and the metadata, so the messages
+    stay empty here.
+    """
+    return RoutingContext(
+        candidate_models=list(candidates),
+        metadata=dict(metadata or {}),
+        raw_messages=[],
+        structured_messages=[],
+    )
+
+
 def read_audit(tmp_path):
     path = tmp_path / "audit.jsonl"
     if not path.exists():
@@ -75,6 +93,43 @@ class Response:
 
     def __exit__(self, *exc):
         return False
+
+
+class FakeController:
+    """A controller stand-in: it serves the decision and consumes it once.
+
+    The consumption is granted to the first caller and refused to every later
+    one with a conflict, which is what the controller answers.
+    """
+
+    def __init__(self, doc, *, consume_answer=None, consume_error=None):
+        self.doc = doc
+        self.consume_answer = consume_answer
+        self.consume_error = consume_error
+        self.consumed = set()
+        self.consumes = 0
+        self.urls = []
+
+    def __call__(self, request, timeout=0):
+        self.urls.append(request.full_url)
+        if request.get_method() == "POST":
+            self.consumes += 1
+            if self.consume_error is not None:
+                raise self.consume_error
+            decision_id = self.doc["decision_id"]
+            if decision_id in self.consumed:
+                raise urllib.error.HTTPError(
+                    request.full_url, 409, "conflict", {}, io.BytesIO(b"conflict")
+                )
+            self.consumed.add(decision_id)
+            answer = self.consume_answer or {
+                "decision_id": decision_id,
+                "session_id": self.doc["session_id"],
+                "consumed": True,
+                "selected_deployment": self.doc["chosen_deployment"],
+            }
+            return Response(json.dumps(answer))
+        return Response(json.dumps(self.doc))
 
 
 class DecisionSourceFileTest(unittest.TestCase):
@@ -177,7 +232,7 @@ class DecisionSourceHTTPTest(unittest.TestCase):
 class AliasSlicePluginRunTest(unittest.TestCase):
     def run_plugin(self, plugin, candidates, *, decision_id="d1", session_id="s1"):
         metadata = {"session_id": session_id, "decision_id": decision_id}
-        ctx = RoutingContext(candidate_models=candidates, metadata=metadata)
+        ctx = make_context(candidates, metadata)
         return asyncio.run(plugin.run(ctx)), ctx
 
     def test_selects_the_chosen_deployment_for_the_named_decision(self):
@@ -201,7 +256,7 @@ class AliasSlicePluginRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             source = make_source(Path(td))
             plugin = make_plugin(source)
-            ctx = RoutingContext(candidate_models=[A, B], metadata={"session_id": "s1"})
+            ctx = make_context([A, B], {"session_id": "s1"})
             asyncio.run(plugin.run(ctx))
             self.assertEqual(ctx.candidate_models, [])
             rec = read_audit(Path(td))[-1]
@@ -227,9 +282,9 @@ class AliasSlicePluginRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             source = make_source(Path(td))
             plugin = make_plugin(source)
-            ctx = RoutingContext(
-                candidate_models=[A, B],
-                metadata={
+            ctx = make_context(
+                [A, B],
+                {
                     "session_id": "s1",
                     "headers": {"x-quota-router-decision-id": "d1"},
                 },
@@ -252,14 +307,8 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             source = make_source(Path(td), go_url="http://controller:8080")
             plugin = make_plugin(source)
             with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
-                ctx_a = RoutingContext(
-                    candidate_models=[A, B],
-                    metadata={"decision_id": "dec-a", "session_id": "s-a"},
-                )
-                ctx_b = RoutingContext(
-                    candidate_models=[A, B],
-                    metadata={"decision_id": "dec-b", "session_id": "s-b"},
-                )
+                ctx_a = make_context([A, B], {"decision_id": "dec-a", "session_id": "s-a"})
+                ctx_b = make_context([A, B], {"decision_id": "dec-b", "session_id": "s-b"})
 
                 async def run_both():
                     await asyncio.gather(plugin.run(ctx_a), plugin.run(ctx_b))
@@ -268,6 +317,164 @@ class AliasSlicePluginRunTest(unittest.TestCase):
 
             self.assertEqual(ctx_a.candidate_models, [A])
             self.assertEqual(ctx_b.candidate_models, [B])
+
+    def test_consume_refuses_a_decision_that_another_request_used(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(state_doc(chosen=A, decision_id="d1", session_id="s1"))
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    _, first = self.run_plugin(plugin, [A, B])
+                    self.assertEqual(first.candidate_models, [A])
+                    _, second = self.run_plugin(plugin, [A, B])
+                self.assertEqual(second.candidate_models, [], "a used decision must fail closed")
+                rec = read_audit(tmp)[-1]
+                self.assertEqual(rec["reasons"], ["decision_unavailable"])
+                self.assertIn("already consumed", rec["error"])
+                self.assertEqual(controller.consumes, 2, "the decision was consumed twice")
+                self.assertTrue(read_audit(tmp)[0]["consumed"], "the first request did not consume the decision")
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_consume_is_off_by_default(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = False
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(state_doc(chosen=A, decision_id="d1", session_id="s1"))
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    _, first = self.run_plugin(plugin, [A, B])
+                    _, second = self.run_plugin(plugin, [A, B])
+                self.assertEqual(first.candidate_models, [A])
+                self.assertEqual(second.candidate_models, [A])
+                self.assertEqual(controller.consumes, 0, "the session-scoped path consumed a decision")
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_a_refused_request_does_not_consume_the_decision(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(state_doc(chosen=A, decision_id="d1", session_id="s1"))
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    # A request whose candidates do not hold the chosen
+                    # deployment fails closed and consumes nothing: it cannot
+                    # take the decision of another dispatch away.
+                    _, refused = self.run_plugin(plugin, ["openai/other"])
+                    self.assertEqual(refused.candidate_models, [])
+                    self.assertEqual(controller.consumes, 0, "a refused request consumed the decision")
+                    # The decision of that dispatch is still available.
+                    _, accepted = self.run_plugin(plugin, [A, B])
+                self.assertEqual(accepted.candidate_models, [A])
+                self.assertEqual(controller.consumes, 1, "the accepted request did not consume the decision")
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_only_one_concurrent_consume_wins(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(state_doc(chosen=A, decision_id="d1", session_id="s1"))
+                plugin = make_plugin(source)
+                workers = 8
+                barrier = threading.Barrier(workers)
+
+                def run_one():
+                    barrier.wait()
+                    _, ctx = self.run_plugin(plugin, [A, B])
+                    return ctx.candidate_models
+
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        results = list(pool.map(lambda _: run_one(), range(workers)))
+                winners = [r for r in results if r == [A]]
+                self.assertEqual(len(winners), 1, "one decision has one winner")
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_a_failing_controller_fails_closed(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(
+                    state_doc(chosen=A, decision_id="d1", session_id="s1"),
+                    consume_error=urllib.error.URLError("connection reset"),
+                )
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    _, ctx = self.run_plugin(plugin, [A, B])
+                self.assertEqual(ctx.candidate_models, [], "an unconfirmed consumption must fail closed")
+                rec = read_audit(tmp)[-1]
+                self.assertIn("could not confirm", rec["error"])
+                # The consumption may have been committed before the answer was
+                # lost: the audit says so instead of claiming it did not
+                # happen.
+                self.assertTrue(rec["consume_attempted"])
+                self.assertFalse(rec["consumed"])
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_the_consumption_answer_must_name_the_decision(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(
+                    state_doc(chosen=A, decision_id="d1", session_id="s1"),
+                    consume_answer={"decision_id": "other", "session_id": "s1", "consumed": True},
+                )
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    _, ctx = self.run_plugin(plugin, [A, B])
+                self.assertEqual(ctx.candidate_models, [], "a foreign consumption answer must fail closed")
+                rec = read_audit(tmp)[-1]
+                self.assertIn("another decision", rec["error"])
+        finally:
+            mod.CONSUME_DECISION = old
+
+    def test_the_consumption_answer_must_name_the_same_deployment(self):
+        old = mod.CONSUME_DECISION
+        try:
+            mod.CONSUME_DECISION = True
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                source = make_source(tmp, go_url="http://controller:8080")
+                controller = FakeController(
+                    state_doc(chosen=A, decision_id="d1", session_id="s1"),
+                    consume_answer={
+                        "decision_id": "d1",
+                        "session_id": "s1",
+                        "consumed": True,
+                        "selected_deployment": B,
+                    },
+                )
+                plugin = make_plugin(source)
+                with mock.patch.object(mod.urllib.request, "urlopen", controller):
+                    _, ctx = self.run_plugin(plugin, [A, B])
+                self.assertEqual(ctx.candidate_models, [], "a different deployment must fail closed")
+                rec = read_audit(tmp)[-1]
+                self.assertIn("another deployment", rec["error"])
+        finally:
+            mod.CONSUME_DECISION = old
 
     def test_chosen_not_in_candidates_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -288,7 +495,7 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 plugin = make_plugin(make_source(Path(td)))
                 with self.assertRaises(RuntimeError):
-                    asyncio.run(plugin.run(RoutingContext(candidate_models=[A, B], metadata={})))
+                    asyncio.run(plugin.run(make_context([A, B])))
         finally:
             mod.FAIL_MODE = old
 
@@ -299,10 +506,7 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(
                     plugin.run(
-                        RoutingContext(
-                            candidate_models=[],
-                            metadata={"decision_id": "d1", "session_id": "s1"},
-                        )
+                        make_context([], {"decision_id": "d1", "session_id": "s1"})
                     )
                 )
             self.assertEqual(read_audit(Path(td))[-1]["reasons"], ["empty_candidates"])
@@ -338,10 +542,7 @@ class AliasSlicePluginRunTest(unittest.TestCase):
                 await asyncio.sleep(0.05)
                 before = ticks
                 await plugin.run(
-                    RoutingContext(
-                        candidate_models=[A, B],
-                        metadata={"decision_id": "d1", "session_id": "s1"},
-                    )
+                    make_context([A, B], {"decision_id": "d1", "session_id": "s1"})
                 )
                 after = ticks
                 done = True
@@ -424,16 +625,10 @@ class AliasSlicePluginRunTest(unittest.TestCase):
             async def scenario():
                 await asyncio.gather(
                     plugin.run(
-                        RoutingContext(
-                            candidate_models=[A, B],
-                            metadata={"decision_id": "good", "session_id": "s-good"},
-                        )
+                        make_context([A, B], {"decision_id": "good", "session_id": "s-good"})
                     ),
                     plugin.run(
-                        RoutingContext(
-                            candidate_models=[A, B],
-                            metadata={"decision_id": "bad", "session_id": "s-bad"},
-                        )
+                        make_context([A, B], {"decision_id": "bad", "session_id": "s-bad"})
                     ),
                 )
 
