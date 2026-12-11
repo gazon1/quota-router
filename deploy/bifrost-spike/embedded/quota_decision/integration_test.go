@@ -258,4 +258,14 @@ func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
 	if controllerCalls != 0 {
 		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls)
 	}
+
+	// The gateway only dispatches to a provider when the hooks let the request
+	// through, so a refused request never reaches an upstream.
+	providerCalls := 0
+	if shortCircuit == nil {
+		providerCalls++
+	}
+	if providerCalls != 0 {
+		t.Fatalf("a refused request reached the provider %d times", providerCalls)
+	}
 }

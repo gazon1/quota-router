@@ -170,3 +170,114 @@ func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 		t.Fatalf("request = %q/%q, want stub-account-a/anything", provider, model)
 	}
 }
+
+// The decision document is checked field by field: an empty deployment and a
+// session that does not belong to the decision are refused on their own.
+func TestFetchRejectsAnEmptyDeploymentAndAForeignSession(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name string
+		doc  decisionDoc
+	}{
+		{"empty deployment", decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "", DecisionID: "dec-a", SessionID: "sess-a"}},
+		{"foreign session", decisionDoc{DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-b"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(tc.doc)
+			}))
+			defer srv.Close()
+			p := &Plugin{
+				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+				client: srv.Client(),
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if _, err := p.fetch(ctx, "dec-a", "sess-a"); err == nil {
+				t.Fatalf("fetch() accepted %s", tc.name)
+			}
+		})
+	}
+}
+
+// The request is bound to the Go decision and to nothing else: a provider, a
+// model or a fallback that the decision does not contain is refused before the
+// dispatch, and a resolved decision leaves the request without fallbacks.
+func TestPreLLMHookRefusesARequestThatIsNotBoundToTheDecision(t *testing.T) {
+	now := time.Now().UTC()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(decisionDoc{
+			DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60,
+			ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a",
+		})
+	}))
+	defer srv.Close()
+	p := &Plugin{
+		cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+		client: srv.Client(),
+	}
+
+	newRequest := func() *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{
+			Provider: "stub-account-a", Model: "placeholder",
+			Fallbacks: []schemas.Fallback{{Provider: "stub-account-b", Model: "anything"}},
+		}}
+	}
+	resolve := func(t *testing.T, req *schemas.BifrostRequest) *schemas.BifrostContext {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a"})
+		if err := p.PreRequestHook(ctx, req); err != nil {
+			t.Fatalf("PreRequestHook failed: %v", err)
+		}
+		return ctx
+	}
+
+	// The decision binds the request and clears the fallbacks it inherited.
+	req := newRequest()
+	ctx := resolve(t, req)
+	provider, model, fallbacks := req.GetRequestFields()
+	if provider != "stub-account-a" || model != "anything" {
+		t.Fatalf("the request was bound to %q/%q", provider, model)
+	}
+	if len(fallbacks) != 0 {
+		t.Fatalf("the bound request kept %d fallbacks", len(fallbacks))
+	}
+	_, shortCircuit, err := p.PreLLMHook(ctx, req)
+	if err != nil || shortCircuit != nil {
+		t.Fatalf("a bound request was refused: %v %+v", err, shortCircuit)
+	}
+
+	// A provider, a model or a fallback that the decision does not contain is
+	// refused before the dispatch.
+	for name, mutate := range map[string]func(*schemas.BifrostRequest){
+		"another provider": func(r *schemas.BifrostRequest) { r.ChatRequest.Provider = "stub-account-b" },
+		"another model":    func(r *schemas.BifrostRequest) { r.ChatRequest.Model = "other" },
+		"a fallback": func(r *schemas.BifrostRequest) {
+			r.ChatRequest.Fallbacks = []schemas.Fallback{{Provider: "stub-account-b", Model: "anything"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := newRequest()
+			ctx := resolve(t, req)
+			mutate(req)
+			_, shortCircuit, err := p.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatalf("PreLLMHook failed: %v", err)
+			}
+			if shortCircuit == nil || shortCircuit.Error == nil {
+				t.Fatalf("a request with %s was not refused", name)
+			}
+		})
+	}
+
+	// A request without a resolved decision is refused as well.
+	unresolved := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, unresolvedCircuit, err := p.PreLLMHook(unresolved, newRequest())
+	if err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	}
+	if unresolvedCircuit == nil || unresolvedCircuit.Error == nil {
+		t.Fatal("a request without a decision was not refused")
+	}
+}
