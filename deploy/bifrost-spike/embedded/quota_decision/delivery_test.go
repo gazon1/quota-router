@@ -457,7 +457,11 @@ func TestTheUsageDeliveryHasOneDeadlineForAllItsAttempts(t *testing.T) {
 	started := time.Now()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	elapsed := time.Since(started)
-	if elapsed > 3*time.Second {
+	// The budget of the delivery is one second. The threshold sits a little
+	// above it, so the scheduling of a loaded machine does not fail the test,
+	// but a delivery that waits for the timeout of an attempt (five seconds)
+	// fails it.
+	if elapsed > 2*time.Second {
 		t.Fatalf("the delivery took %v, want the budget of one second for all its attempts", elapsed)
 	}
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
