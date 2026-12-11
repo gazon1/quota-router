@@ -74,8 +74,6 @@ const (
 	// ReasonRequestBudgetUnverifiable means a configured local daily request
 	// budget could not be verified.
 	ReasonRequestBudgetUnverifiable ReasonCode = "request_budget_unverifiable"
-	// ReasonRequestBudgetUnknown is an alias for the unverifiable outcome.
-	ReasonRequestBudgetUnknown ReasonCode = "request_budget_unverifiable"
 
 	// ReasonOverrideTargetUnknown means the manual override named an alias the
 	// catalogue does not have.

@@ -427,13 +427,11 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 		if err != nil {
 			snap.ReadError = err
 		} else {
-			snap.Counts.Providers = counts.Providers
-			snap.Counts.Models = counts.Models
-			if snap.Counts.Providers == nil {
-				snap.Counts.Providers = map[string]int64{}
-			}
-			if snap.Counts.Models == nil {
-				snap.Counts.Models = map[string]int64{}
+			if counts.Providers == nil || counts.Models == nil {
+				snap.ReadError = fmt.Errorf("budget count snapshot incomplete")
+			} else {
+				snap.Counts.Providers = counts.Providers
+				snap.Counts.Models = counts.Models
 			}
 		}
 	}
@@ -445,7 +443,6 @@ func (s *RouteService) loadSelectState(ctx context.Context, sessionID, taskClass
 	state.PerformanceTruncated = evidence.Truncated
 	return state, nil
 }
-
 
 // QuotaAt maps one persisted quota row onto the actionable domain snapshot at
 // now, applying the freshness bound. The bound is anchored to the last poll

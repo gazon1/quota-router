@@ -876,7 +876,6 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	assert.Equal(t, string(routing.ReasonOverrideAffinityConflict), codes.NoRouteReasonCode, "the no-route code does not match the override refusal")
 }
 
-
 func (f *fakeState) BudgetCounts(context.Context, budget.Period) (store.BudgetCounts, error) {
 	return store.BudgetCounts{Providers: map[string]int64{}, Models: map[string]int64{}}, nil
 }

@@ -68,19 +68,19 @@ type CandidateEvaluation struct {
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 
 	// Request budget fields.
-	RequestBudgetLimit      *int   `json:"request_budget_limit,omitempty"`
-	RequestBudgetAdmitted  int64  `json:"request_budget_admitted,omitempty"`
-	RequestBudgetRemaining *int   `json:"request_budget_remaining,omitempty"`
+	RequestBudgetLimit     *int       `json:"request_budget_limit,omitempty"`
+	RequestBudgetAdmitted  int64      `json:"request_budget_admitted,omitempty"`
+	RequestBudgetRemaining *int       `json:"request_budget_remaining,omitempty"`
 	RequestBudgetResetAt   *time.Time `json:"request_budget_reset_at,omitempty"`
-	RequestBudgetTimezone  string `json:"request_budget_timezone,omitempty"`
+	RequestBudgetTimezone  string     `json:"request_budget_timezone,omitempty"`
 
-	RequestBudgetProviderLimit      *int   `json:"request_budget_provider_limit,omitempty"`
-	RequestBudgetProviderAdmitted  int64  `json:"request_budget_provider_admitted,omitempty"`
-	RequestBudgetProviderRemaining *int   `json:"request_budget_provider_remaining,omitempty"`
+	RequestBudgetProviderLimit     *int  `json:"request_budget_provider_limit,omitempty"`
+	RequestBudgetProviderAdmitted  int64 `json:"request_budget_provider_admitted,omitempty"`
+	RequestBudgetProviderRemaining *int  `json:"request_budget_provider_remaining,omitempty"`
 
-	RequestBudgetModelLimit      *int   `json:"request_budget_model_limit,omitempty"`
-	RequestBudgetModelAdmitted  int64  `json:"request_budget_model_admitted,omitempty"`
-	RequestBudgetModelRemaining *int   `json:"request_budget_model_remaining,omitempty"`
+	RequestBudgetModelLimit     *int  `json:"request_budget_model_limit,omitempty"`
+	RequestBudgetModelAdmitted  int64 `json:"request_budget_model_admitted,omitempty"`
+	RequestBudgetModelRemaining *int  `json:"request_budget_model_remaining,omitempty"`
 }
 
 // stageEligibility says what an elimination at one stage means for the

@@ -558,8 +558,6 @@ type candidate struct {
 	Model    settings.Model
 }
 
-
-
 // RequestBudgetCounts holds admitted counts for budget scopes.
 type RequestBudgetCounts struct {
 	// Providers holds admitted counts keyed by canonical provider.
@@ -639,4 +637,3 @@ func aliasesOf(cs []candidate) []string {
 	}
 	return out
 }
-

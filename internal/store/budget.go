@@ -16,6 +16,7 @@ import (
 	sqlitelib "modernc.org/sqlite/lib"
 
 	"github.com/gazon1/quota-router/internal/budget"
+	"github.com/gazon1/quota-router/internal/settings"
 )
 
 // The store is the ledger the budget service counts against.
@@ -152,8 +153,6 @@ type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-
-
 // BudgetCounts reports admitted counts for every scope in the period in one
 // query, so the selector never issues one query per candidate.
 type BudgetCounts struct {
@@ -177,7 +176,7 @@ func (s *Store) BudgetCounts(ctx context.Context, period budget.Period) (BudgetC
 		}
 		out.Providers[provider] += n
 		if model != "" {
-			out.Models[provider+"/"+model] += n
+			out.Models[settings.Identity{Provider: provider, Model: model}.Key()] += n
 		}
 	}
 	if err := rows.Err(); err != nil {

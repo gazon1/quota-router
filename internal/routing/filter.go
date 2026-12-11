@@ -252,7 +252,6 @@ func filterCooldown(cs []candidate, state SelectState) ([]candidate, []RejectedC
 	return cs, elim
 }
 
-
 func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []RejectedCandidate) {
 	snap := state.RequestBudget
 	if snap == nil {
@@ -262,24 +261,13 @@ func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []Reje
 	if !policy.Limited() {
 		return cs, nil
 	}
-	loc := time.UTC
-	if policy.Timezone != "" {
-		if l, err := time.LoadLocation(policy.Timezone); err == nil {
-			loc = l
-		}
-	}
 	period := snap.Period
-	if period.Start.IsZero() || period.End.IsZero() {
-		period = budget.PeriodAt(state.Now, loc)
-	}
 	reset := period.End
-	if reset.IsZero() {
-		reset = budget.PeriodAt(state.Now, loc).End
-	}
 	readErr := snap.ReadError
 	providerCounts := snap.Counts.Providers
 	modelCounts := snap.Counts.Models
-	countsUnknown := providerCounts == nil || modelCounts == nil
+	periodInvalid := snap.Period.Start.IsZero() || !snap.Period.Start.Before(snap.Period.End)
+	countsUnknown := providerCounts == nil || modelCounts == nil || periodInvalid
 
 	var elim []RejectedCandidate
 	for _, c := range cs {
@@ -291,12 +279,7 @@ func filterRequestBudget(cs []candidate, state SelectState) ([]candidate, []Reje
 		}
 		unverifiable := readErr != nil || countsUnknown
 		if unverifiable {
-			reason := "request budget unverifiable"
-			if readErr != nil {
-				reason += ": " + readErr.Error()
-			} else {
-				reason += ": missing count snapshot"
-			}
+			reason := "request budget unverifiable: count snapshot unavailable"
 			elim = append(elim, RejectedCandidate{
 				Alias:    c.Alias,
 				Provider: c.Provider,

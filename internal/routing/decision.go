@@ -86,16 +86,42 @@ func decisionID(req RouteRequest, state SelectState, d Decision, cfg settings.Ca
 	if rb := state.RequestBudget; rb != nil {
 		write("request_budget_tz", rb.Policy.Timezone)
 		write("request_budget_period", rb.Period.Start.UTC().Format(time.RFC3339Nano), rb.Period.End.UTC().Format(time.RFC3339Nano))
-		keys := make([]string, 0, len(rb.Counts.Providers))
-		for k := range rb.Counts.Providers { keys=append(keys,k) }
-		sort.Strings(keys)
-		for _, k := range keys { write("request_budget_provider", k, fmt.Sprintf("%d", rb.Counts.Providers[k])) }
-		mkeys := make([]string, 0, len(rb.Counts.Models))
-		for k := range rb.Counts.Models { mkeys=append(mkeys,k) }
+		pkeys := make([]string, 0, len(rb.Policy.Providers))
+		for k := range rb.Policy.Providers {
+			pkeys = append(pkeys, k)
+		}
+		sort.Strings(pkeys)
+		for _, k := range pkeys {
+			write("request_budget_provider_limit", k, fmt.Sprintf("%d", rb.Policy.Providers[k]))
+		}
+		mkeys := make([]string, 0, len(rb.Policy.Models))
+		for k := range rb.Policy.Models {
+			mkeys = append(mkeys, k)
+		}
 		sort.Strings(mkeys)
-		for _, k := range mkeys { write("request_budget_model", k, fmt.Sprintf("%d", rb.Counts.Models[k])) }
+		for _, k := range mkeys {
+			write("request_budget_model_limit", k, fmt.Sprintf("%d", rb.Policy.Models[k]))
+		}
+		keys := make([]string, 0, len(rb.Counts.Providers))
+		for k := range rb.Counts.Providers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			write("request_budget_provider", k, fmt.Sprintf("%d", rb.Counts.Providers[k]))
+		}
+		mmkeys := make([]string, 0, len(rb.Counts.Models))
+		for k := range rb.Counts.Models {
+			mmkeys = append(mmkeys, k)
+		}
+		sort.Strings(mmkeys)
+		for _, k := range mmkeys {
+			write("request_budget_model", k, fmt.Sprintf("%d", rb.Counts.Models[k]))
+		}
 		errstr := ""
-		if rb.ReadError != nil { errstr = rb.ReadError.Error() }
+		if rb.ReadError != nil {
+			errstr = rb.ReadError.Error()
+		}
 		write("request_budget_error", errstr)
 	}
 	write("selected", d.SelectedAlias, d.SelectedProvider)
