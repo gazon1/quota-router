@@ -4,7 +4,8 @@
   "codex_cli": "0.174.0",
   "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7) with deploy/bifrost-spike/codex-router-dynamic-hook.patch applied",
   "reference_patch": "deploy/bifrost-spike/codex-router-dynamic-hook.patch",
-  "gateway_image": "bifrost-static-spike:v2.9.0-168c, a local static build of transports/v2.9.0 with the embedded quota_decision plugin (the permanent publication of a digest is the gate of #180)",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168c, a local static build of transports/v2.9.0 with the embedded quota_decision plugin, manifest sha256:b0fe9a4a7e0398aa09041f72822b91d5fecb84dc745ddbf93a21dd140b4d9ba6",
+  "gateway_image_note": "The run used the local build above, not a published digest. The digest published to the temporary registry (sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d) is an earlier build of the same source line and was not used by this run; the permanent publication of a digest is the gate of #180.",
   "flow": "Codex CLI -> Codex Router (patched) -> Bifrost -> real CommandCode",
   "decision": {
     "decision_id": "84dece196fdfe134871558ac",

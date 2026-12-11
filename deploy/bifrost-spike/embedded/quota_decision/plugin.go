@@ -74,10 +74,16 @@ func (p *Plugin) now() time.Time {
 	return time.Now()
 }
 
-// PreRequestHook resolves the decision of the request and binds the request
-// to the deployment the decision selected. A request that carries no decision,
-// or one that carries a decision the Controller does not confirm, never
-// reaches a provider.
+// PreRequestHook resolves the decision of the request, consumes it and binds
+// the request to the deployment the decision selected. A request that carries
+// no decision, or one that carries a decision the Controller does not
+// confirm, never reaches a provider.
+//
+// The decision is one-shot: it is consumed by the Controller before the
+// dispatch, so a replayed decision and the loser of a race are refused before
+// any provider is called. The consumption is the only write of the request,
+// and it happens after the identity and the freshness of the decision are
+// checked, so a decision that could never be dispatched is not burned.
 func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
 	decisionID := strings.TrimSpace(headers[p.cfg.DecisionHeader])
@@ -99,6 +105,21 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	}
 	if !strings.HasPrefix(string(provider), p.cfg.ProviderPrefix) {
 		ctx.SetValue(resolvedKey{}, &resolved{err: deny(fmt.Sprintf("decision provider %q is outside the managed provider prefix", provider))})
+		return nil
+	}
+	// The decision is consumed before the dispatch. The answer of the
+	// Controller carries the authoritative deployment, so the request is bound
+	// to the deployment that was consumed and not to the reading of the
+	// decision document. A refusal of the consumption - a replay, the loser of
+	// a race or an ambiguous answer - stops the request here, before any
+	// provider is called.
+	consumed, err := p.consume(ctx, decisionID, sessionID)
+	if err != nil {
+		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
+		return nil
+	}
+	if consumed.SelectedDeployment != doc.ChosenDeployment {
+		ctx.SetValue(resolvedKey{}, &resolved{err: deny("the consumed deployment is not the deployment of the decision")})
 		return nil
 	}
 

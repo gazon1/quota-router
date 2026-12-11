@@ -16,7 +16,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `stub.py` | Controller + two-instance upstream double; records routing metadata only |
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
-| `probe.py` | Multi-instance, retry, fallback and decision-reuse matrix |
+| `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
 | `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
@@ -32,8 +32,17 @@ the session identity is rejected by the router before the gateway sees it.
 The hook performs one call per dispatch: `POST /v1/routing/select` returns the
 decision id, and the hook passes that id and the session id on to the
 gateway. The gateway reads the authoritative decision document itself and
-installs the provider and the model of the chosen deployment, so the
-deployment is resolved in exactly one place.
+consumes the decision at the Controller, then installs the provider and the
+model of the chosen deployment, so the deployment is resolved in exactly one
+place.
+
+The decision is one-shot. The gateway checks the identity and the freshness of
+the decision, consumes it with `POST /v1/alias/decisions/{id}/consume` and only
+then dispatches. The Controller owns the consumption record, so a replayed
+decision and the loser of a race are refused before any provider is called. An
+ambiguous answer of the consumption (a `5xx`, a timeout, a lost connection)
+is refused the same way and the decision is not consumed again: a new dispatch
+needs a new decision, and the hook acquires one per dispatch.
 
 The hook is configured by one JSON file and by the environment:
 

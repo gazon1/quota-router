@@ -1,6 +1,7 @@
 package quota_decision
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,6 +38,97 @@ type decisionDoc struct {
 	ChosenDeployment string    `json:"chosen_deployment"`
 	DecisionID       string    `json:"decision_id"`
 	SessionID        string    `json:"session_id"`
+}
+
+// consumeDoc is the answer of the Controller to a consumption request. It
+// carries the authoritative selection: the gateway dispatches to the
+// deployment the Controller consumed, not to a newer mapping of the alias.
+type consumeDoc struct {
+	DecisionID         string `json:"decision_id"`
+	SessionID          string `json:"session_id"`
+	Consumed           bool   `json:"consumed"`
+	SelectedAlias      string `json:"selected_alias"`
+	SelectedProvider   string `json:"selected_provider"`
+	SelectedDeployment string `json:"selected_deployment"`
+}
+
+// ambiguousConsumption reports a consumption whose outcome the gateway
+// cannot know: the Controller may have written the consumption before the
+// answer was lost. The decision is then treated as consumed, the request is
+// refused before any provider is called, and the decision is not consumed
+// again: a second call with the same decision id would not prove what
+// happened to the first one.
+type ambiguousConsumption struct{ err error }
+
+func (e ambiguousConsumption) Error() string { return e.err.Error() }
+
+// consume consumes the decision of one request.
+//
+// The Controller owns the consumption record, so exactly one caller of many
+// wins the decision: the losers learn it from the conflict answer and fail
+// closed before any provider is called. The answer of the winner carries the
+// deployment the request must be dispatched to.
+//
+// The call is made once. It is never retried: a lost answer is ambiguous, and
+// a repeated consumption with the same decision id cannot resolve the
+// ambiguity - it can only burn the decision of another dispatch.
+func (p *Plugin) consume(ctx *schemas.BifrostContext, id, session string) (consumeDoc, error) {
+	u := p.cfg.ControllerURL + "/v1/alias/decisions/" + url.PathEscape(id) + "/consume"
+	body, err := json.Marshal(map[string]string{"session_id": session})
+	if err != nil {
+		return consumeDoc{}, fmt.Errorf("quota decision consumption cannot be built: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return consumeDoc{}, fmt.Errorf("quota decision consumption cannot be sent: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.cfg.ControllerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.cfg.ControllerToken)
+	}
+	// A body that cannot be replayed is a body that is never replayed: the
+	// transport of the standard library does not resend a request it cannot
+	// prove was not sent, so the consumption is made exactly once.
+	req.GetBody = nil
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: %w", err)}
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusConflict:
+		// The decision was consumed already, is stale or is not consumable.
+		// The answer is definitive: the decision is not usable, ever.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return consumeDoc{}, fmt.Errorf("quota decision was consumed already or is not consumable")
+	case resp.StatusCode == http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return consumeDoc{}, fmt.Errorf("quota decision is unknown for this session")
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return consumeDoc{}, fmt.Errorf("quota decision consumption was refused with %d", resp.StatusCode)
+	default:
+		// A failure of the Controller is not a definitive answer: the
+		// consumption may have been written before the answer was lost.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: the controller answered %d", resp.StatusCode)}
+	}
+
+	var doc consumeDoc
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
+		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: %w", err)}
+	}
+	if doc.DecisionID != id || doc.SessionID != session {
+		return consumeDoc{}, fmt.Errorf("quota decision consumption identity mismatch")
+	}
+	if !doc.Consumed {
+		return consumeDoc{}, fmt.Errorf("quota decision was not consumed")
+	}
+	if doc.SelectedDeployment == "" || doc.SelectedDeployment == "__no_route__" {
+		return consumeDoc{}, fmt.Errorf("quota decision selected no route")
+	}
+	return doc, nil
 }
 
 // fetch reads the decision document of the Controller and refuses everything

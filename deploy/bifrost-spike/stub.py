@@ -16,6 +16,8 @@ LOCK = threading.Lock()
 STATE = {
     "calls": [],
     "controller": [],
+    "consumes": [],
+    "consumed": {},
     "disconnects": 0,
     "complete": 0,
     "usage": [],
@@ -51,7 +53,51 @@ def decision_for(decision_id, session_id):
     if decision_id == "dec-mismatch" and session_id == "sess-a":
         doc["decision_id"] = "dec-other"
         return 200, doc
+    # A family of fresh decisions: every id of the family is a decision of
+    # its own, so a concurrency proof can send many dispatches at once
+    # without sharing one decision between them.
+    if decision_id.startswith("dec-u") and session_id == "sess-" + decision_id[len("dec-"):]:
+        doc["chosen_deployment"] = "stub-account-b/anything" if decision_id.startswith("dec-ub") else "stub-account-a/anything"
+        return 200, doc
+    # The decision of an ambiguous consumption: the read of the decision
+    # succeeds, the consumption fails in a way the gateway cannot interpret.
+    if decision_id == "dec-ambiguous" and session_id == "sess-ambiguous":
+        return 200, doc
     return 404, {"error": "not found"}
+
+
+def consume(decision_id, session_id):
+    """Consume a decision, exactly once.
+
+    The consumption is atomic: the first caller of a decision wins it, the
+    others are refused with the conflict answer. The answer of the winner
+    carries the authoritative deployment.
+    """
+    status, doc = decision_for(decision_id, session_id)
+    if status != 200 or doc.get("session_id") != session_id:
+        with LOCK:
+            STATE["consumes"].append({"id": decision_id, "session": session_id, "status": 404})
+        return 404, {"error": "not found"}
+    if decision_id == "dec-ambiguous":
+        # The Controller failed after it may have written the consumption.
+        with LOCK:
+            STATE["consumes"].append({"id": decision_id, "session": session_id, "status": 500})
+        return 500, {"error": "the controller failed"}
+    with LOCK:
+        if STATE["consumed"].get(decision_id):
+            STATE["consumes"].append({"id": decision_id, "session": session_id, "status": 409})
+            return 409, {"error": "decision already consumed"}
+        STATE["consumed"][decision_id] = session_id
+        STATE["consumes"].append({"id": decision_id, "session": session_id, "status": 200})
+    provider = doc["chosen_deployment"].split("/", 1)[0]
+    return 200, {
+        "decision_id": decision_id,
+        "session_id": session_id,
+        "consumed": True,
+        "selected_alias": provider,
+        "selected_provider": provider,
+        "selected_deployment": doc["chosen_deployment"],
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 STATE["calls"].clear()
                 STATE["controller"].clear()
+                STATE["consumes"].clear()
+                STATE["consumed"].clear()
                 STATE["disconnects"] = 0
                 STATE["complete"] = 0
                 STATE["usage"].clear()
@@ -124,6 +172,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = self._body()
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/v1/alias/decisions/") and parsed.path.endswith("/consume"):
+            decision_id = parsed.path[len("/v1/alias/decisions/"):-len("/consume")]
+            try:
+                request = json.loads(body or b"{}")
+            except Exception:
+                request = {}
+            self._json(*consume(decision_id, request.get("session_id", "")))
+            return
         try:
             request = json.loads(body)
         except Exception:
@@ -133,7 +190,6 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["usage"].append(request)
             self._json(202, {"ok": True})
             return
-        parsed = urllib.parse.urlparse(self.path)
         instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
         auth = self.headers.get("Authorization", "")
         with LOCK:

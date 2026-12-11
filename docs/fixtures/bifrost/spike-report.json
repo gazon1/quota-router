@@ -75,7 +75,7 @@
     },
     "semantics": "real dispatches through the static Bifrost gateway: the request without a decision identity and the refused decisions are answered by the gateway and the upstream stub counts zero provider calls, so no request reaches a provider without a decision"
   },
-  "concurrent_ab": {
+  "concurrent_unique_decisions": {
     "requests": 20,
     "statuses": [
       200
@@ -86,24 +86,108 @@
     },
     "models": [
       "anything"
-    ]
+    ],
+    "semantics": "one decision per dispatch: every dispatch carries a decision of its own, so the concurrency proof does not share a decision between the dispatches"
   },
-  "same_session": {
+  "concurrent_same_decision": {
     "requests": 10,
     "statuses": [
-      200
+      200,
+      403
     ],
     "instances": {
-      "a": 10,
+      "a": 1,
       "b": 0
-    }
+    },
+    "upstream_calls": 1,
+    "consumptions": [
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 200
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      }
+    ],
+    "semantics": "the dispatches of one decision race for it: exactly one of them consumes it and reaches the provider, the others are refused before any provider is called"
   },
-  "decision_reuse": {
+  "decision_replay": {
     "first_status": 200,
-    "second_status": 200,
-    "controller_lookups": 2,
-    "upstream_calls": 2,
-    "semantics": "two separate client dispatches; not a hidden gateway retry"
+    "second_status": 403,
+    "upstream_calls": 1,
+    "consumptions": [
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 200
+      },
+      {
+        "id": "dec-a",
+        "session": "sess-a",
+        "status": 409
+      }
+    ],
+    "semantics": "the decision is one-shot: the Controller consumes it for the first dispatch, so the replay is refused before any provider is called"
+  },
+  "fresh_decision_after_a_replay": {
+    "status": 200,
+    "upstream_calls": 1,
+    "semantics": "a new dispatch carries a new decision, so it is dispatched normally"
+  },
+  "ambiguous_consumption": {
+    "status": 403,
+    "upstream_calls": 0,
+    "consumptions": [
+      {
+        "id": "dec-ambiguous",
+        "session": "sess-ambiguous",
+        "status": 500
+      }
+    ],
+    "semantics": "the consumption of the Controller failed in a way the gateway cannot interpret: the request is refused, no provider is called and the consumption is not repeated"
   },
   "error_dispatch": {
     "401": {

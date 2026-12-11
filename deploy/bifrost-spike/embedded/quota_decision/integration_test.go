@@ -99,12 +99,15 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	// The handler of the Controller runs in another goroutine, so what it
 	// saw is published under a lock.
 	var lookup struct {
-		mu        sync.Mutex
-		decision  string
-		session   string
-		authorize string
-		selects   int
-		documents int
+		mu             sync.Mutex
+		decision       string
+		session        string
+		authorize      string
+		selects        int
+		documents      int
+		consumes       int
+		consumed       string
+		consumeSession string
 	}
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -116,6 +119,15 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"decision": map[string]any{"decision_id": "dec-a", "selected_alias": "free-coding"},
 			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			lookup.mu.Lock()
+			lookup.consumes++
+			lookup.consumed = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/alias/decisions/"), "/consume")
+			lookup.mu.Unlock()
+			session := answerConsumption(w, r, "stub-account-a/anything")
+			lookup.mu.Lock()
+			lookup.consumeSession = session
+			lookup.mu.Unlock()
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			lookup.mu.Lock()
 			lookup.documents++
@@ -215,9 +227,16 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 	}
 	lookup.mu.Lock()
 	lookupDecisionID, lookupSessionID, lookupAuth := lookup.decision, lookup.session, lookup.authorize
+	consumes, consumed, consumeSession := lookup.consumes, lookup.consumed, lookup.consumeSession
 	lookup.mu.Unlock()
 	if lookupDecisionID != "dec-a" || lookupSessionID != "sess-a" {
 		t.Fatalf("the Controller lookup used %q/%q, want dec-a/sess-a", lookupDecisionID, lookupSessionID)
+	}
+	if consumes != 1 || consumed != "dec-a" {
+		t.Fatalf("the Controller was asked to consume %d times, for %q, want 1 for dec-a", consumes, consumed)
+	}
+	if consumeSession != "sess-a" {
+		t.Fatalf("the consumption carried the session %q, want sess-a", consumeSession)
 	}
 	if lookupAuth != "Bearer token" {
 		t.Fatalf("the Controller lookup used authorization %q", lookupAuth)
@@ -312,7 +331,13 @@ func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 	defer upstream.Close()
 
 	var controllerCalls atomic.Int32
-	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var consumptions atomic.Int32
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			consumptions.Add(1)
+			answerConsumption(w, r, "openai/gpt-4o")
+			return
+		}
 		controllerCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
 		_ = json.NewEncoder(w).Encode(decisionDoc{
@@ -365,6 +390,9 @@ func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 	if controllerCalls.Load() != 1 {
 		t.Fatalf("the Controller was asked %d times for a request without a decision, want 1", controllerCalls.Load())
 	}
+	if consumptions.Load() != 1 {
+		t.Fatalf("the Controller was asked to consume %d times, want 1", consumptions.Load())
+	}
 }
 
 // gatewayAccount is the account of the gateway in the test: one provider with
@@ -414,6 +442,8 @@ func TestTheGatewayReportsABrokenConnectionAsAmbiguous(t *testing.T) {
 	}
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			answerConsumption(w, r, "openai/gpt-4o")
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(decisionDoc{
@@ -558,7 +588,13 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 	defer usage.Close()
 
 	var lookups atomic.Int32
+	var consumptions atomic.Int32
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			consumptions.Add(1)
+			answerConsumption(w, r, "openai/gpt-4o")
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
 			lookups.Add(1)
 			w.Header().Set("content-type", "application/json")
@@ -591,6 +627,9 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 	}
 	if lookups.Load() != 1 {
 		t.Fatalf("the Controller was asked %d times for a decision, want 1", lookups.Load())
+	}
+	if consumptions.Load() != 1 {
+		t.Fatalf("the Controller was asked to consume %d times, want 1", consumptions.Load())
 	}
 	if usageCalls.Load() != 0 {
 		t.Fatalf("the lookup of the decision wrote %d usage events, want 0", usageCalls.Load())

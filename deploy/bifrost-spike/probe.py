@@ -78,6 +78,10 @@ def usage_summary(events):
     } for e in events]
 
 
+def consume_summary(consumes):
+    return [{"id": c["id"], "session": c["session"], "status": c["status"]} for c in consumes]
+
+
 def main():
     report = {
         "issue": 168,
@@ -131,44 +135,75 @@ def main():
     report["fail_closed"] = failures
 
     reset()
-    def ab(index):
+    def unique(index):
+        # Every dispatch carries a decision of its own, the way the router
+        # acquires one decision per dispatch. The decisions of the two
+        # instances are mixed, so the load reaches both of them.
         if index % 2 == 0:
-            return chat("dec-a", "sess-a")
-        return chat("dec-b", "sess-b", {
+            return chat("dec-u%d" % index, "sess-u%d" % index)
+        return chat("dec-ub%d" % index, "sess-ub%d" % index, {
             "model": "stub-account-b/alias-name",
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 8,
         })
     with ThreadPoolExecutor(max_workers=10) as pool:
-        ab_status = list(pool.map(ab, range(20)))
-    ab_calls = state()["calls"]
-    report["concurrent_ab"] = {
+        unique_status = list(pool.map(unique, range(20)))
+    unique_calls = state()["calls"]
+    report["concurrent_unique_decisions"] = {
         "requests": 20,
-        "statuses": sorted({s[0] for s in ab_status}),
-        "instances": {k: sum(1 for c in ab_calls if c["instance"] == k) for k in ("a", "b")},
-        "models": sorted({c["model"] for c in ab_calls}),
+        "statuses": sorted({s[0] for s in unique_status}),
+        "instances": {k: sum(1 for c in unique_calls if c["instance"] == k) for k in ("a", "b")},
+        "models": sorted({c["model"] for c in unique_calls}),
+        "semantics": "one decision per dispatch: every dispatch carries a decision of its own, so the "
+                     "concurrency proof does not share a decision between the dispatches",
     }
 
     reset()
     with ThreadPoolExecutor(max_workers=10) as pool:
         same_status = list(pool.map(lambda _: chat("dec-a", "sess-a"), range(10)))
-    same_calls = state()["calls"]
-    report["same_session"] = {
+    same_state = state()
+    same_calls = same_state["calls"]
+    report["concurrent_same_decision"] = {
         "requests": 10,
         "statuses": sorted({s[0] for s in same_status}),
         "instances": {k: sum(1 for c in same_calls if c["instance"] == k) for k in ("a", "b")},
+        "upstream_calls": len(same_calls),
+        "consumptions": consume_summary(same_state["consumes"]),
+        "semantics": "the dispatches of one decision race for it: exactly one of them consumes it and "
+                     "reaches the provider, the others are refused before any provider is called",
     }
 
     reset()
     first = chat("dec-a", "sess-a")
     second = chat("dec-a", "sess-a")
     replay_state = state()
-    report["decision_reuse"] = {
+    report["decision_replay"] = {
         "first_status": first[0],
         "second_status": second[0],
-        "controller_lookups": len(replay_state["controller"]),
         "upstream_calls": len(replay_state["calls"]),
-        "semantics": "two separate client dispatches; not a hidden gateway retry",
+        "consumptions": consume_summary(replay_state["consumes"]),
+        "semantics": "the decision is one-shot: the Controller consumes it for the first dispatch, so the "
+                     "replay is refused before any provider is called",
+    }
+
+    reset()
+    fresh = chat("dec-u1", "sess-u1")
+    fresh_state = state()
+    report["fresh_decision_after_a_replay"] = {
+        "status": fresh[0],
+        "upstream_calls": len(fresh_state["calls"]),
+        "semantics": "a new dispatch carries a new decision, so it is dispatched normally",
+    }
+
+    reset()
+    ambiguous = chat("dec-ambiguous", "sess-ambiguous")
+    ambiguous_state = state()
+    report["ambiguous_consumption"] = {
+        "status": ambiguous[0],
+        "upstream_calls": len(ambiguous_state["calls"]),
+        "consumptions": consume_summary(ambiguous_state["consumes"]),
+        "semantics": "the consumption of the Controller failed in a way the gateway cannot interpret: the "
+                     "request is refused, no provider is called and the consumption is not repeated",
     }
 
     errors = {}

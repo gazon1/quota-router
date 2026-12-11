@@ -254,6 +254,10 @@ func TestInitResolvesTheSecretsOfTheEnvironment(t *testing.T) {
 func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 	now := time.Now().UTC()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			answerConsumption(w, r, "stub-account-a/anything")
+			return
+		}
 		if r.URL.Query().Get("session_id") != "sess-a" {
 			t.Errorf("session query = %q", r.URL.Query().Get("session_id"))
 		}
@@ -313,7 +317,11 @@ func TestFetchRejectsAnEmptyDeploymentAndAForeignSession(t *testing.T) {
 // dispatch, and a resolved decision leaves the request without fallbacks.
 func TestPreLLMHookRefusesARequestThatIsNotBoundToTheDecision(t *testing.T) {
 	now := time.Now().UTC()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			answerConsumption(w, r, "stub-account-a/anything")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(decisionDoc{
 			DocumentVersion: 1, Version: 1, ObservedAt: now, MaxAgeSeconds: 60,
 			ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a",

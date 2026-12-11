@@ -1,0 +1,47 @@
+{
+  "issue": 168,
+  "date": "2026-12-12",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168e, a local static build of transports/v2.9.0 with the embedded quota_decision plugin, manifest sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e",
+  "controller": "the real quota-controller with a store and the atomic consumption of a decision (deploy/bifrost-spike/e2e/controller), seeded with one manual alias free-coding",
+  "provider": "the real CommandCode provider",
+  "flow": "Controller (POST /v1/routing/select) -> Bifrost with the embedded hook -> real CommandCode",
+  "decision": {
+    "decision_id": "6c78b5a3bde6b7630d03e63f",
+    "session_id": "e2e-168-1",
+    "selected_alias": "free-coding",
+    "selected_provider": "commandcode-account-a"
+  },
+  "first_dispatch": {
+    "request": "a chat completion with the decision headers of a fresh decision of the Controller",
+    "http_status": 200,
+    "upstream_calls": 1,
+    "usage_rows": 1,
+    "usage": {
+      "provider": "commandcode-account-a",
+      "model": "stealth/glyph-cluster:free",
+      "route_source": "controller",
+      "outcome": "SUCCESS",
+      "stream_state": "not_streamed",
+      "decision_id": "6c78b5a3bde6b7630d03e63f"
+    }
+  },
+  "replayed_dispatch": {
+    "request": "the same request with the same decision headers",
+    "http_status": 403,
+    "gateway_message": "quota decision was consumed already or is not consumable",
+    "upstream_calls": 0,
+    "usage_rows": 0,
+    "semantics": "the decision was consumed by the Controller for the first dispatch, so the replay is refused before any provider is called"
+  },
+  "fresh_decision_dispatch": {
+    "request": "a new decision of the Controller for the next dispatch",
+    "decision_id": "e521b4312b02f8c697fe0743",
+    "http_status": 200,
+    "upstream_calls": 1,
+    "usage_rows": 1,
+    "semantics": "a new dispatch carries a new decision, so it is dispatched normally"
+  },
+  "usage_rows_of_the_run": 2,
+  "semantics": "the decision is one-shot: the Controller consumes it before the dispatch, the replay of a consumed decision is refused with 403 and reaches no provider, and the usage rows of the run are the two dispatched requests only",
+  "content_policy": "No prompt, transcript, provider response content, credential or tool payload is stored."
+}

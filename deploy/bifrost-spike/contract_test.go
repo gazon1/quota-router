@@ -105,6 +105,25 @@ func TestDynamicHookAndBifrostHeadersUseOneContract(t *testing.T) {
 	}
 }
 
+// The decision is one-shot. The gateway consumes it at the Controller before
+// the dispatch, so a replayed decision and the loser of a race are refused
+// before any provider is called. The consumption is written in exactly one
+// place: the router hook asks the Controller for a decision and nothing else.
+func TestTheGatewayConsumesTheDecisionAndTheRouterHookDoesNot(t *testing.T) {
+	plugin, err := os.ReadFile("embedded/quota_decision/decision.go")
+	require.NoError(t, err)
+	require.Contains(t, string(plugin), "/consume")
+	require.Contains(t, string(plugin), "http.MethodPost")
+
+	hook, err := os.ReadFile("codex-router-hook.mjs")
+	require.NoError(t, err)
+	require.NotContains(t, string(hook), "/consume")
+
+	patch, err := os.ReadFile("codex-router-dynamic-hook.patch")
+	require.NoError(t, err)
+	require.NotContains(t, string(patch), "/consume")
+}
+
 // The patch has to hand the transport headers to upstreamHeaders as its extra
 // headers argument. A call that only passes them around would leave the
 // gateway without the decision identity.

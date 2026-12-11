@@ -50,14 +50,14 @@ a new HTTP transport/adapter owned by quota-router.
 | LiteLLM baseline | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
 | Codex Router | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, from #156) |
 | Codex CLI | `0.174.0` |
-| Static Bifrost spike image | local build, manifest list `sha256:4c61232ee29331e1d1ec76c062a20807ca2fdde49f0fd0d94a964718adead67a` |
+| Static Bifrost spike image | local build, manifest list `sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e` |
 | Node builder base | `node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4` |
 | Go builder base | `golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280` |
 | Runtime base | `alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63` |
 
 The static spike image is a local build; the manifest digest above identifies
-the build produced on 2026-12-10. A production image must be published with its
-own immutable digest.
+the build of the source of this pull request. A production image must be
+published with its own immutable digest.
 
 ## Target architecture
 
@@ -230,30 +230,61 @@ prevent post-dispatch rotation.
 
 ## Decision reuse semantics
 
-`decision_id + session_id` is a **per-dispatch authorization**, not a one-time
-nonce in the current contract.
+A decision is a **one-shot authorization**: it authorizes exactly one dispatch.
 
-The spike measured two separate client requests using the same valid decision:
+The Controller owns the consumption record, so the single-winner guarantee does
+not depend on the memory of the gateway: a restarted gateway forgets its
+claims, two gateway replicas keep two independent lists, and the database
+refuses the second consumption either way. The gateway therefore reads the
+decision, checks it, consumes it and only then dispatches:
 
-- two controller lookups;
-- two upstream calls;
-- no hidden retry and no cached decision reuse inside the gateway.
+1. `GET /v1/alias/decisions/{id}?session_id=...` - the identity, the version
+   and the freshness of the decision are checked before anything is written, so
+   a decision that could never be dispatched is not burned. A decision stamped
+   in the future is refused here, without a skew allowance.
+2. `POST /v1/alias/decisions/{id}/consume` with `{"session_id":"..."}` - the
+   atomic consumption of the decision. The answer carries the authoritative
+   `selected_deployment`, and the request is bound to that deployment and not
+   to a newer mapping of the alias.
+3. the dispatch to the provider.
 
-That is two dispatches, not a gateway replay. The gateway does not cache a
-decision across HTTP requests.
+The answers of the consumption are read as
+[`docs/codex-router-adapter.md`](./codex-router-adapter.md) states them:
 
-The contract therefore needs an explicit admission rule:
+| Answer of the Controller | Meaning | The gateway |
+|---|---|---|
+| `200` | the decision is consumed | the request is dispatched to the returned `selected_deployment` |
+| `409` | the decision was consumed already, is stale or is not consumable | the request is refused before any provider is called |
+| `404` and the other `4xx` | the decision is unknown, belongs to another session or the request is malformed | the request is refused before any provider is called |
+| `5xx`, a timeout, a lost connection | ambiguous: the consumption may have been written before the answer was lost | the request is refused before any provider is called, and the decision is **not** consumed again |
 
-- Codex Router should request a decision for each inference dispatch/turn, not
-  reuse one session-level decision indefinitely.
-- If the Controller requires one-shot decisions, it must add a dispatch nonce or
-  idempotency key to the decision contract. The gateway must not invent one.
-- Usage and audit rows must distinguish attempts by decision ID plus
-  request/turn identity; duplicate decision IDs across independent dispatches
-  are allowed only when the Controller records them as separate attempts.
+An ambiguous answer is not resolved by a second call with the same decision id:
+such a call can only prove that the decision is gone, not what the first call
+did. A new dispatch therefore needs a new decision, and the Codex Router hook
+already acquires one per dispatch.
 
-This avoids mechanically making a decision one-time when Codex may legitimately
-perform several dispatches in one session.
+The proof is the behaviour of the gateway:
+
+- the first dispatch of a decision reaches the provider, the replay is refused
+  and the provider is called exactly once;
+- the concurrent dispatches of one decision have exactly one winner, the
+  losers are refused before any provider is called;
+- an ambiguous consumption is refused, no provider is called, and the
+  consumption is made exactly once;
+- a fresh decision is dispatched normally after a refused replay.
+
+The usage and audit rows keep the decision id, so a refused dispatch stays
+attributable to the decision it presented.
+
+The proof runs against the real Controller and the real provider: the first
+dispatch of a decision is answered by the provider, the replay of the same
+decision is refused with `403` and reaches no provider, and the next dispatch
+with a new decision is answered normally. The usage rows of that run are the
+two dispatched requests only. Evidence:
+[`consumption-e2e-report.json`](./fixtures/bifrost/consumption-e2e-report.json).
+The local double proves the same contract under concurrency and under an
+ambiguous consumption:
+[`spike-report.json`](./fixtures/bifrost/spike-report.json).
 
 ## CommandCode compatibility
 
@@ -467,28 +498,36 @@ embedded hook, 200 requests at concurrency 20 completed with zero errors at
 exited 0, and it was not OOM-killed. Evidence:
 [`performance-report.json`](./fixtures/bifrost/performance-report.json).
 
-**Published image.** The static image was pushed to an external registry and
-pulled back by digest:
-`sha256:60d188a2a5e7ce842fbd500a6ab9d7030b84a5370eb6fbb93851620b875548b0`.
-It was rebuilt from the current source: the build installs pinned package
-versions from the digest-pinned base images and no longer upgrades packages
-at build time, and the embedded hook tests run inside the image build. The
-push used a second temporary `ttl.sh` name because the first repository
-stopped accepting the upload with registry timeouts.
-GHCR rejected the push because the available token lacks `write:packages`; the
-current published tag is a temporary `ttl.sh` tag. A production publish must use
-the project registry with a permanent immutable digest. Evidence:
+**Published image.** The static image of this pull request was pushed to a
+temporary external registry and pulled back by digest:
+`sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d`
+(the tag `ttl.sh/quota-router-bifrost-168c:24h`, pushed at 2026-12-11T16:19).
+That digest is the manifest of the local image `bifrost-static-spike:v2.9.0` of
+the same build, so the local build and the published digest are one image. The
+build installs pinned package versions from the digest-pinned base images and
+does not upgrade packages at build time, and the embedded hook tests run inside
+the image build. The push used a second temporary `ttl.sh` name because the
+first repository stopped accepting the upload with registry timeouts. GHCR
+rejected the push because the available token lacks `write:packages`. Evidence:
 [`image-publish.json`](./fixtures/bifrost/image-publish.json).
 
-The published digest above is the last image that was pushed and pulled back
-by digest. It was built before the decision document gained its explicit
-`document_version`, so it refuses every current decision and must not be used
-to run traffic. The image of the current source was rebuilt locally
-(`sha256:314e678b80ac639032a6986ba600680fdf89a2246e1fecedc75206e3b4d13c9c`,
-the embedded hook tests pass inside that build), but its upload could not be
-completed: the temporary registry stopped answering the blob and manifest
-endpoints from the build host. The published evidence therefore names a stale
-digest on purpose, and the permanent publish stays an open rollout gate.
+The full Codex CLI -> Codex Router -> Bifrost -> CommandCode run was **not**
+executed against that published digest: it ran against the later local build
+`bifrost-static-spike:v2.9.0-168c`
+(`sha256:b0fe9a4a7e0398aa09041f72822b91d5fecb84dc745ddbf93a21dd140b4d9ba6`),
+which is the digest the end-to-end report names. The published digest is
+therefore not proven by the end-to-end run.
+
+The source changed after that publication: the decision is consumed by the
+Controller before the dispatch (see
+[Decision reuse semantics](#decision-reuse-semantics)), and the published
+digest does not contain that change. It must not be used to run traffic. The
+image of the current source is a local build
+(`sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e`),
+whose embedded hook tests pass inside the build. The permanent publication,
+with provenance and a
+pull-by-digest contract in the project registry, stays an open rollout gate
+(#180) and is not resolved by this pull request.
 
 ## Rollout
 
@@ -526,11 +565,11 @@ Production is not changed by this ADR. The rollout sequence is:
 | No shared key pool between instances | **PASS** | Distinct auth headers; no cross-instance calls |
 | No hidden retry after 401/402/403/429/500/timeout/stream error | **PASS** | Error matrix: one upstream call each |
 | Cross-provider fallback disabled for managed requests | **PASS** | Fallback request reaches only instance A; upstream saw `fallbacks: null` |
-| Decision reuse semantics defined | **PASS** | Per-dispatch authorization; two client requests = two dispatches; one-shot requires Controller nonce |
+| Decision reuse semantics defined | **PASS** | The decision is consumed by the Controller before the dispatch: the replay of a decision is refused and the provider is called exactly once, the concurrent dispatches of one decision have exactly one winner, and an ambiguous consumption is refused without a provider call |
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
 | Codex CLI -> Codex Router -> Bifrost -> CommandCode transport | **PASS** | Pre-issued transport proof and per-dispatch dynamic-hook proof both succeeded against real CommandCode |
 | Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Published immutable image digest | **PARTIAL** | The digest of the current source was published and pulled back by digest at `ttl.sh` (`image-publish.json`); the registry is temporary, so the permanent project-registry publish is still open (#180) and blocked by the missing `write:packages` scope |
+| Published immutable image digest | **PARTIAL** | A digest of the source of this pull request was published and pulled back by digest at `ttl.sh` (`image-publish.json`), but it predates the one-shot consumption and the full end-to-end run was executed against a local build, so the permanent project-registry publish of the current source is still open (#180) and blocked by the missing `write:packages` scope |
 | Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
 | Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |
