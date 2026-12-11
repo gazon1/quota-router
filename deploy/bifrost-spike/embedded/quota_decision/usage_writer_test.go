@@ -413,6 +413,16 @@ func listPackages(withDeps bool, patterns ...string) (map[string]string, error) 
 	if err != nil {
 		return nil, fmt.Errorf("the toolchain does not know the packages: %w", err)
 	}
+	files, err := parseListedPackages(out)
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// parseListedPackages reads the answer of the toolchain. The answer is JSON,
+// so a path with a space in it is read as it is.
+func parseListedPackages(out []byte) (map[string]string, error) {
 	files := map[string]string{}
 	decoder := json.NewDecoder(bytes.NewReader(out))
 	for {
@@ -590,6 +600,9 @@ func writer() { var s sender = http.DefaultTransport; _, _ = s.RoundTrip(nil) }`
 import "net/http"
 type sender interface { Do(*http.Request) (*http.Response, error) }
 func writer() { var s sender = http.DefaultClient; send := s.Do; _, _ = send(nil) }`,
+		"a generic function with a client": `package p
+import "net/http"
+func writer[T interface{ Do(*http.Request) (*http.Response, error) }](c T) { _, _ = c.Do(nil) }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -625,6 +638,9 @@ func writer() { _, _ = url.Parse("http://example") }`,
 		"an interface that no client satisfies": `package p
 type sender interface { Send(string) error }
 func writer() { var s sender; _ = s.Send("http://example") }`,
+		"a generic function with another constraint": `package p
+import "net/http"
+func writer[T interface{ Send(string) error }](c T) { _ = c.Send("http://example") }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -839,14 +855,16 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 
 	shape := []mutation{
 		{
-			name: "a writer that is added",
+			name:          "a writer that is added",
+			expectWriters: []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage", "plugin.go:extraWriter"},
 			apply: func(s map[string][]byte) error {
 				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
 				return nil
 			},
 		},
 		{
-			name: "a writer that is taken away",
+			name:          "a writer that is taken away",
+			expectWriters: []string{"plugin.go:(*Plugin).fetch"},
 			apply: func(s map[string][]byte) error {
 				if err := replaceIn(s, "plugin.go", "http.NewRequestWithContext(usageCtx", "buildRequest(usageCtx"); err != nil {
 					return err
@@ -855,7 +873,8 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			},
 		},
 		{
-			name: "a writer in another file",
+			name:          "a writer in another file",
+			expectWriters: []string{"other.go:extra", "plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"},
 			apply: func(s map[string][]byte) error {
 				s["other.go"] = []byte("package quota_decision\n\nimport \"net/http\"\n\nfunc extra() { _, _ = http.Get(\"http://example\") }\n")
 				return nil
@@ -896,6 +915,13 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 				// readers.
 				if got := sortedKeys(analysis.httpCallers); !equalStrings(got, productionWriters) {
 					t.Fatalf("the change touched the writers %v, want %v", got, productionWriters)
+				}
+			}
+			if changed.expectWriters != nil {
+				// The change is seen in the writers of the package, and the
+				// writers are the ones the change asks for.
+				if got := sortedKeys(analysis.httpCallers); !equalStrings(got, changed.expectWriters) {
+					t.Fatalf("the writers are %v, want %v", got, changed.expectWriters)
 				}
 			}
 		})
@@ -942,7 +968,9 @@ type mutation struct {
 	// onlyReader says that the change is in the readers of the usage endpoint
 	// alone.
 	onlyReader bool
-	apply      func(map[string][]byte) error
+	// expectWriters are the writers of the package after the change.
+	expectWriters []string
+	apply         func(map[string][]byte) error
 }
 
 // replaceIn changes the source of a file and says whether the change was
@@ -978,6 +1006,31 @@ func productionSources(t *testing.T) map[string][]byte {
 		sources[file] = data
 	}
 	return sources
+}
+
+// The answer of the toolchain is read as JSON, so a path with a space in it
+// is read as it is.
+func TestTheCompiledPackagesAreReadAsTheyAre(t *testing.T) {
+	answer := []byte(`{"ImportPath": "net/http", "Export": "/tmp/go build cache/http.a"}
+{"ImportPath": "github.com/some org/pkg", "Export": "/tmp/go build cache/pkg.a"}
+{"ImportPath": "github.com/other/pkg", "Export": ""}
+`)
+	files, err := parseListedPackages(answer)
+	if err != nil {
+		t.Fatalf("read the answer of the toolchain: %v", err)
+	}
+	want := map[string]string{
+		"net/http":                "/tmp/go build cache/http.a",
+		"github.com/some org/pkg": "/tmp/go build cache/pkg.a",
+	}
+	if len(files) != len(want) {
+		t.Fatalf("the packages are %v, want %v", files, want)
+	}
+	for path, file := range want {
+		if files[path] != file {
+			t.Fatalf("the compiled form of %s is %q, want %q", path, files[path], file)
+		}
+	}
 }
 
 // copySources copies the sources of a package, so a mutation of them does not

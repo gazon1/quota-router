@@ -127,6 +127,12 @@ jobs:
           node-version: "22"
       - name: The cross-boundary contract
         run: go test ./deploy/bifrost-spike/ -count=1
+      - uses: actions/setup-go@v6
+        with:
+          # The embedded module reads the compiled form of its dependencies
+          # with the toolchain of the test, so it is built with the version
+          # the module asks for and not with the version of the root module.
+          go-version-file: deploy/bifrost-spike/embedded/go.mod
       - name: The embedded gateway hook
         working-directory: deploy/bifrost-spike/embedded
         run: go test ./quota_decision/ -count=1
