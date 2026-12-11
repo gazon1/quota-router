@@ -1,11 +1,11 @@
 {
   "issue": 168,
   "date": "2026-12-11",
-  "image": "ttl.sh/quota-router-bifrost-168:24h",
-  "digest": "sha256:f871c8e0ce20f98558a0aed06c1728b1d3013f63006e4e7cb0217643c869945c",
-  "size_bytes": 492404155,
+  "image": "ttl.sh/quota-router-bifrost-168b:24h",
+  "digest": "sha256:60d188a2a5e7ce842fbd500a6ab9d7030b84a5370eb6fbb93851620b875548b0",
+  "size_bytes": 492416708,
   "pulled_by_digest": true,
   "ttl_hours": 24,
   "ghcr_push": "denied: token lacks write:packages scope",
-  "note": "Rebuilt from the current source: the build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. The digest is immutable but the ttl.sh tag expires; production must publish to the project registry with a permanent immutable digest."
+  "note": "Rebuilt from the current source, including the explicit provider classification and the exactly-once usage delivery: the build installs pinned package versions from the digest-pinned base images and no longer upgrades packages at build time, and the embedded hook tests run inside the image build. The image was pushed under a second temporary ttl.sh name because the first repository stopped accepting the upload with registry timeouts; both tags expire, so production must publish to the project registry with a permanent immutable digest."
 }

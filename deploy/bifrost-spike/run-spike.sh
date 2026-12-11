@@ -12,7 +12,9 @@ SPIKE="$REPO/deploy/bifrost-spike"
 BIFROST_SRC=${BIFROST_SRC:-/tmp/bifrost-2.9.0}
 IMAGE=${IMAGE:-bifrost-static-spike:v2.9.0}
 CONTAINER=bifrost-168-static
-PORT=18081
+# The gateway port is overridable so the proof can run next to a live
+# instance instead of taking its port.
+PORT=${PORT:-18081}
 REPORT=${REPORT:-"$REPO/docs/fixtures/bifrost/spike-report.json"}
 
 [ -d "$BIFROST_SRC/transports" ] || { echo "BIFROST_SRC must be a Bifrost checkout at transports/v2.9.0" >&2; exit 1; }
