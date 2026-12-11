@@ -36,6 +36,12 @@ func TestFetchDecisionValidation(t *testing.T) {
 		{"expired", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(-time.Hour), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 		{"mismatch", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-other", SessionID: "sess-a"}, true},
 		{"no route", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "__no_route__", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"zero version", http.StatusOK, decisionDoc{ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"negative version", http.StatusOK, decisionDoc{Version: -1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"published version", http.StatusOK, decisionDoc{Version: 42, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"future", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Minute), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
+		{"small clock skew", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now.Add(time.Second), MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, false},
+		{"huge ttl", http.StatusOK, decisionDoc{Version: 1, ObservedAt: now, MaxAgeSeconds: int((maxDecisionTTL + time.Hour).Seconds()), ChosenDeployment: "stub-account-a/anything", DecisionID: "dec-a", SessionID: "sess-a"}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,10 +66,66 @@ func TestFetchDecisionValidation(t *testing.T) {
 }
 
 func TestInitRequiresControllerAndPrefix(t *testing.T) {
-	if _, err := Init(map[string]any{"controller_url": "", "provider_prefix": "x"}); err == nil {
+	if _, err := Init(map[string]any{"controller_url": "", "provider_prefix": "x", "allow_unauthenticated_controller": true}); err == nil {
 		t.Fatal("Init accepted an empty controller_url")
 	}
-	if _, err := Init(map[string]any{"controller_url": "http://127.0.0.1:1", "provider_prefix": ""}); err == nil {
+	if _, err := Init(map[string]any{"controller_url": "http://127.0.0.1:1", "provider_prefix": "", "allow_unauthenticated_controller": true}); err == nil {
 		t.Fatal("Init accepted an empty provider_prefix")
+	}
+}
+
+func TestInitEnvSecrets(t *testing.T) {
+	t.Setenv("MISSING_TOKEN", "")
+	_, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.MISSING_TOKEN",
+	})
+	if err == nil {
+		t.Fatal("Init accepted an empty controller env token")
+	}
+	t.Setenv("MISSING_TOKEN", "token")
+	if _, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.MISSING_TOKEN",
+	}); err != nil {
+		t.Fatalf("Init rejected a set controller env token: %v", err)
+	}
+	if _, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "allow_unauthenticated_controller": true,
+		"usage_url": "http://127.0.0.1:1/v1/usage", "usage_token": "env.MISSING_TOKEN2",
+	}); err == nil {
+		t.Fatal("Init accepted an empty usage env token")
+	}
+	if _, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "allow_unauthenticated_controller": true,
+		"usage_url": "http://127.0.0.1:1/v1/usage", "allow_unauthenticated_usage": true,
+	}); err != nil {
+		t.Fatalf("Init rejected explicit unauthenticated usage mode: %v", err)
+	}
+}
+
+func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
+	now := time.Now().UTC()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("session_id") != "sess-a" {
+			t.Errorf("session query = %q", r.URL.Query().Get("session_id"))
+		}
+		_ = json.NewEncoder(w).Encode(decisionDoc{
+			Version: 1, ObservedAt: now, MaxAgeSeconds: 60, ChosenDeployment: "stub-account-a/anything",
+			DecisionID: "dec-a", SessionID: "sess-a",
+		})
+	}))
+	defer srv.Close()
+	p := &Plugin{
+		cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+		client: srv.Client(),
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a"})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
+	if err := p.PreRequestHook(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	provider, model, _ := req.GetRequestFields()
+	if provider != "stub-account-a" || model != "anything" {
+		t.Fatalf("request = %q/%q, want stub-account-a/anything", provider, model)
 	}
 }

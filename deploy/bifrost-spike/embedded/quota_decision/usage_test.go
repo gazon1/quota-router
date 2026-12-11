@@ -1,0 +1,267 @@
+package quota_decision
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+func newUsagePlugin(t *testing.T, handler http.HandlerFunc) (*Plugin, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &Plugin{
+		cfg:    Config{UsageURL: srv.URL, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
+		client: srv.Client(),
+	}, srv
+}
+
+func usageContext() *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
+	return ctx
+}
+
+func chatUsageResponse() *schemas.BifrostResponse {
+	return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 3}}}
+}
+
+func TestUsageDeliveryRetriesUntilAccepted(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	var plugin *Plugin
+	plugin, _ = newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		last = body
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	ctx := usageContext()
+	if _, _, err := plugin.PostLLMHook(ctx, chatUsageResponse(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("usage requests = %d, want 3", calls.Load())
+	}
+	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["source"] != "bifrost.quota_decision" || last["decision_id"] != "dec-a" {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	if last["input_tokens"] != float64(7) || last["output_tokens"] != float64(3) {
+		t.Fatalf("usage tokens = %#v", last)
+	}
+	if last["input_provenance"] != "provider_reported" || last["output_provenance"] != "provider_reported" {
+		t.Fatalf("usage provenance = %#v", last)
+	}
+	// A delivered attempt is not reported again.
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 3 {
+		t.Fatalf("usage requests after duplicate callback = %d, want 3", calls.Load())
+	}
+}
+
+func TestUsageDeliveryFailureIsNotMarkedDelivered(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 3 {
+		t.Fatalf("usage attempts = %d, want 3", calls.Load())
+	}
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if delivery.Delivered || !delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	}
+}
+
+func TestUsageDeliverySurvivesCanceledInferenceContext(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", started: time.Now()})
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-canceled")
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 1 {
+		t.Fatalf("canceled inference usage requests = %d, want 1", calls.Load())
+	}
+}
+
+func TestUsageExtractsResponsesUsage(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		Usage: &schemas.ResponsesResponseUsage{InputTokens: 11, OutputTokens: 5},
+	}}
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	if calls.Load() != 1 {
+		t.Fatalf("responses usage events = %d, want 1", calls.Load())
+	}
+	if last["input_tokens"] != float64(11) || last["output_tokens"] != float64(5) {
+		t.Fatalf("responses usage = %#v", last)
+	}
+	if last["input_provenance"] != "provider_reported" || last["output_provenance"] != "provider_reported" {
+		t.Fatalf("responses usage provenance = %#v", last)
+	}
+}
+
+func TestUsageExtractsResponsesStreamUsageOnce(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	resp := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 13, OutputTokens: 2}},
+	}}
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	if calls.Load() != 1 {
+		t.Fatalf("stream usage events = %d, want 1", calls.Load())
+	}
+	if last["stream_state"] != "complete" || last["input_tokens"] != float64(13) {
+		t.Fatalf("stream usage = %#v", last)
+	}
+}
+
+func TestUsageConflictIsTerminal(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusConflict)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 1 {
+		t.Fatalf("conflict usage attempts = %d, want 1", calls.Load())
+	}
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if delivery.Delivered || !delivery.Terminal {
+		t.Fatalf("conflict delivery = %+v, want failed terminal", delivery)
+	}
+}
+
+func TestUsageExtractsChatStreamUsage(t *testing.T) {
+	var calls atomic.Int32
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ChatCompletionStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Object: "chat.completion.chunk",
+		Usage:  &schemas.BifrostLLMUsage{PromptTokens: 5, CompletionTokens: 9},
+	}}
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	_, _, _ = plugin.PostLLMHook(ctx, resp, nil)
+	if calls.Load() != 1 {
+		t.Fatalf("chat stream usage events = %d, want 1", calls.Load())
+	}
+	if last["input_tokens"] != float64(5) || last["output_tokens"] != float64(9) {
+		t.Fatalf("chat stream usage = %#v", last)
+	}
+	if last["outcome"] != "SUCCESS" || last["stream_state"] != "complete" {
+		t.Fatalf("chat stream outcome = %#v", last)
+	}
+}
+
+// A response without usage still records the attempt: the Controller row says
+// what happened, and no token count is invented.
+func TestUsageWithoutProviderCountsRecordsTheAttempt(t *testing.T) {
+	var last map[string]any
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	if last["request_id"] != "req-1" || last["attempt"] != float64(1) || last["outcome"] != "SUCCESS" {
+		t.Fatalf("usage payload = %#v", last)
+	}
+	if _, ok := last["input_tokens"]; ok {
+		t.Fatalf("usage payload invented token counts: %#v", last)
+	}
+	if _, ok := last["input_provenance"]; ok {
+		t.Fatalf("usage payload claimed a provenance without a count: %#v", last)
+	}
+}
+
+// A Controller that never answers must not block the request and must not be
+// reported as a delivery.
+func TestUsageDeliveryTimesOut(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(3 * time.Second)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	started := time.Now()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("the usage delivery took %s, want a bounded number of timeouts", elapsed)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("usage attempts = %d, want 3", calls.Load())
+	}
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if delivery.Delivered || !delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	}
+}
+
+// A duplicate report for the same attempt is a success at the Controller:
+// the identity makes the retry safe.
+func TestUsageDuplicateDeliveryIsAccepted(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := usageContext()
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
+	if !delivery.Delivered {
+		t.Fatalf("usage delivery = %+v, want delivered", delivery)
+	}
+	// The same attempt is not reported twice by this gateway.
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want 1", calls.Load())
+	}
+}

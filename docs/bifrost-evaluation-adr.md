@@ -111,10 +111,11 @@ loader is used, and the gateway does not need the native-plugin ABI.
 
 The hook flow:
 
-1. Read `x-quota-decision-id` and `x-quota-session-id` from the request headers.
-   These are the current request-scoped identity; a future Codex Router
-   propagation path can use a different transport as long as the same pair is
-   preserved.
+1. Read the decision/session headers. The pair is `x-quota-decision-id` /
+   `x-quota-session-id`: the embedded plugin defaults, which the reference
+   Codex Router hook also emits. There is one identity contract on both sides
+   of the transport, the example gateway configs do not rename the headers,
+   and a contract test fails if the hook, the patch or a config drifts apart.
 2. Call `GET /v1/alias/decisions/{id}?session_id=...` on quota-controller with a
    bounded timeout and no retry.
 3. Verify `decision_id`, `session_id`, `observed_at`, `max_age_seconds` and
@@ -123,6 +124,12 @@ The hook flow:
    clear request fallbacks.
 5. Fail closed before dispatch if anything is missing, invalid, stale,
    mismatched or outside the managed provider prefix.
+
+The dynamic hook fails closed for managed providers when its managed-provider
+list, Controller URL/token/alias, or real request session is missing. It does
+not use a static session fallback: the session id comes from the request, so
+two concurrent sessions keep their own Controller decisions. An unmanaged
+provider keeps the ordinary Codex Router path without calling the Controller.
 
 The hook does not maintain quota snapshots, route leases, selector state or a
 latest-decision cache.
@@ -285,6 +292,13 @@ a working gateway reporter:
   attempt number; the Controller's `(request_id, attempt)` identity prevents a
   retry of the same report from creating a second row.
 - Token counts retain `provider_reported` provenance; absent counts stay absent.
+- Tokens are extracted from Chat Completions and Responses (non-streaming and
+  streaming) response types; absent usage still records the attempt with
+  missing counts rather than inventing zeros.
+- Delivery is bounded to three attempts with short backoff and a detached
+  timeout, so client cancellation does not cancel the usage write. A delivered
+  attempt is not reported again; a failed or conflicting delivery is recorded
+  as failed and is not presented as success.
 - Failures are recorded as `FAILED_BEFORE_FIRST_TOKEN`, timeouts as `AMBIGUOUS`,
   and interrupted streams as `PARTIAL_STREAM`.
 
@@ -335,9 +349,12 @@ The Go controller issued a real manual `free-coding` decision selecting
 - gateway user agent: `codex-router/0.6.0`;
 - Codex CLI response marker: `codex-bifrost-e2e-ok`.
 
-The transport used `x-qr-did` / `x-qr-sid` headers configured on the Codex
-Router generic provider. This is a **single-dispatch proof with a pre-issued
-decision**. It proves the full transport and enforcement path, but it does not
+The transport uses the `x-quota-decision-id` / `x-quota-session-id` headers,
+the same pair the embedded gateway plugin reads. The recorded run below
+predates that rename and used `x-qr-did` / `x-qr-sid`; the automated contract
+tests cover the current pair. This is a **single-dispatch proof with a
+pre-issued decision**. It proves the full transport and enforcement path, but
+it does not
 prove dynamic Codex Router decision acquisition: the merged #165 change is a
 specification, not an upstream hook. A production integration still needs the
 public per-dispatch hook to obtain a fresh Go decision and attach it to every
@@ -353,7 +370,8 @@ end to end:
 At the generic-provider outbound boundary the hook calls
 `POST /v1/routing/select` for that dispatch, reads the chosen deployment from the
 decision endpoint, rewrites the outbound model to that deployment, and attaches
-`x-qr-did` / `x-qr-sid`. No pre-issued decision header is used.
+`x-quota-decision-id` / `x-quota-session-id`. No pre-issued decision header is
+used.
 
 One real run reached CommandCode with decision
 `6c88380a5add6690fc65cc5c` and returned HTTP 200; the Controller recorded exactly

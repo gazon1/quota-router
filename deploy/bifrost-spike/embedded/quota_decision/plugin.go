@@ -5,6 +5,7 @@ package quota_decision
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -22,17 +24,25 @@ const (
 	defaultDecisionHeader = "x-quota-decision-id"
 	defaultSessionHeader  = "x-quota-session-id"
 	defaultTimeout        = 5 * time.Second
+	// minDecisionVersion is the lowest decision-document version this hook
+	// understands. The Controller publishes a monotonic version per decision,
+	// so every version from this one up is supported.
+	minDecisionVersion = 1
+	maxDecisionTTL     = 24 * time.Hour
+	maxClockSkew       = 5 * time.Second
 )
 
 type Config struct {
-	ControllerURL   string  `json:"controller_url"`
-	ControllerToken string  `json:"controller_token"`
-	ProviderPrefix  string  `json:"provider_prefix"`
-	DecisionHeader  string  `json:"decision_header"`
-	SessionHeader   string  `json:"session_header"`
-	TimeoutSeconds  float64 `json:"timeout_seconds"`
-	UsageURL        string  `json:"usage_url"`
-	UsageToken      string  `json:"usage_token"`
+	ControllerURL                  string  `json:"controller_url"`
+	ControllerToken                string  `json:"controller_token"`
+	ProviderPrefix                 string  `json:"provider_prefix"`
+	DecisionHeader                 string  `json:"decision_header"`
+	SessionHeader                  string  `json:"session_header"`
+	TimeoutSeconds                 float64 `json:"timeout_seconds"`
+	UsageURL                       string  `json:"usage_url"`
+	UsageToken                     string  `json:"usage_token"`
+	AllowUnauthenticatedController bool    `json:"allow_unauthenticated_controller"`
+	AllowUnauthenticatedUsage      bool    `json:"allow_unauthenticated_usage"`
 }
 
 type decisionDoc struct {
@@ -54,11 +64,36 @@ type resolved struct {
 }
 
 type resolvedKey struct{}
-type usageReportedKey struct{}
+type usageStateKey struct{}
+type usageDeliveryKey struct{}
+
+type usageState struct {
+	mu        sync.Mutex
+	delivered map[int]bool
+	failed    map[int]bool
+}
+
+type usageDelivery struct {
+	Delivered bool
+	Terminal  bool
+}
 
 type Plugin struct {
 	cfg    Config
 	client *http.Client
+}
+
+func resolveSecret(name, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "env.") {
+		return value, nil
+	}
+	envName := strings.TrimPrefix(value, "env.")
+	resolved := strings.TrimSpace(os.Getenv(envName))
+	if resolved == "" {
+		return "", fmt.Errorf("%s references empty or missing environment variable %s", name, envName)
+	}
+	return resolved, nil
 }
 
 func Init(raw any) (schemas.BasePlugin, error) {
@@ -97,11 +132,18 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = defaultTimeout.Seconds()
 	}
-	if strings.HasPrefix(cfg.ControllerToken, "env.") {
-		cfg.ControllerToken = os.Getenv(strings.TrimPrefix(cfg.ControllerToken, "env."))
+	var err error
+	if cfg.ControllerToken, err = resolveSecret("controller_token", cfg.ControllerToken); err != nil {
+		return nil, err
 	}
-	if strings.HasPrefix(cfg.UsageToken, "env.") {
-		cfg.UsageToken = os.Getenv(strings.TrimPrefix(cfg.UsageToken, "env."))
+	if cfg.UsageToken, err = resolveSecret("usage_token", cfg.UsageToken); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.ControllerToken) == "" && !cfg.AllowUnauthenticatedController {
+		return nil, fmt.Errorf("controller_token is required unless allow_unauthenticated_controller is true")
+	}
+	if cfg.UsageURL != "" && strings.TrimSpace(cfg.UsageToken) == "" && !cfg.AllowUnauthenticatedUsage {
+		return nil, fmt.Errorf("usage_token is required unless allow_unauthenticated_usage is true")
 	}
 	return &Plugin{
 		cfg:    cfg,
@@ -195,8 +237,18 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	if doc.DecisionID != id || doc.SessionID != session {
 		return decisionDoc{}, fmt.Errorf("quota decision identity mismatch")
 	}
-	if doc.MaxAgeSeconds <= 0 || doc.ObservedAt.IsZero() ||
-		time.Now().After(doc.ObservedAt.Add(time.Duration(doc.MaxAgeSeconds)*time.Second)) {
+	if doc.Version < minDecisionVersion {
+		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported version %d", doc.Version)
+	}
+	now := time.Now()
+	if doc.ObservedAt.IsZero() || doc.ObservedAt.After(now.Add(maxClockSkew)) {
+		return decisionDoc{}, fmt.Errorf("quota decision timestamp is invalid")
+	}
+	maxAge := time.Duration(doc.MaxAgeSeconds) * time.Second
+	if doc.MaxAgeSeconds <= 0 || maxAge > maxDecisionTTL {
+		return decisionDoc{}, fmt.Errorf("quota decision TTL is invalid")
+	}
+	if now.After(doc.ObservedAt.Add(maxAge)) {
 		return decisionDoc{}, fmt.Errorf("quota decision is expired")
 	}
 	if doc.ChosenDeployment == "" || doc.ChosenDeployment == "__no_route__" {
@@ -209,27 +261,30 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if p.cfg.UsageURL == "" {
 		return
 	}
-	if reported, _ := ctx.Value(usageReportedKey{}).(bool); reported {
-		return
-	}
 	v, _ := ctx.Value(resolvedKey{}).(*resolved)
 	if v == nil || v.provider == "" {
 		return
 	}
 
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
-	var prompt, completion *int
-	if resp != nil && resp.ChatResponse != nil && resp.ChatResponse.Usage != nil {
-		pt, ct := resp.ChatResponse.Usage.PromptTokens, resp.ChatResponse.Usage.CompletionTokens
-		prompt, completion = &pt, &ct
-	}
-	if bifrostErr == nil && prompt == nil {
+	streaming := isStreamingRequest(ctx, resp)
+	if streaming && !streamEnd && bifrostErr == nil {
 		return
 	}
 
+	attemptNo := attempt(ctx)
+	state := p.usageState(ctx)
+	state.mu.Lock()
+	if state.delivered[attemptNo] || state.failed[attemptNo] {
+		state.mu.Unlock()
+		return
+	}
+	state.mu.Unlock()
+
+	prompt, completion := extractUsage(resp)
 	report := map[string]any{
 		"request_id":   requestID(ctx, v),
-		"attempt":      attempt(ctx),
+		"attempt":      attemptNo,
 		"provider":     string(v.provider),
 		"model":        v.model,
 		"route_source": "controller",
@@ -264,25 +319,112 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if bifrostErr != nil {
 		report["error_class"] = errorClass(bifrostErr)
 	}
+
+	delivered, terminal := p.postUsage(report)
+	state.mu.Lock()
+	if delivered {
+		state.delivered[attemptNo] = true
+	} else if terminal {
+		state.failed[attemptNo] = true
+	}
+	state.mu.Unlock()
+	if !delivered {
+		// A lost report must not look like a delivered one: the attempt stays
+		// unrecorded on the Controller side and the loss is visible in the
+		// gateway log instead of being silently dropped.
+		fmt.Fprintf(os.Stderr, "quota-decision: usage report for request_id=%s attempt=%d was not delivered (terminal=%v)\n",
+			report["request_id"], attemptNo, terminal)
+	}
+	ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
+}
+
+func (p *Plugin) usageState(ctx *schemas.BifrostContext) *usageState {
+	if state, _ := ctx.Value(usageStateKey{}).(*usageState); state != nil {
+		return state
+	}
+	state := &usageState{delivered: map[int]bool{}, failed: map[int]bool{}}
+	ctx.SetValue(usageStateKey{}, state)
+	return state
+}
+
+func isStreamingRequest(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) bool {
+	if resp != nil {
+		if resp.ResponsesStreamResponse != nil {
+			return true
+		}
+		if resp.ChatResponse != nil && strings.Contains(resp.ChatResponse.Object, ".chunk") {
+			return true
+		}
+	}
+	requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
+	return requestType == schemas.ChatCompletionStreamRequest || requestType == schemas.ResponsesStreamRequest
+}
+
+func extractUsage(resp *schemas.BifrostResponse) (*int, *int) {
+	if resp == nil {
+		return nil, nil
+	}
+	if resp.ChatResponse != nil && resp.ChatResponse.Usage != nil {
+		input, output := resp.ChatResponse.Usage.PromptTokens, resp.ChatResponse.Usage.CompletionTokens
+		return &input, &output
+	}
+	if resp.ResponsesResponse != nil && resp.ResponsesResponse.Usage != nil {
+		input, output := resp.ResponsesResponse.Usage.InputTokens, resp.ResponsesResponse.Usage.OutputTokens
+		return &input, &output
+	}
+	if resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Response != nil && resp.ResponsesStreamResponse.Response.Usage != nil {
+		input, output := resp.ResponsesStreamResponse.Response.Usage.InputTokens, resp.ResponsesStreamResponse.Response.Usage.OutputTokens
+		return &input, &output
+	}
+	return nil, nil
+}
+
+func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool) {
 	body, err := json.Marshal(report)
 	if err != nil {
-		return
+		return false, true
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.UsageURL, bytes.NewReader(body))
-	if err != nil {
-		return
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		usageCtx, cancel := context.WithTimeout(context.Background(), p.timeout())
+		req, err := http.NewRequestWithContext(usageCtx, http.MethodPost, p.cfg.UsageURL, bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			return false, true
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.cfg.UsageToken != "" {
+			req.Header.Set("Authorization", "Bearer "+p.cfg.UsageToken)
+		}
+		resp, err := p.client.Do(req)
+		if err != nil {
+			cancel()
+			if i+1 < attempts {
+				time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+				continue
+			}
+			return false, true
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			return true, false
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+			if i+1 < attempts {
+				time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+				continue
+			}
+			return false, true
+		}
+		return false, true
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.UsageToken != "" {
-		req.Header.Set("Authorization", "Bearer "+p.cfg.UsageToken)
-	}
-	ctx.SetValue(usageReportedKey{}, true)
-	respHTTP, err := p.client.Do(req)
-	if err != nil {
-		return
-	}
-	defer respHTTP.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(respHTTP.Body, 4096))
+	return false, true
+}
+
+func (p *Plugin) timeout() time.Duration {
+	return time.Duration(p.cfg.TimeoutSeconds * float64(time.Second))
 }
 
 func requestID(ctx *schemas.BifrostContext, v *resolved) string {

@@ -30,6 +30,11 @@
     "stream_state": "complete"
   },
   "decision_acquisition": "The reference hook called POST /v1/routing/select for the outbound dispatch, then read the chosen deployment from the decision endpoint and attached x-qr-did/x-qr-sid to the Bifrost request. No pre-issued decision header was used.",
+  "transport_headers": {
+    "at_run": ["x-qr-did", "x-qr-sid"],
+    "current": ["x-quota-decision-id", "x-quota-session-id"],
+    "note": "The transport names were unified to the embedded plugin defaults after this run. The contract tests (deploy/bifrost-spike/contract_test.go, the Codex Router hook test and the embedded integration test) cover the current pair: hook -> HTTP request -> plugin -> Controller lookup -> chosen deployment."
+  },
   "later_requests": "After the free-tier budget was exhausted, later dispatches received the real CommandCode 429; the hook still issued a fresh Go decision per outbound request.",
   "content_policy": "No prompt, transcript, tool payload, reasoning text, credential or provider response content is stored."
 }

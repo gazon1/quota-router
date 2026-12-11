@@ -46,17 +46,54 @@ index ef6eb96..5fcddb0 100644
          // explicit provider test remain separately bounded.
 diff --git a/src/quota-router-hook.mjs b/src/quota-router-hook.mjs
 new file mode 100644
-index 0000000..c887d8f
+index 0000000..70c6b1dff653ff31bb018969488ef3ed434a8c1e
 --- /dev/null
 +++ b/src/quota-router-hook.mjs
-@@ -0,0 +1,87 @@
 +import { readFileSync } from "node:fs";
 +
-+// Minimal per-dispatch quota-router decision hook for the #165 E2E.
-+// It obtains one request-scoped Go decision at the exact outbound inference
-+// boundary and returns headers the selected gateway enforces.
++// Reference per-dispatch quota-router hook for Codex Router (#165).
++//
++// The transport header names are the embedded Bifrost plugin defaults,
++// x-quota-decision-id and x-quota-session-id. The gateway reads them from the
++// headers of the outbound Bifrost request, so the hook and the gateway use one
++// identity contract and neither side needs a per-deployment override.
 +
-+function sessionID(headers, payload, fallback = "") {
++export const DECISION_HEADER = "x-quota-decision-id";
++export const SESSION_HEADER = "x-quota-session-id";
++
++// A provider whose id starts with this prefix belongs to the managed path.
++// It is the safety net for a missing managed-provider list: a managed provider
++// must never reach its upstream without a Controller decision.
++const MANAGED_PREFIX = "quota-";
++
++function readHookConfig() {
++  try {
++    const path = process.env.QUOTA_ROUTER_HOOK_FILE || "/home/max/.codex/codex-router/quota-hook.json";
++    const parsed = JSON.parse(readFileSync(path, "utf8"));
++    return parsed && typeof parsed === "object" ? parsed : {};
++  } catch {
++    return {};
++  }
++}
++
++// managedProviders is the explicit list of provider ids whose dispatch goes
++// through the Go Controller. There is no implicit fallback to "all providers":
++// an unmanaged provider keeps the ordinary Codex Router path.
++function managedProviders(fileConfig) {
++  const fromFile = Array.isArray(fileConfig.managed_providers)
++    ? fileConfig.managed_providers.map((value) => String(value).trim()).filter(Boolean)
++    : [];
++  const fromEnv = String(process.env.QUOTA_ROUTER_MANAGED_PROVIDERS || "")
++    .split(",")
++    .map((value) => value.trim())
++    .filter(Boolean);
++  return [...new Set([...fromEnv, ...fromFile])];
++}
++
++// sessionID reads the identity of the request itself. There is no static
++// fallback: a configured session id would collapse every request into one
++// Controller session and break session-scoped routing.
++function sessionID(headers, payload) {
 +  const metadata = headers["x-codex-turn-metadata"];
 +  if (metadata) {
 +    try {
@@ -67,11 +104,11 @@ index 0000000..c887d8f
 +      // fall through to plain session headers
 +    }
 +  }
-+  for (const name of ["session-id", "session_id", "thread-id", "thread_id"]) {
++  for (const name of ["x-codex-session-id", "session-id", "session_id", "thread-id", "thread_id"]) {
 +    if (headers[name]) return String(headers[name]);
 +  }
 +  const fromBody = payload?.client_metadata?.session_id || payload?.client_metadata?.sessionId;
-+  return fromBody ? String(fromBody) : fallback;
++  return fromBody ? String(fromBody) : "";
 +}
 +
 +function capabilities(payload) {
@@ -83,28 +120,36 @@ index 0000000..c887d8f
 +  };
 +}
 +
++function fail(status, message) {
++  const error = new Error(message);
++  error.status = status;
++  throw error;
++}
++
 +export async function acquireQuotaDecision({ provider, headers, payload, signal }) {
-+  let fileConfig = {};
-+  try {
-+    fileConfig = JSON.parse(readFileSync(process.env.QUOTA_ROUTER_HOOK_FILE || "/home/max/.codex/codex-router/quota-hook.json", "utf8"));
-+  } catch {
-+    // fall back to environment values
++  const fileConfig = readHookConfig();
++  const managed = managedProviders(fileConfig);
++  const providerID = String(provider?.id || "");
++  if (!providerID) {
++    fail(503, "quota-router hook could not determine the outbound provider id");
 +  }
-+  const providerID = process.env.QUOTA_ROUTER_PROVIDER_ID || fileConfig.provider_id || "";
-+  if (!providerID || provider?.id !== providerID) return { headers: {}, model: "" };
++  if (!managed.includes(providerID)) {
++    if (providerID.startsWith(MANAGED_PREFIX)) {
++      fail(503, `managed provider ${providerID} is not in the quota-router managed list`);
++    }
++    // A genuinely unmanaged provider keeps the ordinary Codex Router path.
++    return { headers: {}, model: "" };
++  }
++
 +  const base = process.env.QUOTA_ROUTER_URL || fileConfig.url;
 +  const token = process.env.QUOTA_ROUTER_TOKEN || fileConfig.token;
 +  const alias = process.env.QUOTA_ROUTER_ALIAS || fileConfig.alias;
 +  if (!base || !token || !alias) {
-+    const error = new Error("quota-router hook is missing QUOTA_ROUTER_URL/TOKEN/ALIAS");
-+    error.status = 503;
-+    throw error;
++    fail(503, "quota-router hook is missing QUOTA_ROUTER_URL/TOKEN/ALIAS");
 +  }
-+  const session = sessionID(headers, payload, process.env.QUOTA_ROUTER_SESSION_ID || fileConfig.session_id || "");
++  const session = sessionID(headers, payload);
 +  if (!session) {
-+    const error = new Error("quota-router hook could not determine the session");
-+    error.status = 400;
-+    throw error;
++    fail(400, "quota-router hook could not determine the session");
 +  }
 +  const select = await fetch(`${base.replace(/\/$/, "")}/v1/routing/select`, {
 +    method: "POST",
@@ -115,9 +160,7 @@ index 0000000..c887d8f
 +  const selected = await select.json().catch(() => ({}));
 +  const decision = selected.decision || selected;
 +  if (!select.ok || !decision.decision_id || !decision.selected_alias) {
-+    const error = new Error(`quota-router routing/select failed with status ${select.status}`);
-+    error.status = 503;
-+    throw error;
++    fail(503, `quota-router routing/select failed with status ${select.status}`);
 +  }
 +  const lookup = await fetch(
 +    `${base.replace(/\/$/, "")}/v1/alias/decisions/${encodeURIComponent(decision.decision_id)}?session_id=${encodeURIComponent(session)}`,
@@ -125,14 +168,12 @@ index 0000000..c887d8f
 +  );
 +  const doc = await lookup.json().catch(() => ({}));
 +  if (!lookup.ok || !doc.chosen_deployment || doc.chosen_deployment === "__no_route__") {
-+    const error = new Error(`quota-router decision lookup failed with status ${lookup.status}`);
-+    error.status = 503;
-+    throw error;
++    fail(503, `quota-router decision lookup failed with status ${lookup.status}`);
 +  }
 +  return {
 +    headers: {
-+      "x-qr-did": decision.decision_id,
-+      "x-qr-sid": session,
++      [DECISION_HEADER]: decision.decision_id,
++      [SESSION_HEADER]: session,
 +    },
 +    model: doc.chosen_deployment,
 +  };

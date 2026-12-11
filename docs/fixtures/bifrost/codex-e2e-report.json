@@ -13,8 +13,9 @@
     "chosen_deployment": "commandcode-account-a/stealth/glyph-cluster:free"
   },
   "transport": {
-    "headers": ["x-qr-did", "x-qr-sid"],
-    "note": "The decision was pre-issued by the Go controller and attached to the Codex Router generic provider as static headers for this single-dispatch proof."
+    "headers_at_run": ["x-qr-did", "x-qr-sid"],
+    "headers_current": ["x-quota-decision-id", "x-quota-session-id"],
+    "note": "The decision was pre-issued by the Go controller and attached to the Codex Router generic provider as static headers for this single-dispatch proof. The transport names were unified to the embedded plugin defaults after this run; the contract tests cover the current pair."
   },
   "result": {
     "gateway_status": 200,

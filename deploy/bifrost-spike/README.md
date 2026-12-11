@@ -18,6 +18,27 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-reuse matrix |
 | `run-spike.sh` | Builds the static image and runs the proof |
+| `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
+| `codex-router-dynamic-hook.patch` | Patches the pinned Codex Router revision with the hook |
+
+The decision identity travels in two HTTP headers: `x-quota-decision-id` and
+`x-quota-session-id`. They are the embedded plugin defaults, the reference
+hook emits them, and the example gateway configs do not rename them.
+
+The contracts are covered by tests that do not need Docker or a provider:
+
+```sh
+# the reference hook: managed providers fail closed, sessions stay separate
+node --test deploy/bifrost-spike/codex-router-hook.test.mjs
+
+# the gateway side: hook -> HTTP request -> plugin -> Controller -> deployment
+cd deploy/bifrost-spike/embedded && go test ./quota_decision/
+
+# the cross-boundary contract: hook, patch and gateway configs agree
+go test ./deploy/bifrost-spike/
+```
+
+The embedded hook tests run during the image build with:
 
 Run:
 
