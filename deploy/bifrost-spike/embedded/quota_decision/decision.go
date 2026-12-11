@@ -1,0 +1,133 @@
+package quota_decision
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+const (
+	// minDecisionVersion is the lowest decision-document version this hook
+	// understands for the state version. The Controller publishes the state
+	// version as the monotonic id of the routing decision, so the supported
+	// range is "a positive id that fits in int32".
+	minDecisionVersion = 1
+	maxDecisionVersion = math.MaxInt32
+	// supportedDecisionDocumentVersion is the schema version of the decision
+	// document this hook understands. A document with any other schema version
+	// is refused: its fields are not necessarily the ones this hook reads, and
+	// a half-understood decision is worse than a refused one.
+	supportedDecisionDocumentVersion = 1
+	maxDecisionTTL                   = 24 * time.Hour
+)
+
+// decisionDoc is the document the Controller publishes for a decision.
+type decisionDoc struct {
+	DocumentVersion  int       `json:"document_version"`
+	Version          int       `json:"version"`
+	ObservedAt       time.Time `json:"observed_at"`
+	MaxAgeSeconds    int       `json:"max_age_seconds"`
+	ChosenDeployment string    `json:"chosen_deployment"`
+	DecisionID       string    `json:"decision_id"`
+	SessionID        string    `json:"session_id"`
+}
+
+// fetch reads the decision document of the Controller and refuses everything
+// it cannot trust: a document of another version, a document of another
+// identity, a document of the future and an expired one. The Controller is
+// the only owner of the routing decision, so the gateway reads it and never
+// guesses it.
+func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisionDoc, error) {
+	u := p.cfg.ControllerURL + "/v1/alias/decisions/" + url.PathEscape(id) + "?session_id=" + url.QueryEscape(session)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return decisionDoc{}, err
+	}
+	if p.cfg.ControllerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.cfg.ControllerToken)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return decisionDoc{}, fmt.Errorf("quota decision lookup failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return decisionDoc{}, fmt.Errorf("quota decision lookup returned %d", resp.StatusCode)
+	}
+
+	var doc decisionDoc
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
+		return decisionDoc{}, fmt.Errorf("invalid quota decision: %w", err)
+	}
+	if doc.DecisionID != id || doc.SessionID != session {
+		return decisionDoc{}, fmt.Errorf("quota decision identity mismatch")
+	}
+	if doc.DocumentVersion != supportedDecisionDocumentVersion {
+		return decisionDoc{}, fmt.Errorf("quota decision document version %d is not supported", doc.DocumentVersion)
+	}
+	if doc.Version < minDecisionVersion || doc.Version > maxDecisionVersion {
+		return decisionDoc{}, fmt.Errorf("quota decision has an unsupported state version %d", doc.Version)
+	}
+	now := p.now()
+	// A decision stamped in the future is refused, without a skew allowance:
+	// the Controller stamps the document when it issues the decision and the
+	// gateway reads it a moment later, so a future stamp means the two clocks
+	// disagree. The hosts must be synchronised; a decision that cannot be
+	// trusted is not used.
+	if doc.ObservedAt.IsZero() || doc.ObservedAt.After(now) {
+		return decisionDoc{}, fmt.Errorf("quota decision timestamp is invalid")
+	}
+	// The TTL is bounded in seconds before it becomes a duration: a duration
+	// built from an unbounded number of seconds overflows and would pass the
+	// comparison below.
+	if doc.MaxAgeSeconds <= 0 || int64(doc.MaxAgeSeconds) > int64(maxDecisionTTL/time.Second) {
+		return decisionDoc{}, fmt.Errorf("quota decision TTL is invalid")
+	}
+	maxAge := time.Duration(doc.MaxAgeSeconds) * time.Second
+	if now.After(doc.ObservedAt.Add(maxAge)) {
+		return decisionDoc{}, fmt.Errorf("quota decision is expired")
+	}
+	if doc.ChosenDeployment == "" || doc.ChosenDeployment == "__no_route__" {
+		return decisionDoc{}, fmt.Errorf("quota decision selected no route")
+	}
+	return doc, nil
+}
+
+// parseDeployment reads the deployment a decision selected. The deployment is
+// the provider instance and the model of the request: one instance for one
+// key, so the key never has to be chosen by the gateway.
+func parseDeployment(v string) (schemas.ModelProvider, string, error) {
+	provider, model, ok := strings.Cut(strings.TrimSpace(v), "/")
+	if !ok || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" {
+		return "", "", fmt.Errorf("quota decision has an invalid deployment identity")
+	}
+	return schemas.ModelProvider(provider), model, nil
+}
+
+// deny refuses a request with the error the gateway answers it with.
+func deny(msg string) *schemas.BifrostError {
+	return &schemas.BifrostError{
+		IsBifrostError: true,
+		Type:           strPtr("quota_decision_rejected"),
+		StatusCode:     intPtr(http.StatusForbidden),
+		AllowFallbacks: boolPtr(false),
+		Error:          &schemas.ErrorField{Message: msg},
+	}
+}
+
+// shortCircuit refuses a request before it reaches a provider.
+func shortCircuit(msg string) *schemas.LLMPluginShortCircuit {
+	return &schemas.LLMPluginShortCircuit{Error: deny(msg)}
+}
+
+func strPtr(v string) *string { return &v }
+func intPtr(v int) *int       { return &v }
+func boolPtr(v bool) *bool    { return &v }

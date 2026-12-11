@@ -645,8 +645,8 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 
 	// The usage endpoint is read by the writer and by the configuration of
 	// the plugin, and by nothing else.
-	if got := sortedKeys(usageFiles); !equalStrings(got, []string{"plugin.go"}) {
-		t.Fatalf("the files that name the usage endpoint are %v, want [plugin.go]", got)
+	if got := sortedKeys(usageFiles); !equalStrings(got, []string{"config.go", "delivery.go", "usage.go"}) {
+		t.Fatalf("the files that name the usage endpoint are %v, want [config.go delivery.go usage.go]", got)
 	}
 }
 
@@ -929,9 +929,9 @@ func writer() { _ = os.Getenv("HOME") }`
 // surface of net/http and the declarations that read the usage endpoint. The
 // sets are written out here, so a change of the package has to be a change of
 // this list.
-var productionWriters = []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"}
+var productionWriters = []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage"}
 
-var productionReaders = []string{"plugin.go:(*Plugin).postUsage", "plugin.go:(*Plugin).reportUsage", "plugin.go:Init"}
+var productionReaders = []string{"config.go:Init", "delivery.go:(*Plugin).postUsage", "usage.go:(*Plugin).reportUsage"}
 
 // shapeError says how the analysis of a package differs from the shape of the
 // production package.
@@ -990,25 +990,25 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 	shape := []mutation{
 		{
 			name:          "a writer that is added",
-			expectWriters: []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage", "plugin.go:extraWriter"},
+			expectWriters: []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage", "delivery.go:extraWriter"},
 			apply: func(s map[string][]byte) error {
-				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
+				s["delivery.go"] = append(s["delivery.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
 				return nil
 			},
 		},
 		{
 			name:          "a writer that is taken away",
-			expectWriters: []string{"plugin.go:(*Plugin).fetch"},
+			expectWriters: []string{"decision.go:(*Plugin).fetch"},
 			apply: func(s map[string][]byte) error {
-				if err := replaceIn(s, "plugin.go", "http.NewRequestWithContext(usageCtx", "buildRequest(usageCtx"); err != nil {
+				if err := replaceIn(s, "delivery.go", "http.NewRequestWithContext(usageCtx", "buildRequest(usageCtx"); err != nil {
 					return err
 				}
-				return replaceIn(s, "plugin.go", "p.usageHTTPClient().Do(req)", "sendRequest(req)")
+				return replaceIn(s, "delivery.go", "p.usageHTTPClient().Do(req)", "sendRequest(req)")
 			},
 		},
 		{
 			name:          "a writer in another file",
-			expectWriters: []string{"other.go:extra", "plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"},
+			expectWriters: []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage", "other.go:extra"},
 			apply: func(s map[string][]byte) error {
 				s["other.go"] = []byte("package quota_decision\n\nimport \"net/http\"\n\nfunc extra() { _, _ = http.Get(\"http://example\") }\n")
 				return nil
@@ -1018,7 +1018,7 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			name:       "a reader that is added",
 			onlyReader: true,
 			apply: func(s map[string][]byte) error {
-				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc (p *Plugin) extraReader() { _ = p.cfg.UsageURL }\n")...)
+				s["usage.go"] = append(s["usage.go"], []byte("\nfunc (p *Plugin) extraReader() { _ = p.cfg.UsageURL }\n")...)
 				return nil
 			},
 		},
@@ -1026,7 +1026,7 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			name:       "a reader that is taken away",
 			onlyReader: true,
 			apply: func(s map[string][]byte) error {
-				return replaceIn(s, "plugin.go", "p.cfg.UsageURL", "p.cfg.Endpoint")
+				return replaceIn(s, "usage.go", "p.cfg.UsageURL", "p.cfg.Endpoint")
 			},
 		},
 	}
@@ -1065,22 +1065,22 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 		{
 			name: "a request outside of a function",
 			apply: func(s map[string][]byte) error {
-				s["plugin.go"] = append(s["plugin.go"], []byte("\nvar send = http.DefaultClient.Do\n")...)
+				s["delivery.go"] = append(s["delivery.go"], []byte("\nvar send = http.DefaultClient.Do\n")...)
 				return nil
 			},
 		},
 		{
 			name: "a call that cannot be resolved",
 			apply: func(s map[string][]byte) error {
-				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
+				s["delivery.go"] = append(s["delivery.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
 				return nil
 			},
 		},
 		{
 			name:         "a process that is started",
-			expectEscape: []string{"plugin.go:extra"},
+			expectEscape: []string{"usage.go:extra"},
 			apply: func(s map[string][]byte) error {
-				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { _ = os.StartProcess(\"/bin/sh\", nil, &os.ProcAttr{}) }\n")...)
+				s["usage.go"] = append(s["usage.go"], []byte("\nfunc extra() { _ = os.StartProcess(\"/bin/sh\", nil, &os.ProcAttr{}) }\n")...)
 				return nil
 			},
 		},

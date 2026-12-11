@@ -3,6 +3,7 @@ package quota_decision
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -360,6 +361,115 @@ func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 // one key, and the address of the upstream that stands for it.
 type gatewayAccount struct{ baseURL string }
 
+// A provider that breaks the connection after it received the request leaves
+// the work of the provider unknown: it may have served the request and
+// billed it, and the tokens may have been produced and lost with the
+// connection. The usage event of such an attempt is ambiguous, and it is
+// never a failure before the first token, which would claim that the provider
+// served nothing.
+//
+// The proof is the real path: the request goes through the real gateway, the
+// upstream reads it in full and closes the connection without an answer, and
+// the event that reaches the Controller says what is known.
+func TestTheGatewayReportsABrokenConnectionAsAmbiguous(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		// The request arrives in full, and the answer never comes.
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) == 0 {
+			t.Errorf("the upstream read %d bytes of the request: %v", len(body), err)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("the upstream cannot take the connection over")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("the upstream did not take the connection over: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+
+	// The Controller answers the lookup of the decision and records the usage
+	// event of the attempt. The handler runs in another goroutine, so what it
+	// saw is published under a lock.
+	var events struct {
+		mu      sync.Mutex
+		payload []map[string]any
+	}
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		case r.URL.Path == "/v1/usage":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			events.mu.Lock()
+			events.payload = append(events.payload, payload)
+			events.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+	}
+
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	defer instance.Shutdown()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	if _, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest()); bifrostErr == nil {
+		t.Fatal("the gateway reported a success for a request whose provider broke the connection")
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times, want 1", upstreamCalls.Load())
+	}
+
+	events.mu.Lock()
+	payloads := append([]map[string]any(nil), events.payload...)
+	events.mu.Unlock()
+	if len(payloads) != 1 {
+		t.Fatalf("usage events = %d, want 1: %v", len(payloads), payloads)
+	}
+	event := payloads[0]
+	if event["outcome"] != outcomeAmbiguous {
+		t.Fatalf("the outcome of the event is %v, want %s: %v", event["outcome"], outcomeAmbiguous, event)
+	}
+	if event["error_class"] != classNetwork {
+		t.Fatalf("the error class of the event is %v, want %s: %v", event["error_class"], classNetwork, event)
+	}
+	if event["request_id"] == nil || event["decision_id"] != "dec-a" {
+		t.Fatalf("the event is not the event of the request: %v", event)
+	}
+}
+
 func (a *gatewayAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
 }
@@ -427,17 +537,17 @@ func TestGatewayHasExactlyOneUsageWriter(t *testing.T) {
 	// not on the text of it, so a request that is built in another way is seen
 	// as well.
 	paths := readProductionPaths(t)
-	want := []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"}
+	want := []string{"decision.go:(*Plugin).fetch", "delivery.go:(*Plugin).postUsage"}
 	if got := sortedKeys(paths.builders); !equalStrings(got, want) {
 		t.Fatalf("the declarations that build a request are %v, want %v", got, want)
 	}
 	if got := sortedKeys(paths.senders); !equalStrings(got, want) {
 		t.Fatalf("the declarations that send a request are %v, want %v", got, want)
 	}
-	if got := sortedKeys(paths.usageReaders); !equalStrings(got, []string{"plugin.go:(*Plugin).postUsage", "plugin.go:(*Plugin).reportUsage", "plugin.go:Init"}) {
+	if got := sortedKeys(paths.usageReaders); !equalStrings(got, []string{"config.go:Init", "delivery.go:(*Plugin).postUsage", "usage.go:(*Plugin).reportUsage"}) {
 		t.Fatalf("the declarations that read the usage endpoint are %v", got)
 	}
-	if got := sortedKeys(paths.controllerUsers); !equalStrings(got, []string{"plugin.go:(*Plugin).fetch", "plugin.go:Init"}) {
+	if got := sortedKeys(paths.controllerUsers); !equalStrings(got, []string{"config.go:Init", "decision.go:(*Plugin).fetch"}) {
 		t.Fatalf("the declarations that read the controller endpoint are %v", got)
 	}
 }

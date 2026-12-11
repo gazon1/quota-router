@@ -33,6 +33,112 @@ func chatUsageResponse() *schemas.BifrostResponse {
 	return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 3}}}
 }
 
+// The outcome of a failed attempt tells the Controller whether the provider
+// may have served the request. A failure of the transport after the dispatch
+// leaves that unknown, so it is ambiguous: it is never reported as a failure
+// before the first token, which would claim that the provider served nothing.
+func TestTheOutcomeOfAFailureTellsWhatIsKnown(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         *schemas.BifrostError
+		wantOutcome string
+		wantClass   string
+	}{
+		{
+			name: "the connection broke after the request was sent",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusBadGateway),
+				Error:      &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed), Message: "connection reset by peer"},
+			},
+			wantOutcome: outcomeAmbiguous,
+			wantClass:   classNetwork,
+		},
+		{
+			name: "the provider did not answer in time",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusGatewayTimeout),
+				Error:      &schemas.ErrorField{Type: strPtr(schemas.RequestTimedOut), Message: "the provider timed out"},
+			},
+			wantOutcome: outcomeAmbiguous,
+			wantClass:   classTimeout,
+		},
+		{
+			name: "the provider answered with an error",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusInternalServerError),
+				Error:      &schemas.ErrorField{Message: "the provider failed"},
+			},
+			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantClass:   classProviderError,
+		},
+		{
+			name: "the provider refused the request",
+			err: &schemas.BifrostError{
+				StatusCode: intPtr(http.StatusBadRequest),
+				Error:      &schemas.ErrorField{Message: "the request was malformed"},
+			},
+			wantOutcome: outcomeFailedBeforeFirstToken,
+			wantClass:   classInvalidRequest,
+		},
+		{
+			name: "the caller stopped the attempt",
+			err: &schemas.BifrostError{
+				Error: &schemas.ErrorField{Type: strPtr(schemas.RequestCancelled), Message: "the request was cancelled"},
+			},
+			wantOutcome: outcomeCancelled,
+			wantClass:   "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, streamState, class := classify(tc.err, false)
+			if outcome != tc.wantOutcome {
+				t.Fatalf("outcome = %q, want %q", outcome, tc.wantOutcome)
+			}
+			if class != tc.wantClass {
+				t.Fatalf("error class = %q, want %q", class, tc.wantClass)
+			}
+			if streamState != "not_streamed" {
+				t.Fatalf("stream state = %q, want not_streamed", streamState)
+			}
+		})
+	}
+}
+
+// The outcome and the error class of an event are the vocabulary of the
+// Controller: a value outside of it is refused there, and the event of the
+// attempt is lost with it.
+func TestTheOutcomesAndClassesAreTheOnesOfTheController(t *testing.T) {
+	outcomes := map[string]bool{
+		outcomeSuccess: true, outcomePartialStream: true, outcomeAmbiguous: true,
+		outcomeCancelled: true, outcomeFailedBeforeFirstToken: true,
+	}
+	classes := map[string]bool{
+		classTimeout: true, classRateLimited: true, classAuth: true,
+		classInvalidRequest: true, classProviderError: true, classNetwork: true,
+		classUnknown: true,
+	}
+	failures := []*schemas.BifrostError{
+		{StatusCode: intPtr(http.StatusBadGateway), Error: &schemas.ErrorField{Type: strPtr(schemas.ProviderConnectionFailed)}},
+		{StatusCode: intPtr(http.StatusGatewayTimeout), Error: &schemas.ErrorField{Type: strPtr(schemas.RequestTimedOut)}},
+		{StatusCode: intPtr(http.StatusTooManyRequests)},
+		{StatusCode: intPtr(http.StatusUnauthorized)},
+		{StatusCode: intPtr(http.StatusInternalServerError)},
+		{StatusCode: intPtr(http.StatusBadRequest)},
+		{Error: &schemas.ErrorField{Type: strPtr(schemas.RequestCancelled)}},
+		{},
+	}
+	for _, err := range failures {
+		outcome, _, class := classify(err, false)
+		if !outcomes[outcome] {
+			t.Fatalf("the outcome %q of %v is not one of the outcomes of the Controller", outcome, err)
+		}
+		if class != "" && !classes[class] {
+			t.Fatalf("the error class %q of %v is not one of the classes of the Controller", class, err)
+		}
+	}
+}
+
 func TestUsageDeliveryRetriesUntilAccepted(t *testing.T) {
 	var calls atomic.Int32
 	var last captured
