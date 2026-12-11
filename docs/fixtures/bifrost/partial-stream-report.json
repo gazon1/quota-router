@@ -36,7 +36,9 @@
       "stream_state": "interrupted",
       "rows_observed": 13
     },
-    "scope": "a defect of the answer of the provider and not of the plugin: the same image and the same plugin record a request as SUCCESS as soon as the provider answers one it can parse"
+    "parser_result": "Bifrost rejects the incomplete event rather than fabricating a completion; the plugin records the failed attempt without token counts",
+    "mitigation": "the managed Codex streaming config uses Bifrost's Responses-to-Chat adapter and avoids the broken native Responses stream",
+    "scope": "a defect of the provider's native Responses stream, not of quota routing or the embedded plugin"
   },
   "content_policy": "No prompt or provider response content is stored."
 }

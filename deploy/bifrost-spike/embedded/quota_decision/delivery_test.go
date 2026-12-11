@@ -241,13 +241,13 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			name:      "chat completion without usage",
 			request:   schemas.ChatCompletionRequest,
 			resp:      &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}},
-			wantCalls: 0,
+			wantCalls: 1,
 		},
 		{
 			name:      "responses without usage",
 			request:   schemas.ResponsesRequest,
 			resp:      &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}},
-			wantCalls: 0,
+			wantCalls: 1,
 		},
 	}
 	for _, tc := range cases {
@@ -271,16 +271,16 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			if calls.Load() != tc.wantCalls {
 				t.Fatalf("usage events = %d, want %d", calls.Load(), tc.wantCalls)
 			}
-			if tc.wantCalls == 0 {
-				// A successful attempt of a request that is not a stream and that
-				// carries no usage has nothing to account for: no event at all.
-				if last.get() != nil {
-					t.Fatalf("usage payload = %#v, want no event", last.get())
-				}
-				return
-			}
 			if last.get()["request_id"] != "req-1" || last.get()["attempt"] != float64(1) {
 				t.Fatalf("usage payload = %#v", last.get())
+			}
+			if tc.input == 0 && tc.output == 0 {
+				for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+					if _, ok := last.get()[field]; ok {
+						t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
+					}
+				}
+				return
 			}
 			if last.get()["input_tokens"] != tc.input || last.get()["output_tokens"] != tc.output {
 				t.Fatalf("usage tokens = %#v", last.get())
@@ -548,9 +548,8 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 // An attempt whose provider reported no usage is an attempt without counts:
 // the plugin does not carry the counts of another attempt into it and does
 // not invent any. The attempt follows one that had usage, so a count of one
-// attempt cannot leak into the next one. The attempt without counts is a
-// stream, because a stream is observable and a plain request without usage
-// is not reported at all.
+// attempt cannot leak into the next one. The second attempt is a stream, so
+// the same test also covers the stream-specific stream_state.
 func TestAnAttemptWithoutProviderUsageCarriesNoCounts(t *testing.T) {
 	var mu sync.Mutex
 	var payloads []map[string]any

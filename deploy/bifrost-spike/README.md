@@ -88,13 +88,12 @@ decision governs it and the Controller is not asked for anything.
 The usage event of one provider attempt is delivered to the Controller by the
 embedded plugin alone. The contract of the delivery is explicit:
 
-- an attempt of a request that is not a stream and that the provider reported
-  without any usage produces no event at all, because there is nothing to
-  account for and no count is invented;
-- a stream attempt stays observable even without counts, because the end of a
-  stream and its interruption are information that only the event carries;
-- a failed attempt stays observable for the same reason: its error class is
-  the information of the event;
+- every attempt produces one event, including a successful non-streaming
+  attempt for which the provider reported no usage;
+- missing usage leaves the token counts and their provenance out of the event;
+  no count is invented and a missing count does not become zero;
+- a stream attempt and a failed attempt carry their outcome and stream state
+  even without counts;
 - the event is delivered on a budget of its own
   (`usage_delivery_timeout_seconds`), not on the context of the inference, so
   a cancelled request still reports the usage that the provider produced, and
@@ -103,6 +102,14 @@ embedded plugin alone. The contract of the delivery is explicit:
   number of times with the same request id, the same attempt and the same
   payload, and every other failure is terminal and never reported as
   delivered.
+
+CommandCode's native Responses stream has a provider-side framing defect for
+the large tool echo of a real Codex CLI request: it truncates an event's JSON
+and starts the next `event:` inside it. The managed streaming route therefore
+sets `responses_stream: false` and lets Bifrost adapt the upstream Chat
+Completions stream back into a Responses stream for Codex. Native non-streaming
+Responses remains enabled. This is the same Chat Completions capability already
+used by the LiteLLM baseline, not a second router or a hidden fallback.
 
 The outcome of a failed attempt says what is known about it. A refusal that
 the contract of the provider proves is a failure before the first token: the

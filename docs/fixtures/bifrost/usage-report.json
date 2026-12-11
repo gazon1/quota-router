@@ -13,6 +13,17 @@
     "input_provenance": "provider_reported",
     "output_provenance": "provider_reported"
   },
+  "success_without_provider_counts": {
+    "rows": 1,
+    "outcome": "SUCCESS",
+    "stream_state": "not_streamed",
+    "input_tokens": null,
+    "output_tokens": null,
+    "input_provenance": null,
+    "output_provenance": null,
+    "semantics": "a successful non-streaming attempt without provider usage is still one event; absent counts stay absent and are not replaced with zero",
+    "verified_by": "gateway delivery tests and the Controller ingestion test"
+  },
   "error_outcomes": {
     "400": "FAILED_BEFORE_FIRST_TOKEN",
     "401": "FAILED_BEFORE_FIRST_TOKEN",

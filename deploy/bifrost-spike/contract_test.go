@@ -124,6 +124,30 @@ func TestTheGatewayConsumesTheDecisionAndTheRouterHookDoesNot(t *testing.T) {
 	require.NotContains(t, string(patch), "/consume")
 }
 
+// CommandCode's native Responses stream corrupts large tool-echo events for
+// the real Codex CLI request. The managed Codex route therefore uses Bifrost's
+// Responses-to-Chat adapter for streaming while keeping native non-streaming
+// Responses available. The adapter still returns a Responses stream to the CLI.
+func TestCommandCodeUsesTheResponsesToChatFallbackForCodexStreaming(t *testing.T) {
+	data, err := os.ReadFile("config.commandcode.example.json")
+	require.NoError(t, err)
+	var cfg struct {
+		Providers map[string]struct {
+			CustomProviderConfig struct {
+				AllowedRequests map[string]bool `json:"allowed_requests"`
+			} `json:"custom_provider_config"`
+		} `json:"providers"`
+	}
+	require.NoError(t, json.Unmarshal(data, &cfg))
+	require.NotEmpty(t, cfg.Providers)
+	for name, provider := range cfg.Providers {
+		allowed := provider.CustomProviderConfig.AllowedRequests
+		require.True(t, allowed["chat_completion_stream"], "%s must allow the Chat stream fallback", name)
+		require.False(t, allowed["responses_stream"], "%s must not use the broken native Responses stream", name)
+		require.True(t, allowed["responses"], "%s keeps native non-streaming Responses", name)
+	}
+}
+
 // The patch has to hand the transport headers to upstreamHeaders as its extra
 // headers argument. A call that only passes them around would leave the
 // gateway without the decision identity.

@@ -98,6 +98,12 @@
     "Anthropic Messages through a separate anthropic-based custom provider",
     "real Codex Router to Bifrost request-scoped identity propagation"
   ],
+  "codex_streaming_route": {
+    "native_responses_stream": "not used for the managed Codex CLI route",
+    "reason": "the provider corrupts large Responses events that echo the Codex tool schema",
+    "configured_path": "Bifrost Responses-to-Chat stream adapter backed by CommandCode Chat Completions",
+    "artifact_result": "Codex CLI 0.174.0 received PONG through the managed route; see codex-dynamic-e2e-report.json"
+  },
   "content_policy": "No prompts, tool payloads, reasoning text, credentials or provider response content are stored.",
   "real_429_baseline": {
     "fixture": "docs/fixtures/smoke/commandcode_chat_second.json",

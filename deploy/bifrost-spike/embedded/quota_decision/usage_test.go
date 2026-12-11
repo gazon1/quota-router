@@ -484,18 +484,30 @@ func TestUsageExtractsChatStreamUsage(t *testing.T) {
 }
 
 // A successful attempt of a request that is not a stream and that the
-// provider reported without any usage has nothing to account for: it
-// produces no event, and no token count is invented.
-func TestUsageWithoutProviderCountsSendsNoEvent(t *testing.T) {
+// provider reported without any usage is still an attempt. It produces one
+// event without token counts or provenance.
+func TestUsageWithoutProviderCountsRecordsTheAttempt(t *testing.T) {
 	var calls atomic.Int32
+	var last captured
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		last.set(payload)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
-	if calls.Load() != 0 {
-		t.Fatalf("usage events = %d, want 0 for an attempt without counts", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("usage events = %d, want 1 for an attempt without counts", calls.Load())
+	}
+	if last.get()["outcome"] != "SUCCESS" || last.get()["stream_state"] != "not_streamed" {
+		t.Fatalf("usage payload = %#v", last.get())
+	}
+	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
+		if _, ok := last.get()[field]; ok {
+			t.Fatalf("usage payload carries %s without a count: %#v", field, last.get())
+		}
 	}
 }
 

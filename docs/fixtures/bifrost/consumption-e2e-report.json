@@ -1,47 +1,38 @@
 {
   "issue": 168,
   "date": "2026-12-12",
-  "gateway_image": "bifrost-static-spike:v2.9.0-168e, a local static build of transports/v2.9.0 with the embedded quota_decision plugin, manifest sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e",
-  "controller": "the real quota-controller with a store and the atomic consumption of a decision (deploy/bifrost-spike/e2e/controller), seeded with one manual alias free-coding",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168f",
+  "image_digest": "sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167",
+  "controller": "the real quota-controller with the atomic one-shot consumption path, seeded with the manual free-coding alias",
   "provider": "the real CommandCode provider",
-  "flow": "Controller (POST /v1/routing/select) -> Bifrost with the embedded hook -> real CommandCode",
-  "decision": {
-    "decision_id": "6c78b5a3bde6b7630d03e63f",
-    "session_id": "e2e-168-1",
-    "selected_alias": "free-coding",
-    "selected_provider": "commandcode-account-a"
-  },
   "first_dispatch": {
-    "request": "a chat completion with the decision headers of a fresh decision of the Controller",
+    "flow": "Codex CLI -> patched Codex Router dynamic hook -> Bifrost -> CommandCode",
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "session_id": "01a26759-8ca8-7d71-aaf0-f6bfaf131bdb",
     "http_status": 200,
+    "codex_cli_exit_code": 0,
     "upstream_calls": 1,
     "usage_rows": 1,
-    "usage": {
-      "provider": "commandcode-account-a",
-      "model": "stealth/glyph-cluster:free",
-      "route_source": "controller",
-      "outcome": "SUCCESS",
-      "stream_state": "not_streamed",
-      "decision_id": "6c78b5a3bde6b7630d03e63f"
-    }
+    "usage_outcome": "SUCCESS",
+    "usage_stream_state": "complete",
+    "selected_deployment": "commandcode-account-a/meta/muse-ember-1.1:free"
   },
   "replayed_dispatch": {
-    "request": "the same request with the same decision headers",
+    "flow": "the same decision sent directly to the same Bifrost image",
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
     "http_status": 403,
     "gateway_message": "quota decision was consumed already or is not consumable",
-    "upstream_calls": 0,
-    "usage_rows": 0,
-    "semantics": "the decision was consumed by the Controller for the first dispatch, so the replay is refused before any provider is called"
+    "upstream_calls_before": 1,
+    "upstream_calls_after": 1,
+    "usage_rows_before": 1,
+    "usage_rows_after": 1,
+    "semantics": "the Controller consumed the decision before the first provider dispatch, so the replay was refused before any provider call and added no usage row"
   },
-  "fresh_decision_dispatch": {
-    "request": "a new decision of the Controller for the next dispatch",
-    "decision_id": "e521b4312b02f8c697fe0743",
-    "http_status": 200,
-    "upstream_calls": 1,
-    "usage_rows": 1,
-    "semantics": "a new dispatch carries a new decision, so it is dispatched normally"
+  "controller_state_for_session": {
+    "decisions": 1,
+    "consumptions": 1,
+    "usage_rows": 1
   },
-  "usage_rows_of_the_run": 2,
-  "semantics": "the decision is one-shot: the Controller consumes it before the dispatch, the replay of a consumed decision is refused with 403 and reaches no provider, and the usage rows of the run are the two dispatched requests only",
+  "semantics": "one decision authorizes exactly one dispatch; the replay is refused by the Controller-backed consumption record and reaches no provider",
   "content_policy": "No prompt, transcript, provider response content, credential or tool payload is stored."
 }

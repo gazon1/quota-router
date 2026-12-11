@@ -1,55 +1,69 @@
 {
   "issue": 168,
-  "date": "2026-12-11",
+  "date": "2026-12-12",
   "codex_cli": "0.174.0",
   "codex_router": "0.6.0 (eb47686d2a7304232b3a74913eeec271ee19beb7) with deploy/bifrost-spike/codex-router-dynamic-hook.patch applied",
   "reference_patch": "deploy/bifrost-spike/codex-router-dynamic-hook.patch",
-  "gateway_image": "bifrost-static-spike:v2.9.0-168c, a local static build of transports/v2.9.0 with the embedded quota_decision plugin, manifest sha256:b0fe9a4a7e0398aa09041f72822b91d5fecb84dc745ddbf93a21dd140b4d9ba6",
-  "gateway_image_note": "The run used the local build above, not a published digest. The digest published to the temporary registry (sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d) is an earlier build of the same source line and was not used by this run; the permanent publication of a digest is the gate of #180.",
-  "flow": "Codex CLI -> Codex Router (patched) -> Bifrost -> real CommandCode",
+  "gateway_image": "bifrost-static-spike:v2.9.0-168f, a local static build of transports/v2.9.0 with the embedded quota_decision plugin",
+  "image_digest": "sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167",
+  "image_note": "This local image is the build of the current pull-request source used for the complete run below. Permanent registry publication remains the separate #180 gate.",
+  "flow": "Codex CLI -> Codex Router (patched dynamic hook) -> Bifrost -> real CommandCode",
+  "upstream_adapter": "The managed CommandCode config disables native Responses streaming and uses Bifrost's Responses-to-Chat stream adapter. Bifrost still returns a Responses stream to the CLI.",
   "decision": {
-    "decision_id": "84dece196fdfe134871558ac",
-    "session_id": "e2e-direct-1",
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "session_id": "01a26759-8ca8-7d71-aaf0-f6bfaf131bdb",
     "selected_alias": "free-coding",
     "selected_provider": "commandcode-account-a",
     "chosen_deployment": "commandcode-account-a/meta/muse-ember-1.1:free"
   },
-  "real_success": {
-    "request": "a Responses request of a small body, sent to the gateway with the decision headers of a fresh decision of the Controller",
+  "codex_cli_run": {
+    "result": "PASS",
+    "exit_code": 0,
     "http_status": 200,
+    "prompt": "Reply with exactly PONG",
+    "response": "PONG",
+    "gateway_request_duration_ms": 3355,
+    "controller_decisions_for_session": 1,
+    "controller_consumptions_for_session": 1,
+    "upstream_calls": 1,
+    "usage_rows": 1,
     "usage": {
-      "request_id": "d8839a63-c720-4efd-99fb-b667bc1ad3e7",
+      "request_id": "1af07d24-099f-4472-bfb3-b853711b51d1",
       "attempt": 1,
       "provider": "commandcode-account-a",
       "model": "meta/muse-ember-1.1:free",
-      "input_tokens": 13,
-      "output_tokens": 106,
+      "input_tokens": 7260,
+      "output_tokens": 15,
       "input_provenance": "provider_reported",
       "output_provenance": "provider_reported",
       "source": "bifrost.quota_decision",
       "outcome": "SUCCESS",
-      "stream_state": "not_streamed",
-      "decision_id": "84dece196fdfe134871558ac"
+      "stream_state": "complete",
+      "latency_ms": 3134,
+      "decision_id": "c7a123d8d7afe7e1dadd5c7a"
     }
   },
-  "codex_cli_run": {
-    "result": "the dispatch of the Codex CLI reaches the real provider, but the answer of the provider cannot be read",
-    "http_status": 502,
-    "gateway_message": "provider closed the stream before sending a completion marker",
-    "plugin_outcome": "PARTIAL_STREAM",
-    "plugin_error_class": "network",
-    "plugin_stream_state": "interrupted",
-    "tokens_reported": null,
-    "rows_observed": 13,
-    "cause": "the provider truncates a large event of the Responses stream: the event that echoes the tools of the Codex request is cut in the middle of its JSON at about 9.5 kB and the header of the next event is written onto the same line. The raw upstream stream was recorded, and the cut is visible in it. Bifrost core v1.19.0 cannot parse such an event and closes the stream.",
-    "not_a_defect_of_the_plugin": "the same image and the same plugin record a request as SUCCESS as soon as the provider answers one it can parse"
+  "replayed_dispatch": {
+    "decision_id": "c7a123d8d7afe7e1dadd5c7a",
+    "http_status": 403,
+    "gateway_message": "quota decision was consumed already or is not consumable",
+    "upstream_calls_before": 1,
+    "upstream_calls_after": 1,
+    "usage_rows_before": 1,
+    "usage_rows_after": 1,
+    "semantics": "the Controller had already consumed the decision, so the replay was refused before any provider call"
   },
-  "decision_acquisition": "The reference hook made exactly one Controller call for the outbound dispatch, POST /v1/routing/select, and attached the returned decision id and the session id as x-qr-did/x-qr-sid. It did not read the decision document and did not rewrite the model of the request: the gateway plugin read the authoritative decision document itself, verified it and installed the provider and the model of the chosen deployment. No pre-issued decision header was used.",
+  "native_responses_stream_observation": {
+    "result": "the provider corrupts large Responses events for the Codex CLI tool echo",
+    "observed_error": "the provider cut an event's JSON and started the next event inside it; Bifrost could not parse the incomplete event",
+    "mitigation": "the managed config sets responses_stream=false and keeps chat_completion_stream=true, selecting Bifrost's existing Responses-to-Chat adapter",
+    "not_a_hidden_fallback": "the adapter is a static provider capability of the selected instance; there is no second router, no cross-provider fallback and no retry of a consumed decision"
+  },
+  "decision_acquisition": "The reference hook made exactly one Controller call for the outbound dispatch, POST /v1/routing/select, and attached the returned decision id and the session id as x-qr-did/x-qr-sid. The gateway plugin read the authoritative decision document itself, verified it and consumed it before the provider dispatch.",
   "transport_headers": {
     "decision": "x-qr-did",
     "session": "x-qr-sid",
-    "note": "The names carry no session, token, key or credential word on purpose: the Codex Router refuses to forward a header whose name looks like a credential, so a longer name for the session identity is rejected before the gateway sees it. The session and the thread of the caller stay in the router; the gateway gets the identity of the decision in the transport headers of the hook."
+    "note": "The names survive the Codex Router header filter and are shared by the hook, the gateway plugin and the checked-in configs."
   },
-  "router_side_session_identity": "The pinned Codex Router drops the session and the thread headers of the Codex CLI on the hop to the credential-owning forwarder, so the forwarder has no session to ask the Controller about. The patch forwards them on that hop only, and the generic provider boundary of a managed dispatch keeps them off the upstream request, where the identity of the decision takes their place. An unmanaged provider keeps its headers and is not asked anything.",
-  "content_policy": "No prompt, transcript, tool payload, reasoning text, credential or provider response content is stored."
+  "content_policy": "No prompt transcript, tool payload, reasoning text, credential or provider response content is stored."
 }

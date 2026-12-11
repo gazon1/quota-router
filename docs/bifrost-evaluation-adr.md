@@ -50,7 +50,7 @@ a new HTTP transport/adapter owned by quota-router.
 | LiteLLM baseline | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
 | Codex Router | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, from #156) |
 | Codex CLI | `0.174.0` |
-| Static Bifrost spike image | local build, manifest list `sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e` |
+| Static Bifrost spike image | local build, manifest list `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` |
 | Node builder base | `node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4` |
 | Go builder base | `golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280` |
 | Runtime base | `alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63` |
@@ -303,7 +303,7 @@ sanitized real-provider evidence is
 | Parallel tool calls | Supported; 2 tool calls returned |
 | Tool arguments split across stream chunks | Supported; 5 argument fragments across 10 chunks |
 | Responses, non-streaming | Supported |
-| Responses, streaming | Supported; incremental Responses events |
+| Responses, streaming | Supported for ordinary requests; the real Codex CLI tool echo exposes a provider framing defect, so the managed Codex route uses the Bifrost Responses-to-Chat stream adapter |
 | Long request | Supported; HTTP 200 |
 | Real provider timeout | 504 after the configured 1s timeout |
 | Client cancellation | Bifrost logged HTTP 499 and closed the request |
@@ -314,6 +314,16 @@ sanitized real-provider evidence is
 The commands were executed through the static embedded gateway with the
 controller double and `commandcode-account-a/stealth/glyph-cluster:free`. No
 prompts, tool payloads, reasoning text or credentials are stored in the fixture.
+
+The real Codex CLI request sends a large tool schema, and CommandCode's native
+Responses stream corrupts the event that echoes it: the JSON is cut and the
+next `event:` begins inside it. Bifrost correctly rejects that incomplete
+event. The managed route therefore disables `responses_stream` and uses
+Bifrost's Responses-to-Chat stream adapter, which sends the same request to the
+provider's working Chat Completions endpoint and re-emits a complete Responses
+stream to the CLI. The fallback is part of the provider configuration, not a
+second routing layer, retry policy or hidden provider switch. Native
+non-streaming Responses stays enabled.
 
 ## Usage, budgets and single source of truth
 
@@ -341,9 +351,10 @@ a working gateway reporter:
   attempt number; the Controller's `(request_id, attempt)` identity prevents a
   retry of the same report from creating a second row.
 - Token counts retain `provider_reported` provenance; absent counts stay absent.
-- Tokens are extracted from Chat Completions and Responses (non-streaming and
-  streaming) response types; absent usage still records the attempt with
-  missing counts rather than inventing zeros.
+- Every provider attempt is recorded. Tokens are extracted from Chat
+  Completions and Responses (non-streaming and streaming) response types; a
+  successful attempt with absent usage still records the attempt with missing
+  counts rather than inventing zeros.
 - Delivery is bounded to three attempts with short backoff and a detached
   timeout, so client cancellation does not cancel the usage write. A delivered
   attempt is not reported again; a failed or conflicting delivery is recorded
@@ -452,17 +463,21 @@ provider is untouched. The deadline of the hook covers the whole answer of
 the Controller, the body included, so a Controller that sends the headers and
 then hangs on the body does not hold the dispatch either.
 
-One real run of the current image reached CommandCode with decision
-`84dece196fdfe134871558ac` and returned HTTP 200; the Controller recorded the
-usage of that decision (13 input tokens, 106 output tokens, `SUCCESS`,
-`not_streamed`, both provenances `provider_reported`). The dispatch of the
-Codex CLI itself reaches the provider as well, but the provider cuts a large
-event of the Responses stream in the middle of its JSON, so the gateway cannot
-read the answer and answers `502`; the plugin records each of those attempts
-as `PARTIAL_STREAM` with the error class `network` and no token, which is what
-an interrupted answer is worth. The cut is in the answer of the provider and
-not in the plugin: the same image records a request as `SUCCESS` as soon as
-the provider answers one it can parse.
+The complete Codex CLI run passed on the current image
+`sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167`.
+Codex CLI `0.174.0` exited 0, received `PONG`, and the gateway returned HTTP
+200 to the Router. The Controller issued exactly one decision for the session,
+consumed it once, and recorded exactly one usage event for the decision:
+`SUCCESS`, `complete`, 7260 input tokens and 15 output tokens, both
+`provider_reported`. Bifrost dispatched to the selected provider exactly once.
+
+CommandCode's native Responses stream still corrupts the large tool echo sent by
+the real Codex CLI: it cuts an event's JSON and begins the next event inside it.
+The managed streaming configuration therefore sets `responses_stream: false`
+and uses Bifrost's existing Responses-to-Chat stream adapter. The adapter sends
+the request to CommandCode's working Chat Completions endpoint and emits a
+complete Responses stream to Codex. This is a static provider capability, not a
+second router or a cross-provider fallback.
 
 The pinned Codex Router drops the session and the thread headers of the Codex
 CLI on the hop to the credential-owning forwarder, so the forwarder has no
@@ -485,11 +500,11 @@ made no retry, and marked the stream truncated. Evidence:
 [`partial-stream-report.json`](./fixtures/bifrost/partial-stream-report.json).
 
 A second real case has the same shape on the side of the provider: a large
-event of the Responses stream is cut in the middle of its JSON and the header
-of the next event is written onto the same line. The gateway cannot read the
-answer and returns `502 provider closed the stream before sending a completion
-marker`; the plugin records the attempt as `PARTIAL_STREAM` with the error
-class `network` and no token.
+event of the native Responses stream is cut in the middle of its JSON and the
+header of the next event is written into the incomplete event. Bifrost
+correctly rejects that event instead of fabricating a completion. The managed
+Codex route avoids the defect through the Responses-to-Chat adapter described
+above; native non-streaming Responses remains enabled.
 
 **Performance and graceful shutdown.** With the local two-instance stub and the
 embedded hook, 200 requests at concurrency 20 completed with zero errors at
@@ -498,36 +513,18 @@ embedded hook, 200 requests at concurrency 20 completed with zero errors at
 exited 0, and it was not OOM-killed. Evidence:
 [`performance-report.json`](./fixtures/bifrost/performance-report.json).
 
-**Published image.** The static image of this pull request was pushed to a
-temporary external registry and pulled back by digest:
-`sha256:64d03bf30b435e25025eda0128bc437d251e3f40cf53c0ec4cbc5a06af87b70d`
-(the tag `ttl.sh/quota-router-bifrost-168c:24h`, pushed at 2026-12-11T16:19).
-That digest is the manifest of the local image `bifrost-static-spike:v2.9.0` of
-the same build, so the local build and the published digest are one image. The
-build installs pinned package versions from the digest-pinned base images and
-does not upgrade packages at build time, and the embedded hook tests run inside
-the image build. The push used a second temporary `ttl.sh` name because the
-first repository stopped accepting the upload with registry timeouts. GHCR
-rejected the push because the available token lacks `write:packages`. Evidence:
-[`image-publish.json`](./fixtures/bifrost/image-publish.json).
+**Tested image.** The current source was built as
+`bifrost-static-spike:v2.9.0-168f`, local digest
+`sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167`.
+The image contains one-shot consumption and the usage-event fix for successful
+attempts without provider-reported counts. The embedded hook tests ran during
+the build, and the complete Codex CLI E2E above ran against this exact digest.
+Evidence: [`image-publish.json`](./fixtures/bifrost/image-publish.json).
 
-The full Codex CLI -> Codex Router -> Bifrost -> CommandCode run was **not**
-executed against that published digest: it ran against the later local build
-`bifrost-static-spike:v2.9.0-168c`
-(`sha256:b0fe9a4a7e0398aa09041f72822b91d5fecb84dc745ddbf93a21dd140b4d9ba6`),
-which is the digest the end-to-end report names. The published digest is
-therefore not proven by the end-to-end run.
-
-The source changed after that publication: the decision is consumed by the
-Controller before the dispatch (see
-[Decision reuse semantics](#decision-reuse-semantics)), and the published
-digest does not contain that change. It must not be used to run traffic. The
-image of the current source is a local build
-(`sha256:0a63a747ad03a84fa959cb8fe6ec3a28be8f62bffef22d89b67ce1e65598342e`),
-whose embedded hook tests pass inside the build. The permanent publication,
-with provenance and a
-pull-by-digest contract in the project registry, stays an open rollout gate
-(#180) and is not resolved by this pull request.
+The image is not published to a permanent registry. Publication with
+provenance and a pull-by-digest contract stays the separate #180 rollout gate.
+The full E2E evidence therefore names a local digest, not an earlier temporary
+registry publication.
 
 ## Rollout
 
@@ -535,9 +532,9 @@ Production is not changed by this ADR. The rollout sequence is:
 
 1. **Keep LiteLLM as the production gateway.** Manual routing remains the safe
    default. LiteLLM is the rollback path.
-2. **Full Codex E2E gate.** The per-dispatch hook and real CommandCode path are
-   proven. The remaining integration work is to upstream the hook, then run
-   parallel sessions, tool continuation, streaming, cancellation, no direct
+2. **Full Codex E2E gate.** The per-dispatch hook and the complete streaming
+   Codex path are proven. The remaining rollout work is to upstream the hook,
+   then exercise parallel sessions, tool continuation, cancellation, no direct
    bypass, no hidden retries/fallback and a performance/resource comparison
    against LiteLLM.
 3. **Generated configuration.** Generate/check Bifrost provider/model instances
@@ -567,9 +564,9 @@ Production is not changed by this ADR. The rollout sequence is:
 | Cross-provider fallback disabled for managed requests | **PASS** | Fallback request reaches only instance A; upstream saw `fallbacks: null` |
 | Decision reuse semantics defined | **PASS** | The decision is consumed by the Controller before the dispatch: the replay of a decision is refused and the provider is called exactly once, the concurrent dispatches of one decision have exactly one winner, and an ambiguous consumption is refused without a provider call |
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
-| Codex CLI -> Codex Router -> Bifrost -> CommandCode transport | **PASS** | Pre-issued transport proof and per-dispatch dynamic-hook proof both succeeded against real CommandCode |
+| Full Codex CLI -> Codex Router -> Bifrost -> CommandCode E2E | **PASS** | Codex CLI exited 0 and received `PONG`; one Controller decision and consumption, one provider call, one `SUCCESS/complete` usage row, and a refused replay with no additional provider call |
 | Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Published immutable image digest | **PARTIAL** | A digest of the source of this pull request was published and pulled back by digest at `ttl.sh` (`image-publish.json`), but it predates the one-shot consumption and the full end-to-end run was executed against a local build, so the permanent project-registry publish of the current source is still open (#180) and blocked by the missing `write:packages` scope |
+| Tested immutable image digest | **PASS for the local build; publication remains separate** | `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` is the exact image used by the passing full E2E; permanent registry publication remains the #180 gate |
 | Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
 | Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |
@@ -582,7 +579,9 @@ Production is not changed by this ADR. The rollout sequence is:
   API.
 - Real CommandCode 429 was not re-triggered; the existing LiteLLM baseline fixture is used.
 - Performance under the real provider and realistic concurrency; the local-double gate passed, but real-provider performance is still unmeasured.
-- A published production static image in the project registry with a permanent digest. The `ttl.sh` digest is temporary.
+- A production static image published in the project registry with provenance
+  and a pull-by-digest contract. The tested image is a local build; publication
+  remains #180.
 - A supported upstream Bifrost embedded-hook API (the current spike uses a small
   build-time patch).
 - A combined deployment where both the Go agent and the gateway report for the same attempt. The single-writer rule keeps the two paths disjoint.

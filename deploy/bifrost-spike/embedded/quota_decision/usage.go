@@ -49,13 +49,11 @@ const (
 //     attempt stays unrecorded on the Controller side and the loss is written
 //     to the gateway log.
 //
-// Not every attempt produces an event. A successful attempt that is not a
-// stream and that carries no usage of the provider has nothing to account
-// for, so it produces no event at all and no count is invented. A stream
-// attempt stays observable even without counts, because the end of a stream
-// and its interruption are information that only the event carries. A failed
-// attempt stays observable for the same reason: its outcome and its error
-// class are the information of the event.
+// Every provider attempt produces an event. Missing provider usage leaves the
+// token counts and their provenance out of the event; it does not suppress the
+// attempt and does not become a zero. A stream attempt and a failed attempt
+// carry the same kind of information: their outcome and stream state describe
+// what happened even when the provider reported no counts.
 //
 // The delivery runs on its own bounded timeout and not on the context of the
 // inference, so a cancelled request still reports the usage that the provider
@@ -78,13 +76,6 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		return
 	}
 	prompt, completion := extractUsage(resp)
-	if bifrostErr == nil && !streaming && prompt == nil {
-		// A successful attempt of a request that is not a stream and that the
-		// provider reported without any usage has nothing to account for. The
-		// event is not sent, so that the Controller does not hold a row of an
-		// attempt without counts, and no count is invented.
-		return
-	}
 
 	attemptNo := attempt(ctx)
 	// The attempt is reserved before the delivery starts: two concurrent
@@ -286,8 +277,8 @@ func wireType(err *schemas.BifrostError) string {
 }
 
 // isStreamingRequest reports whether the attempt belongs to a streaming
-// request. A stream is observable even without counts, because the end of it
-// and its interruption are information that only the event carries.
+// request. The event records the end of the stream and its interruption even
+// when the provider reported no counts.
 func isStreamingRequest(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) bool {
 	if resp != nil {
 		if resp.ResponsesStreamResponse != nil {
