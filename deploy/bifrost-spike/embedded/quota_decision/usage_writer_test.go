@@ -2,6 +2,7 @@ package quota_decision
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/importer"
@@ -85,6 +86,13 @@ type packageAnalysis struct {
 // declarations reach the surface of net/http. The whole package is read at
 // once: a type of one file that carries a client of net/http is a writer in
 // the file that uses it, and a file that is read alone cannot say it.
+//
+// The analysis sees every reference of the package that resolves to a
+// function of the surface of net/http, and every dispatch through an
+// interface that a client or a transport of net/http satisfies. A request
+// that leaves the package through a value of a function type that the package
+// does not build itself is not seen; the package does not build one, and the
+// imports of the package are the list of the ways out of the process.
 func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 	names := make([]string, 0, len(sources))
 	for name := range sources {
@@ -126,8 +134,13 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 	if err != nil {
 		return nil, err
 	}
+	importer := &analysisImporter{lookup: lookup}
+	httpTypes, err := loadHTTPTypes(importer)
+	if err != nil {
+		return nil, err
+	}
 	conf := types.Config{
-		Importer: &analysisImporter{lookup: lookup},
+		Importer: importer,
 		// The errors of the package are collected and looked at by the caller:
 		// the analysis does not claim to be complete while a name of the
 		// package is not resolved.
@@ -148,7 +161,7 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 				ast.Inspect(decl, func(node ast.Node) bool {
 					switch typed := node.(type) {
 					case *ast.SelectorExpr, *ast.Ident:
-						if reachesHTTP(node, info) {
+						if reachesHTTP(node, info, httpTypes) {
 							analysis.packageLevel[name] = true
 						}
 					case *ast.CallExpr:
@@ -166,7 +179,7 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 			ast.Inspect(fn, func(node ast.Node) bool {
 				switch node.(type) {
 				case *ast.SelectorExpr, *ast.Ident:
-					if reachesHTTP(node, info) {
+					if reachesHTTP(node, info, httpTypes) {
 						analysis.httpCallers[key] = true
 						analysis.httpPlaces[key] = append(analysis.httpPlaces[key], fset.Position(node.Pos()).String())
 					}
@@ -191,12 +204,17 @@ func analyzePackage(sources map[string][]byte) (*packageAnalysis, error) {
 
 // reachesHTTP reports whether an expression reaches the surface of net/http.
 // The name is resolved to the object it really is, so a method of another
-// package with the same name is not a writer.
-func reachesHTTP(node ast.Node, info *types.Info) bool {
+// package with the same name is not a writer. A call that goes through an
+// interface is seen as well: an interface that an HTTP client satisfies can
+// carry a request of net/http, and the analysis cannot tell which one it is.
+func reachesHTTP(node ast.Node, info *types.Info, http *httpTypes) bool {
 	var obj types.Object
 	switch typed := node.(type) {
 	case *ast.SelectorExpr:
-		obj = info.Uses[typed.Sel]
+		if isHTTPFunc(info.Uses[typed.Sel]) {
+			return true
+		}
+		return dispatchThroughInterface(typed, info, http)
 	case *ast.Ident:
 		// A dot import brings the names of net/http into the file without
 		// a selector, so the bare names are resolved as well.
@@ -205,6 +223,75 @@ func reachesHTTP(node ast.Node, info *types.Info) bool {
 		return false
 	}
 	return isHTTPFunc(obj)
+}
+
+// httpTypes holds the types of net/http that can carry a request. A client
+// and a transport are the two ways out of the process that the analysis knows
+// of.
+type httpTypes struct {
+	implementations []types.Type
+}
+
+// loadHTTPTypes reads the types of net/http that carry a request.
+func loadHTTPTypes(imp types.Importer) (*httpTypes, error) {
+	pkg, err := imp.Import("net/http")
+	if err != nil {
+		return nil, fmt.Errorf("the types of net/http are not available: %w", err)
+	}
+	known := &httpTypes{}
+	for _, name := range []string{"Client", "Transport"} {
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			return nil, fmt.Errorf("net/http has no %s", name)
+		}
+		named, ok := obj.Type().(*types.Named)
+		if !ok {
+			return nil, fmt.Errorf("the type of net/http.%s is not a named type", name)
+		}
+		known.implementations = append(known.implementations, types.NewPointer(named))
+	}
+	return known, nil
+}
+
+// dispatchThroughInterface reports whether a call goes through an interface
+// that an HTTP client satisfies. The interface hides the client of net/http
+// from the name of the method, but the type of the interface says whether a
+// client of net/http can be behind it.
+func dispatchThroughInterface(sel *ast.SelectorExpr, info *types.Info, http *httpTypes) bool {
+	if http == nil {
+		return false
+	}
+	fn, ok := info.Uses[sel.Sel].(*types.Func)
+	if !ok || !httpSurface[fn.Name()] {
+		return false
+	}
+	receiver := info.Types[sel.X].Type
+	if receiver == nil {
+		return false
+	}
+	iface := interfaceOf(receiver)
+	if iface == nil {
+		return false
+	}
+	for _, implementation := range http.implementations {
+		if types.Implements(implementation, iface) {
+			return true
+		}
+	}
+	return false
+}
+
+// interfaceOf returns the interface of a type, if it has one. The
+// constraint of a type parameter is an interface as well.
+func interfaceOf(typ types.Type) *types.Interface {
+	if param, ok := typ.(*types.TypeParam); ok {
+		typ = param.Constraint()
+	}
+	iface, ok := typ.Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	return iface
 }
 
 // unresolvedCall reports whether the target of a call could not be resolved.
@@ -283,11 +370,11 @@ func (l *exportLookup) Open(path string) (io.ReadCloser, error) {
 	file, ok := l.files[path]
 	if !ok {
 		// A package that the module does not depend on is asked for on its own.
-		out, err := exec.Command("go", "list", "-export", "-f", "{{.Export}}", path).Output()
+		found, err := listPackages(false, path)
 		if err != nil {
 			return nil, fmt.Errorf("the compiled form of %s is not available: %w", path, err)
 		}
-		file = strings.TrimSpace(string(out))
+		file = found[path]
 		if file == "" {
 			return nil, fmt.Errorf("the compiled form of %s is not available", path)
 		}
@@ -302,21 +389,70 @@ var (
 	exportFilesErr  error
 )
 
+// listedPackage is what the toolchain says about a package.
+type listedPackage struct {
+	ImportPath string
+	Export     string
+}
+
+// listPackages asks the toolchain for the compiled form of the packages. The
+// answer is read as JSON, so a path with a space in it is read as it is.
+func listPackages(withDeps bool, patterns ...string) (map[string]string, error) {
+	dir, err := moduleDir()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"list", "-export", "-json"}
+	if withDeps {
+		args = append(args, "-deps")
+	}
+	args = append(args, patterns...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("the toolchain does not know the packages: %w", err)
+	}
+	files := map[string]string{}
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var listed listedPackage
+		if err := decoder.Decode(&listed); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("the answer of the toolchain is not readable: %w", err)
+		}
+		if listed.Export != "" {
+			files[listed.ImportPath] = listed.Export
+		}
+	}
+	return files, nil
+}
+
+// moduleDir returns the directory of the module the test runs in. The
+// toolchain is asked in that directory, so the answer does not depend on the
+// directory the test happens to start in.
+func moduleDir() (string, error) {
+	out, err := exec.Command("go", "env", "GOMOD").Output()
+	if err != nil {
+		return "", fmt.Errorf("the module of the test is not known: %w", err)
+	}
+	path := strings.TrimSpace(string(out))
+	if path == "" || path == "off" {
+		return "", fmt.Errorf("the module of the test is not known")
+	}
+	return filepath.Dir(path), nil
+}
+
 // compiledPackages returns the compiled form of every package the module depends
 // on. It is read once for the whole test binary.
 func compiledPackages() (*exportLookup, error) {
 	exportFilesOnce.Do(func() {
-		out, err := exec.Command("go", "list", "-export", "-deps", "-f", "{{.ImportPath}} {{.Export}}", "./...").Output()
+		files, err := listPackages(true, "./...")
 		if err != nil {
 			exportFilesErr = fmt.Errorf("the compiled form of the dependencies is not available: %w", err)
 			return
-		}
-		files := map[string]string{}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			parts := strings.Fields(line)
-			if len(parts) == 2 && parts[1] != "" {
-				files[parts[0]] = parts[1]
-			}
 		}
 		exportFilesMap = files
 	})
@@ -442,6 +578,18 @@ func writer() { _, _ = Post("http://example", "application/json", nil) }`,
 		"dot import of a client method": `package p
 import . "net/http"
 func writer() { c := &Client{}; _, _ = c.Post("http://example", "application/json", nil) }`,
+		"an interface of a client": `package p
+import "net/http"
+type sender interface { Do(*http.Request) (*http.Response, error) }
+func writer() { var s sender = http.DefaultClient; _, _ = s.Do(nil) }`,
+		"an interface of a transport": `package p
+import "net/http"
+type sender interface { RoundTrip(*http.Request) (*http.Response, error) }
+func writer() { var s sender = http.DefaultTransport; _, _ = s.RoundTrip(nil) }`,
+		"a method value of an interface": `package p
+import "net/http"
+type sender interface { Do(*http.Request) (*http.Response, error) }
+func writer() { var s sender = http.DefaultClient; send := s.Do; _, _ = send(nil) }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -474,6 +622,9 @@ func writer() { var c client; _ = c.Post("http://example") }`,
 		"a function of another package": `package p
 import "net/url"
 func writer() { _, _ = url.Parse("http://example") }`,
+		"an interface that no client satisfies": `package p
+type sender interface { Send(string) error }
+func writer() { var s sender; _ = s.Send("http://example") }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -686,22 +837,52 @@ func TestTheProductionPackageHasTheExpectedShape(t *testing.T) {
 func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 	sources := productionSources(t)
 
-	shape := map[string]func(map[string][]byte){
-		"a writer that is added": func(s map[string][]byte) {
-			s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
+	shape := []mutation{
+		{
+			name: "a writer that is added",
+			apply: func(s map[string][]byte) error {
+				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extraWriter() { _, _ = http.Get(\"http://example\") }\n")...)
+				return nil
+			},
 		},
-		"a writer that is taken away": func(s map[string][]byte) {
-			s["plugin.go"] = bytes.Replace(s["plugin.go"], []byte("http.NewRequestWithContext(usageCtx"), []byte("buildRequest(usageCtx"), 1)
-			s["plugin.go"] = bytes.Replace(s["plugin.go"], []byte("p.usageHTTPClient().Do(req)"), []byte("sendRequest(req)"), 1)
+		{
+			name: "a writer that is taken away",
+			apply: func(s map[string][]byte) error {
+				if err := replaceIn(s, "plugin.go", "http.NewRequestWithContext(usageCtx", "buildRequest(usageCtx"); err != nil {
+					return err
+				}
+				return replaceIn(s, "plugin.go", "p.usageHTTPClient().Do(req)", "sendRequest(req)")
+			},
 		},
-		"a writer in another file": func(s map[string][]byte) {
-			s["other.go"] = []byte("package quota_decision\n\nimport \"net/http\"\n\nfunc extra() { _, _ = http.Get(\"http://example\") }\n")
+		{
+			name: "a writer in another file",
+			apply: func(s map[string][]byte) error {
+				s["other.go"] = []byte("package quota_decision\n\nimport \"net/http\"\n\nfunc extra() { _, _ = http.Get(\"http://example\") }\n")
+				return nil
+			},
+		},
+		{
+			name:       "a reader that is added",
+			onlyReader: true,
+			apply: func(s map[string][]byte) error {
+				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc (p *Plugin) extraReader() { _ = p.cfg.UsageURL }\n")...)
+				return nil
+			},
+		},
+		{
+			name:       "a reader that is taken away",
+			onlyReader: true,
+			apply: func(s map[string][]byte) error {
+				return replaceIn(s, "plugin.go", "p.cfg.UsageURL", "p.cfg.Endpoint")
+			},
 		},
 	}
-	for name, mutate := range shape {
-		t.Run(name, func(t *testing.T) {
+	for _, changed := range shape {
+		t.Run(changed.name, func(t *testing.T) {
 			mutated := copySources(sources)
-			mutate(mutated)
+			if err := changed.apply(mutated); err != nil {
+				t.Fatalf("the change of the package was not made: %v", err)
+			}
 			analysis, err := analyzePackage(mutated)
 			if err != nil {
 				t.Fatalf("read the package: %v", err)
@@ -709,21 +890,39 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			if shapeError(analysis) == nil {
 				t.Fatal("the analysis did not see the change of the package")
 			}
+			if changed.onlyReader {
+				// The change is in the readers alone: the writers of the package
+				// are the same, so the check that failed is the one of the
+				// readers.
+				if got := sortedKeys(analysis.httpCallers); !equalStrings(got, productionWriters) {
+					t.Fatalf("the change touched the writers %v, want %v", got, productionWriters)
+				}
+			}
 		})
 	}
 
-	completeness := map[string]func(map[string][]byte){
-		"a request outside of a function": func(s map[string][]byte) {
-			s["plugin.go"] = append(s["plugin.go"], []byte("\nvar send = http.DefaultClient.Do\n")...)
+	completeness := []mutation{
+		{
+			name: "a request outside of a function",
+			apply: func(s map[string][]byte) error {
+				s["plugin.go"] = append(s["plugin.go"], []byte("\nvar send = http.DefaultClient.Do\n")...)
+				return nil
+			},
 		},
-		"a call that cannot be resolved": func(s map[string][]byte) {
-			s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
+		{
+			name: "a call that cannot be resolved",
+			apply: func(s map[string][]byte) error {
+				s["plugin.go"] = append(s["plugin.go"], []byte("\nfunc extra() { var c unknownClient; _, _ = c.Post(\"http://example\") }\n")...)
+				return nil
+			},
 		},
 	}
-	for name, mutate := range completeness {
-		t.Run(name, func(t *testing.T) {
+	for _, changed := range completeness {
+		t.Run(changed.name, func(t *testing.T) {
 			mutated := copySources(sources)
-			mutate(mutated)
+			if err := changed.apply(mutated); err != nil {
+				t.Fatalf("the change of the package was not made: %v", err)
+			}
 			analysis, err := analyzePackage(mutated)
 			if err != nil {
 				t.Fatalf("read the package: %v", err)
@@ -733,6 +932,31 @@ func TestTheUsageWriterAnalysisSeesEveryChangeOfThePackage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mutation is a change of the production package that the checks have to see.
+// The change says whether it was made, so a mutation that does not reach the
+// source it names cannot pass as a proof.
+type mutation struct {
+	name string
+	// onlyReader says that the change is in the readers of the usage endpoint
+	// alone.
+	onlyReader bool
+	apply      func(map[string][]byte) error
+}
+
+// replaceIn changes the source of a file and says whether the change was
+// made.
+func replaceIn(sources map[string][]byte, file, old, replacement string) error {
+	data, ok := sources[file]
+	if !ok {
+		return fmt.Errorf("the package has no file %s", file)
+	}
+	if !bytes.Contains(data, []byte(old)) {
+		return fmt.Errorf("%s does not carry %q", file, old)
+	}
+	sources[file] = bytes.Replace(data, []byte(old), []byte(replacement), 1)
+	return nil
 }
 
 // productionSources reads the sources of the embedded module.
