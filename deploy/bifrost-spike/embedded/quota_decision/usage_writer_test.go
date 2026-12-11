@@ -95,7 +95,7 @@ func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 		case *ast.FuncDecl:
 			ast.Inspect(typed, func(node ast.Node) bool {
 				if isHTTPSurface(node) {
-					callers[typed.Name.Name] = true
+					callers[declarationKey(name, typed)] = true
 				}
 				return true
 			})
@@ -111,6 +111,25 @@ func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 		}
 	}
 	return callers, packageLevel, nil
+}
+
+// declarationKey is the identity of a declaration: the file it lives in and
+// the receiver it belongs to. A method that carries the name of a function is
+// another declaration, so an extra writer cannot hide behind a name.
+func declarationKey(file string, decl *ast.FuncDecl) string {
+	key := file + ":"
+	if decl.Recv != nil && len(decl.Recv.List) > 0 {
+		receiver := ""
+		if expr, ok := decl.Recv.List[0].Type.(*ast.StarExpr); ok {
+			if ident, ok := expr.X.(*ast.Ident); ok {
+				receiver = "(*" + ident.Name + ")."
+			}
+		} else if ident, ok := decl.Recv.List[0].Type.(*ast.Ident); ok {
+			receiver = ident.Name + "."
+		}
+		key += receiver
+	}
+	return key + decl.Name.Name
 }
 
 // moduleStubImporter resolves the standard library from its source and every
@@ -188,7 +207,7 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 				// Every mention of the usage endpoint is counted, no matter how
 				// the field is reached.
 				if sel, ok := node.(*ast.SelectorExpr); ok && sel.Sel.Name == "UsageURL" {
-					usageCallers[fn.Name.Name] = true
+					usageCallers[declarationKey(file, fn)] = true
 				}
 				return true
 			})
@@ -205,10 +224,10 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 		}
 	}
 
-	// The functions of the module that send an HTTP request: the decision
+	// The declarations of the module that send an HTTP request: the decision
 	// lookup and the usage delivery. A second writer would have to be one of
-	// them.
-	wantHTTPCallers := []string{"fetch", "postUsage"}
+	// them, and it is counted by its own declaration, not by its name.
+	wantHTTPCallers := []string{"plugin.go:(*Plugin).fetch", "plugin.go:(*Plugin).postUsage"}
 	if got := sortedKeys(httpCallers); !equalStrings(got, wantHTTPCallers) {
 		t.Fatalf("the functions that talk HTTP are %v, want %v", got, wantHTTPCallers)
 	}
@@ -238,7 +257,7 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 
 	// The usage endpoint is read by the writer and by the configuration of
 	// the plugin, and by nothing else.
-	wantUsageCallers := []string{"Init", "postUsage", "reportUsage"}
+	wantUsageCallers := []string{"plugin.go:(*Plugin).postUsage", "plugin.go:(*Plugin).reportUsage", "plugin.go:Init"}
 	if got := sortedKeys(usageCallers); !equalStrings(got, wantUsageCallers) {
 		t.Fatalf("the functions that read the usage endpoint are %v, want %v", got, wantUsageCallers)
 	}
@@ -289,7 +308,7 @@ func writer() { c := &Client{}; _, _ = c.Post("http://example", "application/jso
 			if err != nil {
 				t.Fatalf("parse the fixture: %v", err)
 			}
-			if !callers["writer"] && !packageLevel {
+			if !callers["fixture.go:writer"] && !packageLevel {
 				t.Fatal("the analysis did not see the HTTP call of the fixture")
 			}
 		})
@@ -318,10 +337,31 @@ func writer() { _, _ = url.Parse("http://example") }`,
 			if err != nil {
 				t.Fatalf("parse the fixture: %v", err)
 			}
-			if callers["writer"] || packageLevel {
+			if callers["fixture.go:writer"] || packageLevel {
 				t.Fatal("the analysis took a name of another package for a writer")
 			}
 		})
+	}
+}
+
+// A writer is counted by its own declaration: a method that carries the name
+// of a writer is a second writer, and the check has to see it.
+func TestTheUsageWriterAnalysisCountsEveryDeclaration(t *testing.T) {
+	src := `package p
+import "net/http"
+func fetch() { _, _ = http.Post("http://example", "application/json", nil) }
+type Plugin struct{}
+func (p *Plugin) fetch() { _, _ = http.Post("http://example", "application/json", nil) }`
+	callers, packageLevel, err := httpCallSites("plugin.go", []byte(src))
+	if err != nil {
+		t.Fatalf("parse the fixture: %v", err)
+	}
+	if packageLevel {
+		t.Fatal("the fixture declares a writer outside of a function")
+	}
+	want := []string{"plugin.go:(*Plugin).fetch", "plugin.go:fetch"}
+	if got := sortedKeys(callers); !equalStrings(got, want) {
+		t.Fatalf("the writers are %v, want %v", got, want)
 	}
 }
 
