@@ -481,21 +481,43 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 
 // An attempt whose provider reported no usage is an attempt without counts:
 // the plugin does not carry the counts of another attempt into it and does
-// not invent any.
+// not invent any. The attempt follows one that had usage, so a count of one
+// attempt cannot leak into the next one.
 func TestAnAttemptWithoutProviderUsageCarriesNoCounts(t *testing.T) {
-	var last map[string]any
+	var mu sync.Mutex
+	var payloads []map[string]any
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&last)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		payloads = append(payloads, payload)
+		mu.Unlock()
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := usageContext()
+	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 1)
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
-	if last["request_id"] != "req-1" || last["attempt"] != float64(1) {
-		t.Fatalf("usage payload = %#v", last)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("usage events = %d, want 2", len(payloads))
+	}
+	first, second := payloads[0], payloads[1]
+	if first["request_id"] != "req-1" || first["attempt"] != float64(1) {
+		t.Fatalf("the first attempt = %#v", first)
+	}
+	if first["input_tokens"] != float64(7) || first["output_tokens"] != float64(3) {
+		t.Fatalf("the usage of the first attempt = %#v", first)
+	}
+	if second["request_id"] != "req-1" || second["attempt"] != float64(2) {
+		t.Fatalf("the second attempt = %#v", second)
 	}
 	for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-		if _, ok := last[field]; ok {
-			t.Fatalf("the usage payload carries %s without a count: %#v", field, last)
+		if _, ok := second[field]; ok {
+			t.Fatalf("the usage payload carries %s without a count: %#v", field, second)
 		}
 	}
 }

@@ -24,6 +24,36 @@ var httpSurface = map[string]bool{
 	"RoundTrip": true, "NewRequest": true, "NewRequestWithContext": true,
 }
 
+// allowedImports is the list of the imports of the plugin. The plugin sends
+// its requests with net/http: a package that opens a socket, that brings
+// another client or that calls the system directly is not on the list and
+// has to be named here first.
+var allowedImports = map[string]bool{
+	"bytes": true, "context": true, "crypto/rand": true, "encoding/hex": true,
+	"encoding/json": true, "fmt": true, "io": true, "math": true,
+	"net/http": true, "net/url": true, "os": true, "strconv": true,
+	"strings": true, "sync": true, "time": true,
+	"github.com/maximhq/bifrost/core/schemas": true,
+}
+
+// isHTTPFunc reports whether an object is a function of net/http that belongs
+// to the surface that sends a request. The name is resolved to the function
+// it really is, so a method of another package with the same name is not a
+// writer.
+func isHTTPFunc(obj types.Object) bool {
+	if obj == nil {
+		return false
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil {
+		return false
+	}
+	if fn.Pkg().Path() != "net/http" {
+		return false
+	}
+	return httpSurface[fn.Name()]
+}
+
 // httpCallSites returns the functions of a file that send an HTTP request. The
 // analysis resolves every name to the function it really is: a writer is a
 // function of net/http, not a function that happens to carry the same name.
@@ -50,24 +80,15 @@ func httpCallSites(name string, src []byte) (map[string]bool, bool, error) {
 	callers := map[string]bool{}
 	packageLevel := false
 	isHTTPSurface := func(node ast.Node) bool {
-		sel, ok := node.(*ast.SelectorExpr)
-		if !ok {
-			return false
+		switch typed := node.(type) {
+		case *ast.SelectorExpr:
+			return isHTTPFunc(info.Uses[typed.Sel])
+		case *ast.Ident:
+			// A dot import brings the names of net/http into the file without
+			// a selector, so the bare names are resolved as well.
+			return isHTTPFunc(info.Uses[typed])
 		}
-		if !httpSurface[sel.Sel.Name] {
-			return false
-		}
-		// The name is resolved to the function it really is: the writer is a
-		// function of net/http, no matter which alias or receiver reaches it.
-		obj, ok := info.Uses[sel.Sel]
-		if !ok {
-			return false
-		}
-		fn, ok := obj.(*types.Func)
-		if !ok || fn.Pkg() == nil {
-			return false
-		}
-		return fn.Pkg().Path() == "net/http"
+		return false
 	}
 	for _, decl := range parsed.Decls {
 		switch typed := decl.(type) {
@@ -192,9 +213,10 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 		t.Fatalf("the functions that talk HTTP are %v, want %v", got, wantHTTPCallers)
 	}
 
-	// The package sends its requests with net/http and nothing else: it only
-	// imports the standard library and the types of the gateway. A dependency
-	// that brings another HTTP client would have to be named here first.
+	// The package sends its requests with net/http and nothing else. The
+	// imports of the package are an allowlist, so a second way out of the
+	// process (a raw socket, another client, a system call) has to be named
+	// here first.
 	for _, file := range files {
 		if strings.HasSuffix(file, "_test.go") {
 			continue
@@ -208,8 +230,8 @@ func TestTheEmbeddedModuleHasExactlyOneUsageWriter(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read the import %s: %v", imp.Path.Value, err)
 			}
-			if strings.Contains(strings.Split(path, "/")[0], ".") && path != "github.com/maximhq/bifrost/core/schemas" {
-				t.Fatalf("%s imports %s, which may bring another HTTP client", file, path)
+			if !allowedImports[path] {
+				t.Fatalf("%s imports %s, which is not on the list of the imports of the plugin", file, path)
 			}
 		}
 	}
@@ -254,6 +276,12 @@ func writer() { c := &http.Client{}; send := c.Do; _, _ = send(nil) }`,
 import "net/http"
 var send = http.DefaultClient.Do
 func writer() { _, _ = send(nil) }`,
+		"dot import": `package p
+import . "net/http"
+func writer() { _, _ = Post("http://example", "application/json", nil) }`,
+		"dot import of a client method": `package p
+import . "net/http"
+func writer() { c := &Client{}; _, _ = c.Post("http://example", "application/json", nil) }`,
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {
