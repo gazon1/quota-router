@@ -205,14 +205,13 @@ func TestUsageExtractionMatrix(t *testing.T) {
 		resp      *schemas.BifrostResponse
 		input     float64
 		output    float64
-		counted   bool
 		wantCalls int32
 	}{
 		{
 			name:    "chat completion",
 			request: schemas.ChatCompletionRequest,
 			resp:    &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 3}}},
-			input:   7, output: 3, counted: true,
+			input:   7, output: 3,
 			wantCalls: 1,
 		},
 		{
@@ -220,14 +219,14 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			request:   schemas.ChatCompletionStreamRequest,
 			streamEnd: true,
 			resp:      &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Object: "chat.completion.chunk", Usage: &schemas.BifrostLLMUsage{PromptTokens: 5, CompletionTokens: 9}}},
-			input:     5, output: 9, counted: true,
+			input:     5, output: 9,
 			wantCalls: 1,
 		},
 		{
 			name:    "responses",
 			request: schemas.ResponsesRequest,
 			resp:    &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 11, OutputTokens: 5}}},
-			input:   11, output: 5, counted: true,
+			input:   11, output: 5,
 			wantCalls: 1,
 		},
 		{
@@ -235,21 +234,19 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			request:   schemas.ResponsesStreamRequest,
 			streamEnd: true,
 			resp:      &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 13, OutputTokens: 2}}}},
-			input:     13, output: 2, counted: true,
+			input:     13, output: 2,
 			wantCalls: 1,
 		},
 		{
 			name:      "chat completion without usage",
 			request:   schemas.ChatCompletionRequest,
 			resp:      &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}},
-			counted:   false,
 			wantCalls: 0,
 		},
 		{
 			name:      "responses without usage",
 			request:   schemas.ResponsesRequest,
 			resp:      &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}},
-			counted:   false,
 			wantCalls: 0,
 		},
 	}
@@ -285,19 +282,11 @@ func TestUsageExtractionMatrix(t *testing.T) {
 			if last.get()["request_id"] != "req-1" || last.get()["attempt"] != float64(1) {
 				t.Fatalf("usage payload = %#v", last.get())
 			}
-			if tc.counted {
-				if last.get()["input_tokens"] != tc.input || last.get()["output_tokens"] != tc.output {
-					t.Fatalf("usage tokens = %#v", last.get())
-				}
-				if last.get()["input_provenance"] != "provider_reported" || last.get()["output_provenance"] != "provider_reported" {
-					t.Fatalf("usage provenance = %#v", last.get())
-				}
-				return
+			if last.get()["input_tokens"] != tc.input || last.get()["output_tokens"] != tc.output {
+				t.Fatalf("usage tokens = %#v", last.get())
 			}
-			for _, field := range []string{"input_tokens", "output_tokens", "input_provenance", "output_provenance"} {
-				if _, ok := last.get()[field]; ok {
-					t.Fatalf("the usage payload carries %s without a count: %#v", field, last.get())
-				}
+			if last.get()["input_provenance"] != "provider_reported" || last.get()["output_provenance"] != "provider_reported" {
+				t.Fatalf("usage provenance = %#v", last.get())
 			}
 		})
 	}
