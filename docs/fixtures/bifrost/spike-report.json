@@ -57,7 +57,7 @@
     ]
   },
   "fail_closed": {
-    "missing": {
+    "missing_identity": {
       "status": 403,
       "upstream_calls": 0
     },
@@ -72,7 +72,8 @@
     "mismatch": {
       "status": 403,
       "upstream_calls": 0
-    }
+    },
+    "semantics": "real dispatches through the static Bifrost gateway: the request without a decision identity and the refused decisions are answered by the gateway and the upstream stub counts zero provider calls, so no request reaches a provider without a decision"
   },
   "concurrent_ab": {
     "requests": 20,

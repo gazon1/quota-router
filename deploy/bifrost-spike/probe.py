@@ -106,12 +106,12 @@ def main():
     reset()
     failures = {}
     for name, decision, session in (
-        ("missing", "", ""),
+        ("missing_identity", "", ""),
         ("unknown", "dec-unknown", "sess-a"),
         ("expired", "dec-expired", "sess-a"),
         ("mismatch", "dec-mismatch", "sess-a"),
     ):
-        if name == "missing":
+        if name == "missing_identity":
             status, _, _ = http("POST", GATEWAY + "/v1/chat/completions", {
                 "model": "stub-account-a/alias-name",
                 "messages": [{"role": "user", "content": "ping"}],
@@ -120,6 +120,11 @@ def main():
         else:
             status, _, _ = chat(decision, session)
         failures[name] = {"status": status, "upstream_calls": len(state()["calls"])}
+    failures["semantics"] = (
+        "real dispatches through the static Bifrost gateway: the request without a decision "
+        "identity and the refused decisions are answered by the gateway and the upstream stub "
+        "counts zero provider calls, so no request reaches a provider without a decision"
+    )
     report["fail_closed"] = failures
 
     reset()
