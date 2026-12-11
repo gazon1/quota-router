@@ -96,7 +96,12 @@ func (s *Store) ConsumeRoutingDecision(ctx context.Context, decisionID, sessionI
 		if err != nil {
 			return fmt.Errorf("routing decision: %w", err)
 		}
-		if now.Sub(createdAt) > maxAge {
+		// A decision stamped in the future is refused as well as an expired
+		// one. The age of a decision is never negative, so a future stamp
+		// would pass the check below and let a decision nobody can prove to
+		// be fresh authorize a dispatch. The clocks of the two hosts have to
+		// agree: a decision that cannot be trusted is not consumed.
+		if createdAt.After(now) || now.Sub(createdAt) > maxAge {
 			return ErrDecisionStale
 		}
 		if derefString(row.SelectedDeployment) == "" && derefString(row.SelectedAlias) != "" {

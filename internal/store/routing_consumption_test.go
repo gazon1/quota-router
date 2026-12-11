@@ -86,6 +86,24 @@ func TestConsumeRoutingDecisionRefusesAStaleDecision(t *testing.T) {
 	assert.EqualValues(t, 0, count, "a refused consumption wrote a record")
 }
 
+// A decision stamped in the future is not fresh, it is unknown. The age of
+// such a decision is negative, so a check that only compares the age with
+// the window would accept it: the consumption endpoint has to refuse it on
+// its own, and the refusal writes no record.
+func TestConsumeRoutingDecisionRefusesAFutureDecision(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	future := time.Now().UTC().Add(time.Hour)
+	require.NoError(t, s.SaveRoutingDecision(ctx, decisionRecord(future, candidate("cc-coding", "commandcode", 1))), "SaveRoutingDecision")
+
+	_, err := s.ConsumeRoutingDecision(ctx, "dec-1", "sess-1", time.Hour)
+	assert.ErrorIs(t, err, ErrDecisionStale, "a decision of the future was consumed")
+
+	count, err := s.RoutingDecisionConsumptionCount(ctx)
+	require.NoError(t, err, "RoutingDecisionConsumptionCount")
+	assert.EqualValues(t, 0, count, "a refused consumption wrote a record")
+}
+
 // A decision that names an alias but no deployment identity cannot be
 // enforced by the gateway, so it is not consumed: consuming it would burn a
 // decision nobody could use.
