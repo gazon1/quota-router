@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -261,74 +262,99 @@ func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
 	}
 }
 
-// The gateway dispatch is exercised as it is: the hooks run first and the
-// upstream is only called when they let the request through. A request
-// without a decision identity must leave the upstream untouched.
-func TestRequestWithoutDecisionNeverReachesTheProvider(t *testing.T) {
+// The gateway is the one that dispatches: the plugin is registered in a real
+// Bifrost instance, the request goes through the real dispatch path, and the
+// provider is called only when the plugin lets the request through. A request
+// without a decision identity must leave the upstream untouched, and a
+// request with one must reach it exactly once.
+func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstreamCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
 	}))
 	defer upstream.Close()
 
 	var controllerCalls atomic.Int32
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		controllerCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(decisionDoc{
+			DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+			ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+		})
 	}))
 	defer controller.Close()
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),
 	}
 
-	// The gateway: the hooks decide whether the request is dispatched.
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
-		req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
-		if err := plugin.PreRequestHook(ctx, req); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		if shortCircuit != nil {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		// The dispatch: the request reaches the provider.
-		call, err := http.Post(upstream.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		_ = call.Body.Close()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer gateway.Close()
-
-	resp, err := gateway.Client().Post(gateway.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"placeholder"}`))
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("the gateway did not start: %v", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Fatal("the gateway dispatched a request without a decision")
+	defer instance.Shutdown()
+
+	// A request that carries a decision reaches the provider exactly once.
+	accepted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	accepted.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	if _, bifrostErr := instance.ChatCompletionRequest(accepted, chatRequest()); bifrostErr != nil {
+		t.Fatalf("the request with a decision failed: %v", bifrostErr)
 	}
-	if upstreamCalls.Load() != 0 {
-		t.Fatalf("the provider was called %d times for a request without a decision", upstreamCalls.Load())
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times for a request with a decision, want 1", upstreamCalls.Load())
 	}
-	if controllerCalls.Load() != 0 {
-		t.Fatalf("the Controller was asked %d times for a request without a decision", controllerCalls.Load())
+
+	// A request without a decision identity is refused by the gateway and
+	// never reaches the provider.
+	refused := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	refused.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{})
+	_, bifrostErr := instance.ChatCompletionRequest(refused, chatRequest())
+	if bifrostErr == nil {
+		t.Fatal("the gateway accepted a request without a decision")
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("the provider was called %d times for a request without a decision, want 1", upstreamCalls.Load())
+	}
+	if controllerCalls.Load() != 1 {
+		t.Fatalf("the Controller was asked %d times for a request without a decision, want 1", controllerCalls.Load())
+	}
+}
+
+// gatewayAccount is the account of the gateway in the test: one provider with
+// one key, and the address of the upstream that stands for it.
+type gatewayAccount struct{ baseURL string }
+
+func (a *gatewayAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpenAI}, nil
+}
+
+func (a *gatewayAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{Value: *schemas.NewSecretVar("test-key"), Models: []string{"*"}, Weight: 1.0}}, nil
+}
+
+func (a *gatewayAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: a.baseURL}}, nil
+}
+
+// chatRequest is the request the gateway sends in the test.
+func chatRequest() *schemas.BifrostChatRequest {
+	text := "hello"
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
 	}
 }
 
