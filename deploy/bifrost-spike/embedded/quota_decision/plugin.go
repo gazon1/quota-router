@@ -517,7 +517,9 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		if err != nil {
 			cancel()
 			if i+1 < attempts {
-				time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+				if !sleep(deadline, time.Duration(i+1)*50*time.Millisecond) {
+					return false, true
+				}
 				continue
 			}
 			return false, true
@@ -530,7 +532,9 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
 			if i+1 < attempts {
-				time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+				if !sleep(deadline, time.Duration(i+1)*50*time.Millisecond) {
+					return false, true
+				}
 				continue
 			}
 			return false, true
@@ -538,6 +542,19 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		return false, true
 	}
 	return false, true
+}
+
+// sleep waits for the backoff of a retry, but not past the deadline of the
+// delivery: the callback returns when the delivery is over, not later.
+func sleep(deadline context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-deadline.Done():
+		return false
+	}
 }
 
 // usageHTTPClient returns the client of the usage delivery. It is a copy
