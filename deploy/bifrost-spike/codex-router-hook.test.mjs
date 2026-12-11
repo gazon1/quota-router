@@ -274,3 +274,61 @@ test("a refused request never reaches the Controller or an upstream", async (t) 
   }
   assert.equal(calls, 0);
 });
+
+// The reference patch is the seam of the dispatch: it asks the hook before
+// the router calls the provider and hands the decision headers to the
+// upstream request. The patch is applied to the pinned upstream revision, so
+// the assertion is about the real dispatch path and not about a copy of it.
+test("the reference patch asks the hook before the upstream call of the pinned router", async (t) => {
+  const src = process.env.CODEX_ROUTER_SRC;
+  if (!src) {
+    t.skip("CODEX_ROUTER_SRC does not point at a Codex Router checkout");
+    return;
+  }
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtemp, mkdir, copyFile, readFile } = await import("node:fs/promises");
+
+  const patchTool = spawnSync("patch", ["--version"], { encoding: "utf8" });
+  if (patchTool.error) {
+    t.skip("patch is not installed");
+    return;
+  }
+
+  const dir = await mkdtemp(path.join(tmpdir(), "quota-patch-"));
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await copyFile(path.join(src, "src", "api-forwarder.mjs"), path.join(dir, "src", "api-forwarder.mjs"));
+  const patchText = await readFile(new URL("./codex-router-dynamic-hook.patch", import.meta.url), "utf8");
+
+  const applied = spawnSync("patch", ["-p1", "-d", dir], { input: patchText, encoding: "utf8" });
+  if (applied.status !== 0) {
+    t.Fatalf("the reference patch does not apply to the pinned revision: %s", applied.stderr || applied.stdout);
+  }
+
+  const patched = await readFile(path.join(dir, "src", "api-forwarder.mjs"), "utf8");
+  const hookAt = patched.indexOf("await acquireQuotaDecision(");
+  if (hookAt < 0) {
+    t.Fatal("the patched dispatch does not ask the hook");
+  }
+  const upstreamAt = patched.indexOf("requestGenericProvider(", hookAt);
+  if (upstreamAt < 0) {
+    t.Fatal("the patched dispatch does not call the provider");
+  }
+  if (hookAt > upstreamAt) {
+    t.Fatal("the patched dispatch calls the provider before it asks the hook");
+  }
+  // The refusal of the hook has to reach the client: the dispatch may not
+  // swallow the error of the hook between the hook and the provider.
+  const between = patched.slice(hookAt, upstreamAt);
+  if (/catch\s*\(/.test(between)) {
+    t.Fatal("the patched dispatch swallows the refusal of the hook");
+  }
+  if (!/quotaDecision\.headers/.test(patched)) {
+    t.Fatal("the patched dispatch does not hand the decision headers to the upstream request");
+  }
+
+  // The patched file has to be valid JavaScript.
+  const check = spawnSync(process.execPath, ["--check", path.join(dir, "src", "api-forwarder.mjs")], { encoding: "utf8" });
+  if (check.status !== 0) {
+    t.Fatalf("the patched dispatch does not parse: %s", check.stderr);
+  }
+});
