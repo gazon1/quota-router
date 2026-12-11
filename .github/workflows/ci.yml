@@ -33,7 +33,7 @@ jobs:
       - name: sqlc generate (pinned v1.31.1)
         run: go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
         env:
-          GOTOOLCHAIN: go1.27.4
+          GOTOOLCHAIN: go1.27.5
       - name: sqlc generated code is up to date
         run: test -z "$(git status --porcelain -- internal/store/sqlc)"
       - name: go test
@@ -43,7 +43,7 @@ jobs:
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
         env:
-          GOTOOLCHAIN: go1.27.4
+          GOTOOLCHAIN: go1.27.5
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
@@ -138,3 +138,38 @@ jobs:
           git clone --filter=blob:none https://github.com/duolahypercho/codex-router.git /tmp/codex-router
           git -C /tmp/codex-router checkout eb47686
           CODEX_ROUTER_SRC=/tmp/codex-router node --test deploy/bifrost-spike/codex-router-hook.test.mjs
+
+  ui:
+    # The operator UI is served from assets embedded in the Go binary, so the
+    # sources in web/ and the committed bundle in internal/server/static must
+    # stay in sync. This job rebuilds the UI and fails when the committed
+    # assets differ, which catches a React change that was never rebuilt.
+    # The smoke test then drives the real server and the real bundle in a
+    # browser, so a broken bundle fails the build instead of the operator.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the operator UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: The embedded assets match the build
+        # A difference means the committed bundle is stale: the React sources
+        # were changed without rebuilding what the server actually serves.
+        run: diff -ru web/dist internal/server/static
+      - name: Install the browser for the smoke test
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: The operator UI smoke test
+        working-directory: web
+        run: npm run test:e2e
