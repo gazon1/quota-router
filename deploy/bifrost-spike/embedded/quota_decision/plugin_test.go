@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -255,6 +256,10 @@ func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 	now := time.Now().UTC()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
+			if strings.HasSuffix(r.URL.Path, "/admit") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
+				return
+			}
 			answerConsumption(w, r, "stub-account-a/anything")
 			return
 		}
@@ -319,6 +324,10 @@ func TestPreLLMHookRefusesARequestThatIsNotBoundToTheDecision(t *testing.T) {
 	now := time.Now().UTC()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
+			if strings.HasSuffix(r.URL.Path, "/admit") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
+				return
+			}
 			answerConsumption(w, r, "stub-account-a/anything")
 			return
 		}

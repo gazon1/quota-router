@@ -68,6 +68,7 @@ type usageReport struct {
 	TTFTMS           *int64 `json:"ttft_ms"`
 	LatencyMS        *int64 `json:"latency_ms"`
 	DecisionID       string `json:"decision_id"`
+	AttemptID        string `json:"attempt_id"`
 	ObservedAt       string `json:"observed_at"`
 }
 
@@ -180,6 +181,7 @@ func (r usageReport) record(now time.Time) (store.UsageRecord, error) {
 		TTFTMS:             r.TTFTMS,
 		LatencyMS:          r.LatencyMS,
 		DecisionID:         strings.TrimSpace(r.DecisionID),
+		AdmissionAttemptID: strings.TrimSpace(r.AttemptID),
 		ObservedAt:         observedAt,
 		ObservedAtReported: observedAtReported,
 		ReceivedAt:         now,
@@ -311,6 +313,7 @@ type usageItem struct {
 	TTFTMS             *int64    `json:"ttft_ms,omitempty"`
 	LatencyMS          *int64    `json:"latency_ms,omitempty"`
 	DecisionID         string    `json:"decision_id,omitempty"`
+	AttemptID          string    `json:"attempt_id,omitempty"`
 	ObservedAt         time.Time `json:"observed_at"`
 	ObservedAtReported bool      `json:"observed_at_reported,omitempty"`
 	ReceivedAt         time.Time `json:"received_at"`
@@ -341,6 +344,7 @@ func usageItemFromRecord(rec store.UsageRecord) usageItem {
 		TTFTMS:             rec.TTFTMS,
 		LatencyMS:          rec.LatencyMS,
 		DecisionID:         rec.DecisionID,
+		AttemptID:          rec.AdmissionAttemptID,
 		ObservedAt:         rec.ObservedAt,
 		ObservedAtReported: rec.ObservedAtReported,
 		ReceivedAt:         rec.ReceivedAt,

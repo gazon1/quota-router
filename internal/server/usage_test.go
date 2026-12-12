@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -761,5 +762,40 @@ func TestUsageHistoryPreservesProvenanceForBothSources(t *testing.T) {
 			require.NotNil(t, item.LatencyMS)
 			assert.Equal(t, tc.latencyMS, *item.LatencyMS)
 		})
+	}
+}
+
+func TestUsageHistoryPublishesAdmissionAttemptID(t *testing.T) {
+	srv, st := newUsageHistoryServer(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	records := []store.UsageRecord{
+		{RequestID: "with-attempt", Attempt: 1, Provider: "commandcode", Source: "bifrost",
+			Outcome: store.OutcomeSuccess, AdmissionAttemptID: "attempt-123", ObservedAt: base},
+		{RequestID: "without-attempt", Attempt: 1, Provider: "commandcode", Source: "bifrost",
+			Outcome: store.OutcomeSuccess, ObservedAt: base.Add(time.Minute)},
+	}
+	for _, rec := range records {
+		require.NoError(t, st.SaveUsageRecord(ctx, rec), "SaveUsageRecord %s", rec.RequestID)
+	}
+
+	body := decodeUsageHistory(t, getUsage(t, srv, testToken, "/v1/usage"))
+	if len(body.Usage) != 2 {
+		t.Fatalf("usage len=%d", len(body.Usage))
+	}
+	byRequest := map[string]usageItem{}
+	for _, item := range body.Usage {
+		byRequest[item.RequestID] = item
+	}
+	if got := byRequest["with-attempt"].AttemptID; got != "attempt-123" {
+		t.Fatalf("attempt_id=%q", got)
+	}
+	if got := byRequest["without-attempt"].AttemptID; got != "" {
+		t.Fatalf("old record attempt_id=%q, want empty", got)
+	}
+
+	raw := getUsage(t, srv, testToken, "/v1/usage").Body.String()
+	if !bytes.Contains([]byte(raw), []byte(`"attempt_id":"attempt-123"`)) {
+		t.Fatalf("raw response missing attempt_id: %s", raw)
 	}
 }

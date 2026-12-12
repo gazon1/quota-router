@@ -25,6 +25,7 @@ import (
 	"github.com/gazon1/quota-router/internal/store"
 
 	"github.com/gazon1/quota-router/internal/aliasstate"
+	"github.com/gazon1/quota-router/internal/budget"
 )
 
 func main() {
@@ -164,6 +165,11 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		log.Error("alias state rehydration failed", "error", err)
 		return 1
 	}
+	budgetSvc, err := budget.NewService(cfg.BudgetPolicy(), st)
+	if err != nil {
+		log.Error("budget service unavailable", "error", err)
+		return 1
+	}
 	srv := server.New(log, server.Options{
 		Usage:          st,
 		AuthToken:      string(cfg.Auth.Token),
@@ -174,6 +180,7 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		Store:          st,
 		Metrics:        obs,
 		AliasPublisher: aliasPub,
+		BudgetService:  budgetSvc,
 	})
 	defer srv.Close()
 

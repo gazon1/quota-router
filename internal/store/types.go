@@ -293,6 +293,10 @@ type UsageRecord struct {
 	// reporter knows it. Routing history owns that record; this only references
 	// it, and an id that no decision claims is kept as reported.
 	DecisionID string
+	// AdmissionAttemptID is the admission attempt identity reported by the
+	// gateway, when it knows one. It is observational metadata and does not
+	// change the admission ledger.
+	AdmissionAttemptID string
 	// ObservedAt is when the source observed the attempt, in UTC.
 	ObservedAt time.Time
 	// ObservedAtReported records whether the reporter supplied the observation

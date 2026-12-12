@@ -330,6 +330,9 @@ func TestUsageMigrationDownKeepsFirstAttempts(t *testing.T) {
 		"0013_routing_selected_deployment.sql",
 		"0014_budget_admissions.sql",
 		"0015_routing_decision_consumptions.sql",
+		"0016_routing_decision_admission_claim.sql",
+		"0017_usage_admission_attempt.sql",
+		"0018_usage_admission_attempt_unique.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}

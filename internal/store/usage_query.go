@@ -56,7 +56,7 @@ const (
 // scanUsageRecord reads it.
 const usageColumns = `id, request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
 	input_tokens, input_provenance, output_tokens, output_provenance, source, outcome, error_class,
-	stream_state, ttft_ms, latency_ms, decision_id, observed_at, observed_at_reported, received_at`
+	stream_state, ttft_ms, latency_ms, decision_id, admission_attempt_id, observed_at, observed_at_reported, received_at`
 
 // scanUsageRecord reads one event row. A nullable column stays absent: it is
 // never turned into a zero or an empty string.
@@ -69,12 +69,13 @@ func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 		input, output                                        sql.NullInt64
 		ttft, latency                                        sql.NullInt64
 		decisionID                                           sql.NullString
+		admissionAttemptID                                   sql.NullString
 		observedAt, receivedAt                               string
 		observedAtReported                                   int
 	)
 	err := row.Scan(&u.ID, &requestID, &u.Attempt, &eventID, &u.SchemaVersion, &u.Provider, &model,
 		&taskClass, &routeSource, &input, &inputProv, &output, &outputProv, &u.Source, &u.Outcome,
-		&errorClass, &streamState, &ttft, &latency, &decisionID, &observedAt, &observedAtReported, &receivedAt)
+		&errorClass, &streamState, &ttft, &latency, &decisionID, &admissionAttemptID, &observedAt, &observedAtReported, &receivedAt)
 	if err != nil {
 		return UsageRecord{}, err
 	}
@@ -95,6 +96,7 @@ func scanUsageRecord(row interface{ Scan(...any) error }) (UsageRecord, error) {
 	u.TTFTMS = int64FromNull(&ttft)
 	u.LatencyMS = int64FromNull(&latency)
 	u.DecisionID = decisionID.String
+	u.AdmissionAttemptID = admissionAttemptID.String
 	u.ObservedAtReported = observedAtReported == 1
 	if u.ObservedAt, err = parseTS(observedAt); err != nil {
 		return UsageRecord{}, err

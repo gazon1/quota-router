@@ -80,15 +80,15 @@ func (s *Store) SaveUsageRecordInserted(ctx context.Context, u UsageRecord) (boo
 			`INSERT INTO usage_records
 			   (request_id, attempt, event_id, schema_version, provider, model, task_class, route_source,
 			    input_tokens, input_provenance, output_tokens, output_provenance, source, outcome, error_class,
-			    stream_state, ttft_ms, latency_ms, decision_id, observed_at, observed_at_reported, received_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			    stream_state, ttft_ms, latency_ms, decision_id, admission_attempt_id, observed_at, observed_at_reported, received_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (request_id, attempt) DO NOTHING`,
 			nullString(u.RequestID), u.Attempt, u.EventID, u.SchemaVersion,
 			u.Provider, nullString(u.Model), nullString(u.TaskClass), nullString(string(u.RouteSource)),
 			u.InputTokens, nullString(string(u.InputProvenance)),
 			u.OutputTokens, nullString(string(u.OutputProvenance)),
 			u.Source, u.Outcome, nullString(string(u.ErrorClass)), nullString(string(u.StreamState)),
-			u.TTFTMS, u.LatencyMS, nullString(u.DecisionID),
+			u.TTFTMS, u.LatencyMS, nullString(u.DecisionID), nullString(u.AdmissionAttemptID),
 			ts(u.ObservedAt), u.ObservedAtReported, ts(u.ReceivedAt))
 		if err != nil {
 			return classify(err)
@@ -220,6 +220,7 @@ func usageRecordFromRow(row sqlc.GetUsageRecordByIdentityRow) (UsageRecord, erro
 		TTFTMS:             row.TtftMs,
 		LatencyMS:          row.LatencyMs,
 		DecisionID:         derefString(row.DecisionID),
+		AdmissionAttemptID: derefString(row.AdmissionAttemptID),
 		ObservedAtReported: row.ObservedAtReported == 1,
 	}
 	var err error
@@ -314,6 +315,9 @@ func usageDiffs(existing, incoming UsageRecord, observedAtSet bool) []conflictDi
 	}
 	if existing.DecisionID != incoming.DecisionID {
 		add("decision_id", existing.DecisionID, incoming.DecisionID, "", "")
+	}
+	if existing.AdmissionAttemptID != incoming.AdmissionAttemptID {
+		add("admission_attempt_id", existing.AdmissionAttemptID, incoming.AdmissionAttemptID, "", "")
 	}
 	if observedAtSet {
 		if !existing.ObservedAt.Equal(incoming.ObservedAt) {

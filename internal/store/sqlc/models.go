@@ -108,10 +108,11 @@ type RoutingDecisionCandidate struct {
 }
 
 type RoutingDecisionConsumption struct {
-	DecisionID string
-	SessionID  string
-	ConsumedAt string
-	ExpiresAt  string
+	DecisionID         string
+	SessionID          string
+	ConsumedAt         string
+	ExpiresAt          string
+	AdmissionAttemptID *string
 }
 
 type SessionAffinity struct {
@@ -185,4 +186,5 @@ type UsageRecord struct {
 	ObservedAt         string
 	ObservedAtReported int64
 	ReceivedAt         string
+	AdmissionAttemptID *string
 }

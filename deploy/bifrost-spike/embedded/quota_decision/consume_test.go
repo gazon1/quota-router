@@ -76,6 +76,11 @@ func (c *fakeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if strings.HasSuffix(path, "/admit") {
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
+		return
+	}
 	var body struct {
 		SessionID string `json:"session_id"`
 	}
