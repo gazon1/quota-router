@@ -153,3 +153,180 @@ func TestAdmissionEndpointBudgetExhausted(t *testing.T) {
 	}
 }
 
+
+func TestAdmissionEndpointFailures(t *testing.T) {
+	t.Run("unauthorized", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-x/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":"a"}`))
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("bad token", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-x/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer wrong")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("missing consumer", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, false, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-x/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("missing budget", func(t *testing.T) {
+		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, false)
+		saveConsumedDecision(t, st, "dec-b", "sess-b", time.Minute)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-b/admit", bytes.NewBufferString(`{"session_id":"sess-b","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("unknown decision", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-x/admit", bytes.NewBufferString(`{"session_id":"sess-x","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("wrong session", func(t *testing.T) {
+		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		saveConsumedDecision(t, st, "dec-c", "sess-c", time.Minute)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-c/admit", bytes.NewBufferString(`{"session_id":"other","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("not consumed", func(t *testing.T) {
+		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		now := time.Now().UTC()
+		if err := st.SaveRoutingDecision(context.Background(), store.RoutingDecisionRecord{
+			DecisionID: "dec-d", PolicyVersion: "v1", SessionID: "sess-d",
+			SelectedProvider: "commandcode", SelectedDeployment: "commandcode-account-a/glyph:free",
+			Payload: "{}", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-d/admit", bytes.NewBufferString(`{"session_id":"sess-d","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		saveConsumedDecision(t, st, "dec-e", "sess-e", time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-e/admit", bytes.NewBufferString(`{"session_id":"sess-e","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("bad deployment", func(t *testing.T) {
+		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		now := time.Now().UTC()
+		if err := st.SaveRoutingDecision(context.Background(), store.RoutingDecisionRecord{
+			DecisionID: "dec-f", PolicyVersion: "v1", SessionID: "sess-f",
+			SelectedProvider: "commandcode", SelectedDeployment: "no-slash",
+			Payload: "{}", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ConsumeRoutingDecision(context.Background(), "dec-f", "sess-f", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-f/admit", bytes.NewBufferString(`{"session_id":"sess-f","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("empty session", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(`{"session_id":"","attempt_id":"a"}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("empty attempt", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":""}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("long ids", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		long := string(make([]byte, 300))
+		body := `{"session_id":"` + long + `","attempt_id":"a"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("malformed json", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(`{bad`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("unknown field", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":"a","extra":1}`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	t.Run("trailing data", func(t *testing.T) {
+		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-g/admit", bytes.NewBufferString(`{"session_id":"s","attempt_id":"a"} garbage`))
+		req.Header.Set("Authorization", "Bearer token")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+}

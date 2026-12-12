@@ -1162,17 +1162,6 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func parseDeploymentString(v string) (string, string, error) {
-	provider, model, ok := strings.Cut(strings.TrimSpace(v), "/")
-	if !ok || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" {
-		return "", "", fmt.Errorf("invalid deployment identity")
-	}
-	return strings.TrimSpace(provider), strings.TrimSpace(model), nil
-}
-
-
-
-// isAliasDecisionAdmitPath reports whether path names one request-scoped decision admission.
 func isAliasDecisionAdmitPath(path string) bool {
 	const prefix = "/v1/alias/decisions/"
 	rest := strings.TrimPrefix(path, prefix)
