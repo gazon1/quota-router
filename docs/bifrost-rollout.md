@@ -68,6 +68,14 @@ gateway configuration cannot reach a deployment.
    admission, the gateway still refuses the dispatch, but that admitted
    attempt remains charged by policy. This is visible in the refusal and is
    covered by the embedded-plugin tests.
+6. **Arming is asymmetric on filesystem errors.** A durable arm-intent marker
+   is written before the armed reservation. If it cannot be written or
+   flushed, the gateway does not call the provider. If the armed rewrite or
+   the removal of the intent marker fails, recovery treats the reservation as
+   uncertain and asks for an operator instead of emitting a usage event. A
+   filesystem that loses data after acknowledging its own `fsync` cannot be
+   repaired from the spool alone; that case is surfaced as a storage fault,
+   not claimed as durable success.
 
 ## The canary
 
@@ -166,14 +174,17 @@ LiteLLM and the Controller still answer. The result is written to
 statuses, the counts and the digests, and no prompt, no answer of the
 provider and no credential.
 
-Before the stop the script also writes a real armed `resv-*` record with the
-identity hash the gateway verifies. The report compares that record's name,
-payload identity and SHA-256 before and after the stop. The set of records is
-required to be non-empty, so two empty sets cannot pass as a rollback proof.
-After the checks against the stopped gateway, the script starts the gateway
-again on the same volume and waits for recovery to turn the reservation into
-exactly one `AMBIGUOUS` usage event for its recovery decision. The plain volume
-probe remains a separate check for the volume itself.
+Before the stop the script builds and runs the small
+`embedded/cmd/outbox-probe` binary. The binary imports the same
+`quota_decision` package as the gateway and calls the production `reserve()`
+and `arm()` path, so there is no second writer of the outbox format. The
+report compares the resulting `resv-*` record's name, payload identity and
+SHA-256 before and after the stop. The set of records is required to be
+non-empty, so two empty sets cannot pass as a rollback proof. After the checks
+against the stopped gateway, the script starts the gateway again on the same
+volume and waits for recovery to turn the reservation into exactly one
+`AMBIGUOUS` usage event for its recovery decision. The plain volume probe
+remains a separate check for the volume itself.
 
 The script is a test, not only a collector. Every acceptance condition of the
 canary is checked explicitly - the unauthorised request is refused with

@@ -1,6 +1,6 @@
 {
   "canary": {
-    "decision_id": "e8cb4bc7dfbb7cec7ed554ac",
+    "decision_id": "aca1f759fcc5d9d8b3b913ba",
     "health_of_the_gateway": "healthy",
     "inference_with_the_virtual_key": 429,
     "inference_without_the_virtual_key": 401,
@@ -20,8 +20,8 @@
       "reservations": 0,
       "storage_errors": 0,
       "uncertain": 0,
-      "updated_at": "2026-12-12T19:05:09Z",
-      "updated_at_unix": 1797102309
+      "updated_at": "2026-12-12T21:51:53Z",
+      "updated_at_unix": 1797112313
     },
     "usage_rows_of_the_canary": {
       "attempts": [
@@ -51,6 +51,7 @@
     "the recovery of the spool finished": true,
     "the reopened gateway recovers the outbox record": true,
     "the rollback record has a valid outbox identity": true,
+    "the rollback record was created by the production outbox writer": true,
     "the spool holds no dead letter": true,
     "the spool holds no file it could not read": true,
     "the spool holds no reservation": true,
@@ -74,12 +75,12 @@
     "files_of_the_spool_on_the_volume": 3,
     "files_of_the_volume_after_the_stop": [
       "canary-probe.json",
-      "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json",
+      "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json",
       "status.json"
     ],
     "files_of_the_volume_before_the_stop": [
       "canary-probe.json",
-      "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json",
+      "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json",
       "status.json"
     ],
     "gateway_after_the_stop": 0,
@@ -88,20 +89,20 @@
     "outbox_record": {
       "after_the_stop": {
         "attempt": 1,
-        "name": "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json",
-        "request_id": "canary-outbox-recovery-quota-router-canary-1092625-1797102233",
-        "sha256": "f5c67b94f251bc6aa8a0937d988d5ef6c25d4d9642967383830627a046694034",
+        "name": "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-1848760-1797112234",
+        "sha256": "0183a85870725584739752a6bbd7342536960b80b4d3d76975bddb6c314a95a2",
         "state": "armed"
       },
       "before_the_stop": {
         "attempt": 1,
-        "name": "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json",
-        "request_id": "canary-outbox-recovery-quota-router-canary-1092625-1797102233",
-        "sha256": "f5c67b94f251bc6aa8a0937d988d5ef6c25d4d9642967383830627a046694034",
+        "name": "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-1848760-1797112234",
+        "sha256": "0183a85870725584739752a6bbd7342536960b80b4d3d76975bddb6c314a95a2",
         "state": "armed"
       },
-      "copied_to_the_volume": 1,
-      "name": "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json",
+      "created_by_production_writer": 1,
+      "name": "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json",
       "recovered": 1,
       "recovered_usage": {
         "attempts": [
@@ -119,25 +120,25 @@
         "dead_letter_reasons": [],
         "delivered": 1,
         "healthy": true,
-        "last_delivery_at": "2026-12-12T19:05:40Z",
+        "last_delivery_at": "2026-12-12T21:52:19Z",
         "last_error": "",
         "pending": 0,
         "recovery_errors": 0,
         "reservations": 0,
         "storage_errors": 0,
         "uncertain": 0,
-        "updated_at": "2026-12-12T19:05:40Z",
-        "updated_at_unix": 1797102340
+        "updated_at": "2026-12-12T21:52:19Z",
+        "updated_at_unix": 1797112339
       }
     },
     "outcome_of_the_litellm_request": "refused_by_the_routing_contract",
     "probe_of_the_rollback": 1,
     "probe_of_the_rollback_after_the_stop": 1,
     "records_of_the_spool_after_the_stop": [
-      "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json"
+      "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json"
     ],
     "records_of_the_spool_before_the_stop": [
-      "resv-canary-outbox-recovery-quota-router-canary-1092625-1797102233-1-bf278ede.json"
+      "resv-canary-outbox-recovery-quota-router-canary-1848760-1797112234-1-88fb7e95.json"
     ]
   },
   "status": "passed",

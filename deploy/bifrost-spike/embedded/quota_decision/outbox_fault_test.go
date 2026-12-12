@@ -207,7 +207,7 @@ func spoolFiles(t *testing.T, dir string) []string {
 func recordNames(names []string) []string {
 	records := make([]string, 0, len(names))
 	for _, name := range names {
-		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || name == statusName || name == statusErrorName {
+		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || strings.HasPrefix(name, armIntentPrefix) || name == statusName || name == statusErrorName {
 			continue
 		}
 		records = append(records, name)
@@ -455,10 +455,10 @@ func TestTheDeadLetterThatCouldNotBeFinishedKeepsTheEvent(t *testing.T) {
 	}
 }
 
-// An arming whose rename succeeded but whose directory flush failed is not a
-// completed admission. The attempt is not dispatched, and the surviving file
-// is an explicit uncertainty rather than an ambiguous usage event.
-func TestAnArmingWithAFailedDirectoryFlushIsUncertain(t *testing.T) {
+// An arming-intent marker whose rename succeeded but whose directory flush
+// failed stops the transition before the reservation becomes armed. Recovery
+// sees the surviving veto and keeps the attempt out of usage accounting.
+func TestAnArmingIntentWithAFailedDirectoryFlushIsUncertain(t *testing.T) {
 	dir := t.TempDir()
 	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, sticky: true}}}
 	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
@@ -488,11 +488,219 @@ func TestAnArmingWithAFailedDirectoryFlushIsUncertain(t *testing.T) {
 	if err := json.Unmarshal(payload, &current); err != nil {
 		t.Fatalf("parse the reservation: %v", err)
 	}
-	if current.State != reservationStateUncertain {
-		t.Fatalf("reservation state = %q, want %q", current.State, reservationStateUncertain)
+	if current.State != reservationStateReserved {
+		t.Fatalf("reservation state = %q, want %q: the armed rewrite must not start", current.State, reservationStateReserved)
 	}
-	if _, err := os.Stat(filepath.Join(dir, armFailedNameOfReservation(reservation))); err != nil {
-		t.Fatalf("the failed-arm marker is not on the disk: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the arming-intent marker is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// The arm-intent veto survives the exact multi-failure case: the armed rename
+// happened, the diagnostic failed marker could not be written, and the
+// reservation could not be rewritten to uncertain. The attempt remains an
+// operator-visible uncertainty and never becomes a usage event.
+func TestAnUnconfirmedArmingSurvivesFailedRecoveryWrites(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{
+		// The intent marker is durable. The armed rewrite renames, then its
+		// directory flush fails.
+		{op: "syncDir", err: os.ErrPermission, skip: 1},
+		// The diagnostic marker write fails before its rename.
+		{op: "write", targetPrefix: armFailedPrefix, err: os.ErrPermission, sticky: true},
+		// The armed rewrite passes; the uncertain rewrite fails before rename.
+		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want the combined filesystem failure")
+	}
+	state := outbox.status()
+	if state.Reservations != 1 || state.Uncertain != 1 || state.Pending != 0 {
+		t.Fatalf("state = %+v, want one uncertain reservation and no event", state)
+	}
+	if state.Healthy {
+		t.Fatal("the spool is healthy with an unconfirmed arming")
+	}
+	var current usageReservation
+	payload, err := os.ReadFile(filepath.Join(dir, reservation))
+	if err != nil {
+		t.Fatalf("read the reservation: %v", err)
+	}
+	if err := json.Unmarshal(payload, &current); err != nil {
+		t.Fatalf("parse the reservation: %v", err)
+	}
+	if current.State != reservationStateArmed {
+		t.Fatalf("reservation state = %q, want the surviving armed content", current.State)
+	}
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the arm-intent veto is not on the disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, armFailedNameOfReservation(reservation))); !os.IsNotExist(err) {
+		t.Fatalf("the failed marker unexpectedly exists: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", i+1, err)
+		}
+		recovered := reopened.status()
+		if recovered.Reservations != 1 || recovered.Uncertain != 1 || recovered.Pending != 0 {
+			t.Fatalf("reopen %d state = %+v, want the same uncertainty", i+1, recovered)
+		}
+		if recovered.Healthy {
+			t.Fatalf("reopen %d is healthy, want an operator-visible uncertainty", i+1)
+		}
+		if events := reopened.events(); len(events) != 0 {
+			t.Fatalf("reopen %d events = %d, want none", i+1, len(events))
+		}
+	}
+}
+
+// If the intent marker cannot be written before its rename, arming never
+// starts. The reservation remains unarmed and recovery produces no usage.
+func TestAnArmingIntentThatCannotBeWrittenNeverArms(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "write", targetPrefix: armIntentPrefix, err: os.ErrPermission, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success without a durable intent marker")
+	}
+	var current usageReservation
+	payload, err := os.ReadFile(filepath.Join(dir, reservation))
+	if err != nil {
+		t.Fatalf("read the reservation: %v", err)
+	}
+	if err := json.Unmarshal(payload, &current); err != nil {
+		t.Fatalf("parse the reservation: %v", err)
+	}
+	if current.State != reservationStateReserved {
+		t.Fatalf("reservation state = %q, want reserved", current.State)
+	}
+	fs.rules = nil
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// An uncertain rewrite that fails before its rename still leaves the durable
+// intent veto, so recovery cannot promote the armed content.
+func TestAnUncertainRewriteBeforeRenameLeavesTheVeto(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{
+		{op: "syncDir", err: os.ErrPermission, skip: 1},
+		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want uncertainty")
+	}
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the arm-intent veto is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// An uncertain rewrite that renames but cannot flush its directory is still
+// protected by the pre-existing intent marker.
+func TestAnUncertainRewriteAfterRenameLeavesTheVeto(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 1, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want uncertainty")
+	}
+	var current usageReservation
+	payload, err := os.ReadFile(filepath.Join(dir, reservation))
+	if err != nil {
+		t.Fatalf("read the reservation: %v", err)
+	}
+	if err := json.Unmarshal(payload, &current); err != nil {
+		t.Fatalf("parse the reservation: %v", err)
+	}
+	if current.State != reservationStateUncertain {
+		t.Fatalf("reservation state = %q, want uncertain", current.State)
+	}
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the arm-intent veto is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// The armed reservation is not a confirmed dispatch until the intent veto is
+// removed durably. A failed removal keeps the reservation uncertain.
+func TestAnArmingIntentThatCannotBeRemovedStaysUncertain(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "remove", targetPrefix: armIntentPrefix, err: os.ErrPermission, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want the failed intent removal")
+	}
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the arm-intent veto is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// A directory flush that fails after the intent unlink restores the veto
+// before returning, so a later reopen keeps the reservation uncertain.
+func TestAnArmingIntentThatCannotBeFlushedIsRestored(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 2}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want the failed intent flush")
+	}
+	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the restored arm-intent veto is not on the disk: %v", err)
 	}
 	assertNoUsageEventAfterReopen(t, dir, fs)
 }

@@ -260,24 +260,34 @@ if compose exec -T bifrost sh -c 'printf canary > /app/data/usage-outbox/canary-
   probe=1
 fi
 
-# The rollback proof is a real armed reservation, not an ordinary file. It is
-# written under the exact identity the gateway uses, survives the stop, and on
-# the next start recovery promotes it to an AMBIGUOUS usage event. That proves
-# both the volume and the reopen path.
+# The rollback proof is a real armed reservation created by the production Go
+# writer. The probe binary imports the same quota_decision package as the
+# gateway; there is no second Python implementation of the outbox format.
 recovery_request_id="canary-outbox-recovery-$project"
 recovery_decision_id="canary-outbox-recovery-$project"
 recovery_attempt_id="canary-outbox-recovery-attempt-$project"
-record_name=$(python3 deploy/bifrost-rollout/outbox-record.py create \
-  --dir "$work/outbox-record" \
-  --request-id "$recovery_request_id" \
-  --attempt-id "$recovery_attempt_id" \
-  --decision-id "$recovery_decision_id")
-record_file="$work/outbox-record/$record_name"
-record_before=$(python3 deploy/bifrost-rollout/outbox-record.py inspect "$record_file")
-record_copied=0
+probe_bin="$work/outbox-probe"
+gateway_arch=$(docker image inspect --format '{{.Architecture}}' "$bifrost_image" 2>/dev/null || uname -m)
+case "$gateway_arch" in
+  amd64|x86_64) probe_arch=amd64 ;;
+  arm64|aarch64) probe_arch=arm64 ;;
+  *) echo "unsupported gateway architecture for the outbox probe: $gateway_arch" >&2; exit 1 ;;
+esac
+(cd deploy/bifrost-spike/embedded && GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0 GOOS=linux GOARCH="$probe_arch" go build -trimpath -o "$probe_bin" ./cmd/outbox-probe) >/dev/null
+record_name=""
+record_before='{}'
+record_created=0
 if container=$(compose ps -q bifrost 2>/dev/null | head -1) && [ -n "$container" ] && \
-  docker cp "$record_file" "$container:/app/data/usage-outbox/$record_name" >/dev/null 2>&1; then
-  record_copied=1
+  docker cp "$probe_bin" "$container:/app/data/outbox-probe" >/dev/null 2>&1 && \
+  record_name=$(compose exec -T bifrost /app/data/outbox-probe \
+    --dir /app/data/usage-outbox \
+    --request-id "$recovery_request_id" \
+    --attempt-id "$recovery_attempt_id" \
+    --decision-id "$recovery_decision_id"); then
+  record_created=1
+  docker cp "$container:/app/data/usage-outbox/$record_name" "$work/outbox-record-before.json" >/dev/null 2>&1
+  record_before=$(python3 deploy/bifrost-rollout/outbox-record.py inspect --name "$record_name" "$work/outbox-record-before.json")
+  compose exec -T bifrost rm -f /app/data/outbox-probe >/dev/null 2>&1 || true
 fi
 volume_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
 # The records of the spool: the events, the dead letters, the reservations
@@ -406,7 +416,7 @@ export CANARY_VOLUME_AFTER="$volume_after"
 export CANARY_VOLUME_RECORDS_BEFORE="$records_before"
 export CANARY_VOLUME_RECORDS_AFTER="$records_after"
 export CANARY_OUTBOX_RECORD_NAME="$record_name"
-export CANARY_OUTBOX_RECORD_COPIED="$record_copied"
+export CANARY_OUTBOX_RECORD_CREATED="$record_created"
 export CANARY_OUTBOX_RECORD_BEFORE="$record_before"
 export CANARY_OUTBOX_RECORD_AFTER="$record_after"
 export CANARY_OUTBOX_RECOVERED="$recovered"

@@ -158,7 +158,7 @@ def main():
     record_before = document_of("CANARY_OUTBOX_RECORD_BEFORE")
     record_after = document_of("CANARY_OUTBOX_RECORD_AFTER")
     record_name = os.environ.get("CANARY_OUTBOX_RECORD_NAME", "")
-    record_copied = number("CANARY_OUTBOX_RECORD_COPIED")
+    record_created = number("CANARY_OUTBOX_RECORD_CREATED")
     recovered = number("CANARY_OUTBOX_RECOVERED")
     recovered_spool = document_of("CANARY_RECOVERED_SPOOL")
     recovered_usage = document_of("CANARY_RECOVERED_USAGE_FOR_DECISION")
@@ -224,11 +224,13 @@ def main():
         # after the stop. The set cannot be empty: two empty sets prove
         # nothing about the data of the outbox.
         "the records of the spool survive the rollback": bool(records_before) and set(records_before) == set(records_after),
-        # The rollback record is a real outbox record with a valid identity,
-        # and its bytes are identical before and after the stop. A file with
-        # the same name but another payload is a different record.
+        # The rollback record was written by the production Go outbox path,
+        # has a valid identity, and its bytes are identical before and after
+        # the stop. A file with the same name but another payload is a
+        # different record.
+        "the rollback record was created by the production outbox writer": record_created == 1,
         "the rollback record has a valid outbox identity": (
-            record_copied == 1
+            record_created == 1
             and bool(record_name)
             and record_name in records_before
             and record_identity_ok(record_before)
@@ -296,7 +298,7 @@ def main():
             "records_of_the_spool_after_the_stop": records_after,
             "outbox_record": {
                 "name": record_name,
-                "copied_to_the_volume": record_copied,
+                "created_by_production_writer": record_created,
                 "before_the_stop": record_before,
                 "after_the_stop": record_after,
                 "recovered": recovered,

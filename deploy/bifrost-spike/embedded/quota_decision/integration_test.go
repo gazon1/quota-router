@@ -1082,7 +1082,11 @@ func TestAnArmingFailureAfterAdmissionLeavesTheAdmittedAttemptCharged(t *testing
 	defer controller.Close()
 
 	dir := t.TempDir()
-	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 1}}}
+	fs := &faultFS{rules: []*faultRule{
+		{op: "syncDir", err: os.ErrPermission, skip: 1},
+		{op: "write", targetPrefix: armFailedPrefix, err: os.ErrPermission, sticky: true},
+		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
+	}}
 	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
 	if err != nil {
 		t.Fatalf("open outbox: %v", err)

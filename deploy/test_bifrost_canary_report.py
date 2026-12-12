@@ -62,7 +62,7 @@ def run_report(**overrides):
         "CANARY_VOLUME_RECORDS_BEFORE": RECORD_NAME,
         "CANARY_VOLUME_RECORDS_AFTER": RECORD_NAME,
         "CANARY_OUTBOX_RECORD_NAME": RECORD_NAME,
-        "CANARY_OUTBOX_RECORD_COPIED": "1",
+        "CANARY_OUTBOX_RECORD_CREATED": "1",
         "CANARY_OUTBOX_RECORD_BEFORE": json.dumps(RECORD),
         "CANARY_OUTBOX_RECORD_AFTER": json.dumps(RECORD),
         "CANARY_OUTBOX_RECOVERED": "1",
@@ -222,13 +222,14 @@ class CanaryReportTest(unittest.TestCase):
         code, document = run_report(
             CANARY_VOLUME_RECORDS_BEFORE="",
             CANARY_VOLUME_RECORDS_AFTER="",
-            CANARY_OUTBOX_RECORD_COPIED="0",
+            CANARY_OUTBOX_RECORD_CREATED="0",
             CANARY_OUTBOX_RECORD_BEFORE="{}",
             CANARY_OUTBOX_RECORD_AFTER="{}",
             CANARY_VOLUME_BEFORE="canary-probe.json\nstatus.json",
             CANARY_VOLUME_AFTER="canary-probe.json\nstatus.json",
         )
         self.assertEqual(code, 1)
+        self.assertIn("the rollback record was created by the production outbox writer", document["failed_conditions"])
         self.assertIn("the records of the spool survive the rollback", document["failed_conditions"])
         self.assertIn("the rollback record has a valid outbox identity", document["failed_conditions"])
 
