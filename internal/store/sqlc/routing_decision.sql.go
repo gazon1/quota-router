@@ -29,9 +29,16 @@ FROM routing_decision_consumptions
 WHERE decision_id = ?
 `
 
-func (q *Queries) GetRoutingDecisionConsumption(ctx context.Context, decisionID string) (RoutingDecisionConsumption, error) {
+type GetRoutingDecisionConsumptionRow struct {
+	DecisionID string
+	SessionID  string
+	ConsumedAt string
+	ExpiresAt  string
+}
+
+func (q *Queries) GetRoutingDecisionConsumption(ctx context.Context, decisionID string) (GetRoutingDecisionConsumptionRow, error) {
 	row := q.db.QueryRowContext(ctx, getRoutingDecisionConsumption, decisionID)
-	var i RoutingDecisionConsumption
+	var i GetRoutingDecisionConsumptionRow
 	err := row.Scan(
 		&i.DecisionID,
 		&i.SessionID,
