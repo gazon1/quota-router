@@ -267,17 +267,29 @@ func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attem
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return admissionFailure{statusCode: http.StatusTooManyRequests, message: "daily request budget exhausted"}
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		status := resp.StatusCode
-		if status < 400 {
+		if status < 400 || status >= 600 {
 			status = http.StatusServiceUnavailable
 		}
 		return admissionFailure{statusCode: status, message: fmt.Sprintf("budget admission was refused with %d", resp.StatusCode)}
 	}
-	var doc admissionResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+	if err != nil {
 		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission response is invalid: " + err.Error()}
+	}
+	if len(data) > 64<<10 {
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission response is too large"}
+	}
+	var doc admissionResponse
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&doc); err != nil {
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission response is invalid: " + err.Error()}
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission response has trailing data"}
 	}
 	if !doc.Admitted {
 		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission was not granted"}

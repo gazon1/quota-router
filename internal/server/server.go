@@ -1077,33 +1077,31 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 	rec, ok, err := s.decisionReader.RoutingDecisionForSession(r.Context(), decisionID, sessionID)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "read alias decision for budget admission", "error", err, "decision_id", decisionID, "session_id", sessionID)
-		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to read decision", false)
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
 		return
 	}
 	if !ok {
 		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
 		return
 	}
-	provider, model, err := parseDeploymentString(rec.SelectedDeployment)
-	if err != nil {
+	// SelectedDeployment is "<deployment>/<upstream model>"; the canonical
+	// provider owner comes from the stored decision, not from the deployment
+	// account name.
+	modelPart := ""
+	if idx := strings.LastIndex(strings.TrimSpace(rec.SelectedDeployment), "/"); idx >= 0 {
+		modelPart = strings.TrimSpace(rec.SelectedDeployment[idx+1:])
+	}
+	if strings.TrimSpace(rec.SelectedProvider) == "" || modelPart == "" {
 		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision has no deployment identity", false)
 		return
 	}
+	provider := strings.TrimSpace(rec.SelectedProvider)
+	model := modelPart
 
 	result, err := s.budgetService.Admit(r.Context(), attemptID, settings.Identity{Provider: provider, Model: model}, time.Now())
 	if err != nil {
 		if errors.Is(err, store.ErrAttemptAdmitted) {
-			// A redelivered attempt is already admitted: report success
-			// without charging a second slot.
-			reset := ""
-			if !result.Period.End.IsZero() {
-				reset = result.Period.End.UTC().Format(time.RFC3339)
-			}
-			s.writeJSON(w, http.StatusOK, map[string]any{
-				"admitted": true,
-				"reason":   "",
-				"reset_at": reset,
-			})
+			s.writeError(w, r, http.StatusConflict, "attempt_replayed", "admission attempt was already admitted", false)
 			return
 		}
 		s.log.ErrorContext(r.Context(), "budget admission failed", "error", err, "decision_id", decisionID, "session_id", sessionID)
