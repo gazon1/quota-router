@@ -43,6 +43,8 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0013_routing_selected_deployment.sql", readMigration(t, "0013_routing_selected_deployment.sql"))
 	apply(t, mig, "0014_budget_admissions.sql", readMigration(t, "0014_budget_admissions.sql"))
 	apply(t, mig, "0015_routing_decision_consumptions.sql", readMigration(t, "0015_routing_decision_consumptions.sql"))
+	apply(t, mig, "0016_routing_decision_admission_claim.sql", readMigration(t, "0016_routing_decision_admission_claim.sql"))
+	apply(t, mig, "0017_usage_admission_attempt.sql", readMigration(t, "0017_usage_admission_attempt.sql"))
 	apply(t, mig, "0018_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
@@ -355,7 +357,6 @@ func TestMigration0015RollsBackAndKeepsTheDecisions(t *testing.T) {
 	// The rollback drops the consumption table and nothing else.
 	_, err = provider.DownTo(ctx, 14)
 	require.NoError(t, err, "roll back to before the consumption migration")
-	assert.EqualValues(t, 15, 15)
 
 	var name string
 	err = s.db.QueryRowContext(ctx,
