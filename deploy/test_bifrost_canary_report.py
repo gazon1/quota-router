@@ -46,6 +46,12 @@ def run_report(**overrides):
         "CANARY_LITELLM_REQUEST": "200",
         "CANARY_CONTROLLER_AFTER": "200",
         "CANARY_VOLUME_FILES": "1",
+        "CANARY_VOLUME_PROBE": "1",
+        "CANARY_VOLUME_PROBE_AFTER": "1",
+        "CANARY_VOLUME_BEFORE": "canary-probe.json\nstatus.json",
+        "CANARY_VOLUME_AFTER": "canary-probe.json\nstatus.json",
+        "CANARY_VOLUME_RECORDS_BEFORE": "",
+        "CANARY_VOLUME_RECORDS_AFTER": "",
         "CANARY_SPOOL_MARKER": "0",
     })
     environment.update({key: str(value) for key, value in overrides.items()})
@@ -163,6 +169,45 @@ class CanaryReportTest(unittest.TestCase):
         code, document = run_report(CANARY_SPOOL=json.dumps(spool))
         self.assertEqual(code, 1)
         self.assertIn("the recovery of the spool finished", document["failed_conditions"])
+
+    def test_a_volume_that_kept_only_the_state_of_the_spool_fails(self):
+        # A volume that holds nothing but the state file of the spool does
+        # not prove that the data of the gateway survived the rollback: the
+        # probe of the rollback is gone.
+        code, document = run_report(
+            CANARY_VOLUME_PROBE_AFTER="0",
+            CANARY_VOLUME_BEFORE="canary-probe.json\nstatus.json",
+            CANARY_VOLUME_AFTER="status.json",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("the volume of the gateway keeps its content after the rollback", document["failed_conditions"])
+
+    def test_a_probe_that_could_not_be_written_fails(self):
+        # Without the probe there is no evidence of the content of the
+        # volume, so the demonstration cannot prove the rollback.
+        code, document = run_report(CANARY_VOLUME_PROBE="0")
+        self.assertEqual(code, 1)
+        self.assertIn("the volume of the gateway keeps its content after the rollback", document["failed_conditions"])
+
+    def test_a_record_that_is_lost_by_the_rollback_fails(self):
+        # A record of the spool that was on the volume before the stop and is
+        # gone after it means the rollback took the data of the gateway away.
+        code, document = run_report(
+            CANARY_VOLUME_RECORDS_BEFORE="event-req-1-1-1a2b3c4d.json",
+            CANARY_VOLUME_RECORDS_AFTER="",
+            CANARY_VOLUME_BEFORE="canary-probe.json\nevent-req-1-1-1a2b3c4d.json\nstatus.json",
+            CANARY_VOLUME_AFTER="canary-probe.json\nstatus.json",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("the records of the spool survive the rollback", document["failed_conditions"])
+
+    def test_a_state_of_the_spool_that_is_gone_fails(self):
+        code, document = run_report(
+            CANARY_VOLUME_BEFORE="canary-probe.json\nstatus.json",
+            CANARY_VOLUME_AFTER="canary-probe.json",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("the state of the spool survives the rollback", document["failed_conditions"])
 
 
 if __name__ == "__main__":

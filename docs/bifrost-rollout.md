@@ -231,6 +231,22 @@ delivers the event. Three things follow from that order:
 - a Controller that is down when the attempt ends does not turn the event
   into a loss: the event stays in the spool and is delivered again.
 
+The reservation and the admission of the attempt happen in the hook that
+runs right before the dispatch, not in the hook of the request. A request
+that the gateway refuses before the dispatch - a missing virtual key, a
+malformed request, a decision the Controller does not confirm - therefore
+leaves no reservation behind, and no attempt is ever reported for a request
+that never reached a provider.
+
+The reservation carries one more piece of evidence: it is **armed** when the
+attempt is about to reach a provider, and the arming is written to the disk
+before the dispatch. Only an armed reservation becomes an ambiguous event
+after a crash, because only an armed one may have reached the provider. A
+reservation that was never armed - the crash happened before the dispatch, or
+the admission of the attempt was refused and the release of the reservation
+did not finish - belongs to an attempt that never happened, and the recovery
+drops it instead of billing it to the Controller.
+
 | Property | Value | Where it is set |
 |---|---|---|
 | The spool | `/app/data/usage-outbox`, one file per event | `usage_outbox_path` |

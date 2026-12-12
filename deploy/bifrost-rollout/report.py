@@ -30,6 +30,17 @@ def document_of(name):
         return {}
 
 
+def names_of(name):
+    """Read a list of names from the environment.
+
+    The demonstration exports the state of the volume of the gateway as the
+    names of its files, one per line. A state that cannot be read is an empty
+    list, and an empty list is not evidence of anything.
+    """
+    raw = os.environ.get(name) or ""
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
 # The outcomes of a managed request that prove the request was dispatched and
 # the provider answered it: the request was served, or the provider refused
 # it in a way the deployment knows. Every other outcome is a NO-GO: an
@@ -54,6 +65,10 @@ ALLOWED_BASELINE_OUTCOMES = (
 # reporting, and it is not the state of the spool: a backlog that appeared
 # after the last write would be invisible.
 MAX_SPOOL_AGE_SECONDS = 120
+
+# The name of the state file of the spool on the volume of the gateway. It is
+# the state of the spool, not a record of the usage events.
+statusName = "status.json"
 
 
 def spool_is_fresh(spool, now=None):
@@ -98,6 +113,12 @@ def main():
     litellm_outcome = os.environ.get("CANARY_LITELLM_OUTCOME", "")
     controller_after = number("CANARY_CONTROLLER_AFTER")
     volume_files = number("CANARY_VOLUME_FILES")
+    probe = number("CANARY_VOLUME_PROBE")
+    probe_after = number("CANARY_VOLUME_PROBE_AFTER")
+    volume_before = names_of("CANARY_VOLUME_BEFORE")
+    volume_after = names_of("CANARY_VOLUME_AFTER")
+    records_before = names_of("CANARY_VOLUME_RECORDS_BEFORE")
+    records_after = names_of("CANARY_VOLUME_RECORDS_AFTER")
     spool_marker = number("CANARY_SPOOL_MARKER")
     gateway_health = os.environ.get("CANARY_GATEWAY_HEALTH", "")
 
@@ -147,7 +168,21 @@ def main():
             else litellm_served(litellm_request)
         ),
         "the controller answers after the stop": controller_after == 200,
-        "the data of the gateway survives the rollback": volume_files >= 1,
+        # The data of the gateway survives the rollback. The volume is read
+        # before the gateway is stopped and read again after it, and the
+        # probe of the rollback - a file that was written before the stop -
+        # must still be there: a volume that holds nothing but the state file
+        # of the spool does not prove that the data of the gateway survived.
+        "the volume of the gateway keeps its content after the rollback": (
+            probe == 1 and probe_after == 1 and set(volume_before).issubset(set(volume_after))
+        ),
+        # The records of the spool - the events, the dead letters, the
+        # reservations and the quarantined files - are the same before and
+        # after the stop: the rollback takes the gateway away, not the data.
+        "the records of the spool survive the rollback": set(records_before) == set(records_after),
+        # The state of the spool is on the volume too: the operator reads it
+        # after the rollback.
+        "the state of the spool survives the rollback": statusName in volume_after,
     }
     failed = [name for name, ok in conditions.items() if not ok]
 
@@ -179,6 +214,12 @@ def main():
             "outcome_of_the_litellm_request": litellm_outcome,
             "controller_after_the_stop": controller_after,
             "files_of_the_spool_on_the_volume": volume_files,
+            "probe_of_the_rollback": probe,
+            "probe_of_the_rollback_after_the_stop": probe_after,
+            "files_of_the_volume_before_the_stop": volume_before,
+            "files_of_the_volume_after_the_stop": volume_after,
+            "records_of_the_spool_before_the_stop": records_before,
+            "records_of_the_spool_after_the_stop": records_after,
         },
         "content_policy": "No prompt, provider response, tool payload or credential is stored.",
     }

@@ -118,7 +118,7 @@ func TestUsageDeliverySurvivesACancelledInferenceContext(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()
 	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
@@ -271,7 +271,7 @@ func TestUsageExtractionMatrix(t *testing.T) {
 				w.WriteHeader(http.StatusAccepted)
 			})
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+			ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, tc.request)
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, tc.streamEnd)
@@ -348,7 +348,7 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
@@ -387,7 +387,7 @@ func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -526,7 +526,7 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(resolvedKey{}, &resolved{
 		provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a",
-		requestID: requestIdentity(ctx, "dec-a"), started: time.Now(),
+		requestID: requestIdentity(ctx, "dec-a"), admitted: true, started: time.Now(),
 	})
 	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)

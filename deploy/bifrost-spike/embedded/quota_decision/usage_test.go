@@ -25,7 +25,9 @@ func newUsagePlugin(t *testing.T, handler http.HandlerFunc) (*Plugin, *httptest.
 
 func usageContext() *schemas.BifrostContext {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	// The attempt was admitted: only an attempt that was allowed to reach a
+	// provider is reported.
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	return ctx
 }
@@ -450,7 +452,7 @@ func TestUsageDeliverySurvivesCanceledInferenceContext(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()
 	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-canceled")
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	if calls.Load() != 1 {

@@ -148,8 +148,13 @@ func TestTheRecoveryPromotesAReservationWithoutAFreeSlot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open outbox: %v", err)
 	}
-	if _, err := first.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"}); err != nil {
+	name, err := first.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
 		t.Fatalf("reserve: %v", err)
+	}
+	// The attempt reached the provider: the reservation is armed.
+	if err := first.arm(name); err != nil {
+		t.Fatalf("arm: %v", err)
 	}
 	if state := first.status(); state.Reservations != 1 {
 		t.Fatalf("reservations = %d, want 1", state.Reservations)
@@ -189,8 +194,13 @@ func TestTheRecoveryPromotesEveryReservationOfAFullSpool(t *testing.T) {
 	}
 	for index := 0; index < attempts; index++ {
 		name := fmt.Sprintf("req-%d", index)
-		if _, err := first.reserve(usageEvent{RequestID: name, Attempt: 1}); err != nil {
+		reservation, err := first.reserve(usageEvent{RequestID: name, Attempt: 1})
+		if err != nil {
 			t.Fatalf("reserve %s: %v", name, err)
+		}
+		// The attempt reached the provider: the reservation is armed.
+		if err := first.arm(reservation); err != nil {
+			t.Fatalf("arm %s: %v", name, err)
 		}
 	}
 	restarted, err := openUsageOutbox(dir, attempts, 1<<20)
@@ -391,8 +401,13 @@ func TestAMarkerOfAnEarlierReservationDoesNotReleaseALaterOne(t *testing.T) {
 	fs.removeErrFor = ""
 	// The same attempt is reserved again: it is a new reservation, and the
 	// marker of the earlier one does not release it.
-	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"}); err != nil {
+	second, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
 		t.Fatalf("reserve again: %v", err)
+	}
+	// The second attempt reached the provider: the reservation is armed.
+	if err := outbox.arm(second); err != nil {
+		t.Fatalf("arm: %v", err)
 	}
 	restarted, err := openUsageOutbox(dir, 10, 1<<20)
 	if err != nil {

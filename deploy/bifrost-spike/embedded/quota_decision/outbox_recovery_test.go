@@ -274,6 +274,11 @@ func TestUsageOutboxRecoversAReservationAsAnAmbiguousEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
+	// The attempt reached the provider: the reservation is armed, and only
+	// an armed reservation is reported after a crash.
+	if err := first.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
 	restarted, err := openUsageOutbox(dir, 10, 1<<20)
 	if err != nil {
 		t.Fatalf("reopen outbox: %v", err)
@@ -387,6 +392,11 @@ func TestTheGatewayReservesTheAttemptBeforeTheDispatch(t *testing.T) {
 	if err := plugin.PreRequestHook(ctx, req); err != nil {
 		t.Fatalf("PreRequestHook: %v", err)
 	}
+	// The reservation and the admission of the attempt happen right before
+	// the dispatch, in the hook that runs before the provider is called.
+	if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit != nil {
+		t.Fatalf("PreLLMHook: %v (%v)", err, shortCircuit)
+	}
 	if state := plugin.outbox.status(); state.Reservations != 1 {
 		t.Fatalf("reservations = %d, want the reservation of the attempt", state.Reservations)
 	}
@@ -424,6 +434,11 @@ func TestARefusedAdmissionLeavesNoReservation(t *testing.T) {
 	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "stub-account-a", Model: "placeholder"}}
 	if err := plugin.PreRequestHook(ctx, req); err != nil {
 		t.Fatalf("PreRequestHook: %v", err)
+	}
+	// The Controller refuses the attempt before the dispatch: the request is
+	// refused in the hook that runs before the provider is called.
+	if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit == nil {
+		t.Fatalf("PreLLMHook: %v (%v), want a refusal", err, shortCircuit)
 	}
 	state := plugin.outbox.status()
 	if state.Reservations != 0 {

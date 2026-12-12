@@ -29,6 +29,9 @@ report=docs/fixtures/bifrost/canary-rollback-report.json
 # must not fight over the same containers and the same volume, and the
 # cleanup of one run must not remove the data of another run.
 project="quota-router-canary-$$-$(date +%s)"
+# The volume of the gateway. The spool of the usage events lives on it, so
+# the rollback must not take the data of the gateway away with it.
+volume="${project}_bifrost-data"
 # The host ports of the demonstration. The gateway keeps the port of the
 # overlay (127.0.0.1:8081); the Controller and LiteLLM move to other ports,
 # because the ports of the deployment are often taken by other services of
@@ -234,6 +237,24 @@ print(len(d or []))')
 usage_for_decision=$(printf '%s' "$usage" | python3 deploy/bifrost-rollout/usage-rows.py "$decision_id")
 
 echo "the rollback: the gateway goes away, LiteLLM takes the traffic"
+# The state of the volume before the rollback: the files of the spool and the
+# records among them. The rollback is proved by the volume itself, so the
+# state of the volume is recorded before the gateway is stopped and read
+# again after it.
+#
+# The probe is a file of the spool that carries nothing of the usage of the
+# deployment. It is written before the rollback and read after it, so the
+# demonstration proves that the volume keeps its content when the gateway
+# goes away: the state file of the spool alone would prove nothing about the
+# data of the gateway.
+probe=0
+if compose exec -T bifrost sh -c 'printf canary > /app/data/usage-outbox/canary-probe.json' >/dev/null 2>&1; then
+  probe=1
+fi
+volume_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
+# The records of the spool: the events, the dead letters, the reservations
+# and the quarantined files. The state file of the spool is not among them.
+records_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | grep -E "^(event|dead|resv|corrupt)-" | sort' 2>/dev/null || echo "")
 compose stop bifrost >/dev/null
 gateway_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$gateway/health" 2>/dev/null || echo 000)
 litellm_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$litellm/health/liveliness" 2>/dev/null || echo 000)
@@ -281,9 +302,16 @@ elif not kind:
     kind = "unknown"
 print(kind)' "$litellm_request" "$work/litellm.json")
 controller_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$controller/health" 2>/dev/null || echo 000)
-# The data of the gateway survives the rollback: the volume keeps the spool.
-volume="${project}_bifrost-data"
-volume_files=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | wc -l' 2>/dev/null || echo 0)
+# The data of the gateway survives the rollback: the volume keeps its content
+# and its records after the gateway is gone.
+volume_after=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
+records_after=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | grep -E "^(event|dead|resv|corrupt)-" | sort' 2>/dev/null || echo "")
+volume_files=$(printf '%s\n' "$volume_after" | grep -c . || true)
+# The probe of the rollback: it is on the volume after the gateway is gone.
+probe_after=0
+if docker run --rm -v "$volume:/data" alpine:3 sh -c 'test -f /data/usage-outbox/canary-probe.json' >/dev/null 2>&1; then
+  probe_after=1
+fi
 
 digest=$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)
 if [ -n "${CANARY_BIFROST_IMAGE:-}" ]; then digest=""; fi
@@ -307,6 +335,12 @@ export CANARY_LITELLM_REQUEST="$litellm_request"
 export CANARY_LITELLM_OUTCOME="$litellm_outcome"
 export CANARY_CONTROLLER_AFTER="$controller_after"
 export CANARY_VOLUME_FILES="$volume_files"
+export CANARY_VOLUME_PROBE="$probe"
+export CANARY_VOLUME_PROBE_AFTER="$probe_after"
+export CANARY_VOLUME_BEFORE="$volume_before"
+export CANARY_VOLUME_AFTER="$volume_after"
+export CANARY_VOLUME_RECORDS_BEFORE="$records_before"
+export CANARY_VOLUME_RECORDS_AFTER="$records_after"
 # The report is the verdict: a condition that does not hold fails the report
 # and the demonstration ends with a non-zero exit code.
 python3 deploy/bifrost-rollout/report.py

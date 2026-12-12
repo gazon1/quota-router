@@ -73,8 +73,14 @@ type resolved struct {
 	// still leaves a trace of the attempt on the disk. It is empty when the
 	// attempt was already reported or when it never happened.
 	reservation string
-	started     time.Time
-	err         *schemas.BifrostError
+	// admitted says that the attempt was allowed to reach a provider. The
+	// reservation and the admission happen in the hook that runs right before
+	// the dispatch, so an attempt that never reached a provider has neither
+	// a reservation nor a usage event: the report of an attempt that never
+	// happened is a spend nobody made.
+	admitted bool
+	started  time.Time
+	err      *schemas.BifrostError
 	// usage is the state of the delivery of the usage events of the attempts
 	// of this request. It lives with the request, so two concurrent callbacks
 	// of the same request share it without a global lock.
@@ -207,65 +213,29 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		provider: provider, model: model, decisionID: decisionID, sessionID: sessionID,
 		attemptID: attemptID, requestID: requestIdentity(ctx, decisionID), started: time.Now(),
 	}
-	// The attempt is reserved before the dispatch. The reservation is
-	// durable and it takes a place in the bound of the spool, so an attempt
-	// that cannot be recorded is never dispatched: a request that nobody
-	// accounts for is worse than a request that was refused.
-	if p.outbox != nil && p.cfg.UsageURL != "" {
-		name, err := p.outbox.reserve(usageEvent{
-			RequestID:  state.requestID,
-			Attempt:    attempt(ctx),
-			AttemptID:  attemptID,
-			Provider:   string(provider),
-			Model:      model,
-			DecisionID: decisionID,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "quota-decision: the attempt of request %s was not reserved: %v\n", state.requestID, err)
-			state.err = deny(fmt.Sprintf("the usage spool cannot hold the attempt: %v", err))
-			ctx.SetValue(resolvedKey{}, state)
-			return nil
-		}
-		state.reservation = name
-	}
 	ctx.SetValue(resolvedKey{}, state)
-
-	// The daily request budget of the account is charged before the
-	// dispatch. The Controller owns the budget, so the gateway only asks
-	// for the admission of the attempt it is about to make. The charge
-	// happens after the reservation of the attempt: a request that cannot be
-	// recorded is never dispatched, and a request that is refused by the
-	// budget never consumes it.
-	if err := p.admit(ctx, decisionID, sessionID, attemptID); err != nil {
-		status := http.StatusServiceUnavailable
-		var af admissionFailure
-		if errors.As(err, &af) && af.statusCode != 0 {
-			status = af.statusCode
-		}
-		// The request never reached a provider: the reservation of the
-		// attempt is dropped, so the spool does not report an attempt that
-		// did not happen.
-		p.releaseReservation(ctx)
-		state.err = denyStatus(err.Error(), status)
-		ctx.SetValue(resolvedKey{}, state)
-		return nil
-	}
 	req.SetProvider(provider)
 	req.SetModel(model)
 	req.SetFallbacks(nil)
 	return nil
 }
 
-// PreLLMHook refuses every request that is not the request the decision bound:
-// a fallback, a retry and a request whose provider or model changed after the
-// decision all stop here, before the dispatch.
+// PreLLMHook is the last gate before the dispatch: it refuses every request
+// that is not the request the decision bound and it reserves the attempt in
+// the durable spool before the provider is called.
+//
+// The reservation and the admission of the attempt happen here, right before
+// the dispatch, and not in the hook of the request: a request that is refused
+// before the dispatch - by the governance of the gateway, by the budget of the
+// Controller or by the spool itself - never leaves a reservation behind. A
+// reservation that survives a crash is an attempt that may have reached a
+// provider, and an attempt that never reached a provider must never be
+// reported to the Controller as one.
 func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if n, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); n > 0 {
-		p.releaseReservation(ctx)
 		return req, shortCircuit("fallback after dispatch is not allowed"), nil
 	}
 	if n, _ := ctx.Value(schemas.BifrostContextKeyNumberOfRetries).(int); n > 0 {
-		p.releaseReservation(ctx)
 		return req, shortCircuit("retry after dispatch is not allowed"), nil
 	}
 	v, _ := ctx.Value(resolvedKey{}).(*resolved)
@@ -273,20 +243,96 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		return req, shortCircuit("quota decision was not resolved"), nil
 	}
 	if v.err != nil {
-		p.releaseReservation(ctx)
 		return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
+	}
+	if v.admitted {
+		// The attempt of this request was already admitted. A second attempt is
+		// a retry or a fallback, and both are refused: one decision never
+		// spends two attempts.
+		return req, shortCircuit("the attempt was already admitted"), nil
 	}
 	provider, model, fallbacks := req.GetRequestFields()
 	if provider != v.provider || model != v.model || len(fallbacks) != 0 {
-		p.releaseReservation(ctx)
 		return req, shortCircuit("request is not bound to the Go decision"), nil
 	}
+
+	// The attempt is reserved before the dispatch. The reservation is durable
+	// and it takes a place in the bound of the spool, so an attempt that
+	// cannot be recorded is never dispatched: a request that nobody accounts
+	// for is worse than a request that was refused.
+	if p.outbox != nil && p.cfg.UsageURL != "" {
+		name, err := p.outbox.reserve(usageEvent{
+			RequestID:  v.requestID,
+			Attempt:    attempt(ctx),
+			AttemptID:  v.attemptID,
+			Provider:   string(v.provider),
+			Model:      v.model,
+			DecisionID: v.decisionID,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: the attempt of request %s was not reserved: %v\n", v.requestID, err)
+			v.err = deny(fmt.Sprintf("the usage spool cannot hold the attempt: %v", err))
+			return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
+		}
+		v.reservation = name
+	}
+
+	// The daily request budget of the account is charged before the dispatch.
+	// The Controller owns the budget, so the gateway only asks for the
+	// admission of the attempt it is about to make. The charge happens after
+	// the reservation of the attempt: a request that cannot be recorded is
+	// never dispatched, and a request that is refused by the budget never
+	// consumes it.
+	if err := p.admit(ctx, v.decisionID, v.sessionID, v.attemptID); err != nil {
+		status := http.StatusServiceUnavailable
+		var af admissionFailure
+		if errors.As(err, &af) && af.statusCode != 0 {
+			status = af.statusCode
+		}
+		// The request never reached a provider: the reservation of the attempt
+		// is dropped, so the spool does not report an attempt that did not
+		// happen.
+		p.releaseReservation(ctx)
+		v.err = denyStatus(err.Error(), status)
+		return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
+	}
+
+	// The reservation is armed: the attempt is about to reach a provider, and
+	// a crash from here leaves an attempt with an unknown outcome. The arming
+	// is durable, so a gateway that dies after the dispatch still knows that
+	// the attempt may have reached the provider. An attempt that is not armed
+	// is an attempt that never reached one, and the recovery drops it instead
+	// of reporting it.
+	if v.reservation != "" {
+		if err := p.outbox.arm(v.reservation); err != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: the attempt of request %s was not armed: %v\n", v.requestID, err)
+			// The attempt is not dispatched: a dispatch without the proof of
+			// the dispatch loses the attempt in a crash. The reservation stays
+			// unarmed, so the recovery drops it and no attempt that never
+			// happened is reported.
+			p.releaseReservation(ctx)
+			v.err = deny(fmt.Sprintf("the usage spool cannot arm the attempt: %v", err))
+			return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
+		}
+	}
+	v.admitted = true
 	return req, nil, nil
 }
+
+// releaseAttempts is the number of times the release of a reservation is
+// tried before the error is left to the operator. A failure of the file
+// system is often a moment, not a state, and the release of an attempt
+// that never happened must not wait for the restart of the gateway.
+const releaseAttempts = 3
 
 // releaseReservation drops the reservation of an attempt that never reached
 // a provider. The request was refused before the dispatch, so there is no
 // attempt to report and the reservation must not stay in the spool.
+//
+// The release is retried, and a release that did not finish keeps the
+// identity of the reservation: a reservation that is forgotten here comes
+// back after the restart of the gateway as an attempt with an unknown
+// outcome, and the attempt never happened. The error stays visible instead.
 func (p *Plugin) releaseReservation(ctx *schemas.BifrostContext) {
 	if p.outbox == nil {
 		return
@@ -295,10 +341,17 @@ func (p *Plugin) releaseReservation(ctx *schemas.BifrostContext) {
 	if v == nil || v.reservation == "" {
 		return
 	}
-	if err := p.outbox.release(v.reservation); err != nil {
-		fmt.Fprintf(os.Stderr, "quota-decision: %v\n", err)
+	var err error
+	for attempt := 0; attempt < releaseAttempts; attempt++ {
+		if err = p.outbox.release(v.reservation); err == nil {
+			v.reservation = ""
+			return
+		}
 	}
-	v.reservation = ""
+	// The reservation stays: the identity of the attempt is kept, so the
+	// next release of the request tries again, and the error is visible in
+	// the log and in the state of the spool.
+	fmt.Fprintf(os.Stderr, "quota-decision: the reservation %s of an attempt that never reached a provider could not be released: %v\n", v.reservation, err)
 }
 
 // PostLLMHook reports the usage of the attempt that just ended.

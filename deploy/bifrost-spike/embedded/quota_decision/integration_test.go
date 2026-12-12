@@ -797,12 +797,25 @@ func TestRepeatedHookUsesOneAdmission(t *testing.T) {
 	if err := plugin.PreRequestHook(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if admissions.Load() != 1 {
-		t.Fatalf("admissions = %d, want 1", admissions.Load())
+	// The admission of the attempt happens right before the dispatch, so the
+	// repeated hook of the request did not charge the budget yet.
+	if admissions.Load() != 0 {
+		t.Fatalf("admissions = %d, want 0 before the dispatch", admissions.Load())
 	}
 	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
 	if err != nil || shortCircuit != nil {
 		t.Fatalf("request was not admitted: %v", shortCircuit)
+	}
+	if admissions.Load() != 1 {
+		t.Fatalf("admissions = %d, want 1", admissions.Load())
+	}
+	// A second attempt of the same request is refused: one decision never
+	// spends two admissions.
+	if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit == nil {
+		t.Fatalf("the second attempt was not refused: %v (%v)", err, shortCircuit)
+	}
+	if admissions.Load() != 1 {
+		t.Fatalf("admissions = %d, want 1: the second attempt must not be admitted", admissions.Load())
 	}
 	// The hook itself does not dispatch; the count proves only that the
 	// repeated hook did not create a second admission.

@@ -73,6 +73,12 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if v == nil || v.provider == "" {
 		return
 	}
+	if !v.admitted {
+		// The attempt never reached a provider: the request was refused before
+		// the dispatch. There is no attempt to report, and a report of an
+		// attempt that never happened is a spend nobody made.
+		return
+	}
 
 	streamEnd, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
 	streaming := isStreamingRequest(ctx, resp)

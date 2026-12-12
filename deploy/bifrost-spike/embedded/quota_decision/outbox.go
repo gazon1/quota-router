@@ -67,7 +67,31 @@ type usageReservation struct {
 	Provider   string `json:"provider"`
 	Model      string `json:"model"`
 	At         string `json:"reserved_at"`
+	// State says whether the attempt may have reached a provider.
+	//
+	// A reservation is written before the admission of the attempt, so a
+	// spool that cannot hold it refuses the request before any provider is
+	// called. The reservation is armed when the attempt is about to reach a
+	// provider, and only an armed reservation can become an ambiguous event
+	// after a crash: a reservation that was never armed belongs to an attempt
+	// that never reached a provider, and the recovery drops it instead of
+	// reporting an attempt that did not happen.
+	//
+	// A reservation without a state comes from a gateway that did not know
+	// about the arming. It is treated as armed, because such an attempt may
+	// have reached the provider.
+	State string `json:"state,omitempty"`
 }
+
+const (
+	// reservationStateReserved is the state of a reservation whose attempt
+	// has not reached a provider yet.
+	reservationStateReserved = "reserved"
+	// reservationStateArmed is the state of a reservation whose attempt is
+	// about to reach a provider. Only an armed reservation is reported as an
+	// ambiguous attempt after a crash.
+	reservationStateArmed = "armed"
+)
 
 // releasedMarker is the marker of a released reservation. It names the
 // reservation it releases, so a marker of an earlier attempt of the same
@@ -505,6 +529,16 @@ func (o *usageOutbox) recoverReservations() {
 			}
 			continue
 		}
+		if reservation.State == reservationStateReserved {
+			// The reservation was never armed: the attempt never reached a
+			// provider, so there is nothing to report. The reservation is
+			// dropped instead of becoming an ambiguous event, and the attempt
+			// that never happened is never billed to the Controller.
+			if err := o.dropReservation(name, entry); err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be removed: %v", name, err))
+			}
+			continue
+		}
 		if err := o.promoteReservation(name, entry, event); err != nil {
 			o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not become an event: %v", name, err))
 			continue
@@ -831,6 +865,7 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 		Provider:   event.Provider,
 		Model:      event.Model,
 		At:         time.Now().UTC().Format(time.RFC3339Nano),
+		State:      reservationStateReserved,
 	}
 	payload, err := json.Marshal(reservation)
 	if err != nil {
@@ -846,11 +881,104 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 	if err := o.writeEvent(name, payload); err != nil {
 		o.storageErrors++
 		o.lastError = err.Error()
+		// The write of the reservation did not finish. The file may be on the
+		// disk without the state of the spool knowing it, and a reservation
+		// that survives without the dispatch comes back after the restart as
+		// an attempt with an unknown outcome - an attempt that never happened.
+		// The failed write is undone instead: the reservation of an attempt
+		// that was not recorded is not an attempt.
+		o.undoWrite(name)
 		return "", err
 	}
 	o.reservations[name] = &outboxEntry{name: name, size: int64(len(payload)), at: reservation.At}
 	o.bytes += int64(len(payload))
 	return name, nil
+}
+
+// undoWrite removes a record whose write did not finish. The write of a
+// record is committed by the flush of the directory; a record whose flush
+// failed is not committed, so it is removed and the state of the spool and
+// the disk agree again.
+//
+// The removal is best effort: a file system that refuses the removal keeps
+// the record, and the error is visible in the state of the spool. A record
+// that stays on the disk is recovered by the next run of the gateway, and
+// the recovery decides what it is.
+func (o *usageOutbox) undoWrite(name string) {
+	if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+		o.noteStorageError(fmt.Sprintf("usage outbox file %s could not be undone: %v", name, err))
+		return
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.noteStorageError(fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err))
+	}
+}
+
+// arm marks the reservation of an attempt that is about to reach a provider.
+//
+// The arming is the durable proof that the attempt may have reached the
+// provider: it is written after the admission of the attempt and before the
+// dispatch, so the recovery of a crash knows what the reservation means. An
+// armed reservation becomes an ambiguous event, because the provider may
+// have worked on the attempt and the report was lost. A reservation that was
+// never armed belongs to an attempt that never reached a provider, and the
+// recovery drops it instead of reporting an attempt that did not happen.
+//
+// The arming is durable: the file is written, flushed, renamed and the
+// directory is flushed. An arming that does not finish is an error the
+// caller reports: the attempt is not dispatched, because a dispatch without
+// the proof of the dispatch would lose the attempt in a crash.
+func (o *usageOutbox) arm(reservation string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entry, known := o.reservations[reservation]
+	if !known {
+		return fmt.Errorf("usage outbox reservation %s is not in the spool", reservation)
+	}
+	return o.armLocked(reservation, entry)
+}
+
+// armLocked is the arming of a reservation with the lock of the spool held.
+func (o *usageOutbox) armLocked(reservation string, entry *outboxEntry) error {
+	payload, err := o.fs.readFile(filepath.Join(o.dir, reservation))
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be read: %v", reservation, err)
+		return fmt.Errorf("usage outbox reservation %s could not be read: %w", reservation, err)
+	}
+	var current usageReservation
+	if err := json.Unmarshal(payload, &current); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be read: %v", reservation, err)
+		return fmt.Errorf("usage outbox reservation %s could not be read: %w", reservation, err)
+	}
+	if current.State == reservationStateArmed {
+		return nil
+	}
+	current.State = reservationStateArmed
+	armed, err := json.Marshal(current)
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be armed: %v", reservation, err)
+		return fmt.Errorf("usage outbox reservation %s could not be armed: %w", reservation, err)
+	}
+	// The bound counts the result of the write: the arming replaces the
+	// reservation of the same size, it does not add a record.
+	if o.maxBytes > 0 && o.bytes-entry.size+int64(len(armed)) > o.maxBytes {
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+	if err := o.writeEvent(reservation, armed); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		// The reservation keeps its state on the disk: it was not armed, so
+		// the attempt never reached a provider and the recovery drops the
+		// reservation instead of reporting an attempt that did not happen.
+		return err
+	}
+	o.bytes -= entry.size
+	entry.size = int64(len(armed))
+	o.bytes += entry.size
+	return nil
 }
 
 // commit replaces the reservation of an attempt with the event of the
@@ -960,6 +1088,31 @@ func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) erro
 	if err := o.writeEvent(marker, markerPayload); err != nil {
 		o.storageErrors++
 		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be released: %v", reservation, err)
+		// The marker of the release could not be written. The attempt never
+		// reached a provider, so it is not an attempt at all: the reservation
+		// is dropped instead of waiting for the recovery, which would report
+		// it as an attempt with an unknown outcome. A failure of the removal
+		// leaves the reservation on the disk with the error visible, and the
+		// caller keeps the identity of the reservation and tries again.
+		if rmErr := o.fs.remove(filepath.Join(o.dir, reservation)); rmErr != nil && !os.IsNotExist(rmErr) {
+			o.storageErrors++
+			o.lastError = fmt.Sprintf("usage outbox reservation %s could not be removed: %v", reservation, rmErr)
+			return fmt.Errorf("usage outbox reservation %s could not be released: %w", reservation, err)
+		}
+		if sdErr := o.fs.syncDir(o.dir); sdErr != nil {
+			o.storageErrors++
+			o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, sdErr)
+			// The reservation is gone from the directory: it leaves the state
+			// of the spool, and the error stays visible.
+			o.bytes -= entry.size
+			delete(o.reservations, reservation)
+			return fmt.Errorf("usage outbox reservation %s could not be released: %w", reservation, err)
+		}
+		// The reservation is gone: the attempt never happened and the spool
+		// does not carry it any more. The error stays visible: the file
+		// system of the spool does not work.
+		o.bytes -= entry.size
+		delete(o.reservations, reservation)
 		return fmt.Errorf("usage outbox reservation %s could not be released: %w", reservation, err)
 	}
 	if err := o.fs.remove(filepath.Join(o.dir, reservation)); err != nil && !os.IsNotExist(err) {
@@ -997,7 +1150,11 @@ func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) erro
 // is flushed, renamed over the name of the record, and a directory that is
 // flushed as well, so the rename itself survives a crash of the system.
 func (o *usageOutbox) writeEvent(name string, payload []byte) error {
-	tmp, err := o.fs.createTemp(o.dir, tempPrefix+"*")
+	// The name of the record is part of the name of the temporary file: a
+	// temporary file that survives a crash says which record it carried, and
+	// the tests can break the write of one record without breaking the
+	// writes of the others.
+	tmp, err := o.fs.createTemp(o.dir, tempPrefix+sanitizeName(name)+"-*")
 	if err != nil {
 		return fmt.Errorf("write usage event %s: %w", name, err)
 	}
