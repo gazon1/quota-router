@@ -1,27 +1,27 @@
 {
   "canary": {
-    "decision_id": "8ccf6da2ffd78a87c8a516a3",
+    "decision_id": "1a9d2df32b3a2df41d105715",
     "health_of_the_gateway": "healthy",
     "inference_with_the_virtual_key": 429,
     "inference_without_the_virtual_key": 401,
     "marker_of_a_failed_write_of_the_state": 0,
     "outcome_of_the_managed_request": "refused_by_the_provider",
     "spool": {
-      "bytes": 0,
+      "bytes": 396,
       "corrupt": 0,
       "dead_letter": 0,
       "dead_letter_reasons": [],
       "delivered": 1,
       "healthy": true,
-      "last_delivery_at": "",
+      "last_delivery_at": "2026-12-12T22:51:09Z",
       "last_error": "",
       "pending": 0,
       "recovery_errors": 0,
       "reservations": 0,
       "storage_errors": 0,
       "uncertain": 0,
-      "updated_at": "2026-12-12T22:10:36Z",
-      "updated_at_unix": 1797113436
+      "updated_at": "2026-12-12T22:51:14Z",
+      "updated_at_unix": 1797115874
     },
     "usage_rows_of_the_canary": {
       "attempts": [
@@ -74,15 +74,15 @@
     "controller_after_the_stop": 200,
     "files_of_the_spool_on_the_volume": 4,
     "files_of_the_volume_after_the_stop": [
-      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
+      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
       "canary-probe.json",
-      "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
+      "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
       "status.json"
     ],
     "files_of_the_volume_before_the_stop": [
-      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
+      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
       "canary-probe.json",
-      "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
+      "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
       "status.json"
     ],
     "gateway_after_the_stop": 0,
@@ -91,20 +91,20 @@
     "outbox_record": {
       "after_the_stop": {
         "attempt": 1,
-        "name": "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
-        "request_id": "canary-outbox-recovery-quota-router-canary-2037946-1797113364",
-        "sha256": "95e3a739134dd35f858beb1df0985806950fb1a36ff79e49bee07384c0b4eec5",
+        "name": "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-2273409-1797115783",
+        "sha256": "5cdf5687e4e27f3241e7149488b733f77a02630bc81d879e5a1a781e009f4a50",
         "state": "armed"
       },
       "before_the_stop": {
         "attempt": 1,
-        "name": "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
-        "request_id": "canary-outbox-recovery-quota-router-canary-2037946-1797113364",
-        "sha256": "95e3a739134dd35f858beb1df0985806950fb1a36ff79e49bee07384c0b4eec5",
+        "name": "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-2273409-1797115783",
+        "sha256": "5cdf5687e4e27f3241e7149488b733f77a02630bc81d879e5a1a781e009f4a50",
         "state": "armed"
       },
       "created_by_production_writer": 1,
-      "name": "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json",
+      "name": "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json",
       "recovered": 1,
       "recovered_usage": {
         "attempts": [
@@ -116,31 +116,31 @@
         "rows": 1
       },
       "spool_after_recovery": {
-        "bytes": 0,
+        "bytes": 287,
         "corrupt": 0,
         "dead_letter": 0,
         "dead_letter_reasons": [],
         "delivered": 1,
         "healthy": true,
-        "last_delivery_at": "2026-12-12T22:11:14Z",
+        "last_delivery_at": "2026-12-12T22:51:53Z",
         "last_error": "",
         "pending": 0,
         "recovery_errors": 0,
         "reservations": 0,
         "storage_errors": 0,
         "uncertain": 0,
-        "updated_at": "2026-12-12T22:11:14Z",
-        "updated_at_unix": 1797113474
+        "updated_at": "2026-12-12T22:51:53Z",
+        "updated_at_unix": 1797115913
       }
     },
     "outcome_of_the_litellm_request": "refused_by_the_routing_contract",
     "probe_of_the_rollback": 1,
     "probe_of_the_rollback_after_the_stop": 1,
     "records_of_the_spool_after_the_stop": [
-      "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json"
+      "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json"
     ],
     "records_of_the_spool_before_the_stop": [
-      "resv-canary-outbox-recovery-quota-router-canary-2037946-1797113364-1-3499ae0b.json"
+      "resv-canary-outbox-recovery-quota-router-canary-2273409-1797115783-1-83f136f5.json"
     ]
   },
   "status": "passed",

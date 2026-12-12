@@ -3,6 +3,7 @@ package quota_decision
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -150,6 +151,46 @@ func TestAFailedCommitDoesNotReachTheController(t *testing.T) {
 	state := outbox.status()
 	if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 || state.Healthy {
 		t.Fatalf("state = %+v, want one visible uncertain reservation", state)
+	}
+}
+
+// Two attempts of one request travel through PostLLMHook, the durable spool
+// and the background flusher as two independent Controller rows.
+func TestTwoAttemptsReachTheControllerAsDistinctRows(t *testing.T) {
+	var mu sync.Mutex
+	rows := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event usageEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		rows[fmt.Sprintf("%s/%d", event.RequestID, event.Attempt)] = event.AttemptID
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	plugin := &Plugin{
+		cfg:    Config{UsageURL: server.URL, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
+		client: server.Client(), outbox: mustOutbox(t, t.TempDir()),
+	}
+	for attemptNo, attemptID := range []string{"attempt-1", "attempt-2"} {
+		ctx := usageContext()
+		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attemptNo)
+		v, _ := ctx.Value(resolvedKey{}).(*resolved)
+		v.attemptID = attemptID
+		_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	}
+	if pending, _ := plugin.outbox.counts(); pending != 2 {
+		t.Fatalf("pending = %d, want two attempts", pending)
+	}
+	plugin.flushOutbox()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rows) != 2 || rows["req-1/1"] != "attempt-1" || rows["req-1/2"] != "attempt-2" {
+		t.Fatalf("rows = %+v", rows)
 	}
 }
 
