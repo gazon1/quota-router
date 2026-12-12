@@ -223,3 +223,37 @@ func shortCircuit(msg string) *schemas.LLMPluginShortCircuit {
 func strPtr(v string) *string { return &v }
 func intPtr(v int) *int       { return &v }
 func boolPtr(v bool) *bool    { return &v }
+
+// admit charges one attempt against the Go-owned daily request budget before
+// the upstream call. The canonical identity is resolved by Go from the
+// stored decision; the gateway only sends the attempt identity it generated.
+func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attemptID string) error {
+	u := p.cfg.ControllerURL + "/v1/alias/decisions/" + url.PathEscape(decisionID) + "/admit"
+	body, err := json.Marshal(map[string]string{"session_id": sessionID, "attempt_id": attemptID})
+	if err != nil {
+		return fmt.Errorf("budget admission cannot be built: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("budget admission cannot be sent: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.cfg.ControllerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.cfg.ControllerToken)
+	}
+	req.GetBody = nil
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("budget admission is ambiguous: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return fmt.Errorf("daily request budget exhausted")
+	}
+	return fmt.Errorf("budget admission was refused with %d", resp.StatusCode)
+}

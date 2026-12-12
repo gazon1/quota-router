@@ -93,6 +93,9 @@ type Server struct {
 	// decisionConsumer serves the durable consumption of a decision. It is
 	// optional: without it the consume endpoint returns 503.
 	decisionConsumer DecisionConsumer
+	// budgetService is the Go-owned daily request budget authority. It is
+	// optional: without it the admission endpoint returns 503.
+	budgetService *budget.Service
 	usage            UsageSink
 	usageReader      UsageReader
 	admin            *admin.Service
@@ -134,7 +137,8 @@ type Options struct {
 	Store          StateStore
 	Decisions      DecisionStore
 	Metrics        MetricsObserver
-	AliasPublisher *aliasstate.Publisher
+	AliasPublisher  *aliasstate.Publisher
+	BudgetService   *budget.Service
 }
 
 // New creates a server with registered routes.
@@ -214,6 +218,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.aliasPublisher = opts.AliasPublisher
 		s.routes.SetAliasPublisher(opts.AliasPublisher)
 	}
+	s.budgetService = opts.BudgetService
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
@@ -221,6 +226,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("GET /v1/alias/state", s.handleAliasState)
 	s.mux.HandleFunc("GET /v1/alias/decisions/{id}", s.handleAliasDecision)
 	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/consume", s.handleAliasDecisionConsume)
+	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/admit", s.handleAliasDecisionAdmit)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
@@ -1007,13 +1013,142 @@ func (s *Server) handleAliasDecisionConsume(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// aliasAdmitRequest is the body of an admission request: the session that owns
+// the decision and the opaque attempt identity the gateway generated.
+type aliasAdmitRequest struct {
+	SessionID string `json:"session_id"`
+	AttemptID string `json:"attempt_id"`
+}
+
+// handleAliasDecisionAdmit admits one attempt against the Go-owned daily
+// request budget before any upstream dispatch. The canonical provider and
+// model come from the stored decision, never from the caller.
+func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
+		return
+	}
+	decisionID := strings.TrimSpace(r.PathValue("id"))
+	if decisionID == "" || len(decisionID) > maxSessionIDLength {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "decision_id must be at most 256 bytes", false)
+		return
+	}
+	if s.budgetService == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "budget service unavailable", true)
+		return
+	}
+	if s.decisionReader == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxConsumeBody)
+	var req aliasAdmitRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if isMaxBytesError(err) {
+			s.writeError(w, r, http.StatusRequestEntityTooLarge, errorCodePayloadTooLarge, "admit request body too large", false)
+			return
+		}
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "invalid request body: "+err.Error(), false)
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "invalid request body: unexpected content after JSON object", false)
+		return
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	attemptID := strings.TrimSpace(req.AttemptID)
+	if sessionID == "" {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeValidation, "session_id is required", false)
+		return
+	}
+	if attemptID == "" {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeValidation, "attempt_id is required", false)
+		return
+	}
+	if len(sessionID) > maxSessionIDLength || len(attemptID) > maxSessionIDLength {
+		s.writeError(w, r, http.StatusBadRequest, errorCodeInvalidRequest, "session_id and attempt_id must be at most 256 bytes", false)
+		return
+	}
+
+	rec, ok, err := s.decisionReader.RoutingDecisionForSession(r.Context(), decisionID, sessionID)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "read alias decision for budget admission", "error", err, "decision_id", decisionID, "session_id", sessionID)
+		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "failed to read decision", false)
+		return
+	}
+	if !ok {
+		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
+		return
+	}
+	provider, model, err := parseDeploymentString(rec.SelectedDeployment)
+	if err != nil {
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision has no deployment identity", false)
+		return
+	}
+
+	result, err := s.budgetService.Admit(r.Context(), attemptID, settings.Identity{Provider: provider, Model: model}, time.Now())
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "budget admission failed", "error", err, "decision_id", decisionID, "session_id", sessionID)
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "budget admission unavailable", true)
+		return
+	}
+	status, _ := s.budgetService.Status(r.Context(), settings.Identity{Provider: provider, Model: model}, time.Now())
+	reset := ""
+	if !status.Period.End.IsZero() {
+		reset = status.Period.End.UTC().Format(time.RFC3339)
+	}
+	if !result.Admitted {
+		s.writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"admitted": false,
+			"reason":   result.Reason,
+			"reset_at": reset,
+		})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"admitted": true,
+		"reason":   result.Reason,
+		"reset_at": reset,
+	})
+}
+
+func parseDeploymentString(v string) (string, string, error) {
+	provider, model, ok := strings.Cut(strings.TrimSpace(v), "/")
+	if !ok || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" {
+		return "", "", fmt.Errorf("invalid deployment identity")
+	}
+	return strings.TrimSpace(provider), strings.TrimSpace(model), nil
+}
+
+func (s *Server) budgetServicePeriodEnd(ctx context.Context) string {
+	// Period end is derived from the service status when possible; fall back to
+	// now+24h is avoided by returning empty. Hidden details are not critical.
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+
+
+// isAliasDecisionAdmitPath reports whether path names one request-scoped decision admission.
+func isAliasDecisionAdmitPath(path string) bool {
+	const prefix = "/v1/alias/decisions/"
+	rest := strings.TrimPrefix(path, prefix)
+	if rest == path {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] == "admit" && !strings.Contains(parts[0], "/")
+}
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || isAliasDecisionConsumePath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || isAliasDecisionConsumePath(r.URL.Path) || isAliasDecisionAdmitPath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)

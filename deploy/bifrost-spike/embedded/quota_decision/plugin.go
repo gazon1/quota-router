@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -146,6 +148,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	}
 	if consumed.SelectedDeployment != doc.ChosenDeployment {
 		ctx.SetValue(resolvedKey{}, &resolved{err: deny("the consumed deployment is not the deployment of the decision")})
+		return nil
+	}
+
+	attemptID := uuid.NewString()
+	if err := p.admit(ctx, decisionID, sessionID, attemptID); err != nil {
+		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
 		return nil
 	}
 
