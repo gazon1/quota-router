@@ -224,6 +224,22 @@ func strPtr(v string) *string { return &v }
 func intPtr(v int) *int       { return &v }
 func boolPtr(v bool) *bool    { return &v }
 
+
+// admissionResponse is the typed answer of the Go admission endpoint.
+type admissionResponse struct {
+	Admitted bool   `json:"admitted"`
+	Reason   string `json:"reason"`
+	ResetAt  string `json:"reset_at"`
+}
+
+// admissionFailure carries the HTTP status the gateway should answer with.
+type admissionFailure struct {
+	statusCode int
+	message    string
+}
+
+func (e admissionFailure) Error() string { return e.message }
+
 // admit charges one attempt against the Go-owned daily request budget before
 // the upstream call. The canonical identity is resolved by Go from the
 // stored decision; the gateway only sends the attempt identity it generated.
@@ -231,11 +247,11 @@ func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attem
 	u := p.cfg.ControllerURL + "/v1/alias/decisions/" + url.PathEscape(decisionID) + "/admit"
 	body, err := json.Marshal(map[string]string{"session_id": sessionID, "attempt_id": attemptID})
 	if err != nil {
-		return fmt.Errorf("budget admission cannot be built: %w", err)
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission cannot be built: " + err.Error()}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("budget admission cannot be sent: %w", err)
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission cannot be sent: " + err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.cfg.ControllerToken != "" {
@@ -244,16 +260,41 @@ func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attem
 	req.GetBody = nil
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("budget admission is ambiguous: %w", err)
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission is ambiguous: " + err.Error()}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return fmt.Errorf("daily request budget exhausted")
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return admissionFailure{statusCode: http.StatusTooManyRequests, message: "daily request budget exhausted"}
 	}
-	return fmt.Errorf("budget admission was refused with %d", resp.StatusCode)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		status := resp.StatusCode
+		if status < 400 {
+			status = http.StatusServiceUnavailable
+		}
+		return admissionFailure{statusCode: status, message: fmt.Sprintf("budget admission was refused with %d", resp.StatusCode)}
+	}
+	var doc admissionResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission response is invalid: " + err.Error()}
+	}
+	if !doc.Admitted {
+		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission was not granted"}
+	}
+	return nil
+}
+
+// denyStatus refuses a request with the given HTTP status.
+func denyStatus(msg string, status int) *schemas.BifrostError {
+	if status == 0 {
+		status = http.StatusForbidden
+	}
+	return &schemas.BifrostError{
+		IsBifrostError: true,
+		Type:           strPtr("quota_decision_rejected"),
+		StatusCode:     intPtr(status),
+		AllowFallbacks: boolPtr(false),
+		Error:          &schemas.ErrorField{Message: msg},
+	}
 }

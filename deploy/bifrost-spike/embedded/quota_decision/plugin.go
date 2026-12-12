@@ -4,6 +4,7 @@
 package quota_decision
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -153,7 +154,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 
 	attemptID := uuid.NewString()
 	if err := p.admit(ctx, decisionID, sessionID, attemptID); err != nil {
-		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
+		status := http.StatusServiceUnavailable
+		var af admissionFailure
+		if errors.As(err, &af) && af.statusCode != 0 {
+			status = af.statusCode
+		}
+		ctx.SetValue(resolvedKey{}, &resolved{err: denyStatus(err.Error(), status)})
 		return nil
 	}
 

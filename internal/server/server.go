@@ -1092,14 +1092,27 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 
 	result, err := s.budgetService.Admit(r.Context(), attemptID, settings.Identity{Provider: provider, Model: model}, time.Now())
 	if err != nil {
+		if errors.Is(err, store.ErrAttemptAdmitted) {
+			// A redelivered attempt is already admitted: report success
+			// without charging a second slot.
+			reset := ""
+			if !result.Period.End.IsZero() {
+				reset = result.Period.End.UTC().Format(time.RFC3339)
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"admitted": true,
+				"reason":   "",
+				"reset_at": reset,
+			})
+			return
+		}
 		s.log.ErrorContext(r.Context(), "budget admission failed", "error", err, "decision_id", decisionID, "session_id", sessionID)
 		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "budget admission unavailable", true)
 		return
 	}
-	status, _ := s.budgetService.Status(r.Context(), settings.Identity{Provider: provider, Model: model}, time.Now())
 	reset := ""
-	if !status.Period.End.IsZero() {
-		reset = status.Period.End.UTC().Format(time.RFC3339)
+	if !result.Period.End.IsZero() {
+		reset = result.Period.End.UTC().Format(time.RFC3339)
 	}
 	if !result.Admitted {
 		s.writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -1122,12 +1135,6 @@ func parseDeploymentString(v string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid deployment identity")
 	}
 	return strings.TrimSpace(provider), strings.TrimSpace(model), nil
-}
-
-func (s *Server) budgetServicePeriodEnd(ctx context.Context) string {
-	// Period end is derived from the service status when possible; fall back to
-	// now+24h is avoided by returning empty. Hidden details are not critical.
-	return time.Now().UTC().Format(time.RFC3339)
 }
 
 

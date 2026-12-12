@@ -152,6 +152,8 @@ type Result struct {
 	// ProviderCount and ModelCount are the counts the decision was made on.
 	ProviderCount int64
 	ModelCount    int64
+	// Period is the period the admission was charged to.
+	Period Period
 }
 
 // Decide applies the caps to the counts of the current period. The caps are
@@ -328,10 +330,10 @@ func isNilLedger(ledger Ledger) bool {
 func (s *Service) Admit(ctx context.Context, attemptID string, id settings.Identity, now time.Time) (Result, error) {
 	providerLimit, hasProvider := s.policy.ProviderLimit(id.Provider)
 	modelLimit, hasModel := s.policy.ModelLimit(id)
-	if !hasProvider && !hasModel {
-		return Result{Admitted: true}, nil
-	}
 	period := PeriodAt(now, s.loc)
+	if !hasProvider && !hasModel {
+		return Result{Admitted: true, Period: period}, nil
+	}
 	admission := Admission{
 		AttemptID:     attemptID,
 		Identity:      id,
@@ -340,7 +342,12 @@ func (s *Service) Admit(ctx context.Context, attemptID string, id settings.Ident
 		ProviderLimit: limitPtr(providerLimit, hasProvider),
 		ModelLimit:    limitPtr(modelLimit, hasModel),
 	}
-	return s.ledger.Admit(ctx, admission)
+	result, err := s.ledger.Admit(ctx, admission)
+	if err != nil {
+		return Result{}, err
+	}
+	result.Period = period
+	return result, nil
 }
 
 // Status reports the current state of a budget: the caps, how much of them
