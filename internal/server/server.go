@@ -47,6 +47,7 @@ type DecisionReader interface {
 // controller owns the record, so exactly one caller consumes a decision.
 type DecisionConsumer interface {
 	ConsumeRoutingDecision(ctx context.Context, decisionID, sessionID string, maxAge time.Duration) (store.DecisionConsumption, error)
+	RoutingDecisionConsumption(ctx context.Context, decisionID string) (store.DecisionConsumption, bool, error)
 }
 
 // UsageReader reads bounded request-attempt history. store.Store implements it.
@@ -1083,6 +1084,18 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 	if !ok {
 		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
 		return
+	}
+	if s.decisionConsumer != nil {
+		consumption, consumed, err := s.decisionConsumer.RoutingDecisionConsumption(r.Context(), decisionID)
+		if err != nil {
+			s.log.ErrorContext(r.Context(), "read alias decision consumption for budget admission", "error", err, "decision_id", decisionID)
+			s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+			return
+		}
+		if !consumed || consumption.SessionID != sessionID {
+			s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision was not consumed for this session", false)
+			return
+		}
 	}
 	// SelectedDeployment is "<deployment>/<upstream model>"; the canonical
 	// provider owner comes from the stored decision, not from the deployment

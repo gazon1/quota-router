@@ -92,6 +92,7 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	report := map[string]any{
 		"request_id":   requestID(ctx, v),
 		"attempt":      attemptNo,
+		"attempt_id":   v.attemptID,
 		"provider":     string(v.provider),
 		"model":        v.model,
 		"route_source": "controller",

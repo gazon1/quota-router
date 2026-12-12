@@ -53,6 +53,7 @@ type resolved struct {
 	model      string
 	decisionID string
 	sessionID  string
+	attemptID  string
 	// requestID is the identity of the request for the usage report. It is
 	// fixed when the decision is resolved, so every attempt of the same
 	// request carries the same identity.
@@ -114,6 +115,15 @@ func (p *Plugin) now() time.Time {
 // and it happens after the identity and the freshness of the decision are
 // checked, so a decision that could never be dispatched is not burned.
 func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if v, _ := ctx.Value(resolvedKey{}).(*resolved); v != nil {
+		if v.err != nil {
+			return nil
+		}
+		req.SetProvider(v.provider)
+		req.SetModel(v.model)
+		req.SetFallbacks(nil)
+		return nil
+	}
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
 	decisionID := strings.TrimSpace(headers[p.cfg.DecisionHeader])
 	sessionID := strings.TrimSpace(headers[p.cfg.SessionHeader])
@@ -175,7 +185,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 
 	ctx.SetValue(resolvedKey{}, &resolved{
 		provider: provider, model: model, decisionID: decisionID, sessionID: sessionID,
-		requestID: requestIdentity(ctx, decisionID), started: time.Now(),
+		attemptID: attemptID, requestID: requestIdentity(ctx, decisionID), started: time.Now(),
 	})
 	req.SetProvider(provider)
 	req.SetModel(model)
