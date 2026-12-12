@@ -23,15 +23,22 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 		status        int
 		wantCalls     int32
 		wantDelivered bool
+		wantTerminal  bool
 	}{
-		{"ok", http.StatusOK, 1, true},
-		{"accepted", http.StatusAccepted, 1, true},
-		{"no content", http.StatusNoContent, 1, true},
-		{"redirect", http.StatusMovedPermanently, 1, false},
-		{"conflict", http.StatusConflict, 1, false},
-		{"unauthorized", http.StatusUnauthorized, 1, false},
-		{"too many requests", http.StatusTooManyRequests, 3, false},
-		{"server error", http.StatusInternalServerError, 3, false},
+		{"ok", http.StatusOK, 1, true, false},
+		{"accepted", http.StatusAccepted, 1, true, false},
+		{"no content", http.StatusNoContent, 1, true, false},
+		{"redirect", http.StatusMovedPermanently, 1, false, true},
+		// A conflict means the Controller already holds the event: the
+		// attempt is on record, so the delivery is a success for the
+		// accounting even though it is not a fresh acknowledgement.
+		{"conflict", http.StatusConflict, 1, true, false},
+		{"unauthorized", http.StatusUnauthorized, 1, false, true},
+		// A rate limit and a server error may succeed later: the event
+		// stays in the spool and is delivered again, so the failure is not
+		// terminal and not a loss.
+		{"too many requests", http.StatusTooManyRequests, 3, false, false},
+		{"server error", http.StatusInternalServerError, 3, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,15 +56,17 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 			if delivery.Delivered != tc.wantDelivered {
 				t.Fatalf("usage delivery = %+v, want delivered=%v", delivery, tc.wantDelivered)
 			}
-			if !tc.wantDelivered && !delivery.Terminal {
-				t.Fatalf("usage delivery = %+v, want a terminal failure", delivery)
+			if delivery.Terminal != tc.wantTerminal {
+				t.Fatalf("usage delivery = %+v, want terminal=%v", delivery, tc.wantTerminal)
 			}
 		})
 	}
 }
 
 // A network error is a delivery failure, not a delivery. It is retried a
-// bounded number of times and never counted as delivered.
+// bounded number of times and never counted as delivered. It is not terminal
+// either: the event stays in the spool and the background retry delivers it
+// when the Controller answers again.
 func TestUsageDeliveryFailsOnANetworkError(t *testing.T) {
 	var calls atomic.Int32
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -67,8 +76,8 @@ func TestUsageDeliveryFailsOnANetworkError(t *testing.T) {
 	ctx := usageContext()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
-	if delivery.Delivered || !delivery.Terminal {
-		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	if delivery.Delivered || delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want a failed and retryable delivery", delivery)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("usage requests = %d, want the three bounded attempts", calls.Load())

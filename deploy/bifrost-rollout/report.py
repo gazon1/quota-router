@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""The report of the canary and the rollback demonstration (issue #182).
+
+The measurements come from the environment: the demonstration script exports
+what it saw. The report stores the statuses, the counts and the digests, and
+nothing else: no prompt, no provider answer, no credential.
+
+The report is the verdict of the demonstration: every condition of the gate
+is checked, and a condition that does not hold fails the report and the run.
+A report that only records what happened proves nothing.
+"""
+
+import json
+import os
+import sys
+import time
+
+
+def number(name):
+    try:
+        return int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+
+
+def document_of(name):
+    try:
+        return json.loads(os.environ.get(name) or "{}")
+    except ValueError:
+        return {}
+
+
+# The outcomes of a managed request that prove the request was dispatched and
+# the provider answered it: the request was served, or the provider refused
+# it in a way the deployment knows. Every other outcome is a NO-GO: an
+# unknown answer is not evidence of a working path.
+ALLOWED_MANAGED_OUTCOMES = ("served", "refused_by_the_provider")
+
+# The outcomes of the baseline of the rollback that the deployment knows:
+# the request was served, the provider refused it in the way the deployment
+# knows, or the baseline refused it by its own routing contract (the alias
+# slice plugin of issue #146 lets a request through only with a published
+# decision whose deployment names a deployment of LiteLLM). A proxy error - an
+# unknown model, a rejected key, a server error of the proxy - is a fault of
+# the deployment, not a refusal, and it fails the demonstration.
+ALLOWED_BASELINE_OUTCOMES = (
+    "served",
+    "refused_by_the_provider",
+    "refused_by_the_routing_contract",
+)
+
+# The state of the spool is written by the background cycle of the spool. A
+# state file that is older than this is the state of a gateway that stopped
+# reporting, and it is not the state of the spool: a backlog that appeared
+# after the last write would be invisible.
+MAX_SPOOL_AGE_SECONDS = 120
+
+
+def spool_is_fresh(spool, now=None):
+    """Tell whether the state of the spool was written recently.
+
+    The state carries the moment of its write in seconds, so the report and
+    the health check of the container read the same fact. A state without the
+    moment is not a state: it cannot be told apart from the state of an
+    earlier moment, and a broken state is not a fresh one either.
+    """
+    updated = spool.get("updated_at_unix")
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)) or updated <= 0:
+        return False
+    moment = time.time() if now is None else now
+    age = moment - updated
+    # A clock that is a little ahead of the gateway is not a stale state.
+    return -60 <= age <= MAX_SPOOL_AGE_SECONDS
+
+
+def litellm_served(status):
+    """Tell whether the baseline answered the request of the alias.
+
+    A successful answer proves the baseline works. A rate limit is the
+    documented refusal of the provider of the free tier, so it proves the
+    proxy works too. Every other answer - an authentication error, an
+    unknown model, a server error of the proxy - is a fault of the
+    deployment, not a refusal of the provider.
+    """
+    return (200 <= status < 300) or status == 429
+
+
+def main():
+    report = os.environ["CANARY_REPORT"]
+    spool = document_of("CANARY_SPOOL")
+    usage = document_of("CANARY_USAGE_FOR_DECISION")
+    outcome = os.environ.get("CANARY_OUTCOME", "")
+    unauthenticated = number("CANARY_UNAUTHENTICATED")
+    managed = number("CANARY_MANAGED")
+    gateway_after = number("CANARY_GATEWAY_AFTER")
+    litellm_after = number("CANARY_LITELLM_AFTER")
+    litellm_request = number("CANARY_LITELLM_REQUEST")
+    litellm_outcome = os.environ.get("CANARY_LITELLM_OUTCOME", "")
+    controller_after = number("CANARY_CONTROLLER_AFTER")
+    volume_files = number("CANARY_VOLUME_FILES")
+    spool_marker = number("CANARY_SPOOL_MARKER")
+    gateway_health = os.environ.get("CANARY_GATEWAY_HEALTH", "")
+
+    conditions = {
+        # The inference endpoint is closed to a caller without the virtual
+        # key. A refusal of the gateway and a refusal of the provider look
+        # alike from the outside, so the status is the witness.
+        "the inference endpoint refuses a caller without the virtual key": unauthenticated == 401,
+        # The managed request was dispatched and the provider answered it.
+        # The list of the allowed outcomes is closed: an answer the
+        # deployment does not know is not evidence of a working path.
+        "the managed request was dispatched": outcome in ALLOWED_MANAGED_OUTCOMES,
+        # The attempt of the canary is on record once: the check is about the
+        # decision of the canary and not about the rows of the deployment.
+        "the attempt of the canary is on record once": usage.get("rows") == 1,
+        "the attempt of the canary carries its attempt": usage.get("attempts") == ["1"],
+        # The spool of the usage events is empty and healthy: no backlog, no
+        # dead letter and no error of the file system of the spool.
+        "the spool of the usage events is healthy": spool.get("healthy") is True,
+        "the spool of the usage events is empty": spool.get("pending") == 0,
+        "the spool holds no dead letter": spool.get("dead_letter") == 0,
+        "the spool holds no file it could not read": spool.get("corrupt", 0) == 0,
+        "the spool holds no reservation": spool.get("reservations", 0) == 0,
+        "the file system of the spool works": spool.get("storage_errors") == 0,
+        "the recovery of the spool finished": spool.get("recovery_errors", 0) == 0,
+        # The state of the spool must be the state of the spool: it is
+        # written recently and its write did not fail. A state of an earlier
+        # moment is not evidence of a healthy spool.
+        "the state of the spool is fresh": spool_is_fresh(spool),
+        "the state of the spool could be written": spool_marker == 0,
+        # The health of the gateway as Docker sees it: the health check of
+        # the container reads the state of the spool, so an answer of the
+        # health endpoint alone proves nothing about the accounting.
+        "the gateway is healthy": gateway_health == "healthy",
+        # The rollback: the gateway is gone, the rest of the deployment
+        # answers and the data of the gateway stays on the volume.
+        "the gateway is gone after the stop": gateway_after == 0,
+        "the litellm baseline answers after the stop": litellm_after == 200,
+        # The baseline is asked with the metadata of a decision of the
+        # Controller, so the answer is the answer of the proxy about a
+        # request it knows. The class of the answer decides: an answer the
+        # deployment does not know is a fault of the proxy, not a proof that
+        # the baseline works.
+        "the litellm baseline answers the alias request after the stop": (
+            litellm_outcome in ALLOWED_BASELINE_OUTCOMES
+            if litellm_outcome
+            else litellm_served(litellm_request)
+        ),
+        "the controller answers after the stop": controller_after == 200,
+        "the data of the gateway survives the rollback": volume_files >= 1,
+    }
+    failed = [name for name, ok in conditions.items() if not ok]
+
+    document = {
+        "issue": 182,
+        "date": os.environ.get("BENCH_DATE", ""),
+        "status": "passed" if not failed else "failed",
+        "verdict": "GO" if not failed else "NO-GO",
+        "failed_conditions": failed,
+        "conditions": conditions,
+        "gate": "the overlay starts, the managed path works, and the rollback to LiteLLM costs one stop",
+        "image": os.environ.get("CANARY_IMAGE", ""),
+        "digest": os.environ.get("CANARY_DIGEST", ""),
+        "canary": {
+            "decision_id": os.environ.get("CANARY_DECISION_ID", ""),
+            "inference_without_the_virtual_key": unauthenticated,
+            "inference_with_the_virtual_key": managed,
+            "outcome_of_the_managed_request": outcome,
+            "usage_rows_of_the_controller": number("CANARY_USAGE_ROWS"),
+            "usage_rows_of_the_canary": usage,
+            "spool": spool,
+            "marker_of_a_failed_write_of_the_state": spool_marker,
+            "health_of_the_gateway": gateway_health,
+        },
+        "rollback": {
+            "gateway_after_the_stop": gateway_after,
+            "litellm_after_the_stop": litellm_after,
+            "litellm_request_after_the_stop": litellm_request,
+            "outcome_of_the_litellm_request": litellm_outcome,
+            "controller_after_the_stop": controller_after,
+            "files_of_the_spool_on_the_volume": volume_files,
+        },
+        "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+    }
+    with open(report, "w") as handle:
+        handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    print("wrote", report)
+    if failed:
+        for reason in failed:
+            print("the canary failed: " + reason, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

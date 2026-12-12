@@ -1,0 +1,1521 @@
+package quota_decision
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// usageEvent is the usage event of one provider attempt.
+//
+// The event is typed: the identity of the event (the request id and the
+// attempt) is read from the fields of the struct and never guessed from a
+// generic map. A map made the identity depend on the numeric type of the
+// field, so an attempt that was written as an integer was read as a float
+// and every attempt of a request landed in the same file of the spool.
+type usageEvent struct {
+	RequestID string `json:"request_id"`
+	Attempt   int    `json:"attempt"`
+	// AttemptID is the identity of the attempt the Controller charged
+	// against the daily request budget of the account. The Controller
+	// matches the usage of the attempt with the charge, so the identity
+	// travels with the event from the reservation to the delivery.
+	AttemptID   string `json:"attempt_id,omitempty"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	RouteSource string `json:"route_source"`
+	Source      string `json:"source"`
+	DecisionID  string `json:"decision_id"`
+	LatencyMS   int64  `json:"latency_ms"`
+	// The token counts and their provenance are present only when the
+	// provider reported them: a missing count is not a zero.
+	InputTokens      *int   `json:"input_tokens,omitempty"`
+	InputProvenance  string `json:"input_provenance,omitempty"`
+	OutputTokens     *int   `json:"output_tokens,omitempty"`
+	OutputProvenance string `json:"output_provenance,omitempty"`
+	Outcome          string `json:"outcome"`
+	StreamState      string `json:"stream_state"`
+	ErrorClass       string `json:"error_class,omitempty"`
+}
+
+// usageReservation is the durable record of an attempt that has not ended
+// yet.
+//
+// The reservation is written before the dispatch of the attempt, so a
+// gateway that dies between the dispatch and the report still leaves a trace
+// of the attempt on the disk. A reservation that survives a crash is an
+// attempt whose outcome is unknown: it is reported as ambiguous, and the
+// provider is never called again for it.
+type usageReservation struct {
+	RequestID string `json:"request_id"`
+	Attempt   int    `json:"attempt"`
+	// AttemptID is the identity of the attempt the Controller charged
+	// against the daily request budget of the account. A reservation that
+	// survives a crash becomes an ambiguous event, and the charge of the
+	// attempt is matched with the event, so the identity travels with it.
+	AttemptID  string `json:"attempt_id,omitempty"`
+	DecisionID string `json:"decision_id"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	At         string `json:"reserved_at"`
+}
+
+// releasedMarker is the marker of a released reservation. It names the
+// reservation it releases, so a marker of an earlier attempt of the same
+// identity never releases a later one.
+type releasedMarker struct {
+	ReservedAt string `json:"reserved_at"`
+	ReleasedAt string `json:"released_at"`
+}
+
+// usageOutbox is the durable spool of the usage events of the gateway.
+//
+// An event is written to the spool before it is delivered, so a gateway that
+// dies between the attempt and the delivery does not lose the event, and a
+// Controller that is down when the attempt ends does not turn the event into
+// a loss. The spool is a directory with one file per event: the file is
+// written under a temporary name, flushed, renamed and the directory is
+// flushed, so a crash leaves either the whole event or nothing, never half
+// of one.
+//
+// The spool is bounded. The bound is on the number of the records and on
+// their total size, and it is enforced before a record is written: a spool
+// that is full refuses the record and says so, so the loss is visible
+// instead of silent. The bound counts every record the spool keeps: the
+// pending events, the reservations, the dead letters and the quarantined
+// files. The Controller stays the only owner of the quota truth; the spool
+// only carries the events to it.
+//
+// The spool has four states for a record:
+//   - reserved: the attempt was dispatched (or is about to be) and the
+//     spool holds the promise of its report;
+//   - pending: the event waits for the delivery;
+//   - delivered: the Controller acknowledged it, or it already holds it, and
+//     the file is gone;
+//   - dead-letter: the Controller refused the event for good. The file stays
+//     on disk with the reason of the refusal, so the loss is visible and the
+//     event is not destroyed.
+//
+// A file that cannot be read is quarantined: it is renamed, never deleted,
+// and it keeps the spool unhealthy until an operator looks at it. The loss
+// stays visible across the restart of the gateway.
+type usageOutbox struct {
+	dir       string
+	maxEvents int
+	maxBytes  int64
+	fs        outboxFS
+
+	mu             sync.Mutex
+	pending        map[string]*outboxEntry
+	dead           map[string]*outboxEntry
+	corrupt        map[string]*outboxEntry
+	reservations   map[string]*outboxEntry
+	bytes          int64
+	delivered      int
+	storageErrors  int
+	recoveryErrors int
+	lastError      string
+	lastDelivery   time.Time
+}
+
+// outboxStatus is the aggregated state of the spool. It is the evidence the
+// health check of the container and the operator read: the backlog, the dead
+// letters, the quarantined files, the errors of the file system and the
+// moment of the last successful delivery.
+type outboxStatus struct {
+	// Healthy is the readiness of the usage path: nothing waits for the
+	// delivery, nothing was refused for good, nothing was lost and the file
+	// system of the spool works. The liveness of the gateway is a different
+	// question, and the health check of the gateway itself answers it.
+	Healthy bool `json:"healthy"`
+	// Pending is the number of the events that wait for the delivery.
+	Pending int `json:"pending"`
+	// Delivered is the number of the events the Controller accepted (or
+	// already holds) since the gateway started.
+	Delivered int `json:"delivered"`
+	// DeadLetter is the number of the events the Controller refused for good.
+	// They are kept on the disk, and they need an operator.
+	DeadLetter int `json:"dead_letter"`
+	// Corrupt is the number of the files the spool could not read. They are
+	// kept on the disk under a name that says so, and they need an operator.
+	// The count survives the restart of the gateway: a lost event that
+	// becomes invisible is a lost event nobody looks at.
+	Corrupt int `json:"corrupt"`
+	// Reservations is the number of the attempts that were reserved and did
+	// not end yet.
+	Reservations int `json:"reservations"`
+	// Bytes is the total size of the records the spool keeps.
+	Bytes int64 `json:"bytes"`
+	// StorageErrors is the number of the errors of the file system of the
+	// spool since the gateway started. A spool that cannot write or cannot
+	// remove is not a spool that works, and the count is never reset by a
+	// later success: the operator has to look at it.
+	StorageErrors int `json:"storage_errors"`
+	// RecoveryErrors is the number of the operations of the recovery that did
+	// not finish. A spool that could not clean up after itself is not a spool
+	// that works, and it is not healthy until it is.
+	RecoveryErrors int `json:"recovery_errors"`
+	// LastError is the last error of the spool. It is empty when the last
+	// cycle of the spool was clean.
+	LastError string `json:"last_error"`
+	// LastDelivery is the moment of the last delivery the Controller
+	// accepted.
+	LastDelivery string `json:"last_delivery_at"`
+	// UpdatedAt is the moment the state was written. A health check that
+	// reads an old state reads a state of a gateway that stopped reporting.
+	UpdatedAt string `json:"updated_at"`
+	// UpdatedAtUnix is the same moment in seconds, so a shell can compare it
+	// with the clock of the host without parsing a date.
+	UpdatedAtUnix int64 `json:"updated_at_unix"`
+	// DeadReasons are the reasons of the refusals of the Controller. They
+	// survive the restart of the gateway: they are stored with the event.
+	DeadReasons []string `json:"dead_letter_reasons"`
+}
+
+// outboxEntry is one record of the spool.
+type outboxEntry struct {
+	name   string
+	size   int64
+	reason string
+	// at is the moment the record was written. The reservation carries it,
+	// so the marker of a release names the exact reservation it releases.
+	at string
+}
+
+// spooledEvent is one pending event of the spool.
+type spooledEvent struct {
+	Name    string
+	Payload []byte
+}
+
+const (
+	// eventPrefix marks the files of the pending events. The name of a file
+	// is strict: the recovery accepts only the files whose name is exactly
+	// the name of an event, so a temporary file of a crash is never taken for
+	// an event.
+	eventPrefix = "event-"
+	// deadPrefix marks the files of the dead-letter events. A dead-letter
+	// event is an event the Controller refused for good: it stays on disk
+	// with the reason of the refusal, and it is not delivered again.
+	deadPrefix = "dead-"
+	// corruptPrefix marks the files that could not be read. A file that
+	// cannot be parsed is not deleted: it is renamed, so an operator can see
+	// what was lost and why. The file stays on the disk and keeps the spool
+	// unhealthy across the restarts.
+	corruptPrefix = "corrupt-"
+	// resvPrefix marks the files of the reservations: the attempts that were
+	// dispatched and did not end yet.
+	resvPrefix = "resv-"
+	// releasedPrefix marks the marker of a released reservation: the attempt
+	// was refused before the dispatch, so it never happened and there is
+	// nothing to report. The marker is written before the reservation is
+	// removed, so a crash between the two steps cannot turn a cancelled
+	// attempt into an ambiguous usage event.
+	releasedPrefix = "released-"
+	// tempPrefix marks the temporary files of a write. A temporary file was
+	// never committed, so it is removed by the recovery.
+	tempPrefix = ".tmp-"
+	// statusName is the file that carries the state of the spool, so the
+	// health check of the container can see the backlog without asking the
+	// gateway.
+	statusName = "status.json"
+	// statusErrorName is the marker of a failed write of the state. The
+	// health check refuses a gateway whose state file could not be
+	// refreshed: the file on the disk is then the state of an earlier
+	// moment, not the state of the spool.
+	statusErrorName = "status.json.failed"
+)
+
+// outboxFS is the file system the spool uses. The interface is small on
+// purpose: the tests inject a failing operation to prove the behaviour of
+// the error paths, and nothing else is abstracted.
+type outboxFS interface {
+	// createTemp creates a temporary file in the directory.
+	createTemp(dir, pattern string) (outboxFile, error)
+	// rename renames a file of the directory.
+	rename(oldPath, newPath string) error
+	// remove removes a file of the directory.
+	remove(name string) error
+	// readDir lists the entries of the directory.
+	readDir(dir string) ([]os.DirEntry, error)
+	// readFile reads a file of the directory.
+	readFile(name string) ([]byte, error)
+	// stat returns the size of a file of the directory.
+	stat(name string) (int64, error)
+	// syncDir flushes the directory itself, so a rename survives a crash of
+	// the operating system.
+	syncDir(dir string) error
+}
+
+// outboxFile is the file a write of the spool uses.
+type outboxFile interface {
+	io.Writer
+	// sync flushes the content of the file to the disk.
+	sync() error
+	// close closes the file.
+	close() error
+	// name is the path of the file.
+	name() string
+}
+
+// osOutboxFS is the file system of the host.
+type osOutboxFS struct{}
+
+func (osOutboxFS) createTemp(dir, pattern string) (outboxFile, error) {
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return &osOutboxFile{file: file}, nil
+}
+
+func (osOutboxFS) rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+func (osOutboxFS) remove(name string) error             { return os.Remove(name) }
+func (osOutboxFS) readDir(dir string) ([]os.DirEntry, error) {
+	return os.ReadDir(dir)
+}
+func (osOutboxFS) readFile(name string) ([]byte, error) { return os.ReadFile(name) }
+func (osOutboxFS) stat(name string) (int64, error) {
+	info, err := os.Stat(name)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+func (osOutboxFS) syncDir(dir string) error {
+	handle, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer handle.Close()
+	return handle.Sync()
+}
+
+// osOutboxFile is a file of the host.
+type osOutboxFile struct {
+	file *os.File
+}
+
+func (f *osOutboxFile) Write(payload []byte) (int, error) { return f.file.Write(payload) }
+func (f *osOutboxFile) sync() error                       { return f.file.Sync() }
+func (f *osOutboxFile) close() error                      { return f.file.Close() }
+func (f *osOutboxFile) name() string                      { return f.file.Name() }
+
+// openUsageOutbox opens the spool in a directory and takes over the events a
+// previous run of the gateway left behind. The events of a previous run are
+// pending events of this one: the gateway delivers them again, and the
+// Controller deduplicates them by the request id and the attempt.
+func openUsageOutbox(dir string, maxEvents int, maxBytes int64) (*usageOutbox, error) {
+	return openUsageOutboxWithFS(dir, maxEvents, maxBytes, osOutboxFS{})
+}
+
+// openUsageOutboxWithFS opens the spool on a given file system. The tests
+// use it to inject the failures of the file system.
+func openUsageOutboxWithFS(dir string, maxEvents int, maxBytes int64, fs outboxFS) (*usageOutbox, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("usage outbox directory %s: %w", dir, err)
+	}
+	o := &usageOutbox{
+		dir:          dir,
+		maxEvents:    maxEvents,
+		maxBytes:     maxBytes,
+		fs:           fs,
+		pending:      map[string]*outboxEntry{},
+		dead:         map[string]*outboxEntry{},
+		corrupt:      map[string]*outboxEntry{},
+		reservations: map[string]*outboxEntry{},
+	}
+	if err := o.recover(); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// recover takes over the files of a previous run of the gateway.
+//
+// Only the files whose name is exactly the name of a record are taken over.
+// A temporary file of a crash was never committed, so it is removed. A file
+// that cannot be read is renamed, not deleted: the loss stays visible. A
+// reservation that survived the crash is an attempt whose outcome is
+// unknown, so it becomes an ambiguous event.
+func (o *usageOutbox) recover() error {
+	entries, err := o.fs.readDir(o.dir)
+	if err != nil {
+		return fmt.Errorf("read usage outbox directory %s: %w", o.dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, tempPrefix):
+			// A temporary file was never committed: the event it carried is
+			// either in the spool under its own name or lost with the crash.
+			if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+				o.recoveryError(fmt.Sprintf("usage outbox temporary file %s could not be removed: %v", name, err))
+			}
+		case isCorruptName(name):
+			// A file that was quarantined before the restart is still a loss
+			// that needs an operator: the count survives the restart, so the
+			// spool does not become healthy again behind the back of the
+			// operator.
+			size, err := o.fs.stat(filepath.Join(o.dir, name))
+			if err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox file %s could not be read: %v", name, err))
+				continue
+			}
+			o.corrupt[name] = &outboxEntry{name: name, size: size}
+			o.bytes += size
+			o.recoveryError(fmt.Sprintf("usage outbox file %s is unreadable and needs an operator", name))
+		case isEventName(name):
+			size, err := o.fs.stat(filepath.Join(o.dir, name))
+			if err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox event %s could not be read: %v", name, err))
+				continue
+			}
+			payload, err := o.fs.readFile(filepath.Join(o.dir, name))
+			if err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox event %s could not be read: %v", name, err))
+				continue
+			}
+			var event usageEvent
+			if err := json.Unmarshal(payload, &event); err != nil || event.RequestID == "" || event.Attempt <= 0 {
+				// The file is not an event: it is kept under a name that says
+				// so, and the operator sees what was lost. An event without a
+				// request id or without a real attempt number carries no
+				// identity, so it is never delivered under the name of the
+				// attempt zero.
+				o.quarantine(name)
+				continue
+			}
+			if !identityMatches(name, event) {
+				// The name of the file and the event it carries disagree: the
+				// event is not delivered under an identity it does not own.
+				o.quarantine(name)
+				continue
+			}
+			o.pending[name] = &outboxEntry{name: name, size: size}
+			o.bytes += size
+		case isDeadName(name):
+			dead, err := o.deadEntry(name)
+			if err != nil {
+				// A dead letter that cannot be read is a loss like any other:
+				// it is quarantined, never dropped, and the spool stays
+				// unhealthy until an operator looks at it.
+				o.recoveryError(fmt.Sprintf("usage outbox dead letter %s could not be read: %v", name, err))
+				o.quarantine(name)
+				continue
+			}
+			size, err := o.fs.stat(filepath.Join(o.dir, name))
+			if err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox dead letter %s could not be read: %v", name, err))
+				continue
+			}
+			dead.size = size
+			o.dead[name] = dead
+			o.bytes += size
+		case strings.HasPrefix(name, resvPrefix):
+			size, err := o.fs.stat(filepath.Join(o.dir, name))
+			if err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be read: %v", name, err))
+				continue
+			}
+			o.reservations[name] = &outboxEntry{name: name, size: size}
+			o.bytes += size
+		}
+	}
+	o.recoverReservations()
+	o.preferDeadLetters()
+	o.removeReleasedMarkers()
+	return nil
+}
+
+// recoverReservations takes over the reservations of a previous run of the
+// gateway.
+//
+// A reservation that survived the crash belongs to an attempt that may or
+// may not have happened: the provider may have served it and the report was
+// lost. The attempt is reported as ambiguous, because an attempt that was
+// not billed and an attempt that was billed look alike from here, and the
+// provider is never called again for it.
+func (o *usageOutbox) recoverReservations() {
+	for name, entry := range o.reservations {
+		payload, err := o.fs.readFile(filepath.Join(o.dir, name))
+		if err != nil {
+			o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be read: %v", name, err))
+			continue
+		}
+		var reservation usageReservation
+		if err := json.Unmarshal(payload, &reservation); err != nil || reservation.RequestID == "" || reservation.Attempt <= 0 {
+			// The file is not a reservation: it is kept under a name that says
+			// so, and the operator sees what was lost. It is never converted
+			// into an event.
+			o.quarantine(name)
+			continue
+		}
+		if !reservationIdentityMatches(name, reservation) {
+			// The name of the file and the reservation it holds disagree: the
+			// reservation is not converted into an event, because the event
+			// would carry an identity it does not own.
+			o.quarantine(name)
+			continue
+		}
+		entry.at = reservation.At
+		event := usageEvent{
+			RequestID:   reservation.RequestID,
+			Attempt:     reservation.Attempt,
+			AttemptID:   reservation.AttemptID,
+			Provider:    reservation.Provider,
+			Model:       reservation.Model,
+			RouteSource: "controller",
+			Source:      "bifrost.quota_decision",
+			DecisionID:  reservation.DecisionID,
+			Outcome:     outcomeAmbiguous,
+			StreamState: "not_streamed",
+			ErrorClass:  classUnknown,
+		}
+		eventName := eventFileName(event)
+		if _, known := o.pending[eventName]; known {
+			// The event of the attempt is on the disk: the event wins. A crash
+			// between the write of the event and the removal of the reservation
+			// leaves both files behind, and the event carries the real outcome
+			// of the attempt. The reservation is dropped, and the event is
+			// never replaced with an ambiguous one.
+			if err := o.dropReservation(name, entry); err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be removed: %v", name, err))
+			}
+			continue
+		}
+		if o.wasReleased(name, entry) {
+			// The attempt was refused before the dispatch: it never happened,
+			// and there is nothing to report. The reservation is dropped
+			// instead of becoming an ambiguous event.
+			if err := o.dropReservation(name, entry); err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be removed: %v", name, err))
+			}
+			continue
+		}
+		if err := o.promoteReservation(name, entry, event); err != nil {
+			o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not become an event: %v", name, err))
+			continue
+		}
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err))
+	}
+}
+
+// promoteReservation replaces a reservation with the event of its attempt.
+//
+// The reservation leaves the spool and the event takes its place: the bound
+// counts the result of the replacement, not the sum of the two, so a spool
+// that is full of reservations can still recover them.
+//
+// The event is written before the reservation is removed, and the event is
+// never overwritten: a crash between the two steps leaves both files on the
+// disk, and the recovery prefers the event. The event enters the state of
+// the spool as soon as it is on the disk, so a failure of the removal never
+// hides it from the delivery.
+func (o *usageOutbox) promoteReservation(name string, entry *outboxEntry, event usageEvent) error {
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal usage event: %w", err)
+	}
+	eventName := eventFileName(event)
+	old, known := o.pending[eventName]
+	oldSize := int64(0)
+	if known {
+		oldSize = old.size
+	}
+	// The reservation is replaced by the event: the bound counts the result
+	// of the replacement, and the replacement needs no free slot.
+	if o.maxBytes > 0 && o.bytes-entry.size-oldSize+int64(len(payload)) > o.maxBytes {
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+	if err := o.writeEvent(eventName, payload); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		return err
+	}
+	// The event is on the disk: it waits for the delivery from now on,
+	// whatever happens to the reservation.
+	if known {
+		o.bytes -= oldSize
+	}
+	o.pending[eventName] = &outboxEntry{name: eventName, size: int64(len(payload))}
+	o.bytes += int64(len(payload))
+	return o.dropReservation(name, entry)
+}
+
+// dropReservation removes the file of a reservation and flushes the
+// directory of the spool, so the removal survives a crash.
+//
+// The result says whether the file is gone from the directory: a failed
+// removal leaves it there, and a failed flush leaves it gone from the
+// directory but possibly back after a crash. The state of the spool follows
+// the disk in both cases, so the spool never claims a record it does not
+// hold and never forgets one it does.
+func (o *usageOutbox) dropReservation(name string, entry *outboxEntry) error {
+	if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("usage outbox reservation %s could not be removed: %w", name, err)
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		// The file is gone from the directory: the reservation leaves the
+		// state of the spool even though the flush failed. The error stays
+		// visible, and the recovery takes the reservation away if it comes
+		// back after a crash.
+		o.bytes -= entry.size
+		delete(o.reservations, name)
+		return fmt.Errorf("usage outbox directory %s could not be flushed: %w", o.dir, err)
+	}
+	o.bytes -= entry.size
+	delete(o.reservations, name)
+	return nil
+}
+
+// wasReleased reports whether the attempt of a reservation was released
+// before the dispatch. The marker of the release is on the disk, so the
+// answer survives the crash of the gateway.
+func (o *usageOutbox) wasReleased(reservation string, entry *outboxEntry) bool {
+	if entry.at == "" {
+		return false
+	}
+	payload, err := o.fs.readFile(filepath.Join(o.dir, releasedNameOfReservation(reservation)))
+	if err != nil {
+		return false
+	}
+	var marker releasedMarker
+	if err := json.Unmarshal(payload, &marker); err != nil {
+		return false
+	}
+	return marker.ReservedAt == entry.at
+}
+
+// removeReleasedMarkers removes the markers of the released reservations.
+// The markers are garbage: the reservation they protect is gone, and the
+// recovery ignores a marker whose reservation is still there.
+func (o *usageOutbox) removeReleasedMarkers() {
+	entries, err := o.fs.readDir(o.dir)
+	if err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox directory %s could not be read: %v", o.dir, err))
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), releasedPrefix) {
+			continue
+		}
+		if err := o.fs.remove(filepath.Join(o.dir, entry.Name())); err != nil && !os.IsNotExist(err) {
+			o.recoveryError(fmt.Sprintf("usage outbox released marker %s could not be removed: %v", entry.Name(), err))
+		}
+	}
+}
+
+// preferDeadLetters resolves the records that exist in two states.
+//
+// A crash between the write of the dead letter and the removal of the event
+// leaves both files on the disk. The dead letter is the final state of the
+// event, so the event is dropped: the refusal of the Controller must not be
+// delivered again.
+func (o *usageOutbox) preferDeadLetters() {
+	for name, entry := range o.pending {
+		deadName := deadFileName(name)
+		if _, known := o.dead[deadName]; !known || !sameIdentity(name, deadName) {
+			continue
+		}
+		if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+			o.recoveryError(fmt.Sprintf("usage outbox event %s could not be removed: %v", name, err))
+			continue
+		}
+		delete(o.pending, name)
+		o.bytes -= entry.size
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err))
+	}
+}
+
+// deadEntry reads a dead-letter file and returns the entry of the spool. The
+// reason of the refusal is stored in the file, so the reason survives the
+// restart of the gateway.
+func (o *usageOutbox) deadEntry(name string) (*outboxEntry, error) {
+	payload, err := o.fs.readFile(filepath.Join(o.dir, name))
+	if err != nil {
+		return nil, err
+	}
+	var wrapper struct {
+		Reason string          `json:"reason"`
+		At     string          `json:"at"`
+		Event  json.RawMessage `json:"event"`
+	}
+	if err := json.Unmarshal(payload, &wrapper); err != nil {
+		return nil, err
+	}
+	return &outboxEntry{name: name, reason: wrapper.Reason}, nil
+}
+
+// quarantine renames a file that cannot be read, so the loss stays visible.
+// The file is never deleted: the operator has to see what was lost.
+func (o *usageOutbox) quarantine(name string) {
+	o.mu.Lock()
+	// The record leaves the state it was in: the counters follow the file.
+	size := int64(0)
+	if entry, known := o.pending[name]; known {
+		size = entry.size
+		delete(o.pending, name)
+	}
+	if entry, known := o.dead[name]; known {
+		size = entry.size
+		delete(o.dead, name)
+	}
+	if entry, known := o.reservations[name]; known {
+		size = entry.size
+		delete(o.reservations, name)
+	}
+	o.bytes -= size
+	o.mu.Unlock()
+	target := corruptPrefix + name
+	for i := 1; i < 100; i++ {
+		if _, err := o.fs.stat(filepath.Join(o.dir, target)); err != nil {
+			break
+		}
+		target = fmt.Sprintf("%s%s.%d", corruptPrefix, name, i)
+	}
+	if err := o.fs.rename(filepath.Join(o.dir, name), filepath.Join(o.dir, target)); err != nil {
+		o.noteStorageError(fmt.Sprintf("usage outbox file %s could not be quarantined: %v", name, err))
+		return
+	}
+	renamed, err := o.fs.stat(filepath.Join(o.dir, target))
+	if err != nil {
+		// The size of the quarantined file is unknown: the spool keeps the
+		// size it knew, and the error is visible. A spool that cannot read
+		// its own records is not healthy, and it does not pretend that the
+		// record is empty.
+		o.noteStorageError(fmt.Sprintf("usage outbox file %s could not be read back: %v", target, err))
+	} else {
+		size = renamed
+	}
+	o.mu.Lock()
+	o.corrupt[target] = &outboxEntry{name: target, size: size}
+	o.bytes += size
+	o.mu.Unlock()
+	o.noteStorageError(fmt.Sprintf("usage outbox file %s is unreadable and was kept as %s", name, target))
+}
+
+// noteStorageError records an error of the file system. The count of the
+// errors is part of the state of the spool: a spool that cannot write or
+// cannot remove is not a spool that works.
+func (o *usageOutbox) noteStorageError(message string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.storageErrors++
+	o.lastError = message
+}
+
+// recoveryError records an operation of the recovery that did not finish.
+// The count is part of the state of the spool: a spool that could not clean
+// up after itself is not healthy.
+func (o *usageOutbox) recoveryError(message string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.recoveryErrors++
+	o.lastError = message
+}
+
+// eventCount is the number of the records the spool holds: the pending
+// events, the dead letters, the reservations and the quarantined files.
+//
+// Every record the spool keeps counts, and a record that is moved to another
+// state does not free its place: a dead letter or a quarantined file is a
+// record of the spool, and a spool that moves its records around must not
+// grow past the bound it promised.
+func (o *usageOutbox) eventCount() int {
+	return len(o.pending) + len(o.dead) + len(o.reservations) + len(o.corrupt)
+}
+
+// store writes an event to the spool and returns the name of its file.
+//
+// The bound of the spool is checked before the write: an event that does not
+// fit is refused, and the refusal is an error the caller reports. A spool
+// that grew past its bound is a condition an operator must see, not a reason
+// to drop the oldest event silently.
+//
+// The event is durable when this function returns without an error: the file
+// is flushed, renamed and the directory is flushed. An error of any step of
+// that sequence leaves the spool as it was, and the event is not counted as
+// stored.
+func (o *usageOutbox) store(event usageEvent) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.storeLocked(event)
+}
+
+// storeLocked is the store of an event with the lock of the spool held.
+func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
+	if event.Attempt <= 0 {
+		// The attempt is the second half of the identity of the event. An
+		// event without a real attempt number has no identity, so it is
+		// refused instead of being written under the name of the attempt
+		// zero: two attempts of a request must never share one name.
+		return "", fmt.Errorf("the attempt of the usage event is %d, it must be a positive number", event.Attempt)
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return "", fmt.Errorf("marshal usage event: %w", err)
+	}
+	name := eventFileName(event)
+
+	old, known := o.pending[name]
+	oldSize := int64(0)
+	if known {
+		oldSize = old.size
+	}
+	if !known {
+		if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+			return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
+		}
+	}
+	// The bound is checked against the size the spool would have after the
+	// write: a rewrite of an event that is already in the spool replaces the
+	// old size, so the difference counts, not the whole payload.
+	if o.maxBytes > 0 && o.bytes-oldSize+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+
+	if err := o.writeEvent(name, payload); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		return "", err
+	}
+	if known {
+		o.bytes -= oldSize
+	}
+	o.pending[name] = &outboxEntry{name: name, size: int64(len(payload))}
+	o.bytes += int64(len(payload))
+	return name, nil
+}
+
+// reserve writes the reservation of an attempt to the spool and returns the
+// name of its file.
+//
+// The reservation is the promise of the spool that the attempt will be
+// reported: it takes a place in the bound of the spool, so an attempt that
+// cannot be reserved is never dispatched. A request that is not reported is
+// a request whose spend nobody knows.
+func (o *usageOutbox) reserve(event usageEvent) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.reserveLocked(event)
+}
+
+// reserveLocked is the reserve of an attempt with the lock of the spool
+// held.
+func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
+	if event.Attempt <= 0 {
+		return "", fmt.Errorf("the attempt of the usage reservation is %d, it must be a positive number", event.Attempt)
+	}
+	reservation := usageReservation{
+		RequestID:  event.RequestID,
+		Attempt:    event.Attempt,
+		AttemptID:  event.AttemptID,
+		DecisionID: event.DecisionID,
+		Provider:   event.Provider,
+		Model:      event.Model,
+		At:         time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	payload, err := json.Marshal(reservation)
+	if err != nil {
+		return "", fmt.Errorf("marshal usage reservation: %w", err)
+	}
+	name := reservationFileName(event)
+	if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+		return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
+	}
+	if o.maxBytes > 0 && o.bytes+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+	if err := o.writeEvent(name, payload); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		return "", err
+	}
+	o.reservations[name] = &outboxEntry{name: name, size: int64(len(payload)), at: reservation.At}
+	o.bytes += int64(len(payload))
+	return name, nil
+}
+
+// commit replaces the reservation of an attempt with the event of the
+// attempt and returns the name of the file of the event.
+//
+// The event is written before the reservation is removed: a crash between
+// the two leaves both files on the disk, and the recovery keeps the event and
+// drops the reservation. The attempt is never reported twice and never
+// lost.
+func (o *usageOutbox) commit(reservation string, event usageEvent) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.commitLocked(reservation, event)
+}
+
+// commitLocked is the commit of a reservation with the lock of the spool
+// held.
+func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string, error) {
+	if event.Attempt <= 0 {
+		// The attempt is the second half of the identity of the event. An
+		// event without a real attempt number has no identity, so it is
+		// refused instead of replacing the reservation of the attempt.
+		return "", fmt.Errorf("the attempt of the usage event is %d, it must be a positive number", event.Attempt)
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return "", fmt.Errorf("marshal usage event: %w", err)
+	}
+	name := eventFileName(event)
+	reserved, hasReservation := o.reservations[reservation]
+	reservedSize := int64(0)
+	if hasReservation {
+		reservedSize = reserved.size
+	}
+	old, known := o.pending[name]
+	oldSize := int64(0)
+	if known {
+		oldSize = old.size
+	}
+	// The reservation is replaced by the event: the bound counts the result
+	// of the replacement, not the sum of the two, and the replacement needs
+	// no free slot.
+	if o.maxBytes > 0 && o.bytes-reservedSize-oldSize+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+	if err := o.writeEvent(name, payload); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		return "", err
+	}
+	// The event is on the disk: it waits for the delivery from now on,
+	// whatever happens to the reservation. An event that is not in the state
+	// of the spool is an event nobody delivers.
+	if known {
+		o.bytes -= oldSize
+	}
+	o.pending[name] = &outboxEntry{name: name, size: int64(len(payload))}
+	o.bytes += int64(len(payload))
+	if !hasReservation {
+		return name, nil
+	}
+	// The reservation leaves the spool. The removal is durable: the
+	// directory is flushed after it, so a crash cannot bring the reservation
+	// back and turn a reported attempt into an ambiguous one.
+	if err := o.dropReservation(reservation, reserved); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		// The event stays pending and the delivery sees it. The caller knows
+		// that the commit did not finish, so it may try again.
+		return name, err
+	}
+	return name, nil
+}
+
+// release drops the reservation of an attempt that never reached a
+// provider. The attempt did not happen, so there is nothing to report and
+// the reservation must not stay in the spool.
+//
+// The release is durable. The marker of the release is written before the
+// reservation is removed, so a crash between the two steps cannot turn an
+// attempt that never reached a provider into an ambiguous usage event: the
+// recovery finds the marker and drops the reservation instead of reporting
+// it.
+func (o *usageOutbox) release(reservation string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entry, known := o.reservations[reservation]
+	if !known {
+		return nil
+	}
+	return o.releaseLocked(reservation, entry)
+}
+
+// releaseLocked is the release of a reservation with the lock of the spool
+// held.
+func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) error {
+	marker := releasedNameOfReservation(reservation)
+	markerPayload, err := json.Marshal(releasedMarker{
+		ReservedAt: entry.at,
+		ReleasedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be released: %v", reservation, err)
+		return fmt.Errorf("usage outbox reservation %s could not be released: %w", reservation, err)
+	}
+	if err := o.writeEvent(marker, markerPayload); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be released: %v", reservation, err)
+		return fmt.Errorf("usage outbox reservation %s could not be released: %w", reservation, err)
+	}
+	if err := o.fs.remove(filepath.Join(o.dir, reservation)); err != nil && !os.IsNotExist(err) {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be removed: %v", reservation, err)
+		// The marker of the release is on the disk: the recovery drops the
+		// reservation instead of reporting an attempt that never happened.
+		return fmt.Errorf("usage outbox reservation %s could not be removed: %w", reservation, err)
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
+		return fmt.Errorf("usage outbox directory %s could not be flushed: %w", o.dir, err)
+	}
+	// The reservation is gone: it leaves the state of the spool.
+	o.bytes -= entry.size
+	delete(o.reservations, reservation)
+	// The marker is garbage now: it is removed and the removal is flushed as
+	// well. A marker that comes back after a crash is ignored by the
+	// recovery.
+	if err := o.fs.remove(filepath.Join(o.dir, marker)); err != nil && !os.IsNotExist(err) {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox released marker %s could not be removed: %v", marker, err)
+		return fmt.Errorf("usage outbox released marker %s could not be removed: %w", marker, err)
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
+		return fmt.Errorf("usage outbox directory %s could not be flushed: %w", o.dir, err)
+	}
+	return nil
+}
+
+// writeEvent writes the payload of a record durably: a temporary file that
+// is flushed, renamed over the name of the record, and a directory that is
+// flushed as well, so the rename itself survives a crash of the system.
+func (o *usageOutbox) writeEvent(name string, payload []byte) error {
+	tmp, err := o.fs.createTemp(o.dir, tempPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("write usage event %s: %w", name, err)
+	}
+	tmpName := tmp.name()
+	removeTemp := func() {
+		if err := o.fs.remove(tmpName); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox temporary file %s could not be removed: %v\n", tmpName, err)
+		}
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.close()
+		removeTemp()
+		return fmt.Errorf("write usage event %s: %w", name, err)
+	}
+	if err := tmp.sync(); err != nil {
+		_ = tmp.close()
+		removeTemp()
+		return fmt.Errorf("flush usage event %s: %w", name, err)
+	}
+	if err := tmp.close(); err != nil {
+		removeTemp()
+		return fmt.Errorf("close usage event %s: %w", name, err)
+	}
+	if err := o.fs.rename(tmpName, filepath.Join(o.dir, name)); err != nil {
+		removeTemp()
+		return fmt.Errorf("commit usage event %s: %w", name, err)
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		return fmt.Errorf("flush usage outbox directory %s: %w", o.dir, err)
+	}
+	return nil
+}
+
+// events returns the pending events of the spool, oldest name first.
+func (o *usageOutbox) events() []spooledEvent {
+	o.mu.Lock()
+	names := make([]string, 0, len(o.pending))
+	for name := range o.pending {
+		names = append(names, name)
+	}
+	o.mu.Unlock()
+	sort.Strings(names)
+
+	events := make([]spooledEvent, 0, len(names))
+	for _, name := range names {
+		payload, err := o.fs.readFile(filepath.Join(o.dir, name))
+		if err != nil {
+			continue
+		}
+		events = append(events, spooledEvent{Name: name, Payload: payload})
+	}
+	return events
+}
+
+// remove drops an event from the spool. The event is delivered already, or it
+// is a duplicate the Controller already holds.
+//
+// The file is removed first and the counters are updated only when the
+// removal worked: an event whose file is still on the disk stays pending, so
+// the spool does not lose sight of it and the health check does not call a
+// spool with a leftover file an empty one. Only a real transition of a
+// known event into a delivered one counts as a delivery.
+func (o *usageOutbox) remove(name string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entry, known := o.pending[name]
+	if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox event %s could not be removed: %v", name, err)
+		return fmt.Errorf("usage outbox event %s could not be removed: %w", name, err)
+	}
+	if known {
+		o.bytes -= entry.size
+		delete(o.pending, name)
+		o.delivered++
+	}
+	// The removal is durable: the directory is flushed, so a crash cannot
+	// bring the event back and report it a second time. The Controller
+	// deduplicates the second report, but the spool does not need it.
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
+		return fmt.Errorf("usage outbox directory %s could not be flushed: %w", o.dir, err)
+	}
+	// The reservation of the same attempt, if it is still on the disk, is
+	// garbage: the attempt is on record, and a reservation that comes back
+	// after a crash must not become an ambiguous event of an attempt that is
+	// already reported.
+	o.dropSiblingReservation(name)
+	return nil
+}
+
+// dropSiblingReservation removes the reservation of the same attempt as the
+// event that leaves the spool. The reservation and the event of one attempt
+// share their identity, so the reservation of a reported attempt is a
+// leftover of the commit and never a second attempt.
+func (o *usageOutbox) dropSiblingReservation(event string) {
+	name := reservationNameOfEvent(event)
+	entry, known := o.reservations[name]
+	if !known {
+		return
+	}
+	if err := o.releaseLocked(name, entry); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+	}
+}
+
+// deadLetter moves an event the Controller refused for good out of the
+// pending state. The file stays on the disk under the name of a dead letter
+// with the reason of the refusal, so the event is not destroyed and the
+// reason survives the restart of the gateway.
+//
+// The dead letter counts in the bound of the spool like any other record: a
+// spool that moves its events to the dead letters one by one must not grow
+// past the bound it promised.
+func (o *usageOutbox) deadLetter(name string, reason string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entry, known := o.pending[name]
+	if !known {
+		return nil
+	}
+	payload, err := o.fs.readFile(filepath.Join(o.dir, name))
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox event %s could not be read: %v", name, err)
+		return fmt.Errorf("usage outbox event %s could not be read: %w", name, err)
+	}
+	deadName := deadFileName(name)
+	wrapper, err := json.Marshal(map[string]any{
+		"reason": reason,
+		"at":     time.Now().UTC().Format(time.RFC3339),
+		"event":  json.RawMessage(payload),
+	})
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox event %s could not be written: %v", name, err)
+		return fmt.Errorf("usage outbox event %s could not be written: %w", name, err)
+	}
+	deadSize := int64(len(wrapper))
+	if existing, known := o.dead[deadName]; known {
+		deadSize = existing.size
+	}
+	// The bound counts the dead letter: the event leaves the pending state,
+	// but its bytes stay in the spool.
+	if o.maxBytes > 0 && o.bytes-entry.size+deadSize > o.maxBytes {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	}
+	if err := o.writeEvent(deadName, wrapper); err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		return err
+	}
+	// The dead letter is on the disk: it is a record of the spool from now
+	// on, and the refusal of the Controller stays visible even if the event
+	// cannot be removed yet.
+	if _, known := o.dead[deadName]; !known {
+		o.dead[deadName] = &outboxEntry{name: deadName, size: deadSize, reason: reason}
+		o.bytes += deadSize
+	}
+	if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox event %s could not be removed: %v", name, err)
+		// The dead letter is on the disk and the event is still there: the
+		// recovery prefers the dead letter and removes the event, so the
+		// refusal is never delivered again.
+		return fmt.Errorf("usage outbox event %s could not be removed: %w", name, err)
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
+		return fmt.Errorf("usage outbox directory %s could not be flushed: %w", o.dir, err)
+	}
+	o.bytes -= entry.size
+	delete(o.pending, name)
+	return nil
+}
+
+// counts returns the number of the pending events and their total size.
+func (o *usageOutbox) counts() (int, int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.pending), o.bytes
+}
+
+// endCycle records the result of a cycle of the spool.
+//
+// A clean cycle clears the error of the previous cycle. A refusal of the
+// Controller, a quarantined file and an error of the file system are not
+// cleared: they are the state of the spool, not the state of a cycle, and
+// they need an operator.
+func (o *usageOutbox) endCycle(cycleError string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if cycleError != "" {
+		o.lastError = cycleError
+		return
+	}
+	if len(o.dead) > 0 || len(o.corrupt) > 0 || o.storageErrors > 0 || o.recoveryErrors > 0 {
+		return
+	}
+	o.lastError = ""
+}
+
+// status is the state of the spool.
+func (o *usageOutbox) status() outboxStatus {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	reasons := make([]string, 0, len(o.dead))
+	for _, entry := range o.dead {
+		reasons = append(reasons, entry.reason)
+	}
+	sort.Strings(reasons)
+	now := time.Now().UTC()
+	state := outboxStatus{
+		Pending:        len(o.pending),
+		Delivered:      o.delivered,
+		DeadLetter:     len(o.dead),
+		Corrupt:        len(o.corrupt),
+		Reservations:   len(o.reservations),
+		Bytes:          o.bytes,
+		StorageErrors:  o.storageErrors,
+		RecoveryErrors: o.recoveryErrors,
+		LastError:      o.lastError,
+		DeadReasons:    reasons,
+		UpdatedAt:      now.Format(time.RFC3339),
+		UpdatedAtUnix:  now.Unix(),
+	}
+	if !o.lastDelivery.IsZero() {
+		state.LastDelivery = o.lastDelivery.UTC().Format(time.RFC3339)
+	}
+	// The spool is healthy when it holds nothing that needs an operator: no
+	// event waits for the delivery, no event was refused for good, nothing
+	// was lost and the file system of the spool works.
+	state.Healthy = state.Pending == 0 && state.DeadLetter == 0 && state.Corrupt == 0 &&
+		state.StorageErrors == 0 && state.RecoveryErrors == 0 && state.LastError == ""
+	return state
+}
+
+// writeStatus records the state of the spool in the status file of the
+// directory. The file is the evidence a health check reads: a backlog that
+// grows is a gateway that is losing its usage events, and a dead letter is a
+// usage event the Controller refused for good.
+//
+// A failed write leaves the old file on the disk, and the old file says the
+// spool was healthy. The marker of the failed write is what tells the health
+// check that the file is not the state of the spool any more.
+func (o *usageOutbox) writeStatus() error {
+	state := o.status()
+	payload, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	// The status file is written the way an event is written: a temporary
+	// file that is flushed and renamed. A health check that reads a half
+	// written file must not see a state that was never one.
+	if err := o.writeEvent(statusName, payload); err != nil {
+		o.mu.Lock()
+		o.storageErrors++
+		o.lastError = err.Error()
+		o.mu.Unlock()
+		// The marker is written the same way, so the health check sees a
+		// half written marker as no marker at all, and the freshness of the
+		// status file carries the rest of the truth.
+		if markerErr := o.writeEvent(statusErrorName, []byte(err.Error())); markerErr != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be written: %v\n", markerErr)
+		}
+		return err
+	}
+	if err := o.fs.remove(filepath.Join(o.dir, statusErrorName)); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be removed: %v\n", err)
+	}
+	return nil
+}
+
+// noteDelivery records a successful delivery, so the state of the spool says
+// when the last delivery happened.
+func (o *usageOutbox) noteDelivery() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.lastDelivery = time.Now()
+}
+
+// eventFileName is the name of the file of one event. The name carries the
+// request id and the attempt, so a second delivery of the same attempt
+// replaces the first one instead of adding a copy, and the hash keeps two
+// different request ids apart after the name is sanitized.
+func eventFileName(event usageEvent) string {
+	return fmt.Sprintf("%s%s-%d-%s.json", eventPrefix, sanitizeName(event.RequestID), event.Attempt, identityHash(event.RequestID))
+}
+
+// reservationFileName is the name of the file of the reservation of an
+// attempt. It carries the same identity as the event of the attempt, so the
+// reservation and the event of one attempt are found together.
+func reservationFileName(event usageEvent) string {
+	return fmt.Sprintf("%s%s-%d-%s.json", resvPrefix, sanitizeName(event.RequestID), event.Attempt, identityHash(event.RequestID))
+}
+
+// deadFileName is the name of the file of a dead-letter event.
+func deadFileName(name string) string {
+	return deadPrefix + strings.TrimPrefix(name, eventPrefix)
+}
+
+// reservationNameOfEvent is the name of the file of the reservation of the
+// attempt of an event. The reservation and the event of one attempt share
+// their identity, so the reservation of a reported attempt is found by the
+// name of its event.
+func reservationNameOfEvent(name string) string {
+	return resvPrefix + strings.TrimPrefix(name, eventPrefix)
+}
+
+// releasedNameOfReservation is the name of the marker of a released
+// reservation. The marker carries the identity of the attempt, so the
+// recovery finds it by the name of the reservation.
+func releasedNameOfReservation(name string) string {
+	return releasedPrefix + strings.TrimPrefix(name, resvPrefix)
+}
+
+// identityHash is the short hash of the request id. It is the part of the
+// name of a file that makes the identity of the event verifiable: a file
+// whose content does not match its name is not the event it claims to be.
+func identityHash(requestID string) string {
+	sum := sha256.Sum256([]byte(requestID))
+	return hex.EncodeToString(sum[:4])
+}
+
+// identityMatches reports whether the name of a file and the event it holds
+// carry the same identity. A file whose name and content disagree is not
+// delivered: the Controller would attribute the event to another request.
+func identityMatches(name string, event usageEvent) bool {
+	attemptNo, hash, ok := eventIdentity(name)
+	if !ok {
+		return false
+	}
+	return attemptNo == event.Attempt && hash == identityHash(event.RequestID)
+}
+
+// reservationIdentityMatches reports whether the name of a reservation and
+// the reservation it holds carry the same identity. The name of a
+// reservation carries the request id, the attempt and the hash of the
+// request id, so a file whose content does not match its name is not the
+// reservation it claims to be: it is never converted into an event, because
+// the event would carry an identity it does not own.
+func reservationIdentityMatches(name string, reservation usageReservation) bool {
+	if reservation.RequestID == "" || reservation.Attempt <= 0 {
+		return false
+	}
+	want := reservationFileName(usageEvent{RequestID: reservation.RequestID, Attempt: reservation.Attempt})
+	return want == name
+}
+
+// sameIdentity reports whether two files of the spool carry the same
+// identity: the same request id and the same attempt.
+func sameIdentity(left string, right string) bool {
+	leftAttempt, leftHash, leftOK := eventIdentity(left)
+	rightAttempt, rightHash, rightOK := eventIdentity(right)
+	return leftOK && rightOK && leftAttempt == rightAttempt && leftHash == rightHash
+}
+
+// eventIdentity reads the attempt and the hash of the request id out of the
+// name of a file. The name is <id>-<attempt>-<hash>: the id may carry
+// dashes, so the attempt and the hash are read from the end.
+func eventIdentity(name string) (int, string, bool) {
+	for _, prefix := range []string{eventPrefix, deadPrefix, resvPrefix} {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		if !strings.HasSuffix(rest, ".json") || len(rest) <= len(".json") {
+			return 0, "", false
+		}
+		parts := strings.Split(strings.TrimSuffix(rest, ".json"), "-")
+		if len(parts) < 3 {
+			return 0, "", false
+		}
+		attemptNo, err := strconv.Atoi(parts[len(parts)-2])
+		if err != nil {
+			return 0, "", false
+		}
+		hash := parts[len(parts)-1]
+		if len(hash) != 8 {
+			return 0, "", false
+		}
+		if _, err := hex.DecodeString(hash); err != nil {
+			return 0, "", false
+		}
+		return attemptNo, hash, true
+	}
+	return 0, "", false
+}
+
+// isEventName reports whether the name is the name of an event. The check is
+// strict: the name of a temporary file or of a file of another kind is not
+// the name of an event.
+func isEventName(name string) bool {
+	if !strings.HasPrefix(name, eventPrefix) {
+		return false
+	}
+	_, _, ok := eventIdentity(name)
+	return ok
+}
+
+// isDeadName reports whether the name is the name of a dead-letter event.
+func isDeadName(name string) bool {
+	if !strings.HasPrefix(name, deadPrefix) {
+		return false
+	}
+	_, _, ok := eventIdentity(name)
+	return ok
+}
+
+// isCorruptName reports whether the name is the name of a quarantined file.
+func isCorruptName(name string) bool {
+	return strings.HasPrefix(name, corruptPrefix)
+}
+
+// sanitizeName keeps the characters that are safe in a file name and
+// replaces everything else. The identity of the event is carried by the
+// hash of the id, so a lossy name loses nothing.
+func sanitizeName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() > 64 {
+		return b.String()[:64]
+	}
+	return b.String()
+}
+
+// startOutboxFlusher starts the background retry of the spooled events.
+//
+// The retry is what makes the delivery durable: an event the Controller did
+// not accept in the request path stays in the spool and is delivered again
+// until it is accepted, so the event survives a Controller that is down and
+// a gateway that restarts.
+func (p *Plugin) startOutboxFlusher() {
+	if p.outbox == nil {
+		return
+	}
+	p.flushStop = make(chan struct{})
+	p.flushDone = make(chan struct{})
+	interval := time.Duration(p.cfg.UsageOutboxFlushSeconds * float64(time.Second))
+	if interval <= 0 {
+		interval = defaultOutboxFlushSeconds
+	}
+	go func() {
+		defer close(p.flushDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.flushStop:
+				return
+			case <-ticker.C:
+				p.flushOutbox()
+			}
+		}
+	}()
+}
+
+// flushOutbox delivers the pending events of the spool once.
+//
+// An event the Controller accepts leaves the spool. An event the Controller
+// already holds leaves the spool too: the event is not lost, so the delivery
+// is a success for the accounting. An event the Controller refuses as it is
+// leaves the pending state but stays on the disk as a dead letter with the
+// reason of the refusal: it will never be accepted, and a spool that destroys
+// it would turn a refusal into a silent loss. An event whose delivery failed
+// in a way that may succeed later stays in the spool and is tried again in
+// the next cycle.
+func (p *Plugin) flushOutbox() {
+	if p.outbox == nil {
+		return
+	}
+	cycleError := ""
+	for _, event := range p.outbox.events() {
+		var report usageEvent
+		if err := json.Unmarshal(event.Payload, &report); err != nil || report.RequestID == "" {
+			// The file is not an event. It is kept under a name that says so,
+			// so the operator sees what was lost instead of finding a gap.
+			p.outbox.quarantine(event.Name)
+			cycleError = fmt.Sprintf("usage outbox file %s is unreadable", event.Name)
+			continue
+		}
+		switch p.deliverUsage(report) {
+		case usageDelivered, usageDuplicate:
+			if err := p.outbox.remove(event.Name); err != nil {
+				cycleError = err.Error()
+				continue
+			}
+			p.outbox.noteDelivery()
+		case usageTerminal:
+			reason := fmt.Sprintf("usage event request_id=%s attempt=%d was refused by the controller", report.RequestID, report.Attempt)
+			if err := p.outbox.deadLetter(event.Name, reason); err != nil {
+				cycleError = err.Error()
+				continue
+			}
+			cycleError = reason
+			fmt.Fprintf(os.Stderr, "quota-decision: %s\n", reason)
+		default:
+			cycleError = fmt.Sprintf("usage event request_id=%s attempt=%d was not delivered", report.RequestID, report.Attempt)
+		}
+	}
+	pending, _ := p.outbox.counts()
+	if pending > 0 {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox backlog of %d events\n", pending)
+	}
+	p.outbox.endCycle(cycleError)
+	if err := p.outbox.writeStatus(); err != nil {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status could not be written: %v\n", err)
+	}
+}

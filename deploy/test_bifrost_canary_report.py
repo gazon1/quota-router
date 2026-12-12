@@ -1,0 +1,169 @@
+"""The verdict of the canary is a gate, not a report (issue #182).
+
+The report of the canary decides whether the demonstration passed. A check
+that accepts every answer it does not understand turns a refusal of the
+gateway into a proof of a working path, so the allowed answers are closed
+and every one of them is proved here.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPORT = os.path.join(REPO, "deploy", "bifrost-rollout", "report.py")
+
+SPOOL = {
+    "healthy": True,
+    "pending": 0,
+    "dead_letter": 0,
+    "corrupt": 0,
+    "reservations": 0,
+    "storage_errors": 0,
+    "recovery_errors": 0,
+    "updated_at_unix": int(time.time()),
+}
+USAGE = {"rows": 1, "attempts": ["1"]}
+
+
+def run_report(**overrides):
+    """Run the report of the canary and return its exit code and its document."""
+    environment = dict(os.environ)
+    environment.update({
+        "CANARY_REPORT": os.path.join(tempfile.mkdtemp(prefix="canary-report-"), "report.json"),
+        "CANARY_UNAUTHENTICATED": "401",
+        "CANARY_MANAGED": "200",
+        "CANARY_OUTCOME": "served",
+        "CANARY_SPOOL": json.dumps(SPOOL),
+        "CANARY_USAGE_FOR_DECISION": json.dumps(USAGE),
+        "CANARY_GATEWAY_AFTER": "0",
+        "CANARY_GATEWAY_HEALTH": "healthy",
+        "CANARY_LITELLM_AFTER": "200",
+        "CANARY_LITELLM_REQUEST": "200",
+        "CANARY_CONTROLLER_AFTER": "200",
+        "CANARY_VOLUME_FILES": "1",
+        "CANARY_SPOOL_MARKER": "0",
+    })
+    environment.update({key: str(value) for key, value in overrides.items()})
+    run = subprocess.run([sys.executable, REPORT], env=environment, capture_output=True, text=True)
+    with open(environment["CANARY_REPORT"]) as handle:
+        document = json.load(handle)
+    return run.returncode, document
+
+
+class CanaryReportTest(unittest.TestCase):
+    def test_a_served_request_passes(self):
+        code, document = run_report()
+        self.assertEqual(code, 0, document.get("failed_conditions"))
+        self.assertEqual(document["verdict"], "GO")
+
+    def test_a_refusal_of_the_provider_passes(self):
+        # The free tier of the provider rate-limits the canary. A refusal of
+        # the provider is a refusal of the provider, not a fault of the
+        # gateway.
+        code, document = run_report(CANARY_OUTCOME="refused_by_the_provider", CANARY_MANAGED="429")
+        self.assertEqual(code, 0, document.get("failed_conditions"))
+
+    def test_an_unknown_outcome_fails(self):
+        for outcome in ("internal_error", "provider_error", "rejected_by_the_gateway", "", "something_new"):
+            with self.subTest(outcome=outcome):
+                code, document = run_report(CANARY_OUTCOME=outcome)
+                self.assertEqual(code, 1)
+                self.assertEqual(document["verdict"], "NO-GO")
+                self.assertIn("the managed request was dispatched", document["failed_conditions"])
+
+    def test_the_baseline_must_answer(self):
+        for status in (401, 404, 500):
+            with self.subTest(status=status):
+                code, document = run_report(CANARY_LITELLM_REQUEST=status)
+                self.assertEqual(code, 1)
+                self.assertIn("the litellm baseline answers the alias request after the stop", document["failed_conditions"])
+
+    def test_the_baseline_outcome_is_closed(self):
+        # The baseline is asked with the metadata of a decision, so its answer
+        # is the answer of the provider. A served answer and a refusal of the
+        # provider pass; a fault of the proxy fails.
+        for outcome in ("served", "refused_by_the_provider", "refused_by_the_routing_contract"):
+            with self.subTest(outcome=outcome):
+                code, document = run_report(CANARY_LITELLM_OUTCOME=outcome, CANARY_LITELLM_REQUEST="200")
+                self.assertEqual(code, 0, document.get("failed_conditions"))
+        for outcome in ("internal_server_error", "rejected_by_the_gateway", "", "something_new"):
+            with self.subTest(outcome=outcome):
+                code, document = run_report(CANARY_LITELLM_OUTCOME=outcome, CANARY_LITELLM_REQUEST="500")
+                self.assertEqual(code, 1)
+                self.assertIn("the litellm baseline answers the alias request after the stop", document["failed_conditions"])
+
+    def test_a_quarantined_file_fails(self):
+        spool = dict(SPOOL)
+        spool["corrupt"] = 1
+        code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+        self.assertEqual(code, 1)
+        self.assertIn("the spool holds no file it could not read", document["failed_conditions"])
+
+    def test_the_attempt_must_be_on_record_once(self):
+        code, document = run_report(CANARY_USAGE_FOR_DECISION=json.dumps({"rows": 0, "attempts": []}))
+        self.assertEqual(code, 1)
+        self.assertIn("the attempt of the canary is on record once", document["failed_conditions"])
+
+    def test_a_stale_state_of_the_spool_fails(self):
+        # A state file of an earlier moment is the state of a gateway that
+        # stopped reporting. It is not evidence of a healthy spool.
+        spool = dict(SPOOL)
+        spool["updated_at_unix"] = int(time.time()) - 3600
+        code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+        self.assertEqual(code, 1)
+        self.assertIn("the state of the spool is fresh", document["failed_conditions"])
+
+    def test_a_state_without_a_moment_fails(self):
+        for value in (0, -1, None, "yesterday"):
+            with self.subTest(value=value):
+                spool = dict(SPOOL)
+                spool["updated_at_unix"] = value
+                code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+                self.assertEqual(code, 1)
+                self.assertIn("the state of the spool is fresh", document["failed_conditions"])
+
+    def test_a_state_that_could_not_be_written_fails(self):
+        # The marker of a failed write of the state means the file on the disk
+        # is the state of an earlier moment.
+        code, document = run_report(CANARY_SPOOL_MARKER="1")
+        self.assertEqual(code, 1)
+        self.assertIn("the state of the spool could be written", document["failed_conditions"])
+
+    def test_a_broken_state_of_the_spool_fails(self):
+        code, document = run_report(CANARY_SPOOL="{not json")
+        self.assertEqual(code, 1)
+        self.assertIn("the spool of the usage events is healthy", document["failed_conditions"])
+        self.assertIn("the state of the spool is fresh", document["failed_conditions"])
+
+    def test_an_unhealthy_gateway_fails(self):
+        # The health endpoint answers even when the accounting of the
+        # gateway is broken: the health check of the container is the
+        # evidence of the spool.
+        for health in ("unhealthy", "starting", "none", "unknown", ""):
+            with self.subTest(health=health):
+                code, document = run_report(CANARY_GATEWAY_HEALTH=health)
+                self.assertEqual(code, 1)
+                self.assertIn("the gateway is healthy", document["failed_conditions"])
+
+    def test_a_pending_reservation_fails(self):
+        spool = dict(SPOOL)
+        spool["reservations"] = 1
+        code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+        self.assertEqual(code, 1)
+        self.assertIn("the spool holds no reservation", document["failed_conditions"])
+
+    def test_an_unfinished_recovery_fails(self):
+        spool = dict(SPOOL)
+        spool["recovery_errors"] = 1
+        code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+        self.assertEqual(code, 1)
+        self.assertIn("the recovery of the spool finished", document["failed_conditions"])
+
+
+if __name__ == "__main__":
+    unittest.main()

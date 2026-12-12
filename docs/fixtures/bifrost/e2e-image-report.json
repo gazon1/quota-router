@@ -1,0 +1,266 @@
+{
+  "image": "bifrost-local:review6",
+  "checks": [
+    {
+      "check": "config: the virtual key is configured",
+      "ok": true,
+      "detail": "virtual key codex-router"
+    },
+    {
+      "check": "config: the plugin is enabled",
+      "ok": true,
+      "detail": "quota-decision"
+    },
+    {
+      "check": "config: the authentication is enforced",
+      "ok": true,
+      "detail": "enforce_auth_on_inference"
+    },
+    {
+      "check": "config: the spool is on a volume",
+      "ok": true,
+      "detail": "/app/data/usage-outbox"
+    },
+    {
+      "check": "config: a managed request is dispatched once",
+      "ok": true,
+      "detail": "max_retries=0"
+    },
+    {
+      "check": "gateway: the health check answers",
+      "ok": true,
+      "detail": "http://127.0.0.1:38709/health"
+    },
+    {
+      "check": "gateway: a caller without the key is refused",
+      "ok": true,
+      "detail": "status 401"
+    },
+    {
+      "check": "gateway: a request without a decision is refused",
+      "ok": true,
+      "detail": "status 403"
+    },
+    {
+      "check": "gateway: a request without a decision calls no provider",
+      "ok": true,
+      "detail": "0 provider calls"
+    },
+    {
+      "check": "gateway: a request with a decision is served",
+      "ok": true,
+      "detail": "status 200"
+    },
+    {
+      "check": "gateway: the request reached the provider",
+      "ok": true,
+      "detail": "1 provider calls"
+    },
+    {
+      "check": "controller: the usage event arrives",
+      "ok": true,
+      "detail": "1 usage events"
+    },
+    {
+      "check": "controller: the event carries the attempt",
+      "ok": true,
+      "detail": "attempt 1"
+    },
+    {
+      "check": "controller: the event carries the request",
+      "ok": true,
+      "detail": "request id '3007b69d-67aa-4b6e-9c8e-9b9a9e3163f6'"
+    },
+    {
+      "check": "spool: the state of the spool is written",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "spool: the backlog is empty",
+      "ok": true,
+      "detail": "pending 0"
+    },
+    {
+      "check": "spool: nothing is dead lettered",
+      "ok": true,
+      "detail": "dead letter 0"
+    },
+    {
+      "check": "spool: no file is quarantined",
+      "ok": true,
+      "detail": "corrupt 0"
+    },
+    {
+      "check": "spool: no reservation is left",
+      "ok": true,
+      "detail": "reservations 0"
+    },
+    {
+      "check": "spool: the file system of the spool works",
+      "ok": true,
+      "detail": "storage errors 0"
+    },
+    {
+      "check": "spool: the recovery of the spool finished",
+      "ok": true,
+      "detail": "recovery errors 0"
+    },
+    {
+      "check": "spool: the state of the spool is healthy",
+      "ok": true,
+      "detail": "healthy True"
+    },
+    {
+      "check": "gateway: the container really restarts",
+      "ok": true,
+      "detail": "2026-12-12T15:07:44.416518637Z"
+    },
+    {
+      "check": "gateway: the gateway answers after the restart",
+      "ok": true,
+      "detail": "health after the restart"
+    },
+    {
+      "check": "spool: the state of the spool is written",
+      "ok": true,
+      "detail": " after the restart"
+    },
+    {
+      "check": "spool: the backlog is empty after the restart",
+      "ok": true,
+      "detail": "pending 0"
+    },
+    {
+      "check": "spool: nothing is dead lettered after the restart",
+      "ok": true,
+      "detail": "dead letter 0"
+    },
+    {
+      "check": "spool: no file is quarantined after the restart",
+      "ok": true,
+      "detail": "corrupt 0"
+    },
+    {
+      "check": "spool: no reservation is left after the restart",
+      "ok": true,
+      "detail": "reservations 0"
+    },
+    {
+      "check": "spool: the file system of the spool works after the restart",
+      "ok": true,
+      "detail": "storage errors 0"
+    },
+    {
+      "check": "spool: the recovery of the spool finished after the restart",
+      "ok": true,
+      "detail": "recovery errors 0"
+    },
+    {
+      "check": "spool: the state of the spool is healthy after the restart",
+      "ok": true,
+      "detail": "healthy True"
+    },
+    {
+      "check": "spool: the request of the recovery was served",
+      "ok": true,
+      "detail": "status 200"
+    },
+    {
+      "check": "controller: the refused usage was not recorded",
+      "ok": true,
+      "detail": "0 usage events"
+    },
+    {
+      "check": "spool: the undelivered event is on the volume",
+      "ok": true,
+      "detail": "1 event files"
+    },
+    {
+      "check": "spool: the spool holds the event and nothing else",
+      "ok": true,
+      "detail": "event-2c2bff55-7aa1-4ed0-b304-e0a02c8cb0dc-1-db9bca01.json"
+    },
+    {
+      "check": "gateway: the container really restarts with an undelivered event",
+      "ok": true,
+      "detail": "2026-12-12T15:07:47.910290704Z"
+    },
+    {
+      "check": "gateway: the gateway restarts with an undelivered event",
+      "ok": true,
+      "detail": "health after the restart"
+    },
+    {
+      "check": "spool: the event waits for the delivery after the restart",
+      "ok": true,
+      "detail": "pending 1"
+    },
+    {
+      "check": "controller: the event of the restart is delivered",
+      "ok": true,
+      "detail": "1 usage events"
+    },
+    {
+      "check": "controller: the event carries the decision",
+      "ok": true,
+      "detail": "decision 'dec-m1'"
+    },
+    {
+      "check": "controller: the event carries the attempt",
+      "ok": true,
+      "detail": "attempt 1"
+    },
+    {
+      "check": "controller: the event is not ambiguous",
+      "ok": true,
+      "detail": "outcome 'SUCCESS'"
+    },
+    {
+      "check": "spool: the spool holds no record after the delivery",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "spool: the state of the spool is written",
+      "ok": true,
+      "detail": " after the delivery"
+    },
+    {
+      "check": "spool: the backlog is empty after the delivery",
+      "ok": true,
+      "detail": "pending 0"
+    },
+    {
+      "check": "spool: nothing is dead lettered after the delivery",
+      "ok": true,
+      "detail": "dead letter 0"
+    },
+    {
+      "check": "spool: no file is quarantined after the delivery",
+      "ok": true,
+      "detail": "corrupt 0"
+    },
+    {
+      "check": "spool: no reservation is left after the delivery",
+      "ok": true,
+      "detail": "reservations 0"
+    },
+    {
+      "check": "spool: the file system of the spool works after the delivery",
+      "ok": true,
+      "detail": "storage errors 0"
+    },
+    {
+      "check": "spool: the recovery of the spool finished after the delivery",
+      "ok": true,
+      "detail": "recovery errors 0"
+    },
+    {
+      "check": "spool: the state of the spool is healthy after the delivery",
+      "ok": true,
+      "detail": "healthy True"
+    }
+  ],
+  "status": "passed"
+}

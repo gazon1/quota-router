@@ -1,0 +1,286 @@
+name: Bifrost image
+
+# The gateway image is built from the pinned upstream commit and the hook
+# sources of this repository, published to the project registry with
+# provenance and an SBOM, and verified by the proof that runs against the
+# published digest.
+#
+# The publication is a gate of a merge, not a side effect of a push: a pull
+# request and a push to a feature branch build the image and prove that it
+# works, but publish nothing. Only a merge into main publishes, and a manual
+# run publishes only when the operator asks for it explicitly.
+#
+# The image is built once. The published bytes are the bytes the proof runs
+# against: the workflow pulls the image by its digest, deletes the local
+# copy, and runs the proof on what the registry serves. A digest that no
+# proof ever ran against is never recorded and never deployed.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    paths:
+      - deploy/bifrost-spike/**
+      - deploy/bifrost-config.json
+      - deploy/bifrost-config.source.yaml
+      - .github/workflows/bifrost-image.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the image of this commit to the registry'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: quota-router-bifrost
+  LOCK_FILE: deploy/bifrost-spike/bifrost-source.lock
+
+jobs:
+  lint:
+    # The workflow is a program too: a mistake in it fails the run before it
+    # publishes anything.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+
+  build:
+    # The image is built from the pinned commit of the upstream source and
+    # from the hook sources of this repository. Nothing else decides what the
+    # image contains.
+    #
+    # The job runs when nothing is published: a pull request and a push to a
+    # feature branch prove that the image works and publish nothing.
+    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The pinned upstream source
+        # The lock file names a tag and a commit. The checkout is the commit,
+        # and the tag of the checkout must be the tag of the lock file: a
+        # source that moved under a moved tag fails the job instead of
+        # building a different image.
+        run: |
+          set -eu
+          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
+          tag=$(sed -n 's/^tag=//p' "$LOCK_FILE")
+          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
+          test -n "$repository" && test -n "$tag" && test -n "$commit"
+          git clone --filter=blob:none "$repository" /tmp/bifrost
+          git -C /tmp/bifrost checkout "$commit"
+          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
+          test "$(git -C /tmp/bifrost describe --tags --exact-match 2>/dev/null || true)" = "$tag"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The generated configuration matches the schema of Bifrost
+        # The schema of the pinned upstream commit is the contract of the
+        # gateway that is built: a document the gateway would refuse never
+        # reaches a deployment.
+        run: |
+          set -eu
+          python3 -m pip install --quiet jsonschema
+          python3 deploy/bifrost-spike/check-config-schema.py \
+            deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
+      - name: Build the image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: /tmp/bifrost
+          build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
+          file: deploy/bifrost-spike/Dockerfile.embedded
+          push: false
+          load: true
+          tags: bifrost-image:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: The image carries the static binary, the UI and the hook
+        # The build itself runs the tests of the embedded hook, so a hook
+        # that does not compile or does not pass fails the build. This step
+        # proves the three things the image promises: a static binary, the
+        # real UI and the gateway that serves it.
+        run: |
+          set -eu
+          # The binary is static: the loader of the image finds no shared
+          # object in it.
+          if docker run --rm --entrypoint /bin/sh bifrost-image:ci -c 'ldd /app/main 2>&1' | grep -q '=>'; then
+            echo "the binary of the image is dynamically linked" >&2
+            exit 1
+          fi
+          # The UI is served by the gateway: the root of the gateway answers
+          # with the built dashboard.
+          docker run -d --name bifrost-image-check --network host -e APP_PORT=18099 bifrost-image:ci >/dev/null
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18099/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18099/health
+          curl -fsS http://127.0.0.1:18099/ | grep -qi '<html\|<!doctype html'
+          docker rm -f bifrost-image-check >/dev/null
+      - name: The image is a working gateway
+        # The proof runs the image the way a deployment runs it: the
+        # generated configuration, the environment of the deployment and the
+        # plugin of the embedded hook. It proves the authentication, the
+        # refusal of a request without a decision, the dispatch of a request
+        # with a decision and the arrival of the usage event.
+        run: python3 deploy/bifrost-spike/e2e-published.py bifrost-image:ci --report e2e-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-e2e-report
+          path: e2e-report.json
+          if-no-files-found: error
+
+  publish:
+    # The publication is the gate of issue #180: an immutable digest in the
+    # project registry, with provenance and an SBOM, and a proof that ran
+    # against the published digest itself.
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # The digest reaches the repository through a pull request, so the job
+      # needs to write a branch and to open a pull request. The rights are
+      # the rights of this job alone: the build of a pull request publishes
+      # nothing and needs none of them.
+      contents: write
+      pull-requests: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The pinned upstream source
+        run: |
+          set -eu
+          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
+          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
+          test -n "$repository" && test -n "$commit"
+          git clone --filter=blob:none "$repository" /tmp/bifrost
+          git -C /tmp/bifrost checkout "$commit"
+          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The registry
+        # The push needs a credential. Without it the push is anonymous and
+        # the registry refuses it.
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and publish the image
+        # The image is built once. This build is the publication: the bytes
+        # that the registry serves are the bytes of this build, and the proof
+        # below runs against the pulled digest of them.
+        id: publish
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: /tmp/bifrost
+          build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
+          file: deploy/bifrost-spike/Dockerfile.embedded
+          push: true
+          # The tag names the bytes of this commit and never moves. The
+          # release tag is published only by a merge into main, so an
+          # unreviewed commit never carries the release name.
+          tags: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
+          # The provenance and the SBOM are published with the image, so the
+          # artifact carries what it is and what it is made of.
+          provenance: mode=max
+          sbom: true
+      - name: The published digest
+        id: image
+        run: |
+          set -eu
+          digest='${{ steps.publish.outputs.digest }}'
+          tag='${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}'
+          image="ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME:$tag"
+          # The reference a deployment uses names the tag and the digest: the
+          # tag names the release and the digest names the bytes.
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > image-digest.txt
+      - name: The published image is pulled by its digest
+        # The proof runs against what the registry serves. The local copy of
+        # the image is deleted first, so the proof cannot measure a build
+        # that happens to be in the cache of the runner.
+        run: |
+          set -eu
+          image="${{ steps.image.outputs.image }}"
+          digest=$(cat image-digest.txt)
+          docker rmi "$image" >/dev/null 2>&1 || true
+          docker pull "$image"
+          # The tag and the digest name the same image: the tag is not a
+          # moving pointer to another build.
+          test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
+      - name: The published image is a working gateway
+        # The proof of the published digest: the gateway starts with the
+        # generated configuration, refuses a caller without the virtual key
+        # and a request without a decision, dispatches a request with a
+        # decision and reports the usage of the attempt to the Controller.
+        run: python3 deploy/bifrost-spike/e2e-published.py "${{ steps.image.outputs.image }}" --report e2e-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-e2e-report
+          path: e2e-report.json
+          if-no-files-found: error
+      - name: The package is pullable without a credential
+        # The deployment pulls the image by digest and carries no registry
+        # credential, so the package must be readable without one. The
+        # credential of the runner is thrown away first: a pull that only
+        # works with a token is not the pull the deployment does.
+        run: |
+          set -eu
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker rmi "${{ steps.image.outputs.image }}" >/dev/null 2>&1 || true
+          docker pull "${{ steps.image.outputs.image }}"
+      - name: The digest of this run
+        if: always()
+        run: cat image-digest.txt
+      - name: Write the pinned digest
+        # The file names the image that the deployment overlay pins. The
+        # pinned digest is the one the deployment overlay uses and the one
+        # the rollback runbook names. It is written from the digest of this
+        # run, so the file and the registry cannot drift apart.
+        run: |
+          set -eu
+          cat > deploy/bifrost-image.env <<EOF
+          # The published Bifrost gateway image.
+          #
+          # The digest is the artifact: the tag names the release and the
+          # digest names the bytes. A deployment pins the digest, so a
+          # rebuilt tag never changes what a deployment runs.
+          #
+          # The file is written by .github/workflows/bifrost-image.yml after a
+          # publication and checked by deploy/compose.bifrost_test.go.
+          BIFROST_IMAGE=${{ steps.image.outputs.image }}
+          BIFROST_DIGEST=${{ steps.image.outputs.digest }}
+          EOF
+      - name: Pin the digest in the deployment overlay
+        # The overlay and the record name the same artifact: a deployment
+        # runs the bytes the record names, and the file and the overlay
+        # cannot drift apart.
+        run: |
+          set -eu
+          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.image.outputs.image }}|" \
+            deploy/compose.bifrost.override.yaml
+          grep -q "${{ steps.image.outputs.digest }}" deploy/compose.bifrost.override.yaml
+      - name: Record the digest in a pull request
+        # The digest reaches the repository through a reviewable change
+        # instead of a write to a branch nobody reads.
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          branch: bifrost-image/${{ github.sha }}
+          title: "Bifrost image ${{ steps.image.outputs.digest }}"
+          body: |
+            The published digest of the Bifrost gateway image.
+
+            - image: ${{ steps.image.outputs.image }}
+            - digest: ${{ steps.image.outputs.digest }}
+
+            The deployment overlay pins this digest. The proof of the
+            published digest is the report of this run.
+          commit-message: "chore(bifrost): pin the image digest ${{ steps.image.outputs.digest }}"
+          add-paths: |
+            deploy/bifrost-image.env
+            deploy/compose.bifrost.override.yaml
+          delete-branch: true
