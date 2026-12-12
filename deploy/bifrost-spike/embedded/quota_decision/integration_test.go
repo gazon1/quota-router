@@ -128,6 +128,9 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 			lookup.mu.Lock()
 			lookup.consumeSession = session
 			lookup.mu.Unlock()
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			lookup.mu.Lock()
 			lookup.documents++
@@ -334,6 +337,11 @@ func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 	var consumptions atomic.Int32
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
+			if strings.HasSuffix(r.URL.Path, "/admit") {
+				w.Header().Set("content-type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
+				return
+			}
 			consumptions.Add(1)
 			answerConsumption(w, r, "openai/gpt-4o")
 			return
@@ -444,6 +452,9 @@ func TestTheGatewayReportsABrokenConnectionAsAmbiguous(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
 			answerConsumption(w, r, "openai/gpt-4o")
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
 		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(decisionDoc{
@@ -591,6 +602,11 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 	var consumptions atomic.Int32
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
+			if strings.HasSuffix(r.URL.Path, "/admit") {
+				w.Header().Set("content-type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": time.Now().UTC().Format(time.RFC3339)})
+				return
+			}
 			consumptions.Add(1)
 			answerConsumption(w, r, "openai/gpt-4o")
 			return

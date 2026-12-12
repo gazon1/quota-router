@@ -68,6 +68,7 @@ type usageReport struct {
 	TTFTMS           *int64 `json:"ttft_ms"`
 	LatencyMS        *int64 `json:"latency_ms"`
 	DecisionID       string `json:"decision_id"`
+	AttemptID         string `json:"attempt_id"`
 	ObservedAt       string `json:"observed_at"`
 }
 
@@ -180,6 +181,7 @@ func (r usageReport) record(now time.Time) (store.UsageRecord, error) {
 		TTFTMS:             r.TTFTMS,
 		LatencyMS:          r.LatencyMS,
 		DecisionID:         strings.TrimSpace(r.DecisionID),
+		AdmissionAttemptID: strings.TrimSpace(r.AttemptID),
 		ObservedAt:         observedAt,
 		ObservedAtReported: observedAtReported,
 		ReceivedAt:         now,
