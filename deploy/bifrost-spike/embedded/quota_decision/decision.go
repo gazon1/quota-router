@@ -14,6 +14,13 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// controllerFailure carries the HTTP status the gateway should answer with.
+type controllerFailure struct {
+	statusCode int
+	message    string
+}
+func (e controllerFailure) Error() string { return e.message }
+
 const (
 	// minDecisionVersion is the lowest decision-document version this hook
 	// understands for the state version. The Controller publishes the state
@@ -92,7 +99,7 @@ func (p *Plugin) consume(ctx *schemas.BifrostContext, id, session string) (consu
 	req.GetBody = nil
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: %w", err)}
+		return consumeDoc{}, controllerFailure{statusCode: http.StatusServiceUnavailable, message: "quota decision consumption is ambiguous: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	switch {
@@ -109,15 +116,13 @@ func (p *Plugin) consume(ctx *schemas.BifrostContext, id, session string) (consu
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return consumeDoc{}, fmt.Errorf("quota decision consumption was refused with %d", resp.StatusCode)
 	default:
-		// A failure of the Controller is not a definitive answer: the
-		// consumption may have been written before the answer was lost.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: the controller answered %d", resp.StatusCode)}
+		return consumeDoc{}, controllerFailure{statusCode: http.StatusServiceUnavailable, message: fmt.Sprintf("quota decision consumption is ambiguous: the controller answered %d", resp.StatusCode)}
 	}
 
 	var doc consumeDoc
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
-		return consumeDoc{}, ambiguousConsumption{err: fmt.Errorf("quota decision consumption is ambiguous: %w", err)}
+		return consumeDoc{}, controllerFailure{statusCode: http.StatusServiceUnavailable, message: "quota decision consumption is ambiguous: " + err.Error()}
 	}
 	if doc.DecisionID != id || doc.SessionID != session {
 		return consumeDoc{}, fmt.Errorf("quota decision consumption identity mismatch")
@@ -147,12 +152,19 @@ func (p *Plugin) fetch(ctx *schemas.BifrostContext, id, session string) (decisio
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return decisionDoc{}, fmt.Errorf("quota decision lookup failed: %w", err)
+		return decisionDoc{}, controllerFailure{statusCode: http.StatusServiceUnavailable, message: "quota decision lookup failed: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return decisionDoc{}, fmt.Errorf("quota decision lookup returned %d", resp.StatusCode)
+		status := resp.StatusCode
+		if status < 400 || status >= 600 {
+			status = http.StatusServiceUnavailable
+		}
+		if status == http.StatusOK {
+			status = http.StatusServiceUnavailable
+		}
+		return decisionDoc{}, controllerFailure{statusCode: status, message: fmt.Sprintf("quota decision lookup returned %d", resp.StatusCode)}
 	}
 
 	var doc decisionDoc
@@ -229,6 +241,7 @@ func boolPtr(v bool) *bool    { return &v }
 type admissionResponse struct {
 	Admitted bool   `json:"admitted"`
 	Reason   string `json:"reason"`
+	Scope    string `json:"scope"`
 	ResetAt  string `json:"reset_at"`
 }
 
@@ -264,8 +277,20 @@ func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attem
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return admissionFailure{statusCode: http.StatusTooManyRequests, message: "daily request budget exhausted"}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var doc admissionResponse
+		_ = json.Unmarshal(data, &doc)
+		msg := "daily request budget exhausted"
+		if doc.Reason != "" {
+			msg += ": " + doc.Reason
+		}
+		if doc.Scope != "" {
+			msg += " (" + doc.Scope + ")"
+		}
+		if doc.ResetAt != "" {
+			msg += ", reset at " + doc.ResetAt
+		}
+		return admissionFailure{statusCode: http.StatusTooManyRequests, message: msg}
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

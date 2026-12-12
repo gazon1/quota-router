@@ -124,7 +124,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 
 	doc, err := p.fetch(ctx, decisionID, sessionID)
 	if err != nil {
-		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
+		status := http.StatusForbidden
+		var cf controllerFailure
+		if errors.As(err, &cf) && cf.statusCode != 0 {
+			status = cf.statusCode
+		}
+		ctx.SetValue(resolvedKey{}, &resolved{err: denyStatus(err.Error(), status)})
 		return nil
 	}
 	provider, model, err := parseDeployment(doc.ChosenDeployment)
@@ -144,7 +149,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	// provider is called.
 	consumed, err := p.consume(ctx, decisionID, sessionID)
 	if err != nil {
-		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
+		status := http.StatusForbidden
+		var cf controllerFailure
+		if errors.As(err, &cf) && cf.statusCode != 0 {
+			status = cf.statusCode
+		}
+		ctx.SetValue(resolvedKey{}, &resolved{err: denyStatus(err.Error(), status)})
 		return nil
 	}
 	if consumed.SelectedDeployment != doc.ChosenDeployment {

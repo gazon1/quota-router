@@ -1088,7 +1088,7 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 	// provider owner comes from the stored decision, not from the deployment
 	// account name.
 	modelPart := ""
-	if idx := strings.LastIndex(strings.TrimSpace(rec.SelectedDeployment), "/"); idx >= 0 {
+	if idx := strings.Index(strings.TrimSpace(rec.SelectedDeployment), "/"); idx >= 0 {
 		modelPart = strings.TrimSpace(rec.SelectedDeployment[idx+1:])
 	}
 	if strings.TrimSpace(rec.SelectedProvider) == "" || modelPart == "" {
@@ -1113,9 +1113,14 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 		reset = result.Period.End.UTC().Format(time.RFC3339)
 	}
 	if !result.Admitted {
+		scope := "provider_model"
+		if result.Reason == budget.ReasonProviderLimit {
+			scope = "provider"
+		}
 		s.writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"admitted": false,
 			"reason":   result.Reason,
+			"scope":    scope,
 			"reset_at": reset,
 		})
 		return
