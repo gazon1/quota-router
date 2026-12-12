@@ -1,0 +1,47 @@
+# The canonical configuration of the benchmark against a paid model
+# (issue #181).
+#
+# It is a benchmark file, not a deployment: the production overlay keeps the
+# free tier, and the paid run differs from the free one only in the model,
+# the shape of the provider and the credential. Everything else - the
+# generator, the gateway, the controller, the workload - is the same, so the
+# two reports can be compared.
+server:
+  addr: ":8080"
+
+litellm:
+  base_url: http://litellm:4000
+  model_aliases:
+    # The paid model of CommandCode. The upstream id is the one the provider
+    # lists ("deepseek/deepseek-v4.1-flash"); the provider refuses any other
+    # name with "model is not supported on this endpoint".
+    paid-coding:
+      model: commandcode/deepseek/deepseek-v4.1-flash
+      deployment: commandcode-account-a/deepseek/deepseek-v4.1-flash
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+
+providers:
+  commandcode:
+    inference_base_url: https://api.commandcode.ai/provider
+    gateway:
+      # The paid model is served over the Anthropic-shaped route of the
+      # provider (/v1/messages), so the gateway speaks that family: the same
+      # base URL, one path deeper than the OpenAI-shaped one.
+      base_provider_type: anthropic
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: true
+        responses_stream: false
+        list_models: true
+
+routing:
+  # The routing mode stays manual: a route comes only from an explicit
+  # per-request override of the client, exactly as in the deployment.
+  mode: manual
+  # CommandCode documents no quota API, so its quota stays UNKNOWN and the
+  # deployment opts into it on purpose, as the deployment does.
+  unknown_quota_opt_in:
+    - commandcode

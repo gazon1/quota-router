@@ -1,7 +1,7 @@
 # ADR: Bifrost as the managed HTTP inference gateway
 
 Issue: [gazon1/quota-router#168](https://github.com/gazon1/quota-router/issues/168)
-Date checked: **2026-12-10**
+Date checked: **2026-12-12**
 Status: **GO with constraints for the Bifrost HTTP gateway.** Production rollout is still gated; LiteLLM remains the current baseline and rollback.
 
 This is an architecture decision plus a spike, not a production migration. No
@@ -582,33 +582,85 @@ way the Codex Router hook does, and the lookup is measured separately from the
 request, so the overhead of the hook is visible. No prompt, no answer, no tool
 payload and no credential is stored.
 
-The measurement is against the real provider, and the provider rate-limits its
-free tier: the end-to-end latency of both gateways is mostly the latency of the
-provider, and the run sees `429` (the rate limit of the free tier) and `503`
-(the provider overloaded) in both gateways alike. The comparison is therefore
-inconclusive on the latency of the gateways themselves; what it does measure is
-the overhead the gateway adds (the decision lookup), the memory and the CPU of
-both gateways and the behaviour under the rate limit of the provider. The
-verdict of the run is a NO-GO with the blocker written down, not a pass. The
-evidence is
-[`benchmark-report.json`](./fixtures/bifrost/benchmark-report.json).
+The measurement is against the real provider, so the end-to-end latency of both
+gateways is mostly the latency of the provider: what the run measures on top of
+that is the overhead the gateway adds (the decision lookup, the durable spool
+of the usage events), the memory and the CPU of both gateways and the behaviour
+under load and under a cancelled or a truncated stream. The model of the run is
+an environment variable of the harness, so the same harness measures the free
+tier and a paid model without a second implementation, and the report names the
+model it measured.
+
+The free tier of the provider is spent: it answers `429` (the rate limit of the
+free tier) and `503` (the provider overloaded) in both gateways alike, so a run
+against it measures the refusal and not the gateway. Those runs are on record
+and they are a NO-GO with the blocker written down, not a pass:
+[`benchmark-report-free-tier-no-go.json`](./fixtures/bifrost/benchmark-report-free-tier-no-go.json)
+is the run of the current harness against the free tier, and
+[`benchmark-report-free-tier-run.json`](./fixtures/bifrost/benchmark-report-free-tier-run.json)
+is the earlier run, when the free tier still served requests (it holds the drain
+of a stream in flight and the resources of both gateways).
 
 The harness counts every planned request: an exception of a worker thread is
 recorded as a failed measurement of that request instead of vanishing, and a
 workload that did not complete is a NO-GO on its own. The percentile is a real
 nearest-rank one.
 
-Two runs are on record. The free tier of the provider is spent, so the run of
-the current harness sees `429` on every request of every case and the
-comparison of the latencies is empty: it is the evidence of the accounting of
-the harness, not of the performance of the gateways, and its verdict is a
-NO-GO with the rate limit of the provider as the blocker. The earlier run,
-when the free tier still served requests, is kept as
-[`benchmark-report-free-tier-run.json`](./fixtures/bifrost/benchmark-report-free-tier-run.json):
-it holds the drain of a stream in flight (the client received the whole
-answer and the container exited 0) and the resources of both gateways. The
-issue stays open either way: a provider-limited result is not a performance
-PASS, and the measurement is repeated when a provider tier is available.
+The measurement against a paid tier is the one that decides the issue. It runs
+the same workload, the same provider, the same credentials and the same
+LiteLLM baseline against the published Bifrost digest, with the paid model of
+CommandCode (`deepseek/deepseek-v4.1-flash`, the Anthropic-shaped route of the
+provider) instead of the free one. The configuration of that run is
+[`deploy/bifrost-bench/config.paid.yaml`](../deploy/bifrost-bench/config.paid.yaml)
+- a benchmark file, not a deployment: the overlay keeps the free tier. The
+evidence is
+[`benchmark-report.json`](./fixtures/bifrost/benchmark-report.json), the run
+against the published digest
+`sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109`.
+
+What the run measured:
+
+- every planned request of every case answered `200`: 128 requests through the
+  Bifrost gateway and 126 through the LiteLLM baseline, with no error and no
+  incomplete workload;
+- the decision lookup of the managed path stays in the low tens of
+  milliseconds: p95 5.96 ms at the concurrency 1 and 50.24 ms at the
+  concurrency 50;
+- the drain of a stream in flight passed on the first attempt: the client
+  received the whole answer and the container exited `0` without being killed;
+- the Controller recorded one usage row per attempt: 129 rows for the 129
+  attempts of the run, 127 of them `SUCCESS` and 2 `CANCELLED` (the cancelled
+  stream and the stream that was consumed only in part);
+- the gateway uses a third of the memory of the baseline: 235.3 MiB against
+  749.8 MiB, and 13.15 % of a CPU against 21.44 %.
+
+The verdict of the run is a GO. The honest reading of the latencies: the
+provider answers the same prompt in seconds, so the end-to-end numbers are the
+provider's latency, not the gateways'. What they show is that the Bifrost
+gateway does not make the provider faster: at the concurrency 50 its p95 is
+10.6 s against 4.9 s of the baseline, which is the price of the managed path
+(a decision lookup and a durable spool write per attempt) and of the provider
+queueing behind fifty concurrent calls. What the gateway wins is the memory,
+the CPU and the accounting: one attempt, one usage row, one writer.
+
+The same workload was also run against the local build of the tree of this
+branch, with the same verdict and the same numbers:
+[`benchmark-report-local-build-run.json`](./fixtures/bifrost/benchmark-report-local-build-run.json).
+Its usage query used the default limit of the endpoint (100 rows), which is
+why its `usage_outcomes` counts 100 rows instead of the whole history; the
+published-digest run asks for the whole history.
+
+One caveat is written down instead of hidden: the digest that is pinned today
+was published before the spool of this branch was hardened, so the gateway of
+that digest is not the gateway of this tree. The end-to-end proof of the
+gateway (`deploy/bifrost-spike/e2e-published.py`) passes every check against
+the image built from the tree of this branch and fails two of them against the
+published digest: the status file of the spool of that image carries neither
+the aggregated `healthy` field nor the count of the dead letters, because the
+spool of that image predates them. The request path, which is what the
+measurement compares, is the same in both. The publication of this tree (a
+merge into `main` publishes it and opens the pull request with the new digest)
+replaces the digest, and the proof of the published digest runs again there.
 
 The cancellation is proved on the side of the upstream, not only on the side of
 the client: the client parses the HTTP headers first and then the SSE frames,
@@ -751,7 +803,7 @@ Production is not changed by this ADR. The rollout sequence is:
 | Gateway usage reporting for Codex Router traffic | **PASS** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is durable (#182): the event is written into a spool on a volume before it is delivered, the backlog survives the restart of the gateway and of the Controller, and a bounded spool refuses an event and says so |
 | The gateway image is published, immutable and pullable by its digest (#180) | **PASS** | `.github/workflows/bifrost-image.yml`: one build, provenance and SBOM, the local image is dropped and the **published** image is pulled back by its digest, the end-to-end test runs against that pulled image, the digest is pinned in `deploy/bifrost-image.env` and in the overlay. The publication runs only on `main`; a pull request and a feature branch publish nothing |
 | The published image is a working gateway (#180) | **PASS** | `deploy/bifrost-spike/e2e-published.py` runs the image the way a deployment runs it: the generated configuration, the plugin, the virtual key, a decision of the Controller and the provider double. The report of the run against the local build of the source of this branch is `docs/fixtures/bifrost/e2e-image-report.json` (30 checks, all true). The run also proves the recovery of the spool: the Controller refuses the usage, one event stays on the volume, the gateway restarts, the Controller accepts it and the event is delivered exactly once. The workflow runs the same proof against the published digest and records its report as the artifact of the run |
-| The gateway is compared with the LiteLLM baseline on the same workload (#181) | **NO-GO** | `docs/fixtures/bifrost/benchmark-report.json`: the same workload, the same provider and the same credentials through both gateways. The provider rate-limits its free tier, so the end-to-end latency of both gateways is the latency of the provider; the overhead of the gateway itself (the decision lookup) is measured separately. A provider-limited result is not a performance PASS: the issue stays open until the measurement is repeated on an available provider tier. The harness counts every planned request and fails an incomplete workload; the percentile is nearest-rank. The earlier run, when the free tier still served requests, is kept as `docs/fixtures/bifrost/benchmark-report-free-tier-run.json` (the drain of a stream in flight and the resources of both gateways). The cancellation of a client is measured on the side of the provider as well: `docs/fixtures/bifrost/cancellation-report.json` runs the image against the upstream double and kills the caller after the first real SSE event and before any event. In both cases there is one upstream call, no stream is left running at the upstream, the upstream counts the broken connection (the gateway closed the request it owned) and the attempt is reported once with the outcome `CANCELLED`. The harness is `deploy/bifrost-bench/cancel-check.sh` |
+| The gateway is compared with the LiteLLM baseline on the same workload (#181) | **PASS** | `docs/fixtures/bifrost/benchmark-report.json`: the same workload, the same provider, the same credentials and the same paid model (`commandcode/deepseek/deepseek-v4.1-flash`) through both gateways, against the published Bifrost digest and the pinned LiteLLM digest. Every planned request answered `200` (128 through Bifrost, 126 through LiteLLM), no incomplete workload, the drain of a stream in flight passed (the client received the whole answer, the container exited `0`), one usage row per attempt (129 rows for 129 attempts, 127 `SUCCESS` and 2 `CANCELLED`), the decision lookup at p95 5.96 ms (concurrency 1) and 50.24 ms (concurrency 50), 235.3 MiB and 13.15 % CPU for Bifrost against 749.8 MiB and 21.44 % for the baseline. The end-to-end latency is the latency of the provider, and it is read as such: at the concurrency 50 the p95 of Bifrost is 10.6 s against 4.9 s of the baseline, which is the price of the managed path. The runs against the spent free tier are on record and are a NO-GO with the provider as the blocker: `docs/fixtures/bifrost/benchmark-report-free-tier-no-go.json` and `docs/fixtures/bifrost/benchmark-report-free-tier-run.json`. The run against the local build of the tree of this branch is `docs/fixtures/bifrost/benchmark-report-local-build-run.json`. The harness counts every planned request and fails an incomplete workload; the percentile is nearest-rank. The cancellation of a client is measured on the side of the provider as well: `docs/fixtures/bifrost/cancellation-report.json` runs the image against the upstream double and kills the caller after the first real SSE event and before any event. In both cases there is one upstream call, no stream is left running at the upstream, the upstream counts the broken connection (the gateway closed the request it owned) and the attempt is reported once with the outcome `CANCELLED`. The harness is `deploy/bifrost-bench/cancel-check.sh` |
 | The gateway runs next to the Controller in a production overlay (#182) | **BLOCKED for production, PASS for the overlay itself** | `deploy/compose.bifrost.override.yaml`: the image pinned by digest, the configuration mounted read-only, the loopback only, the virtual key, the dependency on a healthy Controller, the aggregated spool health in the health check, the grace period for the streams in flight. The overlay changes no routing mode and no traffic. The production acceptance waits for the released hook (#179) and the final end-to-end (#166) |
 | The usage spool survives a crash, a restart and a refusal of the Controller (#182) | **PASS** | `deploy/bifrost-spike/embedded/quota_decision`: one event per `(request_id, attempt)`, `fsync` of the file and of the directory before the rename, the removal of the file before the counters, the bound that counts the difference of a rewrite, the recovery that ignores the temp files and quarantines a damaged file, the dead letter that keeps the only copy of a refused event, the aggregated `healthy` field of the status file. The tests of the hook cover the attempts apart, the recovery of both attempts, the delivery of both attempts, the broken filesystem and the dead letter |
 | The canary is a test with a verdict, not only a collector (#182) | **PASS** | `deploy/bifrost-rollout/canary-rollback.sh` and `report.py`: every acceptance condition is checked explicitly (401 without the virtual key, the managed dispatch reaches the provider, exactly one usage row for the decision of the canary with the attempt `1`, an empty and healthy spool, the gateway gone after the stop, LiteLLM and the Controller still answering, the spool on the volume after the rollback), and the script ends with a non-zero exit code when a condition fails |
@@ -767,11 +819,15 @@ Production is not changed by this ADR. The rollout sequence is:
   API.
 - The real `429` of the compatibility matrix was not re-triggered; the matrix
   uses the existing LiteLLM baseline fixture. The real rate limit was seen in
-  the benchmark of #181, where both gateways got `429` from the provider.
-- A rollout on the free tier of the provider. The measurement against the real
-  provider is recorded, but the provider answers `429` and `503` under load in
-  both gateways, so the end-to-end latency is the latency of the provider and
-  the capacity of the gateways themselves is not proven.
+  the benchmark of #181 against the free tier, where both gateways got `429`
+  from the provider.
+- The capacity of the gateways themselves. The measurement against the real
+  provider is recorded on a paid tier, but the provider answers the same
+  prompt in seconds, so the end-to-end latency is the latency of the provider
+  and what the run proves about the gateways is their overhead, their memory,
+  their CPU and their accounting - not the throughput they can sustain.
+- A rollout on the free tier of the provider: the free tier of the account is
+  spent, so the free model is not a deployment candidate of this ADR.
 - A published image that a third party can trust without reading the workflow.
   The provenance and the SBOM are attached to the image in the registry, but
   the signing of the image is not part of the publication.

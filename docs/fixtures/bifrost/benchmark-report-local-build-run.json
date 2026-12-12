@@ -1,0 +1,527 @@
+{
+  "blocker": "",
+  "cases": [
+    {
+      "complete": true,
+      "completed": 1,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 1,
+        "p50_ms": 11.09,
+        "p95_ms": 11.09
+      },
+      "elapsed_s": 2.168,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 1,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-cancel",
+      "max_ms": 2153.0,
+      "mean_ms": 2153.0,
+      "mode": "cancel",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 1,
+      "p50_ms": 2153.0,
+      "p95_ms": 2153.0,
+      "p99_ms": 2153.0,
+      "provider_available": true,
+      "requests": 1,
+      "statuses": {
+        "200": 1
+      },
+      "stream": true,
+      "throughput_rps": 0.46,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 3,
+        "p50_ms": 4.02,
+        "p95_ms": 20.49
+      },
+      "elapsed_s": 6.306,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-1",
+      "max_ms": 2395.53,
+      "mean_ms": 2092.38,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 3,
+      "p50_ms": 2193.24,
+      "p95_ms": 2395.53,
+      "p99_ms": 2395.53,
+      "provider_available": true,
+      "requests": 3,
+      "statuses": {
+        "200": 3
+      },
+      "stream": false,
+      "throughput_rps": 0.48,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 10,
+        "p50_ms": 20.73,
+        "p95_ms": 42.19
+      },
+      "elapsed_s": 8.621,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-10",
+      "max_ms": 8586.66,
+      "mean_ms": 5385.43,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 10,
+      "p50_ms": 2826.21,
+      "p95_ms": 8586.66,
+      "p99_ms": 8586.66,
+      "provider_available": true,
+      "requests": 10,
+      "statuses": {
+        "200": 10
+      },
+      "stream": false,
+      "throughput_rps": 1.16,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 50,
+        "p50_ms": 55.99,
+        "p95_ms": 66.51
+      },
+      "elapsed_s": 8.151,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-50",
+      "max_ms": 8048.28,
+      "mean_ms": 6078.59,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 50,
+      "p50_ms": 7598.5,
+      "p95_ms": 7935.34,
+      "p99_ms": 8048.28,
+      "provider_available": true,
+      "requests": 50,
+      "statuses": {
+        "200": 50
+      },
+      "stream": false,
+      "throughput_rps": 6.13,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 1,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 1,
+        "p50_ms": 24.48,
+        "p95_ms": 24.48
+      },
+      "elapsed_s": 2.748,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 1,
+      "first_chunk_p95_ms": 2721.79,
+      "label": "bifrost-partial",
+      "max_ms": 2722.09,
+      "mean_ms": 2722.09,
+      "mode": "partial",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 1,
+      "p50_ms": 2722.09,
+      "p95_ms": 2722.09,
+      "p99_ms": 2722.09,
+      "provider_available": true,
+      "requests": 1,
+      "statuses": {
+        "200": 1
+      },
+      "stream": true,
+      "throughput_rps": 0.36,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 3,
+        "p50_ms": 9.16,
+        "p95_ms": 10.17
+      },
+      "elapsed_s": 5.765,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 3,
+      "first_chunk_p95_ms": 1759.02,
+      "label": "bifrost-stream-1",
+      "max_ms": 2118.87,
+      "mean_ms": 1913.88,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 3,
+      "p50_ms": 1813.56,
+      "p95_ms": 2118.87,
+      "p99_ms": 2118.87,
+      "provider_available": true,
+      "requests": 3,
+      "statuses": {
+        "200": 3
+      },
+      "stream": true,
+      "throughput_rps": 0.52,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 10,
+        "p50_ms": 14.67,
+        "p95_ms": 18.72
+      },
+      "elapsed_s": 10.478,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 10,
+      "first_chunk_p95_ms": 9947.02,
+      "label": "bifrost-stream-10",
+      "max_ms": 10464.56,
+      "mean_ms": 6123.2,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 10,
+      "p50_ms": 7299.64,
+      "p95_ms": 10464.56,
+      "p99_ms": 10464.56,
+      "provider_available": true,
+      "requests": 10,
+      "statuses": {
+        "200": 10
+      },
+      "stream": true,
+      "throughput_rps": 0.95,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 50,
+        "p50_ms": 73.3,
+        "p95_ms": 124.9
+      },
+      "elapsed_s": 11.248,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 50,
+      "first_chunk_p95_ms": 9819.73,
+      "label": "bifrost-stream-50",
+      "max_ms": 11146.27,
+      "mean_ms": 9200.81,
+      "mode": "full",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "ok": 50,
+      "p50_ms": 10036.52,
+      "p95_ms": 10209.14,
+      "p99_ms": 11146.27,
+      "provider_available": true,
+      "requests": 50,
+      "statuses": {
+        "200": 50
+      },
+      "stream": true,
+      "throughput_rps": 4.45,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 10.677,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-1",
+      "max_ms": 6593.77,
+      "mean_ms": 3558.58,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 3,
+      "p50_ms": 2233.31,
+      "p95_ms": 6593.77,
+      "p99_ms": 6593.77,
+      "provider_available": true,
+      "requests": 3,
+      "statuses": {
+        "200": 3
+      },
+      "stream": false,
+      "throughput_rps": 0.28,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 3.422,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-10",
+      "max_ms": 3416.38,
+      "mean_ms": 3233.94,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 10,
+      "p50_ms": 3200.15,
+      "p95_ms": 3416.38,
+      "p99_ms": 3416.38,
+      "provider_available": true,
+      "requests": 10,
+      "statuses": {
+        "200": 10
+      },
+      "stream": false,
+      "throughput_rps": 2.92,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 14.991,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-50",
+      "max_ms": 14924.18,
+      "mean_ms": 6379.38,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 50,
+      "p50_ms": 6170.21,
+      "p95_ms": 6735.03,
+      "p99_ms": 14924.18,
+      "provider_available": true,
+      "requests": 50,
+      "statuses": {
+        "200": 50
+      },
+      "stream": false,
+      "throughput_rps": 3.34,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 7.445,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 3,
+      "first_chunk_p95_ms": 3208.67,
+      "label": "litellm-stream-1",
+      "max_ms": 3243.33,
+      "mean_ms": 2481.47,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 3,
+      "p50_ms": 2344.9,
+      "p95_ms": 3243.33,
+      "p99_ms": 3243.33,
+      "provider_available": true,
+      "requests": 3,
+      "statuses": {
+        "200": 3
+      },
+      "stream": true,
+      "throughput_rps": 0.4,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 4.686,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 10,
+      "first_chunk_p95_ms": 4275.29,
+      "label": "litellm-stream-10",
+      "max_ms": 4682.71,
+      "mean_ms": 3183.61,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 10,
+      "p50_ms": 2824.48,
+      "p95_ms": 4682.71,
+      "p99_ms": 4682.71,
+      "provider_available": true,
+      "requests": 10,
+      "statuses": {
+        "200": 10
+      },
+      "stream": true,
+      "throughput_rps": 2.13,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 9.281,
+      "error_samples": [],
+      "errors": 0,
+      "expected": 50,
+      "first_chunk_p95_ms": 5737.28,
+      "label": "litellm-stream-50",
+      "max_ms": 9263.11,
+      "mean_ms": 4783.24,
+      "mode": "full",
+      "model": "commandcode/deepseek/deepseek-v4.1-flash",
+      "ok": 50,
+      "p50_ms": 4624.82,
+      "p95_ms": 6482.89,
+      "p99_ms": 9263.11,
+      "provider_available": true,
+      "requests": 50,
+      "statuses": {
+        "200": 50
+      },
+      "stream": true,
+      "throughput_rps": 5.39,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    }
+  ],
+  "comparison": [
+    {
+      "errors": 0,
+      "gateway": "bifrost",
+      "ok": 128,
+      "p95_ms_max": 10464.56,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      }
+    },
+    {
+      "errors": 0,
+      "gateway": "litellm",
+      "ok": 126,
+      "p95_ms_max": 6735.03,
+      "requests": 126,
+      "statuses": {
+        "200": 126
+      }
+    }
+  ],
+  "components": {
+    "api_base": "https://api.commandcode.ai/provider",
+    "bifrost": "bifrost-local:review6",
+    "config_source": "deploy/bifrost-bench/config.paid.yaml",
+    "controller": "the controller of this repository, built from the source",
+    "litellm": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "model": "commandcode/deepseek/deepseek-v4.1-flash",
+    "model_alias": "paid-coding",
+    "provider": "CommandCode",
+    "upstream_model": "anthropic/deepseek/deepseek-v4.1-flash"
+  },
+  "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+  "date": "2026-12-12",
+  "gate": "the Bifrost gateway is compared with the LiteLLM baseline on the same workload",
+  "graceful_shutdown": {
+    "attempts": 1,
+    "client_received_the_stream": true,
+    "container_exit_code": "0",
+    "container_oom_killed": false,
+    "stream_in_flight": true
+  },
+  "issue": 181,
+  "resources": {
+    "bench-bifrost": {
+      "max_cpu_percent": 6.39,
+      "max_memory": "193.7MiB"
+    },
+    "bench-litellm": {
+      "max_cpu_percent": 93.51,
+      "max_memory": "744.4MiB"
+    }
+  },
+  "status": "measured",
+  "usage_outcomes": {
+    "SUCCESS": 100
+  },
+  "verdict": "GO",
+  "verdict_reasons": []
+}

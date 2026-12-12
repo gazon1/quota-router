@@ -12,12 +12,26 @@
 #
 # Usage:
 #   COMMANDCODE_API_KEY=... sh deploy/bifrost-bench/run-bench.sh
+#
+# The model of the run is an environment variable, so the same harness
+# measures the free tier and a paid model without a second implementation:
+#
+#   BENCH_MODEL             the model the clients ask for (the catalogue id)
+#   BENCH_ALIAS             the routing alias of that model
+#   BENCH_GATEWAY_MODEL     the model name the gateway sends upstream
+#   BENCH_UPSTREAM_MODEL    the LiteLLM model of the baseline
+#   BENCH_API_BASE          the base URL of the provider
+#   BENCH_CONFIG_SOURCE     the canonical configuration of the run
+#   BENCH_REPORT            the report the run writes
+#
+# A paid model is a decision of the operator, not of the harness: the
+# workload is the same either way, and the report names the model it measured.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
-report=docs/fixtures/bifrost/benchmark-report.json
+report=${BENCH_REPORT:-docs/fixtures/bifrost/benchmark-report.json}
 work=$(mktemp -d)
 # The date of the run is part of the report: a measurement without a date is
 # not a measurement of anything.
@@ -49,8 +63,12 @@ bifrost_image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env 2>/dev/nu
 # a local build is never presented as a run against the published artifact.
 if [ -n "${BIFROST_BENCH_IMAGE:-}" ]; then bifrost_image=$BIFROST_BENCH_IMAGE; fi
 litellm_image=$(sed -n 's/^.*image: \(ghcr.io\/berriai\/litellm[^ ]*\).*/\1/p' deploy/compose.yaml | head -1)
-model=commandcode/stealth/glyph-cluster:free
-alias=free-coding
+model=${BENCH_MODEL:-commandcode/stealth/glyph-cluster:free}
+alias=${BENCH_ALIAS:-free-coding}
+gateway_model=${BENCH_GATEWAY_MODEL:-stealth/glyph-cluster:free}
+upstream_model=${BENCH_UPSTREAM_MODEL:-openai/stealth/glyph-cluster:free}
+api_base=${BENCH_API_BASE:-https://api.commandcode.ai/provider/v1}
+config_source=${BENCH_CONFIG_SOURCE:-deploy/bifrost-config.source.yaml}
 
 key=${COMMANDCODE_API_KEY:-}
 if [ -z "$key" ]; then
@@ -72,7 +90,7 @@ fi
 echo "building the controller and the gateway configuration"
 GOTOOLCHAIN=go1.27.5 go build -o "$work/quota-controller" ./cmd/quota-controller
 GOTOOLCHAIN=go1.27.5 go run ./cmd/bifrost-config \
-  --config deploy/bifrost-config.source.yaml \
+  --config "$config_source" \
   --out "$work/bifrost.json" \
   --controller-url "http://host.docker.internal:$controller_port" \
   --usage-url "http://host.docker.internal:$controller_port/v1/usage" >/dev/null
@@ -81,13 +99,13 @@ cat > "$work/litellm.yaml" <<EOF
 model_list:
   - model_name: $model
     litellm_params:
-      model: openai/stealth/glyph-cluster:free
-      api_base: https://api.commandcode.ai/provider/v1
+      model: $upstream_model
+      api_base: $api_base
       api_key: os.environ/COMMAND_CODE_API_KEY
   - model_name: $alias
     litellm_params:
-      model: openai/stealth/glyph-cluster:free
-      api_base: https://api.commandcode.ai/provider/v1
+      model: $upstream_model
+      api_base: $api_base
       api_key: os.environ/COMMAND_CODE_API_KEY
 router_settings:
   disable_cooldowns: true
@@ -97,7 +115,7 @@ general_settings:
 EOF
 
 echo "starting the controller"
-QUOTA_ROUTER_CONFIG_FILE=deploy/bifrost-config.source.yaml \
+QUOTA_ROUTER_CONFIG_FILE="$config_source" \
 QUOTA_ROUTER_SERVER__ADDR=":$controller_port" \
 QUOTA_ROUTER_AUTH__TOKEN="$token" \
 QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY="$key" \
@@ -176,10 +194,10 @@ run_case() {
 # measures the refusal and not the gateway.
 # A stream that is consumed only in part.
 run_case "bifrost-partial" "http://127.0.0.1:$bifrost_port/v1/chat/completions" \
-  "stealth/glyph-cluster:free" "http://127.0.0.1:$controller_port" 1 1 partial yes virtual
+  "$gateway_model" "http://127.0.0.1:$controller_port" 1 1 partial yes virtual
 # A stream the client cancels.
 run_case "bifrost-cancel" "http://127.0.0.1:$bifrost_port/v1/chat/completions" \
-  "stealth/glyph-cluster:free" "http://127.0.0.1:$controller_port" 1 1 cancel yes virtual
+  "$gateway_model" "http://127.0.0.1:$controller_port" 1 1 cancel yes virtual
 
 for concurrency in 1 10 50; do
   case "$concurrency" in
@@ -188,11 +206,11 @@ for concurrency in 1 10 50; do
     *) requests=1 ;;
   esac
   run_case "bifrost-nonstream-$concurrency" "http://127.0.0.1:$bifrost_port/v1/chat/completions" \
-    "stealth/glyph-cluster:free" "http://127.0.0.1:$controller_port" "$requests" "$concurrency" full no virtual
+    "$gateway_model" "http://127.0.0.1:$controller_port" "$requests" "$concurrency" full no virtual
   run_case "litellm-nonstream-$concurrency" "http://127.0.0.1:$litellm_port/v1/chat/completions" \
     "$model" "" "$requests" "$concurrency" full no master
   run_case "bifrost-stream-$concurrency" "http://127.0.0.1:$bifrost_port/v1/chat/completions" \
-    "stealth/glyph-cluster:free" "http://127.0.0.1:$controller_port" "$requests" "$concurrency" full yes virtual
+    "$gateway_model" "http://127.0.0.1:$controller_port" "$requests" "$concurrency" full yes virtual
   run_case "litellm-stream-$concurrency" "http://127.0.0.1:$litellm_port/v1/chat/completions" \
     "$model" "" "$requests" "$concurrency" full yes master
 done
@@ -208,7 +226,7 @@ attempt=0
 while [ "$attempt" -lt 3 ]; do
   attempt=$((attempt + 1))
   python3 deploy/bifrost-bench/bench.py --url "http://127.0.0.1:$bifrost_port/v1/chat/completions" \
-    --model "stealth/glyph-cluster:free" --label graceful --requests 1 --concurrency 1 --stream --timeout 120 \
+    --model "$gateway_model" --label graceful --requests 1 --concurrency 1 --stream --timeout 120 \
     --controller "http://127.0.0.1:$controller_port" --token "$token" --alias "$alias" \
     --virtual-key "$virtual_key" >"$work/graceful.json" 2>&1 &
   graceful_pid=$!
@@ -229,15 +247,21 @@ exit_code=$(docker inspect bench-bifrost --format '{{.State.ExitCode}}' 2>/dev/n
 oom_killed=$(docker inspect bench-bifrost --format '{{.State.OOMKilled}}' 2>/dev/null || echo "")
 
 # The usage rows of the Controller: the cancellation and the single writer.
-usage=$(curl -fsS -H "authorization: Bearer $token" "http://127.0.0.1:$controller_port/v1/usage" 2>/dev/null || echo '{}')
+# The query asks for the whole history of the run: the default limit of the
+# endpoint is smaller than the workload, and a truncated answer would read
+# as fewer accounted attempts than the run made.
+usage=$(curl -fsS -H "authorization: Bearer $token" "http://127.0.0.1:$controller_port/v1/usage?limit=1000" 2>/dev/null || echo '{}')
 
-python3 - "$work" "$report" "$bifrost_image" "$litellm_image" "$model" "$graceful_ok" "$usage" "$exit_code" "$oom_killed" <<'PYEOF'
+python3 - "$work" "$report" "$bifrost_image" "$litellm_image" "$model" "$graceful_ok" "$usage" "$exit_code" "$oom_killed" "$alias" "$upstream_model" "$api_base" "$config_source" <<'PYEOF'
 import glob
 import json
 import os
 import sys
 
-work, report, bifrost_image, litellm_image, model, graceful_ok, usage, exit_code, oom_killed = sys.argv[1:10]
+(
+    work, report, bifrost_image, litellm_image, model, graceful_ok, usage, exit_code, oom_killed,
+    alias, upstream_model, api_base, config_source,
+) = sys.argv[1:14]
 cases = []
 for path in sorted(glob.glob(os.path.join(work, "case-*.json"))):
     with open(path) as handle:
@@ -312,7 +336,7 @@ if refused:
     reasons.append("the provider refused every request of: " + ", ".join(refused))
 if rate_limited:
     reasons.append(
-        "the free tier of the provider refused requests with 429 in: "
+        "the provider refused requests with 429 in: "
         + ", ".join(rate_limited)
         + " (a rate limit of the provider, not a fault of a gateway)"
     )
@@ -364,6 +388,10 @@ document = {
         "controller": "the controller of this repository, built from the source",
         "provider": "CommandCode",
         "model": model,
+        "model_alias": alias,
+        "upstream_model": upstream_model,
+        "api_base": api_base,
+        "config_source": config_source,
     },
     "cases": cases,
     "comparison": comparison,
@@ -376,6 +404,7 @@ document = {
         "container_oom_killed": oom_killed == "true",
     },
     "usage_outcomes": outcomes,
+    "usage_rows": sum(outcomes.values()),
     "content_policy": "No prompt, provider response, tool payload or credential is stored.",
 }
 with open(report, "w") as handle:
