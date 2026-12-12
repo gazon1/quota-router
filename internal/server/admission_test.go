@@ -30,10 +30,9 @@ func newAdmissionServer(t *testing.T, budgetPolicy budget.Policy, withConsumer, 
 	opts := Options{
 		AuthToken: "token",
 		Config:    config.Default(),
-		Store:     st,
 	}
 	if withConsumer {
-		opts.Store = st
+		opts.Decisions = st
 	}
 	if withBudget {
 		bs, err := budget.NewService(budgetPolicy, st)
@@ -133,14 +132,6 @@ func TestAdmissionEndpointBudgetExhausted(t *testing.T) {
 	srv, st := newAdmissionServer(t, policy, true, true)
 	saveConsumedDecision(t, st, "dec-3", "sess-3", time.Minute)
 
-	for i := 0; i < 2; i++ {
-		// need separate consumed decisions
-		id := "dec-3b"
-		if i == 0 {
-			id = "dec-3"
-		}
-		_ = id
-	}
 	// first
 	req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-3/admit", bytes.NewBufferString(`{"session_id":"sess-3","attempt_id":"a1"}`))
 	req.Header.Set("Authorization", "Bearer token")

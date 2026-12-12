@@ -651,3 +651,162 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 		t.Fatalf("the lookup of the decision wrote %d usage events, want 0", usageCalls.Load())
 	}
 }
+
+// Admission is the last gate before an upstream dispatch: every refusal of
+// the Controller leaves the provider untouched.
+func TestAdmissionFailureBlocksDispatch(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		sleep      time.Duration
+		wantCalls  int
+		wantErr    bool
+	}{
+		{"admitted", http.StatusOK, `{"admitted":true,"reason":"","reset_at":"2026-12-12T00:00:00Z"}`, 0, 1, false},
+		{"budget exhausted", http.StatusTooManyRequests, `{"admitted":false,"reason":"provider_daily_limit","scope":"provider","reset_at":"2026-12-12T00:00:00Z"}`, 0, 0, true},
+		{"replayed decision", http.StatusConflict, `{"error":"decision already consumed"}`, 0, 0, true},
+		{"controller unavailable", http.StatusServiceUnavailable, `{"error":"budget admission unavailable"}`, 0, 0, true},
+		{"malformed admitted field", http.StatusOK, `{"admitted":false}`, 0, 0, true},
+		{"empty success body", http.StatusOK, `{}`, 0, 0, true},
+		{"timeout", http.StatusOK, `{"admitted":true,"reason":"","reset_at":"2026-12-12T00:00:00Z"}`, 200 * time.Millisecond, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamCalls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("content-type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+			}))
+			defer upstream.Close()
+
+			controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume") {
+					answerConsumption(w, r, "openai/gpt-4o")
+					return
+				}
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit") {
+					if tc.sleep > 0 {
+						time.Sleep(tc.sleep)
+					}
+					w.Header().Set("content-type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
+					w.Header().Set("content-type", "application/json")
+					_ = json.NewEncoder(w).Encode(decisionDoc{
+						DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+						ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer controller.Close()
+
+			plugin := &Plugin{
+				cfg: Config{
+					ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+					DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader,
+					TimeoutSeconds: 0.05,
+				},
+				client: &http.Client{Timeout: 50 * time.Millisecond},
+			}
+
+			instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account:    &gatewayAccount{baseURL: upstream.URL},
+				LLMPlugins: []schemas.LLMPlugin{plugin},
+			})
+			if err != nil {
+				t.Fatalf("the gateway did not start: %v", err)
+			}
+			defer instance.Shutdown()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+				defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+			})
+			_, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest())
+			if tc.wantErr && bifrostErr == nil {
+				t.Fatal("the gateway accepted a request whose admission failed")
+			}
+			if !tc.wantErr && bifrostErr != nil {
+				t.Fatalf("the gateway rejected an admitted request: %v", bifrostErr)
+			}
+			if got := int(upstreamCalls.Load()); got != tc.wantCalls {
+				t.Fatalf("upstream calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// A repeated hook on the same request context does not create a second
+// admission or a second upstream dispatch.
+func TestRepeatedHookUsesOneAdmission(t *testing.T) {
+	var admissions atomic.Int32
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume") {
+			answerConsumption(w, r, "openai/gpt-4o")
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit") {
+			admissions.Add(1)
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": "2026-12-12T00:00:00Z"})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer controller.Close()
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+		},
+		client: controller.Client(),
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: "openai", Model: "placeholder"}}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.PreRequestHook(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if admissions.Load() != 1 {
+		t.Fatalf("admissions = %d, want 1", admissions.Load())
+	}
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+	if err != nil || shortCircuit != nil {
+		t.Fatalf("request was not admitted: %v", shortCircuit)
+	}
+	// The hook itself does not dispatch; the count proves only that the
+	// repeated hook did not create a second admission.
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", upstreamCalls.Load())
+	}
+}
