@@ -181,7 +181,7 @@ func (r usageReport) record(now time.Time) (store.UsageRecord, error) {
 		TTFTMS:             r.TTFTMS,
 		LatencyMS:          r.LatencyMS,
 		DecisionID:         strings.TrimSpace(r.DecisionID),
-		AttemptID:          strings.TrimSpace(r.AttemptID),
+		AdmissionAttemptID: strings.TrimSpace(r.AttemptID),
 		ObservedAt:         observedAt,
 		ObservedAtReported: observedAtReported,
 		ReceivedAt:         now,

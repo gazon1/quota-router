@@ -47,10 +47,11 @@ const DefaultDecisionMaxAge = 10 * time.Minute
 // authoritative selection: the gateway must dispatch to the deployment the
 // controller consumed, not to a newer catalogue mapping of the alias.
 type DecisionConsumption struct {
-	DecisionID         string
-	SessionID          string
-	ConsumedAt         time.Time
-	ExpiresAt          time.Time
+	DecisionID          string
+	SessionID           string
+	ConsumedAt          time.Time
+	ExpiresAt           time.Time
+	AdmissionAttemptID  string
 	SelectedAlias      string
 	SelectedProvider   string
 	SelectedDeployment string
@@ -167,6 +168,33 @@ func (s *Store) RoutingDecisionConsumption(ctx context.Context, decisionID strin
 		ConsumedAt: consumedAt,
 		ExpiresAt:  expiresAt,
 	}, true, nil
+}
+
+// ClaimRoutingDecisionAdmission atomically claims the single admission for a
+// consumed decision. It succeeds only when no attempt has claimed it before.
+func (s *Store) ClaimRoutingDecisionAdmission(ctx context.Context, decisionID, attemptID string) (bool, error) {
+	if decisionID == "" || attemptID == "" {
+		return false, ErrDecisionNotFound
+	}
+	var claimed bool
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE routing_decision_consumptions SET admission_attempt_id = ? WHERE decision_id = ? AND admission_attempt_id IS NULL`,
+			attemptID, decisionID)
+		if err != nil {
+			return classify(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return classify(err)
+		}
+		claimed = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return claimed, nil
 }
 
 // RoutingDecisionConsumptionCount reports how many decisions are consumed.

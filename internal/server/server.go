@@ -48,6 +48,7 @@ type DecisionReader interface {
 type DecisionConsumer interface {
 	ConsumeRoutingDecision(ctx context.Context, decisionID, sessionID string, maxAge time.Duration) (store.DecisionConsumption, error)
 	RoutingDecisionConsumption(ctx context.Context, decisionID string) (store.DecisionConsumption, bool, error)
+	ClaimRoutingDecisionAdmission(ctx context.Context, decisionID, attemptID string) (bool, error)
 }
 
 // UsageReader reads bounded request-attempt history. store.Store implements it.
@@ -1085,17 +1086,33 @@ func (s *Server) handleAliasDecisionAdmit(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, http.StatusNotFound, errorCodeNotFound, "decision not found for this session", false)
 		return
 	}
-	if s.decisionConsumer != nil {
-		consumption, consumed, err := s.decisionConsumer.RoutingDecisionConsumption(r.Context(), decisionID)
-		if err != nil {
-			s.log.ErrorContext(r.Context(), "read alias decision consumption for budget admission", "error", err, "decision_id", decisionID)
-			s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
-			return
-		}
-		if !consumed || consumption.SessionID != sessionID {
-			s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision was not consumed for this session", false)
-			return
-		}
+	if s.decisionConsumer == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+	consumption, consumed, err := s.decisionConsumer.RoutingDecisionConsumption(r.Context(), decisionID)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "read alias decision consumption for budget admission", "error", err, "decision_id", decisionID)
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+	if !consumed || consumption.SessionID != sessionID {
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision was not consumed for this session", false)
+		return
+	}
+	if time.Now().UTC().After(consumption.ExpiresAt) {
+		s.writeError(w, r, http.StatusConflict, errorCodeConflict, "decision consumption is expired", false)
+		return
+	}
+	claimed, err := s.decisionConsumer.ClaimRoutingDecisionAdmission(r.Context(), decisionID, attemptID)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "claim alias decision admission", "error", err, "decision_id", decisionID)
+		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "decision store unavailable", true)
+		return
+	}
+	if !claimed {
+		s.writeError(w, r, http.StatusConflict, "attempt_replayed", "decision admission was already claimed", false)
+		return
 	}
 	// SelectedDeployment is "<deployment>/<upstream model>"; the canonical
 	// provider owner comes from the stored decision, not from the deployment
