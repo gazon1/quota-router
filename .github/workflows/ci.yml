@@ -38,6 +38,11 @@ jobs:
         run: test -z "$(git status --porcelain -- internal/store/sqlc)"
       - name: go test
         run: go test ./... -count=1
+      - name: The generated Bifrost configuration matches its source
+        # The gateway configuration is a projection of the canonical
+        # catalogue, never a second registry. The check compares the
+        # committed file with the projection and fails when they differ.
+        run: go run ./cmd/bifrost-config --config deploy/bifrost-config.source.yaml --out deploy/bifrost-config.json --check
       - name: go test -race
         run: go test -race ./... -count=1
       - name: staticcheck

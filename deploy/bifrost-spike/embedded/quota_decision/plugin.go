@@ -41,6 +41,14 @@ type Plugin struct {
 	// the redirect points at.
 	usageClient *http.Client
 	usageOnce   sync.Once
+	// outbox is the durable spool of the usage events. It is nil when the
+	// configuration names no spool directory, and then a lost event stays a
+	// loss.
+	outbox *usageOutbox
+	// flushStop ends the background retry of the spooled events, and
+	// flushDone reports that it ended.
+	flushStop chan struct{}
+	flushDone chan struct{}
 }
 
 // resolved is the state of one request: the decision the Controller issued
@@ -91,7 +99,18 @@ func (s *streamLifecycle) startedFor(attemptNo int) bool {
 }
 
 func (p *Plugin) GetName() string { return PluginName }
-func (p *Plugin) Cleanup() error  { return nil }
+
+// Cleanup ends the background retry of the spooled events. The spool itself
+// stays on disk: the events it holds are the pending events of the next run
+// of the gateway.
+func (p *Plugin) Cleanup() error {
+	if p.flushStop != nil {
+		close(p.flushStop)
+		<-p.flushDone
+		p.flushStop = nil
+	}
+	return nil
+}
 
 func (p *Plugin) now() time.Time {
 	if p.clock != nil {

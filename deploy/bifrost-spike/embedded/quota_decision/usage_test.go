@@ -436,8 +436,8 @@ func TestUsageDeliveryFailureIsNotMarkedDelivered(t *testing.T) {
 		t.Fatalf("usage attempts = %d, want 3", calls.Load())
 	}
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
-	if delivery.Delivered || !delivery.Terminal {
-		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	if delivery.Delivered || delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want a failed and retryable delivery", delivery)
 	}
 }
 
@@ -511,7 +511,7 @@ func TestUsageExtractsResponsesStreamUsageOnce(t *testing.T) {
 	}
 }
 
-func TestUsageConflictIsTerminal(t *testing.T) {
+func TestUsageConflictIsAcceptedAsDuplicate(t *testing.T) {
 	var calls atomic.Int32
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -522,9 +522,12 @@ func TestUsageConflictIsTerminal(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("conflict usage attempts = %d, want 1", calls.Load())
 	}
+	// A conflict means the Controller already holds the event: the attempt
+	// is on record, so the delivery is a success for the accounting and not
+	// a loss.
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
-	if delivery.Delivered || !delivery.Terminal {
-		t.Fatalf("conflict delivery = %+v, want failed terminal", delivery)
+	if !delivery.Delivered || delivery.Terminal {
+		t.Fatalf("conflict delivery = %+v, want delivered and not terminal", delivery)
 	}
 }
 
@@ -638,8 +641,8 @@ func TestUsageDeliveryTimesOut(t *testing.T) {
 		t.Fatalf("usage attempts = %d, want 3", calls.Load())
 	}
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
-	if delivery.Delivered || !delivery.Terminal {
-		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	if delivery.Delivered || delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want a failed and retryable delivery", delivery)
 	}
 }
 

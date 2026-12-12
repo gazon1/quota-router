@@ -70,15 +70,36 @@ func (s *deliveryState) record(attemptNo int, delivered bool, terminal bool) {
 	}
 }
 
-// postUsage delivers one usage event to the Controller.
+// usageOutcome is the outcome of one delivery of a usage event.
+type usageOutcome int
+
+const (
+	// usageDelivered means the Controller acknowledged the event.
+	usageDelivered usageOutcome = iota
+	// usageRetryable means the delivery failed in a way that may succeed
+	// later: a network error, a rate limit or a server error of the
+	// Controller. The event stays in the spool and is retried.
+	usageRetryable
+	// usageTerminal means the Controller will not accept the event as it is:
+	// the request is refused. The event leaves the pending state but stays on
+	// the disk as a dead letter with the reason of the refusal.
+	usageTerminal
+	// usageDuplicate means the Controller already holds the event: the
+	// request id and the attempt are on record. The event is not lost, so it
+	// leaves the spool, but the delivery is not a fresh acknowledgement.
+	usageDuplicate
+)
+
+// deliverUsage delivers one usage event to the Controller and says what the
+// answer means for the event.
 //
 // The delivery has one deadline: the retries share the budget of the delivery
 // instead of getting the timeout of a call each, so the callback never waits
 // for the attempts times the configured timeout.
-func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool) {
+func (p *Plugin) deliverUsage(report usageEvent) usageOutcome {
 	body, err := json.Marshal(report)
 	if err != nil {
-		return false, true
+		return usageTerminal
 	}
 	const attempts = 3
 	budget := maxUsageDelivery
@@ -92,7 +113,7 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 		req, err := http.NewRequestWithContext(usageCtx, http.MethodPost, p.cfg.UsageURL, bytes.NewReader(body))
 		if err != nil {
 			cancel()
-			return false, true
+			return usageTerminal
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if p.cfg.UsageToken != "" {
@@ -103,30 +124,33 @@ func (p *Plugin) postUsage(report map[string]any) (delivered bool, terminal bool
 			cancel()
 			if i+1 < attempts {
 				if !sleep(deadline, time.Duration(i+1)*50*time.Millisecond) {
-					return false, true
+					return usageRetryable
 				}
 				continue
 			}
-			return false, true
+			return usageRetryable
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 		cancel()
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			return true, false
+			return usageDelivered
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
 			if i+1 < attempts {
 				if !sleep(deadline, time.Duration(i+1)*50*time.Millisecond) {
-					return false, true
+					return usageRetryable
 				}
 				continue
 			}
-			return false, true
+			return usageRetryable
 		}
-		return false, true
+		if resp.StatusCode == http.StatusConflict {
+			return usageDuplicate
+		}
+		return usageTerminal
 	}
-	return false, true
+	return usageRetryable
 }
 
 // sleep waits for the backoff of a retry, but not past the deadline of the

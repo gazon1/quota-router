@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""The workload driver of the gateway benchmark (issue #181).
+
+The driver sends the same workload to a gateway and reports what it measured.
+It stores no prompt, no answer, no tool payload and no credential: the prompt
+is a fixed synthetic string, the answers are counted and dropped, and the
+credential is read from the environment.
+
+The managed path of the Bifrost gateway needs one decision of the Controller
+per dispatch. The driver acquires it the way the Codex Router hook does and
+measures the lookup separately, so the overhead of the hook is visible.
+"""
+
+import argparse
+import json
+import math
+import os
+import statistics
+import threading
+import time
+import urllib.error
+import urllib.request
+
+PROMPT = "ping"
+
+
+def percentile(values, p):
+    """The p-th percentile of the values, nearest rank."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    # The nearest rank is the ceil of the share of the sample: the value of
+    # the rank-th element of the ordered sample. A rounding percentile is a
+    # different number and reports a latency that was never measured.
+    rank = max(1, min(len(ordered), int(math.ceil(p / 100.0 * len(ordered)))))
+    return round(ordered[rank - 1], 2)
+
+
+def post_json(url, payload, headers, timeout):
+    """One POST with a JSON body. It returns (status, body)."""
+    data = json.dumps(payload).encode()
+    request = urllib.request.Request(url, data=data, method="POST")
+    request.add_header("content-type", "application/json")
+    for name, value in headers.items():
+        request.add_header(name, value)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def acquire_decision(controller, token, alias, session, timeout):
+    """One decision of the Controller, the way the Codex Router hook asks for it."""
+    started = time.monotonic()
+    status, body = post_json(
+        controller.rstrip("/") + "/v1/routing/select",
+        {
+            "version": 1,
+            "session_id": session,
+            "capabilities": {},
+            "override": {"model_alias": alias},
+        },
+        {"authorization": "Bearer " + token},
+        timeout,
+    )
+    elapsed = (time.monotonic() - started) * 1000.0
+    if status != 200:
+        raise RuntimeError("routing/select answered %d" % status)
+    answer = json.loads(body)
+    decision = answer.get("decision", answer)
+    if not decision.get("decision_id"):
+        raise RuntimeError("routing/select answered without a decision id")
+    return decision["decision_id"], round(elapsed, 2)
+
+
+def stream_request(url, payload, headers, timeout, mode, cancel_after, limit):
+    """One streaming request. It returns (status, bytes, first_chunk_ms, error)."""
+    data = json.dumps(payload).encode()
+    request = urllib.request.Request(url, data=data, method="POST")
+    request.add_header("content-type", "application/json")
+    for name, value in headers.items():
+        request.add_header(name, value)
+    started = time.monotonic()
+    total = 0
+    first = None
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        error.read()
+        return error.code, 0, None, "http %d" % error.code
+    except Exception as error:  # the transport failed
+        return 0, 0, None, str(error)
+    try:
+        while True:
+            if mode == "cancel" and (time.monotonic() - started) * 1000.0 >= cancel_after:
+                # The client stops reading: the request is cancelled.
+                response.close()
+                return 200, total, first, "cancelled"
+            chunk = response.read(4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if first is None:
+                first = round((time.monotonic() - started) * 1000.0, 2)
+            if mode == "partial" and total >= limit:
+                # The stream is consumed only in part and then dropped.
+                response.close()
+                return 200, total, first, "partial"
+    except Exception as error:
+        return 200, total, first, str(error)
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+    return 200, total, first, None
+
+
+class Measurements:
+    """The measurements of a run. The threads share it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.latencies = []
+        self.first_chunks = []
+        self.decision_latencies = []
+        self.errors = []
+        self.statuses = {}
+        self.counter = 0
+
+    def record(self, elapsed, status, first, error, decision_ms):
+        with self.lock:
+            self.counter += 1
+            self.latencies.append(elapsed)
+            if first is not None:
+                self.first_chunks.append(first)
+            if decision_ms is not None:
+                self.decision_latencies.append(decision_ms)
+            self.statuses[status] = self.statuses.get(status, 0) + 1
+            if error and error not in ("cancelled", "partial"):
+                self.errors.append(error)
+
+    def record_failure(self, error):
+        """A request that failed before it could be measured.
+
+        The failure is a result of the run: a request that raised and left no
+        trace would make the workload look smaller than it was.
+        """
+        with self.lock:
+            self.counter += 1
+            self.errors.append(error)
+            self.statuses[0] = self.statuses.get(0, 0) + 1
+
+
+def one(args, index, m):
+    """One request of the workload. It measures the request and drops the answer."""
+    headers = {}
+    if args.virtual_key:
+        # The Bifrost gateway authenticates the inference endpoint with its
+        # virtual key, in its own header.
+        headers["x-bf-vk"] = args.virtual_key
+    if args.api_key:
+        # The LiteLLM baseline authenticates with its master key, in the
+        # authorization header. The credential is read from the environment
+        # and never stored.
+        headers["authorization"] = "Bearer " + args.api_key
+    decision_ms = None
+    if args.controller:
+        session = "%s-%d-%d" % (args.session_prefix, index, m.counter)
+        decision_id, decision_ms = acquire_decision(
+            args.controller, args.token, args.alias, session, args.timeout
+        )
+        headers["x-qr-did"] = decision_id
+        headers["x-qr-sid"] = session
+    payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": PROMPT}],
+    }
+    if args.stream:
+        payload["stream"] = True
+    started = time.monotonic()
+    first = None
+    if args.stream:
+        status, _total, first, error = stream_request(
+            args.url, payload, headers, args.timeout, args.mode, args.cancel_after, args.partial_bytes
+        )
+    else:
+        status, body = post_json(args.url, payload, headers, args.timeout)
+        error = None if status == 200 else "http %d" % status
+    elapsed = round((time.monotonic() - started) * 1000.0, 2)
+    m.record(elapsed, status, first, error, decision_ms)
+
+
+def run(args):
+    """The workload. It returns the measurements of the run."""
+    m = Measurements()
+
+    def worker(index):
+        for _ in range(args.requests):
+            try:
+                one(args, index, m)
+            except Exception as error:  # noqa: BLE001 - the failure is a result
+                # Every planned request has an outcome: a thread that dies
+                # silently would leave the report claiming a workload that
+                # was never run.
+                m.record_failure("%s: %s" % (type(error).__name__, error))
+
+    threads = []
+    started = time.monotonic()
+    for index in range(args.concurrency):
+        thread = threading.Thread(target=worker, args=(index,))
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
+    elapsed = time.monotonic() - started
+    total = len(m.latencies)
+    expected = args.concurrency * args.requests
+    completed = m.counter
+    ok = sum(count for status, count in m.statuses.items() if status == 200)
+    return {
+        "label": args.label,
+        "url": args.url,
+        "model": args.model,
+        "mode": args.mode,
+        "stream": args.stream,
+        "concurrency": args.concurrency,
+        "expected": expected,
+        "completed": completed,
+        # A workload that did not run to the end measures nothing: the
+        # verdict of the run is a NO-GO when the plan and the result differ.
+        "complete": completed == expected,
+        "requests": total,
+        "ok": ok,
+        "errors": len(m.errors),
+        "error_samples": m.errors[:5],
+        "statuses": {str(status): count for status, count in m.statuses.items()},
+        "elapsed_s": round(elapsed, 3),
+        "throughput_rps": round(total / elapsed, 2) if elapsed > 0 else None,
+        "p50_ms": percentile(m.latencies, 50),
+        "p95_ms": percentile(m.latencies, 95),
+        "p99_ms": percentile(m.latencies, 99),
+        "max_ms": round(max(m.latencies), 2) if m.latencies else None,
+        "mean_ms": round(statistics.fmean(m.latencies), 2) if m.latencies else None,
+        "first_chunk_p95_ms": percentile(m.first_chunks, 95),
+        "decision_lookup": {
+            "calls": len(m.decision_latencies),
+            "p50_ms": percentile(m.decision_latencies, 50),
+            "p95_ms": percentile(m.decision_latencies, 95),
+        },
+        "content_policy": "No prompt, answer or credential is stored.",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True, help="the base URL of the gateway")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--label", default="gateway")
+    parser.add_argument("--requests", type=int, default=20, help="requests per thread")
+    parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--mode", default="full", choices=["full", "partial", "cancel"])
+    parser.add_argument("--partial-bytes", type=int, default=64)
+    parser.add_argument("--cancel-after", type=float, default=0.2, help="seconds")
+    parser.add_argument("--controller", default="", help="the Controller of the managed path")
+    parser.add_argument("--token", default=os.environ.get("QUOTA_ROUTER_TOKEN", ""))
+    parser.add_argument("--api-key", default=os.environ.get("BIFROST_BENCH_API_KEY", ""),
+                        help="the key the inference endpoint is authenticated with")
+    parser.add_argument("--virtual-key", default=os.environ.get("BIFROST_BENCH_VIRTUAL_KEY", ""),
+                        help="the virtual key of the Bifrost gateway")
+    parser.add_argument("--alias", default="free-coding")
+    parser.add_argument("--session-prefix", default="bench")
+    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--out", default="")
+    args = parser.parse_args()
+
+    result = run(args)
+    document = json.dumps(result, indent=2, sort_keys=True)
+    if args.out:
+        with open(args.out, "w") as handle:
+            handle.write(document + "\n")
+    print(document)
+
+
+if __name__ == "__main__":
+    main()
