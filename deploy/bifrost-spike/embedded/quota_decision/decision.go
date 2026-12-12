@@ -19,6 +19,7 @@ type controllerFailure struct {
 	statusCode int
 	message    string
 }
+
 func (e controllerFailure) Error() string { return e.message }
 
 const (
@@ -235,7 +236,6 @@ func shortCircuit(msg string) *schemas.LLMPluginShortCircuit {
 func strPtr(v string) *string { return &v }
 func intPtr(v int) *int       { return &v }
 func boolPtr(v bool) *bool    { return &v }
-
 
 // admissionResponse is the typed answer of the Go admission endpoint.
 type admissionResponse struct {

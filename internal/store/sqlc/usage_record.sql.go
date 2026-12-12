@@ -42,7 +42,7 @@ type GetUsageRecordByIdentityRow struct {
 	TtftMs             *int64
 	LatencyMs          *int64
 	DecisionID         *string
-	AdmissionAttemptID  *string
+	AdmissionAttemptID *string
 	ObservedAt         string
 	ObservedAtReported int64
 	ReceivedAt         string

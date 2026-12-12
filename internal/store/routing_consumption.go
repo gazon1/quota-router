@@ -47,11 +47,11 @@ const DefaultDecisionMaxAge = 10 * time.Minute
 // authoritative selection: the gateway must dispatch to the deployment the
 // controller consumed, not to a newer catalogue mapping of the alias.
 type DecisionConsumption struct {
-	DecisionID          string
-	SessionID           string
-	ConsumedAt          time.Time
-	ExpiresAt           time.Time
-	AdmissionAttemptID  string
+	DecisionID         string
+	SessionID          string
+	ConsumedAt         time.Time
+	ExpiresAt          time.Time
+	AdmissionAttemptID string
 	SelectedAlias      string
 	SelectedProvider   string
 	SelectedDeployment string

@@ -153,7 +153,6 @@ func TestAdmissionEndpointBudgetExhausted(t *testing.T) {
 	}
 }
 
-
 func TestAdmissionEndpointFailures(t *testing.T) {
 	t.Run("unauthorized", func(t *testing.T) {
 		srv, _ := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)

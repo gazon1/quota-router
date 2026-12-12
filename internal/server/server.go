@@ -98,11 +98,11 @@ type Server struct {
 	// budgetService is the Go-owned daily request budget authority. It is
 	// optional: without it the admission endpoint returns 503.
 	budgetService *budget.Service
-	usage            UsageSink
-	usageReader      UsageReader
-	admin            *admin.Service
-	adminToken       string
-	routes           *application.RouteService
+	usage         UsageSink
+	usageReader   UsageReader
+	admin         *admin.Service
+	adminToken    string
+	routes        *application.RouteService
 	// metrics receives the operational events. Nil records nothing.
 	metrics MetricsObserver
 	// shadowReport builds the bounded shadow comparison report. It is nil when
@@ -139,8 +139,8 @@ type Options struct {
 	Store          StateStore
 	Decisions      DecisionStore
 	Metrics        MetricsObserver
-	AliasPublisher  *aliasstate.Publisher
-	BudgetService   *budget.Service
+	AliasPublisher *aliasstate.Publisher
+	BudgetService  *budget.Service
 }
 
 // New creates a server with registered routes.
@@ -1171,6 +1171,7 @@ func isAliasDecisionAdmitPath(path string) bool {
 	parts := strings.Split(rest, "/")
 	return len(parts) == 2 && parts[0] != "" && parts[1] == "admit" && !strings.Contains(parts[0], "/")
 }
+
 // handleFallback answers requests that no registered route owns. An unknown
 // path is not found; a known path called with the wrong method is a method
 // mismatch. Both go through the one error envelope so the documented contract

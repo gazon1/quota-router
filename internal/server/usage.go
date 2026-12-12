@@ -68,7 +68,7 @@ type usageReport struct {
 	TTFTMS           *int64 `json:"ttft_ms"`
 	LatencyMS        *int64 `json:"latency_ms"`
 	DecisionID       string `json:"decision_id"`
-	AttemptID         string `json:"attempt_id"`
+	AttemptID        string `json:"attempt_id"`
 	ObservedAt       string `json:"observed_at"`
 }
 

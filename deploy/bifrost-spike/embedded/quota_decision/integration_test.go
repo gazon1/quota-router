@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -657,12 +656,12 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 // the Controller leaves the provider untouched.
 func TestAdmissionFailureBlocksDispatch(t *testing.T) {
 	cases := []struct {
-		name       string
-		status     int
-		body       string
-		sleep      time.Duration
-		wantCalls  int
-		wantErr    bool
+		name      string
+		status    int
+		body      string
+		sleep     time.Duration
+		wantCalls int
+		wantErr   bool
 	}{
 		{"admitted", http.StatusOK, `{"admitted":true,"reason":"","reset_at":"2026-12-12T00:00:00Z"}`, 0, 1, false},
 		{"budget exhausted", http.StatusTooManyRequests, `{"admitted":false,"reason":"provider_daily_limit","scope":"provider","reset_at":"2026-12-12T00:00:00Z"}`, 0, 0, true},
@@ -1120,5 +1119,3 @@ func TestConcurrentAdmissionThroughHook(t *testing.T) {
 		t.Fatalf("admissions = %d, want %d", len(admissionIDs), limit)
 	}
 }
-
-
