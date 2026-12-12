@@ -70,12 +70,13 @@ gateway configuration cannot reach a deployment.
    covered by the embedded-plugin tests.
 6. **Arming is asymmetric on filesystem errors.** A durable arm-intent marker
    is written before the armed reservation. If it cannot be written or
-   flushed, the gateway does not call the provider. If the armed rewrite or
-   the removal of the intent marker fails, recovery treats the reservation as
-   uncertain and asks for an operator instead of emitting a usage event. A
-   filesystem that loses data after acknowledging its own `fsync` cannot be
-   repaired from the spool alone; that case is surfaced as a storage fault,
-   not claimed as durable success.
+   flushed, the gateway does not call the provider. After the intent is
+   durably removed, a separate `arm-confirmed` marker is written and flushed
+   before dispatch. Recovery only promotes a reservation when that
+   confirmation is valid; armed content alone is uncertain. A filesystem that
+   loses data after acknowledging its own `fsync` cannot be repaired from the
+   spool alone; that case is surfaced as a storage fault, not claimed as
+   durable success.
 
 ## The canary
 

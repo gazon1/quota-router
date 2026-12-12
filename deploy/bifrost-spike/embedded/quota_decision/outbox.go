@@ -87,9 +87,9 @@ const (
 	// reservationStateReserved is the state of a reservation whose attempt
 	// has not reached a provider yet.
 	reservationStateReserved = "reserved"
-	// reservationStateArmed is the state of a reservation whose attempt is
-	// about to reach a provider. Only an armed reservation is reported as an
-	// ambiguous attempt after a crash.
+	// reservationStateArmed is the state of a reservation whose armed content
+	// was written. It is not sufficient for recovery: the separate
+	// arm-confirmed marker must also be present.
 	reservationStateArmed = "armed"
 	// reservationStateUncertain is the state of a reservation whose arming
 	// transition could not be made durable. The attempt was not dispatched,
@@ -120,6 +120,13 @@ type armFailedMarker struct {
 type armIntentMarker struct {
 	ReservedAt string `json:"reserved_at"`
 	StartedAt  string `json:"started_at"`
+}
+
+// armConfirmedMarker is the durable fact that arming completed and the
+// provider may have been called. It is written after the intent veto is gone.
+type armConfirmedMarker struct {
+	ReservedAt  string `json:"reserved_at"`
+	ConfirmedAt string `json:"confirmed_at"`
 }
 
 // usageOutbox is the durable spool of the usage events of the gateway.
@@ -282,6 +289,9 @@ const (
 	// before the armed reservation and removed only after the arming is
 	// durably confirmed. A surviving intent marker means no provider call.
 	armIntentPrefix = "arm-intent-"
+	// armConfirmedPrefix is the durable confirmation of arming. Recovery only
+	// promotes a reservation to AMBIGUOUS when this marker matches it.
+	armConfirmedPrefix = "arm-confirmed-"
 	// tempPrefix marks the temporary files of a write. A temporary file was
 	// never committed, so it is removed by the recovery.
 	tempPrefix = ".tmp-"
@@ -589,6 +599,28 @@ func (o *usageOutbox) recoverReservations() {
 			}
 			continue
 		}
+		confirmed, err := o.wasArmConfirmed(name, entry)
+		if err != nil {
+			entry.state = reservationStateUncertain
+			o.recoveryError(fmt.Sprintf("usage outbox arm-confirmed marker for %s could not be read: %v", name, err))
+			continue
+		}
+		if confirmed {
+			// The confirmation is the durable fact that allows the attempt
+			// to be reported as ambiguous. The reservation itself must still
+			// describe an armed attempt; a failed diagnostic rewrite to
+			// uncertain wins over a visible marker left by the same failure.
+			if entry.state == reservationStateReserved || entry.state == reservationStateUncertain {
+				entry.state = reservationStateUncertain
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s has conflicting confirmation and state %s and needs an operator", name, reservation.State))
+				continue
+			}
+			// Cleanup of an older marker does not undo a valid confirmation.
+			if err := o.promoteReservation(name, entry, event); err != nil {
+				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not become an event: %v", name, err))
+			}
+			continue
+		}
 		armIntent, err := o.hasArmIntent(name, entry)
 		if err != nil {
 			entry.state = reservationStateUncertain
@@ -628,18 +660,10 @@ func (o *usageOutbox) recoverReservations() {
 			}
 			continue
 		}
-		if entry.state == reservationStateUncertain {
-			// The file system could not prove whether the armed content
-			// survived. It is not a dispatched attempt: the gateway refused it
-			// before the provider call, and an operator has to resolve the
-			// leftover.
-			o.recoveryError(fmt.Sprintf("usage outbox reservation %s has an uncertain arming result and needs an operator", name))
-			continue
-		}
-		if err := o.promoteReservation(name, entry, event); err != nil {
-			o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not become an event: %v", name, err))
-			continue
-		}
+		// Armed content without a durable confirmation is never enough to
+		// report usage. It stays visible until an operator resolves it.
+		entry.state = reservationStateUncertain
+		o.recoveryError(fmt.Sprintf("usage outbox reservation %s has no durable arming confirmation and needs an operator", name))
 	}
 	if err := o.fs.syncDir(o.dir); err != nil {
 		o.recoveryError(fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err))
@@ -777,6 +801,26 @@ func (o *usageOutbox) hasArmIntent(reservation string, entry *outboxEntry) (bool
 	return marker.ReservedAt == entry.at, nil
 }
 
+// wasArmConfirmed reports whether arming completed durably. The confirmation
+// is written after the intent veto is gone and before provider dispatch.
+func (o *usageOutbox) wasArmConfirmed(reservation string, entry *outboxEntry) (bool, error) {
+	if entry.at == "" {
+		return false, nil
+	}
+	payload, err := o.fs.readFile(filepath.Join(o.dir, armConfirmedNameOfReservation(reservation)))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var marker armConfirmedMarker
+	if err := json.Unmarshal(payload, &marker); err != nil {
+		return false, err
+	}
+	return marker.ReservedAt == entry.at, nil
+}
+
 // removeReleasedMarkers removes the markers of the released reservations.
 // The markers are garbage: the reservation they protect is gone, and the
 // recovery ignores a marker whose reservation is still there.
@@ -798,6 +842,8 @@ func (o *usageOutbox) removeReleasedMarkers() {
 			reservation = reservationNameOfArmFailedMarker(entry.Name())
 		case strings.HasPrefix(entry.Name(), armIntentPrefix):
 			reservation = reservationNameOfArmIntentMarker(entry.Name())
+		case strings.HasPrefix(entry.Name(), armConfirmedPrefix):
+			reservation = reservationNameOfArmConfirmedMarker(entry.Name())
 		default:
 			continue
 		}
@@ -1117,11 +1163,11 @@ func (o *usageOutbox) undoWrite(name string) {
 //
 // The arming is the durable proof that the attempt may have reached the
 // provider: it is written after the admission of the attempt and before the
-// dispatch, so the recovery of a crash knows what the reservation means. An
-// armed reservation becomes an ambiguous event, because the provider may
-// have worked on the attempt and the report was lost. A reservation that was
-// never armed belongs to an attempt that never reached a provider, and the
-// recovery drops it instead of reporting an attempt that did not happen.
+// dispatch, so the recovery of a crash knows what the reservation means. A
+// reservation becomes an ambiguous event only when the separate durable
+// arm-confirmed marker is present. Armed content alone is an uncertain
+// reservation: it may be the residue of a failed transition. A reservation
+// that was never armed belongs to an attempt that never reached a provider.
 //
 // The arming is durable: the file is written, flushed, renamed and the
 // directory is flushed. An arming that does not finish is an error the
@@ -1129,11 +1175,11 @@ func (o *usageOutbox) undoWrite(name string) {
 // the proof of the dispatch would lose the attempt in a crash.
 //
 // The real guarantee is asymmetric on purpose. A durable intent marker is
-// written before the armed content. If that marker cannot be written or
-// flushed, no provider is called and the reservation is not armed. If the
-// armed rewrite or the removal of the intent marker fails, the surviving
-// intent marker makes recovery keep the reservation uncertain instead of
-// reporting an ambiguous usage event. A filesystem that loses a marker after
+// written before the armed content. After the intent is durably removed, a
+// separate confirmation marker is written and flushed before the provider is
+// called. Recovery promotes a reservation only when that confirmation is
+// valid. If any transition or cleanup step fails, armed content without a
+// confirmation stays uncertain. A filesystem that loses a marker after
 // acknowledging its own fsync cannot be repaired from the spool alone; the
 // storage error and the surviving files are the operator signal, and this
 // code does not claim a healthy state in that case.
@@ -1241,24 +1287,44 @@ func (o *usageOutbox) armLocked(reservation string, entry *outboxEntry) error {
 		o.storageErrors++
 		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
 		entry.state = reservationStateUncertain
-		// The unlink may survive after a crash, so restore the veto. If even
-		// this write fails, the storage error below is the operator signal;
-		// the protocol cannot turn a filesystem that loses acknowledged
-		// markers into a healthy spool.
-		if _, restoreErr := o.writeEventResult(intent, intentPayload); restoreErr != nil {
-			o.storageErrors++
-			o.lastError = fmt.Sprintf("usage outbox arming intent %s could not be restored: %v", intent, restoreErr)
-		}
 		o.recordArmFailureLocked(reservation, entry, current)
 		return fmt.Errorf("arm usage outbox reservation %s: arming intent could not be flushed: %w", reservation, err)
+	}
+	confirmed := armConfirmedNameOfReservation(reservation)
+	confirmedPayload, err := json.Marshal(armConfirmedMarker{
+		ReservedAt:  entry.at,
+		ConfirmedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not record the arming confirmation: %v", reservation, err)
+		entry.state = reservationStateUncertain
+		o.recordArmFailureLocked(reservation, entry, current)
+		return fmt.Errorf("arm usage outbox reservation %s could not be confirmed: %w", reservation, err)
+	}
+	confirmedResult, err := o.writeEventResult(confirmed, confirmedPayload)
+	if err != nil {
+		o.storageErrors++
+		o.lastError = err.Error()
+		entry.state = reservationStateUncertain
+		if confirmedResult.renamed {
+			// A failed confirmation must not be promoted. Remove the visible
+			// marker before recording the diagnostic uncertainty.
+			if removeErr := o.fs.remove(filepath.Join(o.dir, confirmed)); removeErr != nil && !os.IsNotExist(removeErr) {
+				o.storageErrors++
+				o.lastError = fmt.Sprintf("usage outbox arming confirmation %s could not be removed: %v", confirmed, removeErr)
+			}
+		}
+		o.recordArmFailureLocked(reservation, entry, current)
+		return fmt.Errorf("arm usage outbox reservation %s could not be confirmed: %w", reservation, err)
 	}
 	return nil
 }
 
 // recordArmFailureLocked adds diagnostic evidence for an arming that returned
-// an error. The durable arm-intent marker is the primary veto; these writes
-// only make the uncertain state easier for an operator to read. Their failure
-// does not weaken that veto.
+// an error. Recovery never promotes an attempt without a valid confirmation
+// marker, so these writes only make the uncertain state easier for an
+// operator to read. Their failure cannot turn the reservation into usage.
 func (o *usageOutbox) recordArmFailureLocked(reservation string, entry *outboxEntry, current usageReservation) {
 	marker := armFailedNameOfReservation(reservation)
 	markerPayload, err := json.Marshal(armFailedMarker{
@@ -1437,7 +1503,7 @@ func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) erro
 	// cleanup stays visible without making a completed release look like an
 	// attempt that reached a provider.
 	cleanupFailed := false
-	for _, name := range []string{marker, armFailedNameOfReservation(reservation), armIntentNameOfReservation(reservation)} {
+	for _, name := range []string{marker, armFailedNameOfReservation(reservation), armIntentNameOfReservation(reservation), armConfirmedNameOfReservation(reservation)} {
 		if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
 			o.storageErrors++
 			o.lastError = fmt.Sprintf("usage outbox marker %s could not be removed: %v", name, err)
@@ -1840,6 +1906,11 @@ func armIntentNameOfReservation(name string) string {
 	return armIntentPrefix + strings.TrimPrefix(name, resvPrefix)
 }
 
+// armConfirmedNameOfReservation is the name of the durable confirmation.
+func armConfirmedNameOfReservation(name string) string {
+	return armConfirmedPrefix + strings.TrimPrefix(name, resvPrefix)
+}
+
 // reservationNameOfReleasedMarker maps a release marker back to the
 // reservation it protects.
 func reservationNameOfReleasedMarker(name string) string {
@@ -1856,6 +1927,12 @@ func reservationNameOfArmFailedMarker(name string) string {
 // reservation it protects.
 func reservationNameOfArmIntentMarker(name string) string {
 	return resvPrefix + strings.TrimPrefix(name, armIntentPrefix)
+}
+
+// reservationNameOfArmConfirmedMarker maps a confirmation marker back to the
+// reservation it protects.
+func reservationNameOfArmConfirmedMarker(name string) string {
+	return resvPrefix + strings.TrimPrefix(name, armConfirmedPrefix)
 }
 
 // identityHash is the short hash of the request id. It is the part of the

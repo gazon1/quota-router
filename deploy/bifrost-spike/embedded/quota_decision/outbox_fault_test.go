@@ -207,7 +207,7 @@ func spoolFiles(t *testing.T, dir string) []string {
 func recordNames(names []string) []string {
 	records := make([]string, 0, len(names))
 	for _, name := range names {
-		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || strings.HasPrefix(name, armIntentPrefix) || name == statusName || name == statusErrorName {
+		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || strings.HasPrefix(name, armIntentPrefix) || strings.HasPrefix(name, armConfirmedPrefix) || name == statusName || name == statusErrorName {
 			continue
 		}
 		records = append(records, name)
@@ -682,11 +682,20 @@ func TestAnArmingIntentThatCannotBeRemovedStaysUncertain(t *testing.T) {
 	assertNoUsageEventAfterReopen(t, dir, fs)
 }
 
-// A directory flush that fails after the intent unlink restores the veto
-// before returning, so a later reopen keeps the reservation uncertain.
-func TestAnArmingIntentThatCannotBeFlushedIsRestored(t *testing.T) {
+// The intent unlink is not the confirmation. If its directory flush fails and
+// every later diagnostic write also fails, the disk can contain only an armed
+// reservation. Recovery must keep it uncertain because no arm-confirmed marker
+// was ever written.
+func TestAnArmingWithoutConfirmationStaysUncertainAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
-	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 2}}}
+	fs := &faultFS{rules: []*faultRule{
+		// Intent write and armed write flush. The intent unlink is visible,
+		// but the following directory flush fails.
+		{op: "syncDir", err: os.ErrPermission, skip: 2},
+		// Diagnostic and uncertain rewrites fail before their renames.
+		{op: "write", targetPrefix: armFailedPrefix, err: os.ErrPermission, sticky: true},
+		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
+	}}
 	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
 	if err != nil {
 		t.Fatalf("open outbox: %v", err)
@@ -699,10 +708,42 @@ func TestAnArmingIntentThatCannotBeFlushedIsRestored(t *testing.T) {
 	if err := outbox.arm(reservation); err == nil {
 		t.Fatal("arm reported success, want the failed intent flush")
 	}
-	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(reservation))); err != nil {
-		t.Fatalf("the restored arm-intent veto is not on the disk: %v", err)
+	assertFileMissing(t, filepath.Join(dir, armIntentNameOfReservation(reservation)))
+	assertFileMissing(t, filepath.Join(dir, armConfirmedNameOfReservation(reservation)))
+	assertFileMissing(t, filepath.Join(dir, armFailedNameOfReservation(reservation)))
+	var current usageReservation
+	payload, err := os.ReadFile(filepath.Join(dir, reservation))
+	if err != nil {
+		t.Fatalf("read the reservation: %v", err)
 	}
-	assertNoUsageEventAfterReopen(t, dir, fs)
+	if err := json.Unmarshal(payload, &current); err != nil {
+		t.Fatalf("parse the reservation: %v", err)
+	}
+	if current.State != reservationStateArmed {
+		t.Fatalf("reservation state = %q, want the surviving armed content", current.State)
+	}
+	for i := 0; i < 2; i++ {
+		reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", i+1, err)
+		}
+		state := reopened.status()
+		if state.Reservations != 1 || state.Uncertain != 1 || state.Pending != 0 {
+			t.Fatalf("reopen %d state = %+v, want the unresolved reservation", i+1, state)
+		}
+		if state.Healthy {
+			t.Fatalf("reopen %d is healthy, want operator intervention", i+1)
+		}
+		if events := reopened.events(); len(events) != 0 {
+			t.Fatalf("reopen %d events = %d, want none", i+1, len(events))
+		}
+		if _, err := os.Stat(filepath.Join(dir, reservation)); err != nil {
+			t.Fatalf("reopen %d lost the reservation: %v", i+1, err)
+		}
+		assertFileMissing(t, filepath.Join(dir, armIntentNameOfReservation(reservation)))
+		assertFileMissing(t, filepath.Join(dir, armConfirmedNameOfReservation(reservation)))
+		assertFileMissing(t, filepath.Join(dir, armFailedNameOfReservation(reservation)))
+	}
 }
 
 // A failed release marker leaves the reservation protected. The reservation
@@ -876,6 +917,40 @@ func TestAnUnreadableFailedArmMarkerKeepsTheReservationUncertain(t *testing.T) {
 	}
 }
 
+// Once arming is confirmed, cleanup leftovers do not undo it. The confirmed
+// fact has priority over the older intent and diagnostic markers.
+func TestConfirmedArmingWinsOverOldMarkers(t *testing.T) {
+	dir := t.TempDir()
+	attempt := usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m"}
+	reservation := usageReservation{
+		RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m",
+		At: "2026-12-12T00:00:00Z", State: reservationStateArmed,
+	}
+	writeRecord(t, dir, reservationFileName(attempt), reservation)
+	writeRecord(t, dir, armIntentNameOfReservation(reservationFileName(attempt)), armIntentMarker{ReservedAt: reservation.At})
+	writeRecord(t, dir, armFailedNameOfReservation(reservationFileName(attempt)), armFailedMarker{ReservedAt: reservation.At})
+	writeRecord(t, dir, armConfirmedNameOfReservation(reservationFileName(attempt)), armConfirmedMarker{ReservedAt: reservation.At})
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Pending != 1 || state.Reservations != 0 || state.Uncertain != 0 {
+		t.Fatalf("state = %+v, want one recovered event and no uncertain reservation", state)
+	}
+	events := reopened.events()
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	var event usageEvent
+	if err := json.Unmarshal(events[0].Payload, &event); err != nil {
+		t.Fatalf("parse event: %v", err)
+	}
+	if event.Outcome != outcomeAmbiguous {
+		t.Fatalf("outcome = %q, want %q", event.Outcome, outcomeAmbiguous)
+	}
+}
+
 // A quarantine that cannot rename the source file must leave the source in
 // the accounting. The file is still on the disk, so forgetting it would let
 // the spool grow past its bound and would hide a record from the operator.
@@ -987,5 +1062,12 @@ func assertNoUsageEventAfterReopen(t *testing.T, dir string, fs *faultFS) {
 	}
 	if reopened.status().Pending != 0 {
 		t.Fatalf("pending = %d, want 0: recovery created a usage event", reopened.status().Pending)
+	}
+}
+
+func assertFileMissing(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("%s exists or could not be checked: %v", filepath.Base(path), err)
 	}
 }

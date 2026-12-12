@@ -1083,7 +1083,9 @@ func TestAnArmingFailureAfterAdmissionLeavesTheAdmittedAttemptCharged(t *testing
 
 	dir := t.TempDir()
 	fs := &faultFS{rules: []*faultRule{
-		{op: "syncDir", err: os.ErrPermission, skip: 1},
+		// Intent write and armed write flush. The intent unlink is visible,
+		// then its directory flush fails.
+		{op: "syncDir", err: os.ErrPermission, skip: 2},
 		{op: "write", targetPrefix: armFailedPrefix, err: os.ErrPermission, sticky: true},
 		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
 	}}

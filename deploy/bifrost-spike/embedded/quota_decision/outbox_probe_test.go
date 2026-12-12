@@ -35,6 +35,9 @@ func TestTheAcceptanceProbeUsesTheProductionOutboxWriter(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, armIntentNameOfReservation(name))); !os.IsNotExist(err) {
 		t.Fatalf("arm-intent veto survived a confirmed arm: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, armConfirmedNameOfReservation(name))); err != nil {
+		t.Fatalf("arm-confirmed marker is missing: %v", err)
+	}
 	reopened, err := openUsageOutbox(dir, 10, 1<<20)
 	if err != nil {
 		t.Fatalf("reopen outbox: %v", err)
