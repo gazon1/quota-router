@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -91,7 +92,10 @@ func (o *usageOutbox) store(event map[string]any) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshal usage event: %w", err)
 	}
-	name := eventFileName(event)
+	name, err := eventFileName(event)
+	if err != nil {
+		return "", err
+	}
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -194,11 +198,60 @@ func (o *usageOutbox) writeStatus(lastError string) error {
 // request id and the attempt, so a second delivery of the same attempt
 // replaces the first one instead of adding a copy, and the hash keeps two
 // different request ids apart after the name is sanitized.
-func eventFileName(event map[string]any) string {
+func eventFileName(event map[string]any) (string, error) {
 	id, _ := event["request_id"].(string)
-	attempt, _ := event["attempt"].(float64)
+	attempt, err := attemptOf(event)
+	if err != nil {
+		return "", err
+	}
 	sum := sha256.Sum256([]byte(id))
-	return fmt.Sprintf("%s%s-%d-%s.json", eventPrefix, sanitizeName(id), int(attempt), hex.EncodeToString(sum[:4]))
+	return fmt.Sprintf("%s%s-%d-%s.json", eventPrefix, sanitizeName(id), attempt, hex.EncodeToString(sum[:4])), nil
+}
+
+// attemptOf reads the attempt number of an event from every numeric form the
+// event can carry: the int of the production path in usage.go, the float64 of
+// an event reloaded from JSON, an int64 and a json.Number. Missing,
+// malformed, non-integral, zero and negative attempts are errors, never
+// attempt 0: the file name must not merge two attempts of one request.
+func attemptOf(event map[string]any) (int, error) {
+	raw, known := event["attempt"]
+	if !known || raw == nil {
+		return 0, fmt.Errorf("usage event request_id=%v has no attempt", event["request_id"])
+	}
+	var attempt int64
+	switch v := raw.(type) {
+	case int:
+		attempt = int64(v)
+	case int32:
+		attempt = int64(v)
+	case int64:
+		attempt = v
+	case float32:
+		if float64(v) != math.Trunc(float64(v)) {
+			return 0, fmt.Errorf("usage event attempt=%v is not an integer", raw)
+		}
+		attempt = int64(v)
+	case float64:
+		if v != math.Trunc(v) || math.Abs(v) > math.MaxInt32 {
+			return 0, fmt.Errorf("usage event attempt=%v is not an integer", raw)
+		}
+		attempt = int64(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("usage event attempt=%v is not an integer", raw)
+		}
+		attempt = n
+	default:
+		return 0, fmt.Errorf("usage event attempt has type %T", raw)
+	}
+	if attempt <= 0 {
+		return 0, fmt.Errorf("usage event attempt=%d must be positive", attempt)
+	}
+	if attempt > math.MaxInt32 {
+		return 0, fmt.Errorf("usage event attempt=%d is out of range", attempt)
+	}
+	return int(attempt), nil
 }
 
 // sanitizeName keeps the characters that are safe in a file name and
