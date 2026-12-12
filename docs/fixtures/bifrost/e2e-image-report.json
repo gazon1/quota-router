@@ -1,0 +1,115 @@
+{
+  "artifact": "a local build of the source of this branch, not a published digest: the workflow publishes the same source after the merge and runs the same proof against the published digest",
+  "checks": [
+    {
+      "check": "config: the virtual key is configured",
+      "detail": "virtual key codex-router",
+      "ok": true
+    },
+    {
+      "check": "config: the plugin is enabled",
+      "detail": "quota-decision",
+      "ok": true
+    },
+    {
+      "check": "config: the authentication is enforced",
+      "detail": "enforce_auth_on_inference",
+      "ok": true
+    },
+    {
+      "check": "config: the spool is on a volume",
+      "detail": "/app/data/usage-outbox",
+      "ok": true
+    },
+    {
+      "check": "config: a managed request is dispatched once",
+      "detail": "max_retries=0",
+      "ok": true
+    },
+    {
+      "check": "gateway: the health check answers",
+      "detail": "the gateway answered /health",
+      "ok": true
+    },
+    {
+      "check": "gateway: a caller without the key is refused",
+      "detail": "status 401",
+      "ok": true
+    },
+    {
+      "check": "gateway: a request without a decision is refused",
+      "detail": "status 403",
+      "ok": true
+    },
+    {
+      "check": "gateway: a request without a decision calls no provider",
+      "detail": "0 provider calls",
+      "ok": true
+    },
+    {
+      "check": "gateway: a request with a decision is served",
+      "detail": "status 200",
+      "ok": true
+    },
+    {
+      "check": "gateway: the request reached the provider",
+      "detail": "1 provider calls",
+      "ok": true
+    },
+    {
+      "check": "controller: the usage event arrives",
+      "detail": "1 usage events",
+      "ok": true
+    },
+    {
+      "check": "controller: the event carries the attempt",
+      "detail": "attempt 1",
+      "ok": true
+    },
+    {
+      "check": "controller: the event carries the request",
+      "detail": "request id of the request",
+      "ok": true
+    },
+    {
+      "check": "spool: the status is written",
+      "detail": "the status file of the spool",
+      "ok": true
+    },
+    {
+      "check": "spool: the backlog is empty",
+      "detail": "pending 0",
+      "ok": true
+    },
+    {
+      "check": "spool: nothing is dead lettered",
+      "detail": "dead letter 0",
+      "ok": true
+    },
+    {
+      "check": "spool: the file system of the spool works",
+      "detail": "storage errors 0",
+      "ok": true
+    },
+    {
+      "check": "spool: the state of the spool is healthy",
+      "detail": "healthy True",
+      "ok": true
+    },
+    {
+      "check": "gateway: the gateway restarts",
+      "detail": "health after the restart",
+      "ok": true
+    },
+    {
+      "check": "spool: the spool survives the restart",
+      "detail": "the status file of the spool",
+      "ok": true
+    }
+  ],
+  "content_policy": "No prompt, provider response or credential is stored.",
+  "date": "2026-12-12",
+  "image": "bifrost-local:review2",
+  "issue": 180,
+  "status": "passed"
+}

@@ -1,0 +1,64 @@
+# The canonical controller configuration of a Bifrost deployment.
+#
+# It is the same typed configuration the controller reads: there is no second
+# registry of providers and models for the gateway. The Bifrost configuration
+# is generated from this file (deploy/bifrost-config.json) and the generator
+# proves that the committed file is what this file produces.
+#
+# The deployment identity of an alias names the provider instance the gateway
+# dispatches to: "<provider>-account-<account>/<model>". One instance is one
+# account and one key, so the account is part of the identity.
+
+server:
+  addr: ":8080"
+
+litellm:
+  base_url: http://litellm:4000
+  model_aliases:
+    free-coding:
+      model: commandcode/stealth/glyph-cluster:free
+      deployment: commandcode-account-a/stealth/glyph-cluster:free
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+
+providers:
+  commandcode:
+    # The quota surface of the provider. CommandCode documents no quota API,
+    # so there is none and the quota of the provider stays unobserved.
+    #
+    # inference_base_url is where the requests of the clients go. It is not
+    # the quota surface: the two are different hosts and pointing one at the
+    # other polls nothing or serves nothing.
+    inference_base_url: https://api.commandcode.ai/provider
+    gateway:
+      # The family the gateway speaks to the provider.
+      base_provider_type: openai
+      # The requests the provider may serve. A request that is not named is
+      # refused, so the provider never receives a request it cannot answer.
+      #
+      # responses_stream is off: the native Responses stream of CommandCode
+      # truncates the JSON of an event and starts the next event inside it
+      # for the large tool echo of a real Codex CLI request. The gateway
+      # adapts the upstream Chat Completions stream back into a Responses
+      # stream instead, which is the capability the LiteLLM baseline uses
+      # as well.
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: true
+        responses_stream: false
+        list_models: true
+
+routing:
+  # The routing mode stays manual: a route comes only from an explicit
+  # per-request override of the client. The gateway never asks for a route
+  # on its own.
+  mode: manual
+  # CommandCode documents no quota API, so its quota stays UNKNOWN and an
+  # unknown quota is ineligible by default. The deployment routes it anyway:
+  # the operator says so here, and the decision says why the candidate was
+  # eligible. The quota state itself stays UNKNOWN in every snapshot and
+  # decision; the opt-in is a decision, not a measurement.
+  unknown_quota_opt_in:
+    - commandcode

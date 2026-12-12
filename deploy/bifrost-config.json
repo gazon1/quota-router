@@ -1,0 +1,67 @@
+{
+  "client": {
+    "disable_content_logging": true,
+    "enforce_auth_on_inference": true
+  },
+  "governance": {
+    "virtual_keys": [
+      {
+        "allow_all_providers": true,
+        "id": "codex-router",
+        "is_active": true,
+        "name": "Codex Router",
+        "value": "env.BIFROST_VIRTUAL_KEY"
+      }
+    ]
+  },
+  "plugins": [
+    {
+      "config": {
+        "controller_token": "env.QUOTA_ROUTER_TOKEN",
+        "controller_url": "http://quota-controller:8080",
+        "decision_header": "x-qr-did",
+        "provider_prefix": "commandcode-account-",
+        "session_header": "x-qr-sid",
+        "timeout_seconds": 5,
+        "usage_delivery_timeout_seconds": 30,
+        "usage_outbox_flush_seconds": 15,
+        "usage_outbox_max_bytes": 8388608,
+        "usage_outbox_max_events": 1000,
+        "usage_outbox_path": "/app/data/usage-outbox",
+        "usage_token": "env.QUOTA_ROUTER_TOKEN",
+        "usage_url": "http://quota-controller:8080/v1/usage"
+      },
+      "enabled": true,
+      "name": "quota-decision"
+    }
+  ],
+  "providers": {
+    "commandcode-account-a": {
+      "custom_provider_config": {
+        "allowed_requests": {
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "list_models": true,
+          "responses": true,
+          "responses_stream": false
+        },
+        "base_provider_type": "openai"
+      },
+      "keys": [
+        {
+          "models": [
+            "stealth/glyph-cluster:free"
+          ],
+          "name": "commandcode-account-a",
+          "value": "env.COMMANDCODE_API_KEY_A",
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.commandcode.ai/provider",
+        "default_request_timeout_in_seconds": 120,
+        "max_retries": 0
+      }
+    }
+  }
+}

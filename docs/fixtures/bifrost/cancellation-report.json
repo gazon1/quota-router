@@ -1,0 +1,75 @@
+{
+  "cases": {
+    "cancelled_after_the_first_event": {
+      "client": {
+        "bytes_received": 3251,
+        "cancelled": true,
+        "closed_after_the_first_event": true,
+        "closed_before_the_first_event": false,
+        "elapsed_ms": 48.9,
+        "first_event_ms": 48.42,
+        "mode": "mid",
+        "sse_events": 1,
+        "status": 200
+      },
+      "streams_finished_at_the_upstream": 0,
+      "upstream_calls": 1,
+      "upstream_connections_broken": 1,
+      "usage_events": 1,
+      "usage_outcomes": {
+        "CANCELLED": 1
+      }
+    },
+    "cancelled_before_the_first_event": {
+      "client": {
+        "bytes_received": 0,
+        "cancelled": true,
+        "closed_after_the_first_event": false,
+        "closed_before_the_first_event": true,
+        "elapsed_ms": 56.26,
+        "first_event_ms": null,
+        "mode": "early",
+        "sse_events": 0,
+        "status": 0
+      },
+      "streams_finished_at_the_upstream": 0,
+      "upstream_calls": 1,
+      "upstream_connections_broken": 1,
+      "usage_events": 1,
+      "usage_outcomes": {
+        "CANCELLED": 1
+      }
+    }
+  },
+  "conditions": {
+    "cancelled_after_the_first_event": {
+      "no stream was left running at the upstream": true,
+      "the attempt was reported as a cancellation": true,
+      "the attempt was reported once": true,
+      "the caller cancelled the request": true,
+      "the caller left after the first event of the stream": true,
+      "the connection of the upstream broke": true,
+      "the upstream got exactly one request": true
+    },
+    "cancelled_before_the_first_event": {
+      "no stream was left running at the upstream": true,
+      "the attempt was reported as a cancellation": true,
+      "the attempt was reported once": true,
+      "the caller cancelled the request": true,
+      "the caller left before the first event of the stream": true,
+      "the connection of the upstream broke": true,
+      "the upstream got exactly one request": true
+    }
+  },
+  "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+  "date": "2026-12-12",
+  "digest": "",
+  "failed_conditions": [],
+  "gate": "a cancelled request leaves no open upstream request",
+  "image": "bifrost-local:review2",
+  "issue": 181,
+  "semantics": "the caller leaves in the middle of a stream: the gateway closes the upstream request it owns (the upstream counts the broken connection), no stream is left running at the upstream, and the attempt is reported once with the outcome CANCELLED",
+  "status": "passed",
+  "upstream": "the upstream double of deploy/bifrost-spike/stub.py: one instance, one key, and a counter of the connections that broke in the middle of a stream",
+  "verdict": "GO"
+}

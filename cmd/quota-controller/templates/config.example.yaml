@@ -125,6 +125,34 @@ providers:
   # The quota verdict is UNKNOWN either way - a probe never produces a quota.
   # commandcode: {}
 
+  # A provider that a gateway fronts also names the two things the gateway
+  # needs and the Controller does not: where the inference requests go, and
+  # what the provider is allowed to serve.
+  #
+  # inference_base_url is the inference surface of the provider. It is not
+  # the quota surface of base_url: base_url is where the quota is read, this
+  # is where the clients of the gateway send their requests. The generated
+  # Bifrost configuration reads it from here, so the gateway does not carry a
+  # second, editable copy of the provider.
+  #
+  # gateway is the shape of the provider for the gateway: the provider family
+  # it speaks (openai or anthropic) and the requests it may serve. A request
+  # that is not named is refused before it reaches the provider, so a
+  # provider that cannot carry a request never receives it. The measured
+  # configuration of CommandCode serves chat completions and responses, but
+  # not the native responses stream: its stream corrupts the tool echo of a
+  # real Codex CLI request, and the gateway uses its own responses-to-chat
+  # adapter for that route instead.
+  # commandcode:
+  #   base_url: https://api.commandcode.ai/v1
+  #   inference_base_url: https://api.commandcode.ai/provider
+  #   gateway:
+  #     base_provider_type: openai
+  #     allowed_requests:
+  #       chat_completions: true
+  #       responses: true
+  #       responses_stream: false
+
 # Local daily request budgets: caps on the requests this installation routes
 # (#172). Uncommented, they limit the provider and the canonical model by the
 # number of admitted attempts per local day. They are local caps, not provider

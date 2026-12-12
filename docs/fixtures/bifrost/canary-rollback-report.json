@@ -1,0 +1,60 @@
+{
+  "canary": {
+    "decision_id": "7da9fa43053fb640a0109993",
+    "inference_with_the_virtual_key": 429,
+    "inference_without_the_virtual_key": 401,
+    "outcome_of_the_managed_request": "refused_by_the_provider",
+    "spool": {
+      "bytes": 0,
+      "dead_letter": 0,
+      "dead_letter_reasons": [],
+      "delivered": 0,
+      "healthy": true,
+      "last_delivery_at": "",
+      "last_error": "",
+      "pending": 0,
+      "storage_errors": 0
+    },
+    "usage_rows_of_the_canary": {
+      "attempts": [
+        "1"
+      ],
+      "outcomes": [
+        "AMBIGUOUS"
+      ],
+      "rows": 1
+    },
+    "usage_rows_of_the_controller": 1
+  },
+  "conditions": {
+    "the attempt of the canary carries its attempt": true,
+    "the attempt of the canary is on record once": true,
+    "the controller answers after the stop": true,
+    "the data of the gateway survives the rollback": true,
+    "the file system of the spool works": true,
+    "the gateway is gone after the stop": true,
+    "the inference endpoint refuses a caller without the virtual key": true,
+    "the litellm baseline answers after the stop": true,
+    "the litellm baseline serves after the stop": true,
+    "the managed request was dispatched": true,
+    "the spool holds no dead letter": true,
+    "the spool of the usage events is empty": true,
+    "the spool of the usage events is healthy": true
+  },
+  "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+  "date": "2026-12-12",
+  "digest": "",
+  "failed_conditions": [],
+  "gate": "the overlay starts, the managed path works, and the rollback to LiteLLM costs one stop",
+  "image": "bifrost-local:review2",
+  "issue": 182,
+  "rollback": {
+    "controller_after_the_stop": 200,
+    "files_of_the_spool_on_the_volume": 1,
+    "gateway_after_the_stop": 0,
+    "litellm_after_the_stop": 200,
+    "litellm_request_after_the_stop": 500
+  },
+  "status": "passed",
+  "verdict": "GO"
+}

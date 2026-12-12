@@ -44,10 +44,13 @@ const (
 //   - a retryable failure (a network error, 429 or 5xx) is retried a bounded
 //     number of times with the same request id, the same attempt and the same
 //     payload, so the Controller can deduplicate it;
-//   - a terminal failure (a 409 conflict, any other non-2xx status, or a
-//     delivery that ran out of attempts) is never reported as delivered. The
-//     attempt stays unrecorded on the Controller side and the loss is written
-//     to the gateway log.
+//   - a duplicate (409) is a success of the accounting: the Controller
+//     already holds that (request_id, attempt), so the event leaves the spool
+//     and the attempt is on record;
+//   - a terminal failure (any other non-2xx status, or a delivery that ran
+//     out of attempts) is never reported as delivered. The event moves into
+//     the dead letter of the spool with the reason of the refusal: the only
+//     copy of the event is not destroyed and the loss stays visible.
 //
 // Every provider attempt produces an event. Missing provider usage leaves the
 // token counts and their provenance out of the event; it does not suppress the
@@ -58,9 +61,10 @@ const (
 // The delivery runs on its own bounded timeout and not on the context of the
 // inference, so a cancelled request still reports the usage that the provider
 // already produced. The retries share one deadline, so the wait of the
-// callback does not grow with the number of the attempts. The plugin does not
-// keep a durable queue: the Controller stays the only owner of the quota
-// truth and a lost event is a visible loss, not a silent one.
+// callback does not grow with the number of the attempts. The spool keeps the
+// event until the Controller accepts it, so a Controller that is down does
+// not turn the event into a loss; the Controller stays the only owner of the
+// quota truth.
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	if p.cfg.UsageURL == "" {
 		return
@@ -89,37 +93,76 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		return
 	}
 
-	report := map[string]any{
-		"request_id":   requestID(ctx, v),
-		"attempt":      attemptNo,
-		"provider":     string(v.provider),
-		"model":        v.model,
-		"route_source": "controller",
-		"source":       "bifrost.quota_decision",
-		"decision_id":  v.decisionID,
-		"latency_ms":   time.Since(v.started).Milliseconds(),
+	report := usageEvent{
+		RequestID:   requestID(ctx, v),
+		Attempt:     attemptNo,
+		Provider:    string(v.provider),
+		Model:       v.model,
+		RouteSource: "controller",
+		Source:      "bifrost.quota_decision",
+		DecisionID:  v.decisionID,
+		LatencyMS:   time.Since(v.started).Milliseconds(),
 	}
 	if prompt != nil {
-		report["input_tokens"] = *prompt
-		report["input_provenance"] = "provider_reported"
-		report["output_tokens"] = *completion
-		report["output_provenance"] = "provider_reported"
+		report.InputTokens = prompt
+		report.InputProvenance = "provider_reported"
+		report.OutputTokens = completion
+		report.OutputProvenance = "provider_reported"
 	}
 	outcome, streamState, class := classify(bifrostErr, streamEnd, v.stream.startedFor(attemptNo))
-	report["outcome"] = outcome
-	report["stream_state"] = streamState
-	if class != "" {
-		report["error_class"] = class
+	report.Outcome = outcome
+	report.StreamState = streamState
+	report.ErrorClass = class
+
+	// The event is written to the durable spool before it is delivered, so a
+	// gateway that dies here does not lose it and a Controller that is down
+	// does not turn it into a loss. A spool that refuses the event is an
+	// alert: the delivery still happens, but the event is not durable.
+	spooled := ""
+	if p.outbox != nil {
+		name, err := p.outbox.store(report)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: usage event request_id=%s attempt=%d was not spooled: %v\n",
+				report.RequestID, attemptNo, err)
+		} else {
+			spooled = name
+		}
 	}
 
-	delivered, terminal := p.postUsage(report)
+	deliveryOutcome := p.deliverUsage(report)
+	// A duplicate is a success for the accounting: the Controller already
+	// holds the event, so the attempt is on record and nothing was lost. It
+	// is not a fresh acknowledgement, and the delivery says so.
+	delivered := deliveryOutcome == usageDelivered || deliveryOutcome == usageDuplicate
+	terminal := deliveryOutcome == usageTerminal
+	if p.outbox != nil && spooled != "" {
+		switch deliveryOutcome {
+		case usageDelivered, usageDuplicate:
+			// The event is on record: it leaves the spool.
+			if err := p.outbox.remove(spooled); err != nil {
+				fmt.Fprintf(os.Stderr, "quota-decision: %v\n", err)
+			}
+		case usageTerminal:
+			// The event will never be accepted. It leaves the pending state
+			// but stays on the disk as a dead letter with the reason of the
+			// refusal: a refusal is not a license to destroy the only copy.
+			reason := fmt.Sprintf("usage event request_id=%s attempt=%d was refused by the controller", report.RequestID, attemptNo)
+			if err := p.outbox.deadLetter(spooled, reason); err != nil {
+				fmt.Fprintf(os.Stderr, "quota-decision: %v\n", err)
+			}
+			fmt.Fprintf(os.Stderr, "quota-decision: %s\n", reason)
+		case usageRetryable:
+			// The event stays in the spool: the background retry delivers
+			// it when the Controller answers again.
+		}
+	}
 	v.usage.record(attemptNo, delivered, terminal)
 	if !delivered {
 		// A lost report must not look like a delivered one: the attempt stays
 		// unrecorded on the Controller side and the loss is visible in the
 		// gateway log instead of being silently dropped.
 		fmt.Fprintf(os.Stderr, "quota-decision: usage report for request_id=%s attempt=%d was not delivered (terminal=%v)\n",
-			report["request_id"], attemptNo, terminal)
+			report.RequestID, attemptNo, terminal)
 	}
 	ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
 }
