@@ -1,14 +1,60 @@
 {
-  "issue": 168,
+  "issue": 180,
   "date": "2026-12-12",
-  "image": "bifrost-static-spike:v2.9.0-168g",
-  "digest": "sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6",
-  "size_bytes": 492480318,
-  "local_build": true,
-  "published": false,
-  "publication_status": "not attempted in this run; permanent registry publication with provenance and pull-by-digest remains the #180 gate",
-  "contains": "the current pull-request source: one-shot decision consumption, usage events for successful attempts without provider-reported counts, and request-scoped stream lifecycle classification",
-  "verified_by": "docker image inspect reports the digest above; the embedded hook tests ran during the static image build",
-  "full_end_to_end_run": "not repeated for this digest because the routing, hook, decision and dispatch path are unchanged; the passing full E2E remains recorded on sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167 in docs/fixtures/bifrost/codex-dynamic-e2e-report.json",
-  "note": "This image is not a published production artifact. The temporary publication from an earlier source revision is not evidence for the current state and is intentionally not used."
+  "image": "ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299@sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109",
+  "digest": "sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109",
+  "tag": "sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299",
+  "published": true,
+  "registry": "ghcr.io",
+  "package_visibility": "public: the image is pulled by digest without a credential",
+  "publication": {
+    "workflow": ".github/workflows/bifrost-image.yml",
+    "run": 48911378882,
+    "conclusion": "success",
+    "built_from": {
+      "upstream_repository": "https://github.com/maximhq/bifrost",
+      "upstream_tag": "transports/v2.9.0",
+      "upstream_commit": "0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e",
+      "hook_sources": "deploy/bifrost-spike (the embedded quota_decision hook of this repository)"
+    },
+    "provenance": "SLSA provenance attached to the image: docker buildx imagetools inspect --format '{{json .Provenance.SLSA}}'",
+    "sbom": "SPDX SBOM attached to the image: docker buildx imagetools inspect --format '{{json .SBOM.SPDX}}'"
+  },
+  "verified_by": [
+    "the build job ran the tests of the embedded hook inside the image build",
+    "the image carries a static binary (ldd finds no shared object) and serves the real UI",
+    "docker pull ghcr.io/gazon1/quota-router-bifrost@sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109 succeeded without a registry credential",
+    "the tag and the digest name the same manifest (docker buildx imagetools inspect)"
+  ],
+  "pinned_in": [
+    "deploy/bifrost-image.env",
+    "deploy/compose.bifrost.override.yaml"
+  ],
+  "digest_history": [
+    {
+      "date": "2026-12-12",
+      "digest": "sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109",
+      "source": "the pinned upstream commit and the hook sources of the branch 180-181-182",
+      "what_it_proves": "the published artifact of the current source"
+    },
+    {
+      "date": "2026-12-12",
+      "digest": "sha256:1d97c6bc23c15da0b1a8a1cf983b05b3cfa8082fbbabd455b13714d10817b5a9",
+      "source": "an earlier commit of the same branch",
+      "what_it_proves": "the publication itself; superseded by the digest above"
+    },
+    {
+      "date": "2026-12-12",
+      "digest": "sha256:1483c2f7c57d8cb7a13395ef15a92d5a8b6d0f01d42e4a7bdf3751a79479d0a8",
+      "source": "the first publication of the branch",
+      "what_it_proves": "the publication itself; superseded by the digest above"
+    },
+    {
+      "date": "2026-12-12",
+      "digest": "sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6",
+      "source": "a local build",
+      "what_it_proves": "the stream-lifecycle classification; not a published artifact"
+    }
+  ],
+  "content_policy": "No prompt, provider response or credential is stored."
 }

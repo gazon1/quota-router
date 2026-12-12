@@ -112,7 +112,35 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		report["error_class"] = class
 	}
 
-	delivered, terminal := p.postUsage(report)
+	// The event is written to the durable spool before it is delivered, so a
+	// gateway that dies here does not lose it and a Controller that is down
+	// does not turn it into a loss. A spool that refuses the event is an
+	// alert: the delivery still happens, but the event is not durable.
+	spooled := ""
+	if p.outbox != nil {
+		name, err := p.outbox.store(report)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: usage event request_id=%v attempt=%d was not spooled: %v\n",
+				report["request_id"], attemptNo, err)
+		} else {
+			spooled = name
+		}
+	}
+
+	deliveryOutcome := p.deliverUsage(report)
+	delivered := deliveryOutcome == usageDelivered
+	terminal := deliveryOutcome != usageDelivered
+	if p.outbox != nil && spooled != "" {
+		switch deliveryOutcome {
+		case usageDelivered, usageDuplicate, usageTerminal:
+			// The event is on record, or it will never be accepted. Either
+			// way it leaves the spool; a refused event is reported below.
+			p.outbox.remove(spooled)
+		case usageRetryable:
+			// The event stays in the spool: the background retry delivers
+			// it when the Controller answers again.
+		}
+	}
 	v.usage.record(attemptNo, delivered, terminal)
 	if !delivered {
 		// A lost report must not look like a delivered one: the attempt stays

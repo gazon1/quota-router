@@ -1,0 +1,221 @@
+#!/bin/sh
+# The demonstration of the canary and of the rollback of the Bifrost gateway
+# (issue #182).
+#
+# The script brings the deployment up with the production overlay, sends one
+# managed request through the gateway and takes the gateway away again. It
+# proves three things that a file cannot prove:
+#
+#   1. the overlay really starts: the gateway comes up next to the Controller
+#      and answers with its virtual key, and refuses without it;
+#   2. the managed path works: the gateway asks the Controller for one
+#      decision, the attempt is reported once, and the spool of the usage
+#      events drains;
+#   3. the rollback is cheap: stopping the gateway returns the traffic to
+#      LiteLLM and leaves the Controller and the data untouched.
+#
+# The credentials come from the environment and from deploy/.env. Nothing is
+# written into the report: only the statuses, the counts and the digests.
+#
+# Usage:
+#   COMMANDCODE_API_KEY=... sh deploy/bifrost-rollout/canary-rollback.sh
+set -eu
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+report=docs/fixtures/bifrost/canary-rollback-report.json
+project=quota-router-canary
+# The host ports of the demonstration. The gateway keeps the port of the
+# overlay (127.0.0.1:8081); the Controller and LiteLLM move to other ports,
+# because the ports of the deployment are often taken by other services of
+# the host.
+controller_port=${CONTROLLER_PORT:-18080}
+litellm_port=${LITELLM_PORT:-14000}
+alias=free-coding
+virtual_key=${BIFROST_VIRTUAL_KEY:-sk-bf-canary-0000000000000000000000000}
+# The overlay reads the virtual key from the environment of the compose, so
+# the value of the demonstration is exported: a gateway without a virtual key
+# refuses every request, and a refusal of an unauthenticated request must not
+# look like a refusal of an authenticated one.
+export BIFROST_VIRTUAL_KEY="$virtual_key"
+# The overlay reads the key of the provider instance from the environment. One
+# instance is one account and one key: the key of the demonstration is the
+# key of the account A.
+export COMMANDCODE_API_KEY_A="${COMMANDCODE_API_KEY_A:-$COMMANDCODE_API_KEY}"
+work=$(mktemp -d)
+override="$work/demo.yaml"
+
+cleanup() {
+  docker compose -p "$project" -f deploy/compose.yaml -f deploy/compose.bifrost.override.yaml -f "$override" down -v >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+if [ -z "${COMMANDCODE_API_KEY:-}" ]; then
+  echo "COMMANDCODE_API_KEY is not set: the demonstration cannot run" >&2
+  exit 1
+fi
+if [ ! -f deploy/.env ]; then
+  echo "deploy/.env is missing: copy deploy/.env.example and fill the keys" >&2
+  exit 1
+fi
+
+# The demonstration runs the real overlay. The only thing it adds is another
+# host port for the Controller and LiteLLM, and the canonical catalogue as
+# the configuration of the Controller, so that the decision of the managed
+# path comes from the same source as the configuration of the gateway.
+cat > "$override" <<EOF
+services:
+  quota-controller:
+    ports: !override
+      - "127.0.0.1:$controller_port:8080"
+    volumes:
+      - ./bifrost-config.source.yaml:/etc/quota-router/config.yaml:ro
+    environment:
+      QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "${COMMANDCODE_API_KEY:-}"
+  litellm:
+    ports: !override
+      - "127.0.0.1:$litellm_port:4000"
+EOF
+
+compose() {
+  docker compose -p "$project" -f deploy/compose.yaml -f deploy/compose.bifrost.override.yaml -f "$override" "$@"
+}
+
+wait_for() {
+  i=0
+  while [ "$i" -lt 90 ]; do
+    if curl -fsS "$1" >/dev/null 2>&1; then return 0; fi
+    i=$((i + 1))
+    sleep 2
+  done
+  return 1
+}
+
+# ask_decision asks the Controller for one decision of the alias and returns
+# its identity. The answer of the Controller is not stored: only the identity
+# of the decision is used.
+ask_decision() {
+  session=$1
+  payload=$(printf '{"version":1,"session_id":"%s","capabilities":{},"override":{"model_alias":"%s"}}' "$session" "$alias")
+  curl -fsS -X POST "$controller/v1/routing/select"   -H "authorization: Bearer $token" -H 'content-type: application/json'   -d "$payload"   | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("decision") or d).get("decision_id",""))'
+}
+
+echo "bringing the deployment up with the overlay"
+# The Controller is built from the source of this repository: an image that is
+# older than the source is a Controller that does not know the catalogue.
+compose build quota-controller >/dev/null
+compose up -d >/dev/null
+
+controller="http://127.0.0.1:$controller_port"
+gateway="http://127.0.0.1:8081"
+litellm="http://127.0.0.1:$litellm_port"
+token=$(sed -n 's/^QUOTA_ROUTER_AUTH__TOKEN=//p' deploy/.env | head -1)
+master_key=$(sed -n 's/^LITELLM_MASTER_KEY=//p' deploy/.env | head -1)
+
+wait_for "$controller/health" || { echo "the controller did not become healthy" >&2; exit 1; }
+wait_for "$gateway/health" || { echo "the gateway did not become healthy" >&2; exit 1; }
+wait_for "$litellm/health/liveliness" || { echo "the litellm baseline did not become healthy" >&2; exit 1; }
+
+# The spool of the usage events: the backlog is the health of the usage path.
+spool_pending() {
+  compose exec -T bifrost cat /app/data/usage-outbox/status.json 2>/dev/null || echo '{}'
+}
+i=0
+while [ "$i" -lt 30 ]; do
+  if spool_pending | grep -q '"pending":0'; then break; fi
+  i=$((i + 1))
+  sleep 2
+done
+
+echo "the canary: one managed request through the gateway"
+# The decisions of the Controller, the way the Codex Router hook asks for it.
+# Every request gets its own decision: a decision is consumed once, so the
+# refused request and the served request cannot share one.
+decision_id=$(ask_decision canary-managed)
+unauth_decision_id=$(ask_decision canary-unauthenticated)
+if [ -z "$decision_id" ] || [ -z "$unauth_decision_id" ]; then
+  echo "the controller did not answer a decision" >&2
+  exit 1
+fi
+
+# Without the virtual key the inference endpoint is closed.
+unauthenticated=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$gateway/v1/chat/completions"   -H 'content-type: application/json' -H "x-qr-did: $unauth_decision_id" -H "x-qr-sid: canary-unauthenticated"   -d '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}')
+
+# With the virtual key the request is served. The provider may refuse it (the
+# free tier of CommandCode rate-limits), and a refusal is recorded as a
+# refusal of the provider, not as a fault of the gateway.
+managed=$(curl -s -o "$work/managed.json" -w '%{http_code}' --max-time 120 -X POST "$gateway/v1/chat/completions"   -H 'content-type: application/json' -H "x-bf-vk: $virtual_key"   -H "x-qr-did: $decision_id" -H 'x-qr-sid: canary-managed'   -d '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}')
+# The refusal of the provider and the refusal of the gateway look alike from
+# the outside, so the body of the answer decides which one it was. Only the
+# class of the answer is kept: the text of the provider stays out of the
+# report.
+outcome=$(python3 -c '
+import json, sys
+status, path = int(sys.argv[1]), sys.argv[2]
+try:
+    with open(path) as handle:
+        body = json.load(handle)
+except Exception:
+    body = {}
+if 200 <= status < 300:
+    kind = "served"
+else:
+    kind = str((body.get("error") or {}).get("type") or "")
+if kind == "quota_decision_rejected":
+    kind = "rejected_by_the_gateway"
+elif kind == "rate_limit_error":
+    kind = "refused_by_the_provider"
+print(kind)' "$managed" "$work/managed.json")
+
+# The spool drains: the usage event of the attempt reaches the Controller.
+i=0
+while [ "$i" -lt 30 ]; do
+  if spool_pending | grep -q '"pending":0'; then break; fi
+  i=$((i + 1))
+  sleep 2
+done
+spool=$(spool_pending)
+usage=$(curl -fsS -H "authorization: Bearer $token" "$controller/v1/usage" 2>/dev/null || echo '{}')
+usage_rows=$(printf '%s' "$usage" | python3 -c '
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    d=[]
+if isinstance(d,dict):
+    d=d.get("usage",d.get("records",[]))
+print(len(d or []))')
+
+echo "the rollback: the gateway goes away, LiteLLM takes the traffic"
+compose stop bifrost >/dev/null
+gateway_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$gateway/health" 2>/dev/null || echo 000)
+litellm_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$litellm/health/liveliness" 2>/dev/null || echo 000)
+# The LiteLLM baseline answers the request of the alias on its own. The
+# provider may refuse it; what matters is that the proxy answers.
+litellm_request=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$litellm/v1/chat/completions"   -H 'content-type: application/json' -H "authorization: Bearer $master_key"   -d '{"model":"'"$alias"'","messages":[{"role":"user","content":"ping"}]}' 2>/dev/null || echo 000)
+controller_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$controller/health" 2>/dev/null || echo 000)
+# The data of the gateway survives the rollback: the volume keeps the spool.
+volume="${project}_bifrost-data"
+volume_files=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | wc -l' 2>/dev/null || echo 0)
+
+image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
+digest=$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)
+
+export BENCH_DATE=${BENCH_DATE:-$(date -u +%F)}
+export CANARY_REPORT="$report"
+export CANARY_IMAGE="$image"
+export CANARY_DIGEST="$digest"
+export CANARY_DECISION_ID="$decision_id"
+export CANARY_UNAUTHENTICATED="$unauthenticated"
+export CANARY_MANAGED="$managed"
+export CANARY_OUTCOME="$outcome"
+export CANARY_SPOOL="$spool"
+export CANARY_USAGE_ROWS="$usage_rows"
+export CANARY_GATEWAY_AFTER="$gateway_after"
+export CANARY_LITELLM_AFTER="$litellm_after"
+export CANARY_LITELLM_REQUEST="$litellm_request"
+export CANARY_CONTROLLER_AFTER="$controller_after"
+export CANARY_VOLUME_FILES="$volume_files"
+python3 deploy/bifrost-rollout/report.py

@@ -1,0 +1,78 @@
+# The production overlay of the Bifrost gateway (issue #182).
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.bifrost.override.yaml up -d
+#
+# The overlay adds a gateway next to the Controller and changes nothing else:
+# the routing mode stays manual, the provider selection stays the one of the
+# catalogue, and LiteLLM keeps serving the traffic that is not managed. The
+# rollback is to stop this service: the Codex Router path goes back to
+# LiteLLM without a change of the deployment.
+#
+# The gateway is only reachable from the loopback of the host and from the
+# internal network, and it authenticates the inference endpoint with a
+# virtual key. The Codex Router provider that points at it carries that key.
+
+services:
+  bifrost:
+    # Pinned by tag and digest. The tag names the release and the digest
+    # names the bytes: a deployment runs the artifact the digest names, even
+    # when the tag moves. The digest is the one the publication workflow
+    # recorded in deploy/bifrost-image.env.
+    image: ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299@sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109
+    restart: unless-stopped
+    read_only: true
+    # The root filesystem of the gateway is read-only, but its SQLite store
+    # needs a temporary file for a schema change. Without a writable /tmp the
+    # gateway cannot even start: the migration of the config store fails with
+    # a read-only file system. The temporary files live in memory and are
+    # bounded, so they never reach the disk of the host.
+    tmpfs:
+      - /tmp:size=64m
+    mem_limit: 1g
+    cpus: 2
+    # The gateway asks the Controller for a decision before every dispatch,
+    # so it must not serve a request before the Controller answers.
+    depends_on:
+      quota-controller:
+        condition: service_healthy
+    volumes:
+      # The configuration is generated from the canonical catalogue
+      # (deploy/bifrost-config.json, checked by internal/bifrostconfig). It is
+      # The durable spool of the usage events lives on a volume, so the
+      # events of an attempt that the Controller did not accept survive a
+      # restart of the gateway.
+      - bifrost-data:/app/data
+      # The gateway reads its configuration from the app dir. The file is
+      # mounted read-only: the gateway does not edit it.
+      - ./bifrost-config.json:/app/data/config.json:ro
+    environment:
+      # The token of the Controller: the gateway asks it for a decision and
+      # reports the usage of every attempt.
+      QUOTA_ROUTER_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      # The key of the account of the provider instance. One instance is one
+      # account and one key.
+      COMMANDCODE_API_KEY_A: ${COMMANDCODE_API_KEY_A:-}
+      # The virtual key the inference endpoint is authenticated with.
+      BIFROST_VIRTUAL_KEY: ${BIFROST_VIRTUAL_KEY:-}
+    ports:
+      # The Codex Router runs on the host, so the gateway is published on the
+      # loopback only. The inference endpoint is authenticated as well, so a
+      # process on the host still needs the virtual key.
+      - "127.0.0.1:8081:8080"
+    healthcheck:
+      # The gateway answers its health check, and the spool of the usage
+      # events is empty: a backlog means the gateway is losing its events,
+      # and a gateway that loses events must not be called healthy.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null && grep -q '\"pending\":0' /app/data/usage-outbox/status.json"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # A stream in flight is drained before the container is stopped, so a
+    # deployment does not truncate the answer of a running request.
+    stop_grace_period: 60s
+    networks: [internal]
+
+volumes:
+  bifrost-data:

@@ -1,0 +1,235 @@
+name: Bifrost image
+
+# The gateway image is built from the pinned upstream commit and the hook
+# sources of this repository, published to the project registry with
+# provenance and an SBOM, and verified by a pull that names its digest.
+#
+# A push publishes an immutable sha-tagged image; a push to main also
+# publishes the release tag. A pull request builds the image and proves that
+# it works, but publishes nothing: an unreviewed commit must not become a
+# published artifact.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    paths:
+      - deploy/bifrost-spike/**
+      - deploy/bifrost-config.json
+      - deploy/bifrost-config.source.yaml
+      - .github/workflows/bifrost-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: quota-router-bifrost
+  LOCK_FILE: deploy/bifrost-spike/bifrost-source.lock
+  # The tag of this publication. A push to main publishes the release tag;
+  # a push to any other branch publishes the sha tag of that commit, which
+  # names the same bytes and never moves.
+  IMAGE_TAG: ${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
+
+jobs:
+  build:
+    # The image is built from the pinned commit of the upstream source and
+    # from the hook sources of this repository. Nothing else decides what the
+    # image contains.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The pinned upstream source
+        # The lock file names a tag and a commit. The checkout is the commit,
+        # and the tag of the checkout must be the tag of the lock file: a
+        # source that moved under a moved tag fails the job instead of
+        # building a different image.
+        run: |
+          set -eu
+          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
+          tag=$(sed -n 's/^tag=//p' "$LOCK_FILE")
+          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
+          test -n "$repository" && test -n "$tag" && test -n "$commit"
+          git clone --filter=blob:none "$repository" /tmp/bifrost
+          git -C /tmp/bifrost checkout "$commit"
+          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
+          test "$(git -C /tmp/bifrost describe --tags --exact-match 2>/dev/null || true)" = "$tag"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/bifrost
+          build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
+          file: deploy/bifrost-spike/Dockerfile.embedded
+          push: false
+          load: true
+          tags: bifrost-image:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: The image carries the static binary, the UI and the hook
+        # The build itself runs the tests of the embedded hook, so a hook
+        # that does not compile or does not pass fails the build. This step
+        # proves the three things the image promises: a static binary, the
+        # real UI and the gateway that serves it.
+        run: |
+          set -eu
+          # The binary is static: the loader of the image finds no shared
+          # object in it.
+          if docker run --rm --entrypoint /bin/sh bifrost-image:ci -c 'ldd /app/main 2>&1' | grep -q '=>'; then
+            echo "the binary of the image is dynamically linked" >&2
+            exit 1
+          fi
+          # The UI is served by the gateway: the root of the gateway answers
+          # with the built dashboard.
+          docker run -d --name bifrost-image-check -p 127.0.0.1:18099:8080 bifrost-image:ci >/dev/null
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18099/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18099/health
+          curl -fsS http://127.0.0.1:18099/ | grep -qi '<html\|<!doctype html'
+          docker rm -f bifrost-image-check >/dev/null
+
+  publish:
+    # The publication is the gate of issue #180: an immutable digest in the
+    # project registry, with provenance and an SBOM, and a pull that names
+    # the digest.
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The pinned upstream source
+        run: |
+          set -eu
+          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
+          tag=$(sed -n 's/^tag=//p' "$LOCK_FILE")
+          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
+          git clone --filter=blob:none "$repository" /tmp/bifrost
+          git -C /tmp/bifrost checkout "$commit"
+          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
+      - uses: docker/setup-buildx-action@v3
+      - name: The registry
+        # The push needs a credential. Without it the push is anonymous and
+        # the registry refuses it.
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Publish the image
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/bifrost
+          build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
+          file: deploy/bifrost-spike/Dockerfile.embedded
+          push: true
+          # The tag names the bytes of this commit and never moves. The
+          # release tag is published only by a push to main, so an unreviewed
+          # commit never carries the release name.
+          tags: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          # The provenance and the SBOM are published with the image, so the
+          # artifact carries what it is and what it is made of.
+          provenance: mode=max
+          sbom: true
+      - name: The published digest
+        id: image
+        run: |
+          set -eu
+          digest='${{ steps.publish.outputs.digest }}'
+          image="ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME:${{ env.IMAGE_TAG }}"
+          # The reference a deployment uses names the tag and the digest: the
+          # tag names the release and the digest names the bytes.
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > image-digest.txt
+      - name: The image is pulled by its digest
+        # The pull is the verification of the publication: the digest is
+        # fetched from the registry and nothing else is used to fetch it, so
+        # a moving tag cannot stand in for the digest.
+        run: |
+          set -eu
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          image="${{ steps.image.outputs.image }}"
+          digest=$(cat image-digest.txt)
+          docker pull "$image"
+          # The tag and the digest name the same image: the tag is not a
+          # moving pointer to another build.
+          test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
+          # A clean environment pulls the same artifact: the image is in the
+          # registry and not in a cache of this runner.
+          docker rmi "$image" >/dev/null 2>&1 || true
+          docker pull "$image"
+      - name: The digest of this run
+        if: always()
+        run: cat image-digest.txt
+      - name: The package is pullable without a credential
+        # The deployment pulls the image by digest and carries no registry
+        # credential, so the package must be readable without one. The
+        # credential of the runner is thrown away first: a pull that only
+        # works with a token is not the pull the deployment does.
+        run: |
+          set -eu
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker rmi "${{ steps.image.outputs.image }}" >/dev/null 2>&1 || true
+          docker pull "${{ steps.image.outputs.image }}"
+      - name: Write the pinned digest
+        # The file names the image that the deployment overlay pins. On a
+        # push to main that is the release tag, on a branch push it is the
+        # sha tag of this commit.
+
+        # The pinned digest is the one the deployment overlay uses and the one
+        # the rollback runbook names. It is written from the digest of this
+        # run, so the file and the registry cannot drift apart.
+        run: |
+          set -eu
+          cat > deploy/bifrost-image.env <<EOF
+          # The published Bifrost gateway image.
+          #
+          # The digest is the artifact: the tag names the release and the
+          # digest names the bytes. A deployment pins the digest, so a
+          # rebuilt tag never changes what a deployment runs.
+          #
+          # The file is written by .github/workflows/bifrost-image.yml after a
+          # publication and checked by deploy/compose.bifrost_test.go.
+          BIFROST_IMAGE=${{ steps.image.outputs.image }}
+          BIFROST_DIGEST=${{ steps.image.outputs.digest }}
+          EOF
+      - name: Pin the digest in the deployment overlay
+        # The overlay and the record name the same artifact: a deployment
+        # runs the bytes the record names, and the file and the overlay
+        # cannot drift apart.
+        run: |
+          set -eu
+          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.image.outputs.image }}|" \
+            deploy/compose.bifrost.override.yaml
+          grep -q "${{ steps.image.outputs.digest }}" deploy/compose.bifrost.override.yaml
+      - name: Record the digest in a pull request
+        # The digest reaches the repository through a reviewable change
+        # instead of a write to a branch nobody reads. A branch push has
+        # nothing to open a pull request for: the digest of a branch is
+        # recorded in the run and in the file of the release.
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: bifrost-image/${{ github.sha }}
+          title: "Bifrost image ${{ steps.image.outputs.digest }}"
+          body: |
+            The published digest of the Bifrost gateway image.
+
+            - image: ${{ steps.image.outputs.image }}
+            - digest: ${{ steps.image.outputs.digest }}
+
+            The deployment overlay pins this digest.
+          commit-message: "chore(bifrost): pin the image digest ${{ steps.image.outputs.digest }}"
+          add-paths: |
+            deploy/bifrost-image.env
+            deploy/compose.bifrost.override.yaml
+          delete-branch: true
