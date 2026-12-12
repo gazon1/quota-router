@@ -106,6 +106,25 @@ func TestUsageOutboxStoresAndRemovesEvents(t *testing.T) {
 	}
 }
 
+func TestUsageOutboxRefusesNonPositiveBounds(t *testing.T) {
+	for _, testCase := range []struct {
+		name   string
+		events int
+		bytes  int64
+	}{
+		{name: "zero events", events: 0, bytes: 1 << 20},
+		{name: "zero bytes", events: 10, bytes: 0},
+		{name: "negative events", events: -1, bytes: 1 << 20},
+		{name: "negative bytes", events: 10, bytes: -1},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, err := openUsageOutbox(t.TempDir(), testCase.events, testCase.bytes); err == nil {
+				t.Fatalf("openUsageOutbox accepted %s", testCase.name)
+			}
+		})
+	}
+}
+
 // The identity of an event is the request id and the attempt. The attempts of
 // one request are different events, and they must not land in the same file
 // of the spool: a file that carries the second attempt would replace the

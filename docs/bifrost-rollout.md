@@ -314,15 +314,16 @@ drops it instead of billing it to the Controller.
 | Property | Value | Where it is set |
 |---|---|---|
 | The spool | `/app/data/usage-outbox`, one file per event | `usage_outbox_path` |
-| The bound | 1000 events, 8 MiB | `usage_outbox_max_events`, `usage_outbox_max_bytes` |
+| The bound | 1000 events, 8 MiB when omitted | `usage_outbox_max_events`, `usage_outbox_max_bytes` |
 | The flush | every 15 s | `usage_outbox_flush_seconds` |
 
 The bound is enforced before a reservation or an event is written: a full
 spool refuses it and says so, so the loss is visible instead of silent. The
-bound counts every record the spool keeps - the pending events, the
-reservations, the dead letters and the quarantined files - so a spool that
-moves its events to the dead letters one by one cannot grow past the bound it
-promised. The Controller stays the only owner of the quota truth; the spool
+byte bound measures every regular file in the spool directory, including
+pending events, reservations, dead letters, quarantined files, temporary files
+and service/status markers. An omitted limit takes the documented default; an
+explicit zero or negative limit is a startup error and never means unlimited.
+The Controller stays the only owner of the quota truth; the spool
 only carries the events to it.
 
 An event the Controller accepts leaves the spool, and so does an event it

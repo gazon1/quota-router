@@ -138,13 +138,14 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.UsageDeliveryTimeoutSeconds > maxUsageDelivery.Seconds() {
 		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxUsageDelivery)
 	}
-	// The bounds of the spool are bounds, not hints: a negative one is a
-	// configuration error instead of a silently disabled bound.
-	if cfg.UsageOutboxMaxEvents < 0 {
-		return nil, fmt.Errorf("usage_outbox_max_events must not be negative")
+	// The bounds of the spool are mandatory. An omitted field keeps the
+	// documented default; an explicit zero or a negative value is refused
+	// because zero would otherwise mean an unbounded durable spool.
+	if cfg.UsageOutboxMaxEvents <= 0 {
+		return nil, fmt.Errorf("usage_outbox_max_events must be positive")
 	}
-	if cfg.UsageOutboxMaxBytes < 0 {
-		return nil, fmt.Errorf("usage_outbox_max_bytes must not be negative")
+	if cfg.UsageOutboxMaxBytes <= 0 {
+		return nil, fmt.Errorf("usage_outbox_max_bytes must be positive")
 	}
 	if math.IsNaN(cfg.UsageOutboxFlushSeconds) || math.IsInf(cfg.UsageOutboxFlushSeconds, 0) {
 		return nil, fmt.Errorf("usage_outbox_flush_seconds is not a finite number")

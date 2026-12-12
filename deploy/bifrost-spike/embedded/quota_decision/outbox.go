@@ -404,6 +404,12 @@ func openUsageOutbox(dir string, maxEvents int, maxBytes int64) (*usageOutbox, e
 // openUsageOutboxWithFS opens the spool on a given file system. The tests
 // use it to inject the failures of the file system.
 func openUsageOutboxWithFS(dir string, maxEvents int, maxBytes int64, fs outboxFS) (*usageOutbox, error) {
+	if maxEvents <= 0 {
+		return nil, fmt.Errorf("usage outbox max events must be positive")
+	}
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("usage outbox max bytes must be positive")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("usage outbox directory %s: %w", dir, err)
 	}
