@@ -235,8 +235,8 @@ func TestAdmissionEndpointFailures(t *testing.T) {
 	})
 	t.Run("expired", func(t *testing.T) {
 		srv, st := newAdmissionServer(t, budget.Policy{Timezone: "UTC"}, true, true)
-		saveConsumedDecision(t, st, "dec-e", "sess-e", time.Millisecond)
-		time.Sleep(20 * time.Millisecond)
+		saveConsumedDecision(t, st, "dec-e", "sess-e", 100*time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		req := httptest.NewRequest(http.MethodPost, "/v1/alias/decisions/dec-e/admit", bytes.NewBufferString(`{"session_id":"sess-e","attempt_id":"a"}`))
 		req.Header.Set("Authorization", "Bearer token")
 		rr := httptest.NewRecorder()
