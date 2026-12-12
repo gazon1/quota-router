@@ -2,6 +2,7 @@ package quota_decision
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -101,11 +102,6 @@ func (f *faultFS) failure(op string, target string) (error, bool) {
 	return nil, false
 }
 
-func (f *faultFS) shouldFail(op string, target string) bool {
-	_, fail := f.failure(op, target)
-	return fail
-}
-
 func (f *faultRule) matches(target string) bool {
 	if f.target == "" && f.targetPrefix == "" {
 		return true
@@ -163,6 +159,34 @@ type faultFile struct {
 	target string
 }
 
+// commitSyncFailFS fails the directory flush that immediately follows the
+// rename of one record, which is the exact event commit boundary.
+type commitSyncFailFS struct {
+	osOutboxFS
+	target string
+	fail   bool
+	calls  int
+}
+
+func (f *commitSyncFailFS) rename(oldPath, newPath string) error {
+	if err := f.osOutboxFS.rename(oldPath, newPath); err != nil {
+		return err
+	}
+	if filepath.Base(newPath) == f.target {
+		f.fail = true
+	}
+	return nil
+}
+
+func (f *commitSyncFailFS) syncDir(dir string) error {
+	f.calls++
+	if f.fail {
+		f.fail = false
+		return os.ErrPermission
+	}
+	return f.osOutboxFS.syncDir(dir)
+}
+
 func (f *faultFile) Write(payload []byte) (int, error) {
 	if err, fail := f.owner.failure("write", f.target); fail {
 		return 0, err
@@ -207,7 +231,7 @@ func spoolFiles(t *testing.T, dir string) []string {
 func recordNames(names []string) []string {
 	records := make([]string, 0, len(names))
 	for _, name := range names {
-		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || strings.HasPrefix(name, armIntentPrefix) || strings.HasPrefix(name, armConfirmedPrefix) || name == statusName || name == statusErrorName {
+		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || strings.HasPrefix(name, armIntentPrefix) || strings.HasPrefix(name, armConfirmedPrefix) || strings.HasPrefix(name, commitFailedPrefix) || name == statusName || name == statusErrorName {
 			continue
 		}
 		records = append(records, name)
@@ -219,7 +243,7 @@ func recordNames(names []string) []string {
 // write of the reservation that fails must leave nothing behind: the
 // recovery would otherwise report an attempt that never reached a provider.
 func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
-	for _, op := range []string{"write", "sync", "close", "rename", "syncDir"} {
+	for _, op := range []string{"write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -257,22 +281,11 @@ func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
 	}
 }
 
-// The commit of a reservation replaces the reservation with the event of the
-// attempt. A failure of the write of the event leaves the reservation: the
-// attempt was dispatched, so its outcome is unknown and the recovery
-// reports it as an ambiguous attempt. A failure of the flush of the
-// directory leaves the event on the disk, and the event wins over the
-// reservation.
-func TestTheCommitThatCouldNotBeWrittenLeavesTheAttemptOnRecord(t *testing.T) {
-	cases := map[string]bool{
-		// The event was not written: the reservation is the only record of the
-		// attempt, so the recovery reports an ambiguous attempt.
-		"write": true, "sync": true, "close": true, "rename": true,
-		// The event is on the disk: the recovery keeps the event and drops the
-		// reservation.
-		"syncDir": false,
-	}
-	for op, wantAmbiguous := range cases {
+// A commit that did not publish a durable event leaves the reservation
+// uncertain and produces no pending record. The callback never falls through
+// to HTTP delivery after such an error.
+func TestTheCommitThatCouldNotBeWrittenLeavesTheReservationUncertain(t *testing.T) {
+	for _, op := range []string{"write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -284,44 +297,113 @@ func TestTheCommitThatCouldNotBeWrittenLeavesTheAttemptOnRecord(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reserve: %v", err)
 			}
-			// The attempt reached the provider: the reservation is armed before
-			// the commit, so a failure of the commit leaves the armed
-			// reservation behind and the recovery reports the attempt.
 			if err := outbox.arm(reservation); err != nil {
 				t.Fatalf("arm: %v", err)
 			}
 			fs.armed = true
 			if _, err := outbox.commit(reservation, usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}); err == nil {
-				t.Fatal("the commit reported success, want the error of the file system")
+				t.Fatal("the commit reported success, want the filesystem error")
 			}
-			if state := outbox.status(); state.Healthy {
-				t.Fatal("the spool is healthy, want an unhealthy spool after a failed commit")
+			fs.armed = false
+			if err := outbox.markCommitFailed(reservation, os.ErrPermission); err != nil {
+				t.Fatalf("mark commit failed: %v", err)
 			}
-			// The gateway restarts: the attempt is on record exactly once.
+			state := outbox.status()
+			if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 {
+				t.Fatalf("state = %+v, want one uncertain reservation and no pending event", state)
+			}
+			if state.Healthy {
+				t.Fatal("the spool is healthy after a failed commit")
+			}
 			reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
 			if err != nil {
 				t.Fatalf("reopen outbox: %v", err)
 			}
-			state := reopened.status()
-			if state.Pending != 1 {
-				t.Fatalf("pending = %d, want 1: the attempt must be on record exactly once", state.Pending)
+			state = reopened.status()
+			if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 {
+				t.Fatalf("reopened state = %+v, want the same uncertainty", state)
 			}
-			if state.Reservations != 0 {
-				t.Fatalf("reservations = %d, want 0: the reservation must not become a second attempt", state.Reservations)
-			}
-			events := reopened.events()
-			if len(events) != 1 {
-				t.Fatalf("events = %d, want 1", len(events))
-			}
-			var event usageEvent
-			if err := json.Unmarshal(events[0].Payload, &event); err != nil {
-				t.Fatalf("read the event: %v", err)
-			}
-			ambiguous := event.Outcome == outcomeAmbiguous
-			if ambiguous != wantAmbiguous {
-				t.Fatalf("outcome = %q, ambiguous = %v, want ambiguous = %v", event.Outcome, ambiguous, wantAmbiguous)
+			if events := reopened.events(); len(events) != 0 {
+				t.Fatalf("events = %d, want none", len(events))
 			}
 		})
+	}
+}
+
+// A directory flush failure after the event rename is not a confirmed durable
+// commit. The event is removed or protected by the commit-failed marker, and
+// the reservation remains uncertain.
+func TestTheCommitDirectoryFlushIsNotDurable(t *testing.T) {
+	dir := t.TempDir()
+	event := usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}
+	fs := &commitSyncFailFS{target: eventFileName(event)}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := outbox.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	fs.fail = true
+	if _, err := outbox.commit(reservation, event); err == nil {
+		t.Fatalf("commit reported success, want the failed event directory flush (calls=%d fail=%v)", fs.calls, fs.fail)
+	}
+	if err := outbox.markCommitFailed(reservation, os.ErrPermission); err != nil {
+		t.Fatalf("mark commit failed: %v", err)
+	}
+	if state := outbox.status(); state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 {
+		t.Fatalf("state = %+v, want one uncertain reservation and no pending event", state)
+	}
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if state := reopened.status(); state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 {
+		t.Fatalf("reopened state = %+v, want the same uncertainty", state)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none", len(events))
+	}
+}
+
+// A failure to remove the reservation after the event is durable leaves the
+// event pending. Recovery keeps the full event and drops the leftover
+// reservation.
+func TestTheCommitKeepsTheDurableEventWhenReservationRemovalFails(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := outbox.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	fs.armed = true
+	fs.rules = []*faultRule{{op: "remove", target: reservation, err: os.ErrPermission, sticky: true}}
+	name, err := outbox.commit(reservation, usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess})
+	if err == nil || name == "" {
+		t.Fatalf("commit = %q, %v; want a durable event and a cleanup error", name, err)
+	}
+	if state := outbox.status(); state.Pending != 1 {
+		t.Fatalf("pending = %d, want the durable event", state.Pending)
+	}
+	fs.rules = nil
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Pending != 1 || state.Reservations != 0 {
+		t.Fatalf("state = %+v, want the event and no reservation", state)
 	}
 }
 
@@ -1048,6 +1130,69 @@ func TestAFailedQuarantineKeepsTheSourceRecordAccounted(t *testing.T) {
 				t.Fatalf("events = %d, want none: the corrupt record is not delivered", len(events))
 			}
 		})
+	}
+}
+
+// A temporary file that cannot be removed remains part of the measured spool
+// size and keeps the spool unhealthy across a restart.
+func TestAnUnremovedTemporaryFileIsCounted(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{
+		{op: "sync", targetPrefix: resvPrefix, err: os.ErrPermission, sticky: true},
+		{op: "remove", targetPrefix: tempPrefix, err: os.ErrPermission, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	fs.armed = true
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1}); err == nil {
+		t.Fatal("reserve reported success, want the write failure")
+	}
+	state := outbox.status()
+	if state.Bytes == 0 || state.Healthy {
+		t.Fatalf("state = %+v files=%v, want the temporary bytes and an unhealthy spool", state, spoolFiles(t, dir))
+	}
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state = reopened.status()
+	if state.Bytes == 0 || state.Healthy {
+		t.Fatalf("reopened state = %+v, want the temporary file counted and unhealthy", state)
+	}
+	fs.rules = nil
+	reopened, err = openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen after repair: %v", err)
+	}
+	if state := reopened.status(); state.Bytes != 0 {
+		t.Fatalf("bytes = %d after temp recovery, want 0", state.Bytes)
+	}
+}
+
+// Service markers occupy space in the spool and therefore count against the
+// byte bound even when they are not events.
+func TestServiceMarkersCountAgainstTheByteBound(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 8; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("service-marker-%d", i))
+		if err := os.WriteFile(name, make([]byte, 100), 0o600); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+	}
+	outbox, err := openUsageOutbox(dir, 10, 512)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if state := outbox.status(); state.Bytes < 800 {
+		t.Fatalf("state = %+v, want all markers counted", state)
+	}
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-new", Attempt: 1}); err == nil {
+		t.Fatal("the over-size marker spool accepted a reservation")
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-new", Attempt: 1}); err == nil {
+		t.Fatal("the over-size marker spool accepted an event")
 	}
 }
 

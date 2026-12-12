@@ -23,15 +23,18 @@ const (
 	// retries included. It is a constant, so the wait of the callback does not
 	// grow with the number of the attempts or with the configured timeout.
 	maxUsageDelivery = 30 * time.Second
+	// outboxShutdownTimeout bounds how long Cleanup waits for an in-flight
+	// usage delivery. The compose stop grace period is larger.
+	outboxShutdownTimeout = 20 * time.Second
 	// defaultOutboxMaxEvents and defaultOutboxMaxBytes bound the durable
 	// spool of the usage events. The spool holds the events of a gateway that
 	// cannot reach the Controller, so it is bounded: a gateway that stays
 	// disconnected for a long time must not fill the disk of its host.
 	defaultOutboxMaxEvents = 1000
 	defaultOutboxMaxBytes  = 8 << 20
-	// defaultOutboxFlushSeconds is the interval of the background retry of
+	// defaultOutboxFlushInterval is the interval of the background retry of
 	// the spooled events.
-	defaultOutboxFlushSeconds = 15 * time.Second
+	defaultOutboxFlushInterval = 15 * time.Second
 )
 
 // Config is the configuration of the plugin. It is the same document the
@@ -83,7 +86,7 @@ func Init(raw any) (schemas.BasePlugin, error) {
 		TimeoutSeconds:          defaultTimeout.Seconds(),
 		UsageOutboxMaxEvents:    defaultOutboxMaxEvents,
 		UsageOutboxMaxBytes:     defaultOutboxMaxBytes,
-		UsageOutboxFlushSeconds: defaultOutboxFlushSeconds.Seconds(),
+		UsageOutboxFlushSeconds: defaultOutboxFlushInterval.Seconds(),
 	}
 	if raw != nil {
 		b, err := json.Marshal(raw)
@@ -132,8 +135,8 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.UsageDeliveryTimeoutSeconds <= 0 {
 		cfg.UsageDeliveryTimeoutSeconds = maxUsageDelivery.Seconds()
 	}
-	if cfg.UsageDeliveryTimeoutSeconds > maxTimeout.Seconds() {
-		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxTimeout)
+	if cfg.UsageDeliveryTimeoutSeconds > maxUsageDelivery.Seconds() {
+		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxUsageDelivery)
 	}
 	// The bounds of the spool are bounds, not hints: a negative one is a
 	// configuration error instead of a silently disabled bound.
@@ -147,7 +150,13 @@ func Init(raw any) (schemas.BasePlugin, error) {
 		return nil, fmt.Errorf("usage_outbox_flush_seconds is not a finite number")
 	}
 	if cfg.UsageOutboxFlushSeconds <= 0 {
-		cfg.UsageOutboxFlushSeconds = defaultOutboxFlushSeconds.Seconds()
+		cfg.UsageOutboxFlushSeconds = defaultOutboxFlushInterval.Seconds()
+	}
+	if cfg.UsageOutboxPath == "" {
+		return nil, fmt.Errorf("usage_outbox_path is required: usage events cannot use memory-only delivery")
+	}
+	if strings.TrimSpace(cfg.UsageURL) == "" {
+		return nil, fmt.Errorf("usage_url is required: usage events need a delivery endpoint")
 	}
 	// The timeout becomes a duration, and a duration of zero is no timeout at
 	// all: a client without a timeout waits for the peer forever. A value that
@@ -181,21 +190,17 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	// The durable spool is opened before the gateway serves anything: a
 	// gateway that cannot open its spool must not start and then lose the
 	// events of the requests it serves.
-	if cfg.UsageOutboxPath != "" {
-		outbox, err := openUsageOutbox(cfg.UsageOutboxPath, cfg.UsageOutboxMaxEvents, cfg.UsageOutboxMaxBytes)
-		if err != nil {
-			return nil, fmt.Errorf("usage outbox: %w", err)
-		}
-		// The state of the spool is written before the gateway serves
-		// anything: the status file of a previous run must not be read as
-		// the state of this one, and a spool that took over a loss has to
-		// say so at once.
-		if err := outbox.writeStatus(); err != nil {
-			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status could not be written: %v\n", err)
-		}
-		p.outbox = outbox
-		p.startOutboxFlusher()
+	outbox, err := openUsageOutbox(cfg.UsageOutboxPath, cfg.UsageOutboxMaxEvents, cfg.UsageOutboxMaxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("usage outbox: %w", err)
 	}
+	// The state of the spool is written before the gateway serves anything.
+	// Without a confirmed initial status there is no readiness contract.
+	if err := outbox.writeStatus(); err != nil {
+		return nil, fmt.Errorf("usage outbox initial status: %w", err)
+	}
+	p.outbox = outbox
+	p.startOutboxFlusher()
 	return p, nil
 }
 

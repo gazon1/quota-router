@@ -4,6 +4,7 @@
 package quota_decision
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -51,8 +52,13 @@ type Plugin struct {
 	outbox *usageOutbox
 	// flushStop ends the background retry of the spooled events, and
 	// flushDone reports that it ended.
-	flushStop chan struct{}
-	flushDone chan struct{}
+	flushStop   chan struct{}
+	flushDone   chan struct{}
+	flushWake   chan struct{}
+	flushCtx    context.Context
+	flushCancel context.CancelFunc
+	cleanupOnce sync.Once
+	cleanupErr  error
 }
 
 // resolved is the state of one request: the decision the Controller issued
@@ -121,12 +127,24 @@ func (p *Plugin) GetName() string { return PluginName }
 // stays on disk: the events it holds are the pending events of the next run
 // of the gateway.
 func (p *Plugin) Cleanup() error {
-	if p.flushStop != nil {
-		close(p.flushStop)
-		<-p.flushDone
-		p.flushStop = nil
-	}
-	return nil
+	p.cleanupOnce.Do(func() {
+		if p.flushCancel != nil {
+			p.flushCancel()
+		}
+		if p.flushStop != nil {
+			close(p.flushStop)
+		}
+		if p.flushDone != nil {
+			timer := time.NewTimer(outboxShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-p.flushDone:
+			case <-timer.C:
+				p.cleanupErr = fmt.Errorf("usage outbox flusher did not stop within %v", outboxShutdownTimeout)
+			}
+		}
+	})
+	return p.cleanupErr
 }
 
 func (p *Plugin) now() time.Time {

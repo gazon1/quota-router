@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,6 +61,143 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 				t.Fatalf("usage delivery = %+v, want terminal=%v", delivery, tc.wantTerminal)
 			}
 		})
+	}
+}
+
+// The request callback only commits to the durable spool. A Controller outage
+// with a multi-second maximum timeout cannot delay the completed inference;
+// the background flusher delivers the retained event later.
+func TestUsageDeliveryDoesNotBlockTheCallback(t *testing.T) {
+	var calls atomic.Int32
+	var available atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !available.Load() {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	plugin := &Plugin{
+		cfg: Config{
+			UsageURL: server.URL, TimeoutSeconds: 5, UsageDeliveryTimeoutSeconds: 25,
+			AllowUnauthenticatedUsage: true,
+		},
+		client: server.Client(),
+		outbox: mustOutbox(t, dir),
+	}
+	started := time.Now()
+	_, _, _ = plugin.PostLLMHook(usageContext(), chatUsageResponse(), nil)
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("PostLLMHook took %v, want the durable spool path only", elapsed)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("usage requests = %d, want no Controller request from the callback", calls.Load())
+	}
+	if pending, _ := plugin.outbox.counts(); pending != 1 {
+		t.Fatalf("pending = %d, want the durable event", pending)
+	}
+
+	available.Store(true)
+	plugin.flushOutbox()
+	if pending, _ := plugin.outbox.counts(); pending != 0 {
+		t.Fatalf("pending = %d, want the flusher to deliver the event", pending)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want one background delivery", calls.Load())
+	}
+}
+
+// A terminal commit failure never falls through to HTTP delivery. The
+// reservation remains explicitly uncertain for recovery.
+func TestAFailedCommitDoesNotReachTheController(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "rename", targetPrefix: eventPrefix, err: os.ErrPermission, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, AttemptID: "attempt-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := outbox.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	fs.armed = true
+	plugin := &Plugin{
+		cfg:    Config{UsageURL: server.URL, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
+		client: server.Client(), outbox: outbox,
+	}
+	ctx := usageContext()
+	v, _ := ctx.Value(resolvedKey{}).(*resolved)
+	v.attemptID = "attempt-1"
+	v.reservation = reservation
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 0 {
+		t.Fatalf("usage requests = %d, want no request after a failed commit", calls.Load())
+	}
+	state := outbox.status()
+	if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 || state.Healthy {
+		t.Fatalf("state = %+v, want one visible uncertain reservation", state)
+	}
+}
+
+func TestCleanupBoundsAnInflightUsageDelivery(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	outbox := mustOutbox(t, t.TempDir())
+	if _, err := outbox.store(usageEvent{RequestID: "req-stop", Attempt: 1, Outcome: outcomeSuccess}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	plugin := &Plugin{
+		cfg: Config{
+			UsageURL: server.URL, TimeoutSeconds: 5, UsageDeliveryTimeoutSeconds: 25,
+			UsageOutboxFlushSeconds: 3600, AllowUnauthenticatedUsage: true,
+		},
+		client: server.Client(),
+		outbox: outbox,
+	}
+	plugin.startOutboxFlusher()
+	plugin.kickFlusher()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("usage delivery did not start")
+	}
+	startedAt := time.Now()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("first Cleanup: %v", err)
+	}
+	close(release)
+	if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+		t.Fatalf("Cleanup took %v, want a bounded cancellation", elapsed)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("second Cleanup: %v", err)
+	}
+	if pending, _ := outbox.counts(); pending != 1 {
+		t.Fatalf("pending = %d, want the unfinished event retained", pending)
 	}
 }
 

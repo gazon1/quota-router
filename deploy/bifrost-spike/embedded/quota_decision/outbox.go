@@ -1,6 +1,7 @@
 package quota_decision
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -127,6 +128,14 @@ type armIntentMarker struct {
 type armConfirmedMarker struct {
 	ReservedAt  string `json:"reserved_at"`
 	ConfirmedAt string `json:"confirmed_at"`
+}
+
+// commitFailedMarker says that the terminal event did not become a durable
+// pending record. Recovery must keep the reservation uncertain and must not
+// deliver a visible event left by the failed commit.
+type commitFailedMarker struct {
+	ReservedAt string `json:"reserved_at"`
+	FailedAt   string `json:"failed_at"`
 }
 
 // usageOutbox is the durable spool of the usage events of the gateway.
@@ -292,6 +301,9 @@ const (
 	// armConfirmedPrefix is the durable confirmation of arming. Recovery only
 	// promotes a reservation to AMBIGUOUS when this marker matches it.
 	armConfirmedPrefix = "arm-confirmed-"
+	// commitFailedPrefix protects a reservation whose terminal event did not
+	// become a durable pending record.
+	commitFailedPrefix = "commit-failed-"
 	// tempPrefix marks the temporary files of a write. A temporary file was
 	// never committed, so it is removed by the recovery.
 	tempPrefix = ".tmp-"
@@ -573,6 +585,22 @@ func (o *usageOutbox) recoverReservations() {
 			ErrorClass:  classUnknown,
 		}
 		eventName := eventFileName(event)
+		commitFailed, err := o.wasCommitFailed(name, entry)
+		if err != nil {
+			entry.state = reservationStateUncertain
+			o.recoveryError(fmt.Sprintf("usage outbox commit-failed marker for %s could not be read: %v", name, err))
+			continue
+		}
+		if commitFailed {
+			entry.state = reservationStateUncertain
+			if _, known := o.pending[eventName]; known {
+				if err := o.quarantine(eventName); err != nil {
+					o.recoveryError(fmt.Sprintf("usage outbox event %s from a failed commit could not be quarantined: %v", eventName, err))
+				}
+			}
+			o.recoveryError(fmt.Sprintf("usage outbox reservation %s has a failed terminal commit and needs an operator", name))
+			continue
+		}
 		if _, known := o.pending[eventName]; known {
 			// The event of the attempt is on the disk: the event wins. A crash
 			// between the write of the event and the removal of the reservation
@@ -694,8 +722,9 @@ func (o *usageOutbox) promoteReservation(name string, entry *outboxEntry, event 
 	}
 	// The reservation is replaced by the event: the bound counts the result
 	// of the replacement, and the replacement needs no free slot.
-	if o.maxBytes > 0 && o.bytes-entry.size-oldSize+int64(len(payload)) > o.maxBytes {
-		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used-entry.size-oldSize+int64(len(payload)) > o.maxBytes {
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	if err := o.writeEvent(eventName, payload); err != nil {
 		o.storageErrors++
@@ -821,6 +850,26 @@ func (o *usageOutbox) wasArmConfirmed(reservation string, entry *outboxEntry) (b
 	return marker.ReservedAt == entry.at, nil
 }
 
+// wasCommitFailed reports whether the terminal event of a reservation did not
+// become a durable pending record.
+func (o *usageOutbox) wasCommitFailed(reservation string, entry *outboxEntry) (bool, error) {
+	if entry.at == "" {
+		return false, nil
+	}
+	payload, err := o.fs.readFile(filepath.Join(o.dir, commitFailedNameOfReservation(reservation)))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var marker commitFailedMarker
+	if err := json.Unmarshal(payload, &marker); err != nil {
+		return false, err
+	}
+	return marker.ReservedAt == entry.at, nil
+}
+
 // removeReleasedMarkers removes the markers of the released reservations.
 // The markers are garbage: the reservation they protect is gone, and the
 // recovery ignores a marker whose reservation is still there.
@@ -844,6 +893,8 @@ func (o *usageOutbox) removeReleasedMarkers() {
 			reservation = reservationNameOfArmIntentMarker(entry.Name())
 		case strings.HasPrefix(entry.Name(), armConfirmedPrefix):
 			reservation = reservationNameOfArmConfirmedMarker(entry.Name())
+		case strings.HasPrefix(entry.Name(), commitFailedPrefix):
+			reservation = reservationNameOfCommitFailedMarker(entry.Name())
 		default:
 			continue
 		}
@@ -1012,6 +1063,33 @@ func (o *usageOutbox) eventCount() int {
 	return len(o.pending) + len(o.dead) + len(o.reservations) + len(o.corrupt)
 }
 
+// actualBytesLocked measures every regular file in the spool directory. The
+// byte bound covers records, temporary files and all service markers; there is
+// no unaccounted file category. The caller holds the lock.
+func (o *usageOutbox) actualBytesLocked() int64 {
+	entries, err := o.fs.readDir(o.dir)
+	if err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be measured: %v", o.dir, err)
+		return o.bytes
+	}
+	total := int64(0)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		size, err := o.fs.stat(filepath.Join(o.dir, entry.Name()))
+		if err != nil {
+			o.storageErrors++
+			o.lastError = fmt.Sprintf("usage outbox file %s could not be measured: %v", entry.Name(), err)
+			return o.bytes
+		}
+		total += size
+	}
+	o.bytes = total
+	return total
+}
+
 // store writes an event to the spool and returns the name of its file.
 //
 // The bound of the spool is checked before the write: an event that does not
@@ -1057,14 +1135,24 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	// The bound is checked against the size the spool would have after the
 	// write: a rewrite of an event that is already in the spool replaces the
 	// old size, so the difference counts, not the whole payload.
-	if o.maxBytes > 0 && o.bytes-oldSize+int64(len(payload)) > o.maxBytes {
-		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used-oldSize+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 
 	result, err := o.writeEventResult(name, payload)
-	if err != nil && !result.renamed {
+	if err != nil {
 		o.storageErrors++
 		o.lastError = err.Error()
+		if result.renamed {
+			// The event name is visible but its directory flush failed. It is
+			// not a durable pending record; remove it so recovery cannot
+			// deliver a commit that the callback refused.
+			if removeErr := o.fs.remove(filepath.Join(o.dir, name)); removeErr != nil && !os.IsNotExist(removeErr) {
+				o.storageErrors++
+				o.lastError = fmt.Sprintf("usage outbox event %s from a failed commit could not be removed: %v", name, removeErr)
+			}
+		}
 		return "", err
 	}
 	if known {
@@ -1072,14 +1160,6 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	}
 	o.pending[name] = &outboxEntry{name: name, size: int64(len(payload))}
 	o.bytes += int64(len(payload))
-	if err != nil {
-		// The rename is visible even though the directory flush failed. The
-		// event is accounted for now, and the caller gets both the name of the
-		// visible file and the error.
-		o.storageErrors++
-		o.lastError = err.Error()
-		return name, err
-	}
 	return name, nil
 }
 
@@ -1120,8 +1200,9 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 	if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
 		return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
 	}
-	if o.maxBytes > 0 && o.bytes+int64(len(payload)) > o.maxBytes {
-		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	if err := o.writeEvent(name, payload); err != nil {
 		o.storageErrors++
@@ -1233,8 +1314,9 @@ func (o *usageOutbox) armLocked(reservation string, entry *outboxEntry) error {
 	}
 	// The bound counts the result of the write: the arming replaces the
 	// reservation of the same size, it does not add a record.
-	if o.maxBytes > 0 && o.bytes-entry.size+int64(len(armed)) > o.maxBytes {
-		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used-entry.size+int64(len(armed)) > o.maxBytes {
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	intent := armIntentNameOfReservation(reservation)
 	intentPayload, err := json.Marshal(armIntentMarker{
@@ -1398,13 +1480,23 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	// The reservation is replaced by the event: the bound counts the result
 	// of the replacement, not the sum of the two, and the replacement needs
 	// no free slot.
-	if o.maxBytes > 0 && o.bytes-reservedSize-oldSize+int64(len(payload)) > o.maxBytes {
-		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used-reservedSize-oldSize+int64(len(payload)) > o.maxBytes {
+		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	result, err := o.writeEventResult(name, payload)
-	if err != nil && !result.renamed {
+	if err != nil {
 		o.storageErrors++
 		o.lastError = err.Error()
+		if result.renamed {
+			// The event name is visible but its directory flush failed. It is
+			// not a durable pending record; remove it so recovery cannot
+			// deliver a commit that the callback refused.
+			if removeErr := o.fs.remove(filepath.Join(o.dir, name)); removeErr != nil && !os.IsNotExist(removeErr) {
+				o.storageErrors++
+				o.lastError = fmt.Sprintf("usage outbox event %s from a failed commit could not be removed: %v", name, removeErr)
+			}
+		}
 		return "", err
 	}
 	// The event is on the disk: it waits for the delivery from now on,
@@ -1415,13 +1507,6 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	}
 	o.pending[name] = &outboxEntry{name: name, size: int64(len(payload))}
 	o.bytes += int64(len(payload))
-	if err != nil {
-		o.storageErrors++
-		o.lastError = err.Error()
-		// The event is visible and accounted for. The reservation stays; the
-		// recovery prefers the event when both files survive.
-		return name, err
-	}
 	if !hasReservation {
 		return name, nil
 	}
@@ -1436,6 +1521,60 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 		return name, err
 	}
 	return name, nil
+}
+
+// markCommitFailed makes a reservation whose terminal event did not become a
+// durable pending record visibly uncertain. It is called by the request
+// callback, never from the delivery flusher.
+func (o *usageOutbox) markCommitFailed(reservation string, cause error) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entry, known := o.reservations[reservation]
+	if !known {
+		return fmt.Errorf("usage outbox reservation %s is not in the spool", reservation)
+	}
+	marker := commitFailedNameOfReservation(reservation)
+	payload, err := json.Marshal(commitFailedMarker{
+		ReservedAt: entry.at,
+		FailedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal commit-failed marker: %w", err)
+	}
+	if err := o.writeEvent(marker, payload); err != nil {
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not record the failed commit: %v", reservation, err)
+		return err
+	}
+	raw, readErr := o.fs.readFile(filepath.Join(o.dir, reservation))
+	if readErr != nil {
+		entry.state = reservationStateUncertain
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be read after a failed commit: %v", reservation, readErr)
+		return readErr
+	}
+	var current usageReservation
+	if unmarshalErr := json.Unmarshal(raw, &current); unmarshalErr != nil {
+		entry.state = reservationStateUncertain
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox reservation %s could not be read after a failed commit: %v", reservation, unmarshalErr)
+		return unmarshalErr
+	}
+	current.State = reservationStateUncertain
+	encoded, err := json.Marshal(current)
+	if err != nil {
+		return err
+	}
+	result, writeErr := o.writeEventResult(reservation, encoded)
+	if result.renamed {
+		o.bytes -= entry.size
+		entry.size = int64(len(encoded))
+		o.bytes += entry.size
+	}
+	entry.state = reservationStateUncertain
+	o.storageErrors++
+	o.lastError = fmt.Sprintf("usage outbox reservation %s commit failed: %v", reservation, cause)
+	return writeErr
 }
 
 // release drops the reservation of an attempt that never reached a
@@ -1503,7 +1642,7 @@ func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) erro
 	// cleanup stays visible without making a completed release look like an
 	// attempt that reached a provider.
 	cleanupFailed := false
-	for _, name := range []string{marker, armFailedNameOfReservation(reservation), armIntentNameOfReservation(reservation), armConfirmedNameOfReservation(reservation)} {
+	for _, name := range []string{marker, armFailedNameOfReservation(reservation), armIntentNameOfReservation(reservation), armConfirmedNameOfReservation(reservation), commitFailedNameOfReservation(reservation)} {
 		if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
 			o.storageErrors++
 			o.lastError = fmt.Sprintf("usage outbox marker %s could not be removed: %v", name, err)
@@ -1553,7 +1692,8 @@ func (o *usageOutbox) writeEventResult(name string, payload []byte) (writeResult
 	tmpName := tmp.name()
 	removeTemp := func() {
 		if err := o.fs.remove(tmpName); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox temporary file %s could not be removed: %v\n", tmpName, err)
+			o.storageErrors++
+			o.lastError = fmt.Sprintf("usage outbox temporary file %s could not be removed: %v", tmpName, err)
 		}
 	}
 	if _, err := tmp.Write(payload); err != nil {
@@ -1694,10 +1834,11 @@ func (o *usageOutbox) deadLetter(name string, reason string) error {
 	}
 	// The bound counts the dead letter: the event leaves the pending state,
 	// but its bytes stay in the spool.
-	if o.maxBytes > 0 && o.bytes-entry.size+deadSize > o.maxBytes {
+	used := o.actualBytesLocked()
+	if o.maxBytes > 0 && used-entry.size+deadSize > o.maxBytes {
 		o.storageErrors++
-		o.lastError = fmt.Sprintf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
-		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", o.bytes, o.maxBytes)
+		o.lastError = fmt.Sprintf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
+		return fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	result, err := o.writeEventResult(deadName, wrapper)
 	if err != nil && !result.renamed {
@@ -1778,6 +1919,7 @@ func (o *usageOutbox) hasUncertainLocked() bool {
 func (o *usageOutbox) status() outboxStatus {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.actualBytesLocked()
 	reasons := make([]string, 0, len(o.dead))
 	for _, entry := range o.dead {
 		reasons = append(reasons, entry.reason)
@@ -1838,6 +1980,12 @@ func (o *usageOutbox) writeStatus() error {
 		o.storageErrors++
 		o.lastError = err.Error()
 		o.mu.Unlock()
+		// Do not leave an older healthy status looking current. The marker is
+		// the second signal; the stale status is removed even if the marker
+		// itself cannot be written.
+		if removeErr := o.fs.remove(filepath.Join(o.dir, statusName)); removeErr != nil && !os.IsNotExist(removeErr) {
+			o.noteStorageError(fmt.Sprintf("usage outbox stale status could not be removed: %v", removeErr))
+		}
 		// The marker is written the same way, so the health check sees a
 		// half written marker as no marker at all, and the freshness of the
 		// status file carries the rest of the truth.
@@ -1847,7 +1995,18 @@ func (o *usageOutbox) writeStatus() error {
 		return err
 	}
 	if err := o.fs.remove(filepath.Join(o.dir, statusErrorName)); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be removed: %v\n", err)
+		o.mu.Lock()
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox status marker could not be removed: %v", err)
+		o.mu.Unlock()
+		return err
+	}
+	if err := o.fs.syncDir(o.dir); err != nil {
+		o.mu.Lock()
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed after status: %v", o.dir, err)
+		o.mu.Unlock()
+		return err
 	}
 	return nil
 }
@@ -1911,6 +2070,11 @@ func armConfirmedNameOfReservation(name string) string {
 	return armConfirmedPrefix + strings.TrimPrefix(name, resvPrefix)
 }
 
+// commitFailedNameOfReservation is the name of the failed-commit marker.
+func commitFailedNameOfReservation(name string) string {
+	return commitFailedPrefix + strings.TrimPrefix(name, resvPrefix)
+}
+
 // reservationNameOfReleasedMarker maps a release marker back to the
 // reservation it protects.
 func reservationNameOfReleasedMarker(name string) string {
@@ -1933,6 +2097,12 @@ func reservationNameOfArmIntentMarker(name string) string {
 // reservation it protects.
 func reservationNameOfArmConfirmedMarker(name string) string {
 	return resvPrefix + strings.TrimPrefix(name, armConfirmedPrefix)
+}
+
+// reservationNameOfCommitFailedMarker maps a failed-commit marker back to the
+// reservation it protects.
+func reservationNameOfCommitFailedMarker(name string) string {
+	return resvPrefix + strings.TrimPrefix(name, commitFailedPrefix)
 }
 
 // identityHash is the short hash of the request id. It is the part of the
@@ -2064,9 +2234,11 @@ func (p *Plugin) startOutboxFlusher() {
 	}
 	p.flushStop = make(chan struct{})
 	p.flushDone = make(chan struct{})
+	p.flushWake = make(chan struct{}, 1)
+	p.flushCtx, p.flushCancel = context.WithCancel(context.Background())
 	interval := time.Duration(p.cfg.UsageOutboxFlushSeconds * float64(time.Second))
 	if interval <= 0 {
-		interval = defaultOutboxFlushSeconds
+		interval = defaultOutboxFlushInterval
 	}
 	go func() {
 		defer close(p.flushDone)
@@ -2077,10 +2249,24 @@ func (p *Plugin) startOutboxFlusher() {
 			case <-p.flushStop:
 				return
 			case <-ticker.C:
-				p.flushOutbox()
+				p.flushOutboxContext(p.flushCtx)
+			case <-p.flushWake:
+				p.flushOutboxContext(p.flushCtx)
 			}
 		}
 	}()
+}
+
+// kickFlusher asks the single background sender to run soon without blocking
+// the request callback.
+func (p *Plugin) kickFlusher() {
+	if p.flushWake == nil {
+		return
+	}
+	select {
+	case p.flushWake <- struct{}{}:
+	default:
+	}
 }
 
 // flushOutbox delivers the pending events of the spool once.
@@ -2094,11 +2280,18 @@ func (p *Plugin) startOutboxFlusher() {
 // in a way that may succeed later stays in the spool and is tried again in
 // the next cycle.
 func (p *Plugin) flushOutbox() {
+	p.flushOutboxContext(context.Background())
+}
+
+func (p *Plugin) flushOutboxContext(ctx context.Context) {
 	if p.outbox == nil {
 		return
 	}
 	cycleError := ""
 	for _, event := range p.outbox.events() {
+		if ctx.Err() != nil {
+			return
+		}
 		var report usageEvent
 		if err := json.Unmarshal(event.Payload, &report); err != nil || report.RequestID == "" {
 			// The file is not an event. It is kept under a name that says so,
@@ -2109,7 +2302,7 @@ func (p *Plugin) flushOutbox() {
 			}
 			continue
 		}
-		switch p.deliverUsage(report) {
+		switch p.deliverUsage(ctx, report) {
 		case usageDelivered, usageDuplicate:
 			if err := p.outbox.remove(event.Name); err != nil {
 				cycleError = err.Error()

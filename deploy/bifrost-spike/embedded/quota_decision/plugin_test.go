@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +118,48 @@ func TestInitRequiresControllerAndPrefix(t *testing.T) {
 	}
 }
 
+func withDurableUsage(t *testing.T, cfg map[string]any) map[string]any {
+	t.Helper()
+	cfg["usage_url"] = "http://127.0.0.1:1/v1/usage"
+	cfg["usage_outbox_path"] = t.TempDir()
+	cfg["allow_unauthenticated_usage"] = true
+	return cfg
+}
+
+func TestInitRequiresDurableUsagePathAndURL(t *testing.T) {
+	base := func() map[string]any {
+		return map[string]any{
+			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"allow_unauthenticated_controller": true,
+		}
+	}
+	if _, err := Init(base()); err == nil {
+		t.Fatal("Init accepted a configuration without usage_outbox_path")
+	}
+	cfg := base()
+	cfg["usage_outbox_path"] = t.TempDir()
+	cfg["allow_unauthenticated_usage"] = true
+	if _, err := Init(cfg); err == nil {
+		t.Fatal("Init accepted a configuration without usage_url")
+	}
+}
+
+func TestInitFailsWhenTheInitialStatusCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, statusName), 0o700); err != nil {
+		t.Fatalf("create status directory: %v", err)
+	}
+	_, err := Init(map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+		"allow_unauthenticated_controller": true,
+		"usage_url":                        "http://127.0.0.1:1/v1/usage", "allow_unauthenticated_usage": true,
+		"usage_outbox_path": dir,
+	})
+	if err == nil {
+		t.Fatal("Init started although the initial outbox status could not be written")
+	}
+}
+
 func TestInitEnvSecrets(t *testing.T) {
 	t.Setenv("MISSING_TOKEN", "")
 	_, err := Init(map[string]any{
@@ -125,9 +169,9 @@ func TestInitEnvSecrets(t *testing.T) {
 		t.Fatal("Init accepted an empty controller env token")
 	}
 	t.Setenv("MISSING_TOKEN", "token")
-	if _, err := Init(map[string]any{
+	if _, err := Init(withDurableUsage(t, map[string]any{
 		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.MISSING_TOKEN",
-	}); err != nil {
+	})); err != nil {
 		t.Fatalf("Init rejected a set controller env token: %v", err)
 	}
 	if _, err := Init(map[string]any{
@@ -136,10 +180,10 @@ func TestInitEnvSecrets(t *testing.T) {
 	}); err == nil {
 		t.Fatal("Init accepted an empty usage env token")
 	}
-	if _, err := Init(map[string]any{
+	if _, err := Init(withDurableUsage(t, map[string]any{
 		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "allow_unauthenticated_controller": true,
 		"usage_url": "http://127.0.0.1:1/v1/usage", "allow_unauthenticated_usage": true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatalf("Init rejected explicit unauthenticated usage mode: %v", err)
 	}
 }
@@ -171,7 +215,7 @@ func TestInitRejectsAnUnboundedTimeout(t *testing.T) {
 			}
 		})
 	}
-	cfg := base()
+	cfg := withDurableUsage(t, base())
 	cfg["timeout_seconds"] = 60.0
 	plugin, err := Init(cfg)
 	if err != nil {
@@ -214,6 +258,7 @@ func TestInitAlwaysBuildsAClientWithAPositiveTimeout(t *testing.T) {
 		},
 	}
 	for _, cfg := range cases {
+		withDurableUsage(t, cfg)
 		plugin, err := Init(cfg)
 		if err != nil {
 			t.Fatalf("Init rejected a valid timeout: %v", err)
@@ -236,10 +281,10 @@ func TestInitResolvesTheSecretsOfTheEnvironment(t *testing.T) {
 	}
 	t.Setenv("QUOTA_TOKEN", "secret")
 	t.Setenv("QUOTA_USAGE_TOKEN", "usage-secret")
-	plugin, err := Init(map[string]any{
+	plugin, err := Init(withDurableUsage(t, map[string]any{
 		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
 		"controller_token": "env.QUOTA_TOKEN", "usage_url": "http://127.0.0.1:1/v1/usage", "usage_token": "env.QUOTA_USAGE_TOKEN",
-	})
+	}))
 	if err != nil {
 		t.Fatalf("Init rejected the environment secrets: %v", err)
 	}

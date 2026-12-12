@@ -1,6 +1,7 @@
 package quota_decision
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -37,46 +38,18 @@ const (
 	classCancelled = "cancelled"
 )
 
-// reportUsage sends the usage event of one provider attempt to the Controller.
+// reportUsage records the usage event of one provider attempt in the durable
+// spool. It never sends the event to the Controller: the background flusher is
+// the only sender, so a Controller outage cannot delay the completed inference
+// response.
 //
-// The delivery contract of an event is explicit:
-//   - an acknowledged delivery is a 2xx answer of the usage endpoint;
-//   - a retryable failure (a network error, 429 or 5xx) is retried a bounded
-//     number of times with the same request id, the same attempt and the same
-//     payload, so the Controller can deduplicate it;
-//   - a duplicate (409) is a success of the accounting: the Controller
-//     already holds that (request_id, attempt), so the event leaves the spool
-//     and the attempt is on record;
-//   - a terminal failure (any other non-2xx status, or a delivery that ran
-//     out of attempts) is never reported as delivered. The event moves into
-//     the dead letter of the spool with the reason of the refusal: the only
-//     copy of the event is not destroyed and the loss stays visible.
-//
-// Every provider attempt produces an event. Missing provider usage leaves the
-// token counts and their provenance out of the event; it does not suppress the
-// attempt and does not become a zero. A stream attempt and a failed attempt
-// carry the same kind of information: their outcome and stream state describe
-// what happened even when the provider reported no counts.
-//
-// The delivery runs on its own bounded timeout and not on the context of the
-// inference, so a cancelled request still reports the usage that the provider
-// already produced. The retries share one deadline, so the wait of the
-// callback does not grow with the number of the attempts. The spool keeps the
-// event until the Controller accepts it, so a Controller that is down does
-// not turn the event into a loss; the Controller stays the only owner of the
-// quota truth.
+// The callback is complete only when the event is a durable pending record. A
+// commit failure leaves the reservation uncertain and never falls through to a
+// network delivery. If the durable spool is disabled, the event is not sent:
+// production startup requires the spool instead of silently using memory.
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
-	if p.cfg.UsageURL == "" {
-		return
-	}
 	v, _ := ctx.Value(resolvedKey{}).(*resolved)
-	if v == nil || v.provider == "" {
-		return
-	}
-	if !v.admitted {
-		// The attempt never reached a provider: the request was refused before
-		// the dispatch. There is no attempt to report, and a report of an
-		// attempt that never happened is a spend nobody made.
+	if v == nil || v.provider == "" || !v.admitted {
 		return
 	}
 
@@ -91,10 +64,6 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}
 	prompt, completion := extractUsage(resp)
 
-	// The attempt is reserved before the delivery starts: two concurrent
-	// callbacks for the same attempt must not both post the event. The state
-	// of the delivery belongs to the request, so the reservation needs no
-	// global lock.
 	if !v.usage.claim(attemptNo) {
 		return
 	}
@@ -121,72 +90,39 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	report.StreamState = streamState
 	report.ErrorClass = class
 
-	// The event replaces the reservation of the attempt: the reservation was
-	// written to the durable spool before the dispatch, so a gateway that
-	// dies here does not lose the attempt and a Controller that is down does
-	// not turn it into a loss.
-	//
-	// The name of the event is used even when the commit reports an error:
-	// the event is on the disk as soon as it is written, and an event that is
-	// not in the state of the spool is an event nobody delivers. A spool that
-	// refuses the event is an alert: the delivery still happens, but the
-	// event is not durable.
-	spooled := ""
-	if p.outbox != nil {
-		name, err := "", error(nil)
-		if v.reservation != "" {
-			name, err = p.outbox.commit(v.reservation, report)
-			if err == nil {
-				v.reservation = ""
-			}
-		} else {
-			name, err = p.outbox.store(report)
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "quota-decision: usage event request_id=%s attempt=%d was not spooled: %v\n",
-				report.RequestID, attemptNo, err)
-		}
-		if name != "" {
-			spooled = name
-		}
+	if p.outbox == nil {
+		// Directly constructed plugins are used by tests. Production Init
+		// always creates the durable spool and rejects memory-only delivery.
+		outcome := p.deliverUsage(context.Background(), report)
+		delivered := outcome == usageDelivered || outcome == usageDuplicate
+		terminal := outcome == usageTerminal
+		v.usage.record(attemptNo, delivered, terminal)
+		ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
+		return
 	}
 
-	deliveryOutcome := p.deliverUsage(report)
-	// A duplicate is a success for the accounting: the Controller already
-	// holds the event, so the attempt is on record and nothing was lost. It
-	// is not a fresh acknowledgement, and the delivery says so.
-	delivered := deliveryOutcome == usageDelivered || deliveryOutcome == usageDuplicate
-	terminal := deliveryOutcome == usageTerminal
-	if p.outbox != nil && spooled != "" {
-		switch deliveryOutcome {
-		case usageDelivered, usageDuplicate:
-			// The event is on record: it leaves the spool.
-			if err := p.outbox.remove(spooled); err != nil {
-				fmt.Fprintf(os.Stderr, "quota-decision: %v\n", err)
+	var name string
+	var err error
+	if v.reservation != "" {
+		name, err = p.outbox.commit(v.reservation, report)
+	} else {
+		name, err = p.outbox.store(report)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage event request_id=%s attempt=%d was not durably spooled: %v\n", report.RequestID, attemptNo, err)
+		if name == "" && v.reservation != "" {
+			if markErr := p.outbox.markCommitFailed(v.reservation, err); markErr != nil {
+				fmt.Fprintf(os.Stderr, "quota-decision: reservation %s could not be marked uncertain: %v\n", v.reservation, markErr)
 			}
-		case usageTerminal:
-			// The event will never be accepted. It leaves the pending state
-			// but stays on the disk as a dead letter with the reason of the
-			// refusal: a refusal is not a license to destroy the only copy.
-			reason := fmt.Sprintf("usage event request_id=%s attempt=%d was refused by the controller", report.RequestID, attemptNo)
-			if err := p.outbox.deadLetter(spooled, reason); err != nil {
-				fmt.Fprintf(os.Stderr, "quota-decision: %v\n", err)
-			}
-			fmt.Fprintf(os.Stderr, "quota-decision: %s\n", reason)
-		case usageRetryable:
-			// The event stays in the spool: the background retry delivers
-			// it when the Controller answers again.
 		}
+		v.usage.record(attemptNo, false, false)
+		ctx.SetValue(usageDeliveryKey{}, usageDelivery{})
+		return
 	}
-	v.usage.record(attemptNo, delivered, terminal)
-	if !delivered {
-		// A lost report must not look like a delivered one: the attempt stays
-		// unrecorded on the Controller side and the loss is visible in the
-		// gateway log instead of being silently dropped.
-		fmt.Fprintf(os.Stderr, "quota-decision: usage report for request_id=%s attempt=%d was not delivered (terminal=%v)\n",
-			report.RequestID, attemptNo, terminal)
-	}
-	ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
+	v.reservation = ""
+	v.usage.record(attemptNo, false, false)
+	ctx.SetValue(usageDeliveryKey{}, usageDelivery{})
+	p.kickFlusher()
 }
 
 // classify says how an attempt ended.

@@ -113,8 +113,81 @@ func TestUsageOutboxMarksAFailedStatusWrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
 		t.Fatalf("the marker of the failed write is not on the disk: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, statusName)); !os.IsNotExist(err) {
+		t.Fatalf("a stale healthy status survived the failed write: %v", err)
+	}
 	if outbox.status().Healthy {
 		t.Fatal("the spool is healthy, want an unhealthy spool after a failed write of the state")
+	}
+}
+
+// A later successful status write removes the failed marker only after the new
+// status is durable. The error count stays sticky, so health does not silently
+// reset in the same process.
+func TestUsageOutboxRecoversTheStatusMarkerOnlyAfterASuccessfulWrite(t *testing.T) {
+	dir := t.TempDir()
+	fs := &testFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("initial status: %v", err)
+	}
+	fs.renameErr = os.ErrPermission
+	fs.renameErrFor = statusName
+	if err := outbox.writeStatus(); err == nil {
+		t.Fatal("failed status write reported success")
+	}
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
+		t.Fatalf("failed status marker missing: %v", err)
+	}
+	fs.renameErr = nil
+	fs.renameErrFor = ""
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("recovered status write: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); !os.IsNotExist(err) {
+		t.Fatalf("failed status marker survived a successful write: %v", err)
+	}
+	if outbox.status().Healthy {
+		t.Fatal("storage errors became healthy without operator action")
+	}
+}
+
+// A stale healthy status is replaced by the actual state before the gateway
+// can be accepted as ready.
+func TestAStaleHealthyStatusCannotMaskALostRecord(t *testing.T) {
+	dir := t.TempDir()
+	stale := outboxStatus{Healthy: true, UpdatedAt: time.Now().UTC().Format(time.RFC3339), UpdatedAtUnix: time.Now().Unix()}
+	payload, _ := json.Marshal(stale)
+	if err := os.WriteFile(filepath.Join(dir, statusName), payload, 0o600); err != nil {
+		t.Fatalf("write stale status: %v", err)
+	}
+	name := eventFileName(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("not json"), 0o600); err != nil {
+		t.Fatalf("write corrupt event: %v", err)
+	}
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, statusName))
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	var current outboxStatus
+	if err := json.Unmarshal(raw, &current); err != nil {
+		t.Fatalf("parse status: %v", err)
+	}
+	if current.Healthy {
+		t.Fatal("stale healthy status was not replaced by the actual unhealthy state")
+	}
+	if current.Corrupt != 1 {
+		t.Fatalf("corrupt = %d, want 1", current.Corrupt)
 	}
 }
 
@@ -408,8 +481,10 @@ func TestTheGatewayReservesTheAttemptBeforeTheDispatch(t *testing.T) {
 	if state.Reservations != 0 {
 		t.Fatalf("reservations = %d, want 0 after the attempt", state.Reservations)
 	}
+	plugin.flushOutbox()
+	state = plugin.outbox.status()
 	if state.Pending != 0 {
-		t.Fatalf("pending = %d, want 0: the controller accepted the event", state.Pending)
+		t.Fatalf("pending = %d, want 0 after the flusher delivered the event", state.Pending)
 	}
 }
 

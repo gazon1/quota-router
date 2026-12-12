@@ -96,7 +96,7 @@ const (
 // The delivery has one deadline: the retries share the budget of the delivery
 // instead of getting the timeout of a call each, so the callback never waits
 // for the attempts times the configured timeout.
-func (p *Plugin) deliverUsage(report usageEvent) usageOutcome {
+func (p *Plugin) deliverUsage(parent context.Context, report usageEvent) usageOutcome {
 	body, err := json.Marshal(report)
 	if err != nil {
 		return usageTerminal
@@ -106,7 +106,7 @@ func (p *Plugin) deliverUsage(report usageEvent) usageOutcome {
 	if p.cfg.UsageDeliveryTimeoutSeconds > 0 {
 		budget = time.Duration(p.cfg.UsageDeliveryTimeoutSeconds * float64(time.Second))
 	}
-	deadline, stop := context.WithTimeout(context.Background(), budget)
+	deadline, stop := context.WithTimeout(parent, budget)
 	defer stop()
 	for i := 0; i < attempts; i++ {
 		usageCtx, cancel := context.WithTimeout(deadline, p.timeout())

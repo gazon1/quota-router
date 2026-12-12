@@ -77,6 +77,22 @@ gateway configuration cannot reach a deployment.
    loses data after acknowledging its own `fsync` cannot be repaired from the
    spool alone; that case is surfaced as a storage fault, not claimed as
    durable success.
+7. **Usage delivery is asynchronous.** `PostLLMHook` only commits the event to
+   the durable outbox and returns. One background flusher owns delivery,
+   retries and dead-letter transitions, so a Controller outage never delays a
+   completed inference response. An event leaves the spool only after a 2xx or
+   a confirmed duplicate.
+8. **Production cannot fall back to memory.** `Init` requires both
+   `usage_outbox_path` and `usage_url`, and it fails when the initial status
+   cannot be written. A failed runtime status write removes the stale healthy
+   status and keeps `status.json.failed` until a new status is durable.
+9. **The byte bound covers the whole spool directory.** Pending events, dead
+   letters, reservations, quarantined files, temporary files and service
+   markers are measured from the filesystem. A spool already above the bound
+   refuses new records and never deletes old evidence.
+10. **Shutdown is bounded.** The flusher stops accepting new work and cancels
+    an active delivery after at most 20 seconds, below the Compose
+    `stop_grace_period: 60s`. Unfinished durable events remain on the volume.
 
 ## The canary
 
@@ -186,6 +202,26 @@ against the stopped gateway, the script starts the gateway again on the same
 volume and waits for recovery to turn the reservation into exactly one
 `AMBIGUOUS` usage event for its recovery decision. The plain volume probe
 remains a separate check for the volume itself.
+
+## Operator recovery
+
+The embedded module also builds `cmd/outbox-admin`:
+
+```sh
+go run ./cmd/outbox-admin list --dir /app/data/usage-outbox
+go run ./cmd/outbox-admin export --dir /app/data/usage-outbox \
+  --name dead-req-1-1-0123abcd.json --out /tmp/record.json
+go run ./cmd/outbox-admin archive --dir /app/data/usage-outbox \
+  --name resv-req-1-1-0123abcd.json
+```
+
+`list` reports names, kinds, sizes, request/attempt identities and dead-letter
+reasons without payloads. `export` is an explicit diagnostic copy. `archive`
+moves a dead letter, corrupt record or explicitly uncertain reservation to the
+sibling `usage-outbox-archive` directory. Pending events and confirmed armed
+reservations cannot be archived. Nothing is cleaned by TTL or by a successful
+flush. Readiness returns only after the operator resolves retained errors and
+a new process writes a healthy status without the old fault counters.
 
 The script is a test, not only a collector. Every acceptance condition of the
 canary is checked explicitly - the unauthorised request is refused with

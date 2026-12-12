@@ -487,9 +487,10 @@ func TestUsageOutboxDeadLettersATerminalRefusal(t *testing.T) {
 func TestUsageEventSurvivesTheRestartOfTheGatewayAndTheController(t *testing.T) {
 	dir := t.TempDir()
 	var calls atomic.Int32
+	var available atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// The Controller is down for the three attempts of the request path.
-		if calls.Add(1) <= 3 {
+		calls.Add(1)
+		if !available.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -514,12 +515,13 @@ func TestUsageEventSurvivesTheRestartOfTheGatewayAndTheController(t *testing.T) 
 		client: srv.Client(),
 		outbox: mustOutbox(t, dir),
 	}
+	available.Store(true)
 	restarted.flushOutbox()
 	if pending, _ := restarted.outbox.counts(); pending != 0 {
 		t.Fatalf("pending = %d, want an empty spool after the delivery", pending)
 	}
-	if calls.Load() < 2 {
-		t.Fatalf("usage requests = %d, want the retry of the event", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want one background delivery", calls.Load())
 	}
 }
 
@@ -582,6 +584,7 @@ func TestUsageEventThatTheControllerAlreadyHoldsLeavesTheSpool(t *testing.T) {
 		outbox: mustOutbox(t, dir),
 	}
 	_, _, _ = plugin.PostLLMHook(usageContext(), chatUsageResponse(), nil)
+	plugin.flushOutbox()
 	if pending, _ := plugin.outbox.counts(); pending != 0 {
 		t.Fatalf("pending = %d, want an empty spool after the conflict", pending)
 	}
