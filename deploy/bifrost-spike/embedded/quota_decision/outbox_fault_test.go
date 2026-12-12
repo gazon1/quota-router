@@ -44,6 +44,22 @@ type faultFS struct {
 	// already fired.
 	matched int
 	fired   bool
+	// rules holds additional faults. A combination needs more than one broken
+	// operation, while the single-fault tests keep the fields above.
+	rules []*faultRule
+}
+
+// faultRule is one operation of a fault plan. It has the same matching and
+// firing rules as the primary fault of faultFS.
+type faultRule struct {
+	op           string
+	target       string
+	targetPrefix string
+	err          error
+	sticky       bool
+	skip         int
+	matched      int
+	fired        bool
 }
 
 func (f *faultFS) matches(target string) bool {
@@ -56,19 +72,48 @@ func (f *faultFS) matches(target string) bool {
 	return target == f.target || sanitizeName(target) == f.target
 }
 
+func (f *faultFS) failure(op string, target string) (error, bool) {
+	if !f.armed {
+		return nil, false
+	}
+	if f.op == op && f.matches(target) {
+		if f.matched < f.skip {
+			f.matched++
+		} else if !f.fired || f.sticky {
+			f.fired = true
+			return f.err, true
+		}
+	}
+	for _, rule := range f.rules {
+		if rule.op != op || !rule.matches(target) {
+			continue
+		}
+		if rule.matched < rule.skip {
+			rule.matched++
+			continue
+		}
+		if rule.fired && !rule.sticky {
+			continue
+		}
+		rule.fired = true
+		return rule.err, true
+	}
+	return nil, false
+}
+
 func (f *faultFS) shouldFail(op string, target string) bool {
-	if !f.armed || f.op != op || !f.matches(target) {
-		return false
+	_, fail := f.failure(op, target)
+	return fail
+}
+
+func (f *faultRule) matches(target string) bool {
+	if f.target == "" && f.targetPrefix == "" {
+		return true
 	}
-	if f.matched < f.skip {
-		f.matched++
-		return false
+	if f.targetPrefix != "" {
+		return strings.HasPrefix(target, f.targetPrefix)
 	}
-	if f.fired && !f.sticky {
-		return false
-	}
-	f.fired = true
-	return true
+	return target == f.target || sanitizeName(target) == f.target
 }
 
 func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
@@ -84,24 +129,31 @@ func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
 }
 
 func (f *faultFS) rename(oldPath, newPath string) error {
-	if f.shouldFail("rename", filepath.Base(newPath)) {
-		return f.err
+	if err, fail := f.failure("rename", filepath.Base(newPath)); fail {
+		return err
 	}
 	return f.osOutboxFS.rename(oldPath, newPath)
 }
 
 func (f *faultFS) remove(name string) error {
-	if f.shouldFail("remove", filepath.Base(name)) {
-		return f.err
+	if err, fail := f.failure("remove", filepath.Base(name)); fail {
+		return err
 	}
 	return f.osOutboxFS.remove(name)
 }
 
 func (f *faultFS) syncDir(dir string) error {
-	if f.shouldFail("syncDir", "") {
-		return f.err
+	if err, fail := f.failure("syncDir", ""); fail {
+		return err
 	}
 	return f.osOutboxFS.syncDir(dir)
+}
+
+func (f *faultFS) readFile(name string) ([]byte, error) {
+	if err, fail := f.failure("readFile", filepath.Base(name)); fail {
+		return nil, err
+	}
+	return f.osOutboxFS.readFile(name)
 }
 
 // faultFile is a file of the host with a broken operation.
@@ -112,22 +164,22 @@ type faultFile struct {
 }
 
 func (f *faultFile) Write(payload []byte) (int, error) {
-	if f.owner.shouldFail("write", f.target) {
-		return 0, f.owner.err
+	if err, fail := f.owner.failure("write", f.target); fail {
+		return 0, err
 	}
 	return f.outboxFile.Write(payload)
 }
 
 func (f *faultFile) sync() error {
-	if f.owner.shouldFail("sync", f.target) {
-		return f.owner.err
+	if err, fail := f.owner.failure("sync", f.target); fail {
+		return err
 	}
 	return f.outboxFile.sync()
 }
 
 func (f *faultFile) close() error {
-	if f.owner.shouldFail("close", f.target) {
-		return f.owner.err
+	if err, fail := f.owner.failure("close", f.target); fail {
+		return err
 	}
 	return f.outboxFile.close()
 }
@@ -155,7 +207,7 @@ func spoolFiles(t *testing.T, dir string) []string {
 func recordNames(names []string) []string {
 	records := make([]string, 0, len(names))
 	for _, name := range names {
-		if strings.HasPrefix(name, tempPrefix) || name == statusName || name == statusErrorName {
+		if strings.HasPrefix(name, tempPrefix) || strings.HasPrefix(name, releasedPrefix) || strings.HasPrefix(name, armFailedPrefix) || name == statusName || name == statusErrorName {
 			continue
 		}
 		records = append(records, name)
@@ -400,5 +452,332 @@ func TestTheDeadLetterThatCouldNotBeFinishedKeepsTheEvent(t *testing.T) {
 				t.Fatalf("pending = %d, dead letters = 1: the dead letter is the final state of the event", state.Pending)
 			}
 		})
+	}
+}
+
+// An arming whose rename succeeded but whose directory flush failed is not a
+// completed admission. The attempt is not dispatched, and the surviving file
+// is an explicit uncertainty rather than an ambiguous usage event.
+func TestAnArmingWithAFailedDirectoryFlushIsUncertain(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want the failed directory flush")
+	}
+	state := outbox.status()
+	if state.Reservations != 1 || state.Uncertain != 1 {
+		t.Fatalf("state = %+v, want one uncertain reservation", state)
+	}
+	if state.Healthy {
+		t.Fatal("the spool is healthy with an uncertain arming")
+	}
+	var current usageReservation
+	payload, err := os.ReadFile(filepath.Join(dir, reservation))
+	if err != nil {
+		t.Fatalf("read the reservation: %v", err)
+	}
+	if err := json.Unmarshal(payload, &current); err != nil {
+		t.Fatalf("parse the reservation: %v", err)
+	}
+	if current.State != reservationStateUncertain {
+		t.Fatalf("reservation state = %q, want %q", current.State, reservationStateUncertain)
+	}
+	if _, err := os.Stat(filepath.Join(dir, armFailedNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the failed-arm marker is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// A failed release marker leaves the reservation protected. The reservation
+// stays in the runtime state and on the disk, and the next release can finish
+// without turning the attempt into a usage event.
+func TestAFailedReleaseMarkerKeepsTheUncertainReservation(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{
+		{op: "syncDir", err: os.ErrPermission, sticky: true},
+		{op: "write", targetPrefix: releasedPrefix, err: os.ErrPermission, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	if err := outbox.arm(reservation); err == nil {
+		t.Fatal("arm reported success, want the failed directory flush")
+	}
+	if err := outbox.release(reservation); err == nil {
+		t.Fatal("release reported success, want the failed release marker")
+	}
+	state := outbox.status()
+	if state.Reservations != 1 || state.Uncertain != 1 {
+		t.Fatalf("state = %+v, want the uncertain reservation to remain", state)
+	}
+	if _, err := os.Stat(filepath.Join(dir, reservation)); err != nil {
+		t.Fatalf("the reservation is not on the disk: %v", err)
+	}
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// The release marker can be durable while the removal of the reservation
+// fails. The marker is what lets recovery drop the reservation instead of
+// promoting it.
+func TestAReleaseWithAFailedRemovalKeepsTheMarker(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	fs.rules = []*faultRule{{op: "remove", target: reservation, err: os.ErrPermission, sticky: true}}
+	if err := outbox.release(reservation); err == nil {
+		t.Fatal("release reported success, want the failed removal")
+	}
+	if state := outbox.status(); state.Reservations != 1 {
+		t.Fatalf("reservations = %d, want the reservation that remains on the disk", state.Reservations)
+	}
+	if _, err := os.Stat(filepath.Join(dir, reservation)); err != nil {
+		t.Fatalf("the reservation is not on the disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, releasedNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the release marker is not on the disk: %v", err)
+	}
+	fs.rules = nil
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// A failed directory flush after the removal leaves the release marker as the
+// durable proof. Recovery may see the reservation again, but the marker drops
+// it without producing an event.
+func TestAReleaseWithAFailedDirectoryFlushIsNotAmbiguous(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fs.armed = true
+	// The release marker write flushes the directory first. The removal then
+	// flushes it again, and that second flush is the one that fails.
+	fs.rules = []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 1}}
+	if err := outbox.release(reservation); err == nil {
+		t.Fatal("release reported success, want the failed directory flush")
+	}
+	if _, err := os.Stat(filepath.Join(dir, releasedNameOfReservation(reservation))); err != nil {
+		t.Fatalf("the release marker is not on the disk: %v", err)
+	}
+	fs.rules = nil
+	assertNoUsageEventAfterReopen(t, dir, fs)
+}
+
+// Every file state a failed arming can leave behind is resolved without a
+// usage event. The marker is what distinguishes an armed file that survived a
+// failed transition from an attempt that may have reached a provider.
+func TestEveryFailedArmingFileStateRecoversWithoutAnEvent(t *testing.T) {
+	attempt := usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m"}
+	reservation := usageReservation{
+		RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m",
+		At: "2026-12-12T00:00:00Z",
+	}
+	cases := []struct {
+		name        string
+		reservation string
+		marker      *armFailedMarker
+		released    *releasedMarker
+		wantUsage   bool
+	}{
+		{name: "reserved", reservation: reservationStateReserved},
+		{name: "armed with failed marker", reservation: reservationStateArmed, marker: &armFailedMarker{ReservedAt: reservation.At}},
+		{name: "uncertain", reservation: reservationStateUncertain},
+		{name: "released marker", reservation: reservationStateArmed, released: &releasedMarker{ReservedAt: reservation.At}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if testCase.reservation != "" {
+				current := reservation
+				current.State = testCase.reservation
+				writeRecord(t, dir, reservationFileName(attempt), current)
+			}
+			if testCase.marker != nil {
+				writeRecord(t, dir, armFailedNameOfReservation(reservationFileName(attempt)), testCase.marker)
+			}
+			if testCase.released != nil {
+				writeRecord(t, dir, releasedNameOfReservation(reservationFileName(attempt)), testCase.released)
+			}
+			reopened, err := openUsageOutbox(dir, 10, 1<<20)
+			if err != nil {
+				t.Fatalf("reopen outbox: %v", err)
+			}
+			if got := len(reopened.events()); got != 0 {
+				t.Fatalf("events = %d, want no usage event", got)
+			}
+			if reopened.status().Pending != 0 {
+				t.Fatalf("pending = %d, want 0", reopened.status().Pending)
+			}
+		})
+	}
+}
+
+// A marker that exists but cannot be read is not proof that the attempt was
+// dispatched. Recovery keeps the reservation uncertain instead of promoting
+// an armed file that the marker may have protected.
+func TestAnUnreadableFailedArmMarkerKeepsTheReservationUncertain(t *testing.T) {
+	dir := t.TempDir()
+	attempt := usageEvent{RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m"}
+	reservation := usageReservation{
+		RequestID: "req-1", Attempt: 1, DecisionID: "dec-1", Provider: "p", Model: "m",
+		At: "2026-12-12T00:00:00Z", State: reservationStateArmed,
+	}
+	writeRecord(t, dir, reservationFileName(attempt), reservation)
+	marker := armFailedNameOfReservation(reservationFileName(attempt))
+	writeRecord(t, dir, marker, armFailedMarker{ReservedAt: reservation.At})
+	fs := &faultFS{rules: []*faultRule{{op: "readFile", target: marker, err: os.ErrPermission, sticky: true}}}
+	fs.armed = true
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 {
+		t.Fatalf("state = %+v, want one uncertain reservation and no event", state)
+	}
+	if events := outbox.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none", len(events))
+	}
+}
+
+// A quarantine that cannot rename the source file must leave the source in
+// the accounting. The file is still on the disk, so forgetting it would let
+// the spool grow past its bound and would hide a record from the operator.
+func TestAFailedQuarantineKeepsTheSourceRecordAccounted(t *testing.T) {
+	cases := []struct {
+		name      string
+		file      string
+		wantState func(outboxStatus) int
+	}{
+		{
+			name: "event",
+			file: eventFileName(usageEvent{RequestID: "req-1", Attempt: 1}),
+			wantState: func(state outboxStatus) int {
+				return state.Pending
+			},
+		},
+		{
+			name: "dead letter",
+			file: deadFileName(eventFileName(usageEvent{RequestID: "req-1", Attempt: 1})),
+			wantState: func(state outboxStatus) int {
+				return state.DeadLetter
+			},
+		},
+		{
+			name: "reservation",
+			file: reservationFileName(usageEvent{RequestID: "req-1", Attempt: 1}),
+			wantState: func(state outboxStatus) int {
+				return state.Reservations
+			},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			payload := []byte("{not a record")
+			if err := os.WriteFile(filepath.Join(dir, testCase.file), payload, 0o600); err != nil {
+				t.Fatalf("write the source record: %v", err)
+			}
+			fs := &faultFS{rules: []*faultRule{{op: "rename", targetPrefix: corruptPrefix, err: os.ErrPermission, sticky: true}}}
+			fs.armed = true
+			outbox, err := openUsageOutboxWithFS(dir, 1, 1<<20, fs)
+			if err != nil {
+				t.Fatalf("open outbox: %v", err)
+			}
+			state := outbox.status()
+			if got := testCase.wantState(state); got != 1 {
+				t.Fatalf("source records = %d, want 1", got)
+			}
+			if state.Corrupt != 0 {
+				t.Fatalf("corrupt = %d, want 0: the rename failed", state.Corrupt)
+			}
+			if state.Bytes != int64(len(payload)) {
+				t.Fatalf("bytes = %d, want %d", state.Bytes, len(payload))
+			}
+			if outbox.eventCount() != 1 {
+				t.Fatalf("eventCount = %d, want 1", outbox.eventCount())
+			}
+			if state.Healthy {
+				t.Fatal("the spool is healthy after a failed quarantine")
+			}
+			if _, err := os.Stat(filepath.Join(dir, testCase.file)); err != nil {
+				t.Fatalf("the source record is not on the disk: %v", err)
+			}
+			if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1, Outcome: outcomeSuccess}); err == nil {
+				t.Fatal("the full spool accepted another event after a failed quarantine")
+			}
+			if _, err := outbox.reserve(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+				t.Fatal("the full spool accepted another reservation after a failed quarantine")
+			}
+
+			// The same file is still there after a restart with the broken
+			// file system: the accounting is rebuilt from the disk, not from a
+			// forgotten in-memory entry.
+			reopenedBroken, err := openUsageOutboxWithFS(dir, 1, 1<<20, fs)
+			if err != nil {
+				t.Fatalf("reopen with the broken file system: %v", err)
+			}
+			if got := testCase.wantState(reopenedBroken.status()); got != 1 || reopenedBroken.eventCount() != 1 {
+				t.Fatalf("state after reopen = %+v, eventCount = %d, want the source record", reopenedBroken.status(), reopenedBroken.eventCount())
+			}
+
+			fs.rules = nil
+			reopened, err := openUsageOutboxWithFS(dir, 1, 1<<20, fs)
+			if err != nil {
+				t.Fatalf("reopen outbox: %v", err)
+			}
+			state = reopened.status()
+			if state.Corrupt != 1 || state.Bytes != int64(len(payload)) {
+				t.Fatalf("state = %+v, want one quarantined record of %d bytes", state, len(payload))
+			}
+			if state.Pending != 0 || state.DeadLetter != 0 || state.Reservations != 0 {
+				t.Fatalf("state = %+v, want the original state to be replaced by corrupt", state)
+			}
+			if events := reopened.events(); len(events) != 0 {
+				t.Fatalf("events = %d, want none: the corrupt record is not delivered", len(events))
+			}
+		})
+	}
+}
+
+func assertNoUsageEventAfterReopen(t *testing.T, dir string, fs *faultFS) {
+	t.Helper()
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if got := len(reopened.events()); got != 0 {
+		t.Fatalf("events = %d, want no usage event", got)
+	}
+	if reopened.status().Pending != 0 {
+		t.Fatalf("pending = %d, want 0: recovery created a usage event", reopened.status().Pending)
 	}
 }

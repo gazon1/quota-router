@@ -4,7 +4,10 @@
 //
 // A budget is a local cap on the requests this installation routes. It is not
 // a provider subscription quota: nothing here subtracts from a provider's
-// quota, and no provider quota is inferred from a budget.
+// quota, and no provider quota is inferred from a budget. An admission is the
+// unit the cap counts: once the ledger admits an attempt, a later refusal of
+// the local dispatch does not undo it. Provider usage telemetry is
+// observational and is not the budget counter.
 package budget
 
 import (

@@ -282,7 +282,9 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// admission of the attempt it is about to make. The charge happens after
 	// the reservation of the attempt: a request that cannot be recorded is
 	// never dispatched, and a request that is refused by the budget never
-	// consumes it.
+	// consumes it. A successful admission stays charged when the durable
+	// arming below fails: the ledger counts admitted attempts, not provider
+	// calls, and it has no compensating undo. This is the documented policy.
 	if err := p.admit(ctx, v.decisionID, v.sessionID, v.attemptID); err != nil {
 		status := http.StatusServiceUnavailable
 		var af admissionFailure
@@ -307,11 +309,12 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		if err := p.outbox.arm(v.reservation); err != nil {
 			fmt.Fprintf(os.Stderr, "quota-decision: the attempt of request %s was not armed: %v\n", v.requestID, err)
 			// The attempt is not dispatched: a dispatch without the proof of
-			// the dispatch loses the attempt in a crash. The reservation stays
-			// unarmed, so the recovery drops it and no attempt that never
-			// happened is reported.
+			// the dispatch loses the attempt in a crash. A failed arming that
+			// may have replaced the file is kept as an uncertain reservation,
+			// never as an ambiguous usage event. The admission already granted
+			// by the Controller stays charged: admission is the budget unit.
 			p.releaseReservation(ctx)
-			v.err = deny(fmt.Sprintf("the usage spool cannot arm the attempt: %v", err))
+			v.err = deny(fmt.Sprintf("the usage spool cannot arm the attempt: %v (the Controller's admission policy may count the admitted attempt even though it was not dispatched)", err))
 			return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
 		}
 	}

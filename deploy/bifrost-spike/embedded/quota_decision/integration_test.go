@@ -1037,6 +1037,116 @@ func TestLostAdmissionResponseStaysCharged(t *testing.T) {
 	mu.Unlock()
 }
 
+// The daily budget counts admitted attempts, not provider calls. If the
+// durable arming fails after a successful admission, the gateway refuses the
+// dispatch and releases the reservation, but the admission remains charged by
+// policy. The test records the attempt identity so the semantics cannot change
+// silently.
+func TestAnArmingFailureAfterAdmissionLeavesTheAdmittedAttemptCharged(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+	}))
+	defer upstream.Close()
+
+	var admissionIDs []string
+	var refundCalls atomic.Int32
+	var mu sync.Mutex
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			answerConsumption(w, r, "openai/gpt-4o")
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
+			var body struct {
+				AttemptID string `json:"attempt_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			admissionIDs = append(admissionIDs, body.AttemptID)
+			mu.Unlock()
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": "2026-12-12T00:00:00Z"})
+		case strings.Contains(r.URL.Path, "refund") || strings.Contains(r.URL.Path, "release-admission"):
+			refundCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "syncDir", err: os.ErrPermission, skip: 1}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+		outbox: outbox,
+	}
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	defer instance.Shutdown()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	fs.armed = true
+	_, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest())
+	if bifrostErr == nil {
+		t.Fatal("the gateway dispatched a request whose arming failed")
+	}
+	if message := bifrostErr.Error.Message; !strings.Contains(message, "admission policy may count") {
+		t.Fatalf("error = %q, want the documented admission policy", message)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", upstreamCalls.Load())
+	}
+	mu.Lock()
+	if len(admissionIDs) != 1 || admissionIDs[0] == "" {
+		mu.Unlock()
+		t.Fatalf("admission ids = %v, want one charged attempt", admissionIDs)
+	}
+	admitted := admissionIDs[0]
+	mu.Unlock()
+	if refundCalls.Load() != 0 {
+		t.Fatalf("refund calls = %d, want 0: the policy counts admitted attempts", refundCalls.Load())
+	}
+	if state := outbox.status(); state.Pending != 0 {
+		t.Fatalf("pending = %d, want 0: no provider was called", state.Pending)
+	}
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want 0: the admitted attempt was not dispatched", len(events))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(admissionIDs) != 1 || admissionIDs[0] != admitted {
+		t.Fatalf("admission ids = %v, want the same charged identity %s", admissionIDs, admitted)
+	}
+}
+
 // Concurrent Bifrost requests share one atomic admission gate.
 func TestConcurrentAdmissionThroughHook(t *testing.T) {
 	const limit = 2

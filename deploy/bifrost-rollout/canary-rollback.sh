@@ -161,6 +161,15 @@ gateway_health() {
   fi
   docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || echo unknown
 }
+wait_for_gateway_health() {
+  i=0
+  while [ "$i" -lt 30 ]; do
+    if [ "$(gateway_health)" = "healthy" ]; then return 0; fi
+    i=$((i + 1))
+    sleep 2
+  done
+  return 1
+}
 spool_healthy() {
   spool_state | grep -q '"healthy":true'
 }
@@ -218,6 +227,7 @@ print(kind)' "$managed" "$work/managed.json")
 
 # The spool drains: the usage event of the attempt reaches the Controller.
 wait_for_spool || echo "the spool of the usage events did not drain" >&2
+wait_for_gateway_health || echo "the Docker health check of the gateway did not become healthy" >&2
 spool=$(spool_state)
 marker=$(spool_marker)
 health=$(gateway_health)
@@ -242,14 +252,32 @@ echo "the rollback: the gateway goes away, LiteLLM takes the traffic"
 # state of the volume is recorded before the gateway is stopped and read
 # again after it.
 #
-# The probe is a file of the spool that carries nothing of the usage of the
-# deployment. It is written before the rollback and read after it, so the
-# demonstration proves that the volume keeps its content when the gateway
-# goes away: the state file of the spool alone would prove nothing about the
-# data of the gateway.
+# The volume probe proves that the volume itself keeps a file across the stop.
+# It is separate from the outbox record below: a plain file does not prove
+# that the gateway's durable accounting survives.
 probe=0
 if compose exec -T bifrost sh -c 'printf canary > /app/data/usage-outbox/canary-probe.json' >/dev/null 2>&1; then
   probe=1
+fi
+
+# The rollback proof is a real armed reservation, not an ordinary file. It is
+# written under the exact identity the gateway uses, survives the stop, and on
+# the next start recovery promotes it to an AMBIGUOUS usage event. That proves
+# both the volume and the reopen path.
+recovery_request_id="canary-outbox-recovery-$project"
+recovery_decision_id="canary-outbox-recovery-$project"
+recovery_attempt_id="canary-outbox-recovery-attempt-$project"
+record_name=$(python3 deploy/bifrost-rollout/outbox-record.py create \
+  --dir "$work/outbox-record" \
+  --request-id "$recovery_request_id" \
+  --attempt-id "$recovery_attempt_id" \
+  --decision-id "$recovery_decision_id")
+record_file="$work/outbox-record/$record_name"
+record_before=$(python3 deploy/bifrost-rollout/outbox-record.py inspect "$record_file")
+record_copied=0
+if container=$(compose ps -q bifrost 2>/dev/null | head -1) && [ -n "$container" ] && \
+  docker cp "$record_file" "$container:/app/data/usage-outbox/$record_name" >/dev/null 2>&1; then
+  record_copied=1
 fi
 volume_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
 # The records of the spool: the events, the dead letters, the reservations
@@ -306,12 +334,48 @@ controller_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$contro
 # and its records after the gateway is gone.
 volume_after=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
 records_after=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | grep -E "^(event|dead|resv|corrupt)-" | sort' 2>/dev/null || echo "")
+record_after='{}'
+if docker run --rm -v "$volume:/data" alpine:3 sh -c "cat /data/usage-outbox/$record_name" > "$work/outbox-record-after.json" 2>/dev/null; then
+  record_after=$(python3 deploy/bifrost-rollout/outbox-record.py inspect --name "$record_name" "$work/outbox-record-after.json")
+fi
 volume_files=$(printf '%s\n' "$volume_after" | grep -c . || true)
 # The probe of the rollback: it is on the volume after the gateway is gone.
 probe_after=0
 if docker run --rm -v "$volume:/data" alpine:3 sh -c 'test -f /data/usage-outbox/canary-probe.json' >/dev/null 2>&1; then
   probe_after=1
 fi
+
+# Reopen the gateway on the same volume. Recovery must turn the armed
+# reservation into exactly one usage event, which the Controller records under
+# the identity of the recovery decision. This is the proof that the surviving
+# record is not merely bytes on a volume.
+echo "the reopen: the recovered outbox record reaches the Controller"
+compose up -d bifrost >/dev/null
+wait_for "$gateway/health" || echo "the gateway did not restart after the rollback" >&2
+recovered=0
+recovered_spool='{}'
+recovered_usage='{"rows":0,"attempts":[],"outcomes":[]}'
+i=0
+while [ "$i" -lt 60 ]; do
+  usage=$(curl -fsS -H "authorization: Bearer $token" "$controller/v1/usage" 2>/dev/null || echo '{}')
+  recovered_usage=$(printf '%s' "$usage" | python3 deploy/bifrost-rollout/usage-rows.py "$recovery_decision_id")
+  if printf '%s' "$recovered_usage" | grep -q '"rows": 1'; then
+    recovered=1
+    break
+  fi
+  i=$((i + 1))
+  sleep 2
+done
+if [ "$recovered" -eq 1 ]; then
+  i=0
+  while [ "$i" -lt 30 ]; do
+    recovered_spool=$(spool_state)
+    if printf '%s' "$recovered_spool" | grep -q '"healthy":true'; then break; fi
+    i=$((i + 1))
+    sleep 2
+  done
+fi
+compose stop bifrost >/dev/null 2>&1 || true
 
 digest=$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)
 if [ -n "${CANARY_BIFROST_IMAGE:-}" ]; then digest=""; fi
@@ -341,6 +405,13 @@ export CANARY_VOLUME_BEFORE="$volume_before"
 export CANARY_VOLUME_AFTER="$volume_after"
 export CANARY_VOLUME_RECORDS_BEFORE="$records_before"
 export CANARY_VOLUME_RECORDS_AFTER="$records_after"
+export CANARY_OUTBOX_RECORD_NAME="$record_name"
+export CANARY_OUTBOX_RECORD_COPIED="$record_copied"
+export CANARY_OUTBOX_RECORD_BEFORE="$record_before"
+export CANARY_OUTBOX_RECORD_AFTER="$record_after"
+export CANARY_OUTBOX_RECOVERED="$recovered"
+export CANARY_RECOVERED_SPOOL="$recovered_spool"
+export CANARY_RECOVERED_USAGE_FOR_DECISION="$recovered_usage"
 # The report is the verdict: a condition that does not hold fails the report
 # and the demonstration ends with a non-zero exit code.
 python3 deploy/bifrost-rollout/report.py

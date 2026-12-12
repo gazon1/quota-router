@@ -347,7 +347,9 @@ func TestTheBoundCountsTheQuarantinedFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("{not json"), 0o600); err != nil {
 		t.Fatalf("break the event file: %v", err)
 	}
-	outbox.quarantine(name)
+	if err := outbox.quarantine(name); err != nil {
+		t.Fatalf("quarantine: %v", err)
+	}
 	state := outbox.status()
 	if state.Corrupt != 1 {
 		t.Fatalf("corrupt = %d, want 1", state.Corrupt)

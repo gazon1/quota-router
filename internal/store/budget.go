@@ -2,7 +2,12 @@
 //
 // The ledger is durable and authoritative for a cap: the admission record is
 // written before the upstream call, and it is never removed because the
-// attempt afterwards failed, was cancelled or had an unknown outcome.
+// attempt afterwards failed, was cancelled or had an unknown outcome. The
+// budget therefore counts successfully admitted attempts, not provider
+// calls: a caller that cannot complete its pre-dispatch transition (for
+// example, cannot durably arm its usage reservation) still leaves the
+// admitted attempt charged. A caller that needs a different policy must not
+// treat a successful admission as provisional.
 
 package store
 

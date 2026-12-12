@@ -61,6 +61,13 @@ gateway configuration cannot reach a deployment.
    another account.
 4. **No retries in the gateway.** `max_retries` is 0. A failed attempt is one
    attempt; the decision is not spent twice.
+5. **A successful admission is the budget unit.** The Controller charges the
+   daily request budget when it admits the attempt, before the gateway arms
+   its durable usage reservation. The ledger counts admitted attempts, not
+   provider calls, and there is no compensating undo. If arming fails after
+   admission, the gateway still refuses the dispatch, but that admitted
+   attempt remains charged by policy. This is visible in the refusal and is
+   covered by the embedded-plugin tests.
 
 ## The canary
 
@@ -158,6 +165,15 @@ LiteLLM and the Controller still answer. The result is written to
 `docs/fixtures/bifrost/canary-rollback-report.json`; the report holds the
 statuses, the counts and the digests, and no prompt, no answer of the
 provider and no credential.
+
+Before the stop the script also writes a real armed `resv-*` record with the
+identity hash the gateway verifies. The report compares that record's name,
+payload identity and SHA-256 before and after the stop. The set of records is
+required to be non-empty, so two empty sets cannot pass as a rollback proof.
+After the checks against the stopped gateway, the script starts the gateway
+again on the same volume and waits for recovery to turn the reservation into
+exactly one `AMBIGUOUS` usage event for its recovery decision. The plain volume
+probe remains a separate check for the volume itself.
 
 The script is a test, not only a collector. Every acceptance condition of the
 canary is checked explicitly - the unauthorised request is refused with

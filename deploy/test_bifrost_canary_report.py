@@ -28,6 +28,15 @@ SPOOL = {
     "updated_at_unix": int(time.time()),
 }
 USAGE = {"rows": 1, "attempts": ["1"]}
+RECORD_NAME = "resv-canary-outbox-recovery-test-1-20b71f82.json"
+RECORD = {
+    "name": RECORD_NAME,
+    "request_id": "canary-outbox-recovery-test",
+    "attempt": 1,
+    "sha256": "a" * 64,
+    "state": "armed",
+}
+RECOVERED_USAGE = {"rows": 1, "attempts": ["1"], "outcomes": ["AMBIGUOUS"]}
 
 
 def run_report(**overrides):
@@ -48,10 +57,17 @@ def run_report(**overrides):
         "CANARY_VOLUME_FILES": "1",
         "CANARY_VOLUME_PROBE": "1",
         "CANARY_VOLUME_PROBE_AFTER": "1",
-        "CANARY_VOLUME_BEFORE": "canary-probe.json\nstatus.json",
-        "CANARY_VOLUME_AFTER": "canary-probe.json\nstatus.json",
-        "CANARY_VOLUME_RECORDS_BEFORE": "",
-        "CANARY_VOLUME_RECORDS_AFTER": "",
+        "CANARY_VOLUME_BEFORE": f"canary-probe.json\n{RECORD_NAME}\nstatus.json",
+        "CANARY_VOLUME_AFTER": f"canary-probe.json\n{RECORD_NAME}\nstatus.json",
+        "CANARY_VOLUME_RECORDS_BEFORE": RECORD_NAME,
+        "CANARY_VOLUME_RECORDS_AFTER": RECORD_NAME,
+        "CANARY_OUTBOX_RECORD_NAME": RECORD_NAME,
+        "CANARY_OUTBOX_RECORD_COPIED": "1",
+        "CANARY_OUTBOX_RECORD_BEFORE": json.dumps(RECORD),
+        "CANARY_OUTBOX_RECORD_AFTER": json.dumps(RECORD),
+        "CANARY_OUTBOX_RECOVERED": "1",
+        "CANARY_RECOVERED_SPOOL": json.dumps(SPOOL),
+        "CANARY_RECOVERED_USAGE_FOR_DECISION": json.dumps(RECOVERED_USAGE),
         "CANARY_SPOOL_MARKER": "0",
     })
     environment.update({key: str(value) for key, value in overrides.items()})
@@ -195,11 +211,56 @@ class CanaryReportTest(unittest.TestCase):
         code, document = run_report(
             CANARY_VOLUME_RECORDS_BEFORE="event-req-1-1-1a2b3c4d.json",
             CANARY_VOLUME_RECORDS_AFTER="",
-            CANARY_VOLUME_BEFORE="canary-probe.json\nevent-req-1-1-1a2b3c4d.json\nstatus.json",
+            CANARY_VOLUME_BEFORE=f"canary-probe.json\n{RECORD_NAME}\nstatus.json",
+            CANARY_VOLUME_AFTER="canary-probe.json\nstatus.json",
+            CANARY_OUTBOX_RECORD_AFTER="{}",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("the records of the spool survive the rollback", document["failed_conditions"])
+
+    def test_empty_records_do_not_prove_the_rollback(self):
+        code, document = run_report(
+            CANARY_VOLUME_RECORDS_BEFORE="",
+            CANARY_VOLUME_RECORDS_AFTER="",
+            CANARY_OUTBOX_RECORD_COPIED="0",
+            CANARY_OUTBOX_RECORD_BEFORE="{}",
+            CANARY_OUTBOX_RECORD_AFTER="{}",
+            CANARY_VOLUME_BEFORE="canary-probe.json\nstatus.json",
             CANARY_VOLUME_AFTER="canary-probe.json\nstatus.json",
         )
         self.assertEqual(code, 1)
         self.assertIn("the records of the spool survive the rollback", document["failed_conditions"])
+        self.assertIn("the rollback record has a valid outbox identity", document["failed_conditions"])
+
+    def test_a_record_with_changed_content_fails(self):
+        changed = dict(RECORD)
+        changed["sha256"] = "b" * 64
+        code, document = run_report(CANARY_OUTBOX_RECORD_AFTER=json.dumps(changed))
+        self.assertEqual(code, 1)
+        self.assertIn("the content of the rollback record survives the rollback", document["failed_conditions"])
+
+    def test_a_record_with_changed_identity_fails(self):
+        changed = dict(RECORD)
+        changed["request_id"] = "canary-outbox-other"
+        code, document = run_report(CANARY_OUTBOX_RECORD_AFTER=json.dumps(changed))
+        self.assertEqual(code, 1)
+        self.assertIn("the content of the rollback record survives the rollback", document["failed_conditions"])
+
+    def test_the_reopened_gateway_must_recover_the_record(self):
+        code, document = run_report(CANARY_OUTBOX_RECOVERED="0")
+        self.assertEqual(code, 1)
+        self.assertIn("the reopened gateway recovers the outbox record", document["failed_conditions"])
+
+    def test_the_recovered_record_must_reach_the_controller_once(self):
+        for usage in (
+            {"rows": 0, "attempts": [], "outcomes": []},
+            {"rows": 2, "attempts": ["1"], "outcomes": ["AMBIGUOUS"]},
+            {"rows": 1, "attempts": ["1"], "outcomes": ["SUCCESS"]},
+        ):
+            with self.subTest(usage=usage):
+                code, document = run_report(CANARY_RECOVERED_USAGE_FOR_DECISION=json.dumps(usage))
+                self.assertEqual(code, 1)
+                self.assertIn("the recovered outbox record reaches the controller once", document["failed_conditions"])
 
     def test_a_state_of_the_spool_that_is_gone_fails(self):
         code, document = run_report(

@@ -10,8 +10,10 @@ is checked, and a condition that does not hold fails the report and the run.
 A report that only records what happened proves nothing.
 """
 
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -39,6 +41,40 @@ def names_of(name):
     """
     raw = os.environ.get(name) or ""
     return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def sanitize(value):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", value)[:64]
+
+
+def record_identity_ok(record):
+    """Check that a record name carries the identity of its payload.
+
+    The gateway verifies this hash during recovery. A canary record with the
+    right bytes under a foreign name proves only that a file survived, not
+    that the outbox can recover it.
+    """
+    if not isinstance(record, dict):
+        return False
+    name = record.get("name")
+    request_id = record.get("request_id")
+    attempt = record.get("attempt")
+    digest = record.get("sha256")
+    if not isinstance(name, str) or not isinstance(request_id, str) or not request_id:
+        return False
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        return False
+    if not isinstance(digest, str) or len(digest) != 64:
+        return False
+    try:
+        int(digest, 16)
+    except ValueError:
+        return False
+    hash_value = hashlib.sha256(request_id.encode()).hexdigest()[:8]
+    action = name.split("-", 1)[0]
+    if action not in ("event", "resv"):
+        return False
+    return name == f"{action}-{sanitize(request_id)}-{attempt}-{hash_value}.json"
 
 
 # The outcomes of a managed request that prove the request was dispatched and
@@ -119,6 +155,13 @@ def main():
     volume_after = names_of("CANARY_VOLUME_AFTER")
     records_before = names_of("CANARY_VOLUME_RECORDS_BEFORE")
     records_after = names_of("CANARY_VOLUME_RECORDS_AFTER")
+    record_before = document_of("CANARY_OUTBOX_RECORD_BEFORE")
+    record_after = document_of("CANARY_OUTBOX_RECORD_AFTER")
+    record_name = os.environ.get("CANARY_OUTBOX_RECORD_NAME", "")
+    record_copied = number("CANARY_OUTBOX_RECORD_COPIED")
+    recovered = number("CANARY_OUTBOX_RECOVERED")
+    recovered_spool = document_of("CANARY_RECOVERED_SPOOL")
+    recovered_usage = document_of("CANARY_RECOVERED_USAGE_FOR_DECISION")
     spool_marker = number("CANARY_SPOOL_MARKER")
     gateway_health = os.environ.get("CANARY_GATEWAY_HEALTH", "")
 
@@ -178,8 +221,39 @@ def main():
         ),
         # The records of the spool - the events, the dead letters, the
         # reservations and the quarantined files - are the same before and
-        # after the stop: the rollback takes the gateway away, not the data.
-        "the records of the spool survive the rollback": set(records_before) == set(records_after),
+        # after the stop. The set cannot be empty: two empty sets prove
+        # nothing about the data of the outbox.
+        "the records of the spool survive the rollback": bool(records_before) and set(records_before) == set(records_after),
+        # The rollback record is a real outbox record with a valid identity,
+        # and its bytes are identical before and after the stop. A file with
+        # the same name but another payload is a different record.
+        "the rollback record has a valid outbox identity": (
+            record_copied == 1
+            and bool(record_name)
+            and record_name in records_before
+            and record_identity_ok(record_before)
+            and record_before.get("name") == record_name
+        ),
+        "the content of the rollback record survives the rollback": (
+            record_identity_ok(record_after)
+            and record_before == record_after
+            and record_after.get("name") == record_name
+        ),
+        # The surviving reservation is useful only if reopening the spool
+        # recovers it and the Controller receives exactly one AMBIGUOUS event
+        # for the recovery identity.
+        "the reopened gateway recovers the outbox record": recovered == 1,
+        "the recovered outbox record reaches the controller once": (
+            recovered_usage.get("rows") == 1
+            and recovered_usage.get("attempts") == ["1"]
+            and recovered_usage.get("outcomes") == ["AMBIGUOUS"]
+        ),
+        "the spool is healthy after the recovered record is delivered": (
+            recovered_spool.get("healthy") is True
+            and recovered_spool.get("pending") == 0
+            and recovered_spool.get("reservations", 0) == 0
+            and recovered_spool.get("uncertain", 0) == 0
+        ),
         # The state of the spool is on the volume too: the operator reads it
         # after the rollback.
         "the state of the spool survives the rollback": statusName in volume_after,
@@ -220,6 +294,15 @@ def main():
             "files_of_the_volume_after_the_stop": volume_after,
             "records_of_the_spool_before_the_stop": records_before,
             "records_of_the_spool_after_the_stop": records_after,
+            "outbox_record": {
+                "name": record_name,
+                "copied_to_the_volume": record_copied,
+                "before_the_stop": record_before,
+                "after_the_stop": record_after,
+                "recovered": recovered,
+                "recovered_usage": recovered_usage,
+                "spool_after_recovery": recovered_spool,
+            },
         },
         "content_policy": "No prompt, provider response, tool payload or credential is stored.",
     }
