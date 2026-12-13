@@ -5,7 +5,7 @@ Minimal Go quota controller bootstrap.
 ## Prerequisites
 
 - Go **1.24** or newer to build (`go.mod` says `go 1.24.0`, toolchain
-  `go1.27.4`).
+  `go1.27.5`).
 - Docker Engine **28.0.0** or newer with Compose v2 for the deployment. On an
   older Engine a port published to `127.0.0.1` can still be reached from the
   LAN — see [docs/deployment.md](./docs/deployment.md#prerequisites).
