@@ -20,10 +20,16 @@ for the whole frame and closes the connection only after the first event of
 the stream has really arrived.
 
 Usage:
-  cancel-client.py <url> <decision-id> <session-id> <early|mid>
+  cancel-client.py <url> <decision-id> <session-id> <early|mid> [model]
+
+The virtual key of the gateway is read from the environment variable
+BIFROST_VIRTUAL_KEY when it is set: a gateway that authenticates its
+inference endpoint refuses a caller without the key, and a client that
+cannot present it measures a refusal instead of a cancellation.
 """
 import http.client
 import json
+import os
 import select
 import socket
 import struct
@@ -32,6 +38,10 @@ import time
 import urllib.parse
 
 MODES = ("early", "mid")
+# The model of the request. The proof of the concurrency burst sends the
+# request to the deployment configuration, so the model is an argument
+# and not a constant of the harness.
+MODEL = "stub-account-a/alias-name"
 # The deadline of the whole answer of the gateway.
 STREAM_DEADLINE = 15.0
 # The moment the early client goes away: before the answer of the gateway.
@@ -259,19 +269,23 @@ def reset(sock):
 
 def request_bytes(host, port, path, decision, session, body):
     """The request of the client."""
-    head = (
+    lines = [
         "POST " + path + " HTTP/1.1\r\n"
         "Host: " + host + ":" + str(port) + "\r\n"
         "content-type: application/json\r\n"
         "x-qr-did: " + decision + "\r\n"
         "x-qr-sid: " + session + "\r\n"
-        "content-length: " + str(len(body)) + "\r\n"
-        "connection: close\r\n\r\n"
-    ).encode()
+    ]
+    virtual_key = os.environ.get("BIFROST_VIRTUAL_KEY", "").strip()
+    if virtual_key:
+        lines.append("x-bf-vk: " + virtual_key + "\r\n")
+    lines.append("content-length: " + str(len(body)) + "\r\n")
+    lines.append("connection: close\r\n\r\n")
+    head = "".join(lines).encode()
     return head + body
 
 
-def run(url, decision, session, mode):
+def run(url, decision, session, mode, model=MODEL):
     """The measurement of the cancellation and the proof of the mode."""
     if mode not in MODES:
         raise ProtocolError("unknown mode: %s" % mode)
@@ -282,7 +296,7 @@ def run(url, decision, session, mode):
     path = parsed.path or "/"
 
     payload = {
-        "model": "stub-account-a/alias-name",
+        "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "stream": True,
         "max_tokens": 16,
@@ -346,13 +360,14 @@ def run(url, decision, session, mode):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) < 3:
-        print("usage: cancel-client.py <url> <decision-id> <session-id> [early|mid]",
+        print("usage: cancel-client.py <url> <decision-id> <session-id> [early|mid] [model]",
               file=sys.stderr)
         return 2
     url, decision, session = argv[0], argv[1], argv[2]
     mode = argv[3] if len(argv) > 3 else "mid"
+    model = argv[4] if len(argv) > 4 else MODEL
     try:
-        result = run(url, decision, session, mode)
+        result = run(url, decision, session, mode, model)
     except (ProtocolError, OSError) as error:
         print("the cancellation did not happen as it claims: %s" % error, file=sys.stderr)
         return 2

@@ -1,15 +1,35 @@
 #!/usr/bin/env bash
 # Prove that a Bifrost gateway image is a working gateway.
 #
-# The script takes the image and an optional path of the report. It proves
-# the promises of the image: a static binary, the real UI and a gateway that
-# serves the contract of the deployment. The proof is the same for the image
-# of a build and for the image the registry serves by its digest, so a digest
-# is recorded only when the proof has passed for it.
+# The script takes the image and an optional path of the report of the
+# gateway and an optional path of the report of the cancellation. It proves
+# the promises of the image: a static binary, the real UI, a gateway that
+# serves the contract of the deployment, a stream that reaches the client
+# event by event, a cancellation that leaves no open upstream request and a
+# bounded shutdown that keeps the undelivered events on the volume. The
+# proof is the same for the image of a build and for the image the registry
+# serves by its digest, so a digest is recorded only when the proof has
+# passed for it.
+#
+# This script is the single entry point of the proof of the image: the
+# workflow runs it for the built image and for the published digest, and it
+# runs the cancellation proof itself, so a proof of the cancellation cannot
+# be left out of a run.
 set -eu
 
 image=${1:?the image to check}
 report=${2:-}
+# The report of the cancellation proof. It belongs to the same run as the
+# report of the gateway, so it is written next to it when the caller names
+# one, and outside the tree of the repository when it does not.
+cancel_report=${3:-}
+if [ -z "$cancel_report" ]; then
+  if [ -n "$report" ]; then
+    cancel_report="$(dirname "$report")/cancellation-report.json"
+  else
+    cancel_report="$(mktemp -d)/cancellation-report.json"
+  fi
+fi
 
 # The script is run from the root of the repository: the proof reads the
 # generated configuration of the repository.
@@ -39,5 +59,13 @@ trap - EXIT
 
 # The gateway proves its contract end to end: the authentication, the
 # refusal of a request without a decision and without a provider call, the
-# dispatch of a request with a decision and the arrival of the usage event.
+# dispatch of a request with a decision and the arrival of the usage event,
+# the stream that arrives event by event, the burst of concurrent requests
+# and the shutdown that keeps the undelivered events on the volume.
 python3 deploy/bifrost-spike/e2e-published.py "$image" --report "$report"
+
+# The cancellation is proved against the same image: the caller that goes
+# away in the middle of a stream leaves no open request at the provider and
+# is reported once as a cancellation.
+BIFROST_IMAGE="$image" CANCEL_REPORT="$cancel_report" \
+  sh deploy/bifrost-bench/cancel-check.sh

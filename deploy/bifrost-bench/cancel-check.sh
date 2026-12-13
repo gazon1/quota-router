@@ -20,15 +20,23 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 spike=deploy/bifrost-spike
-report=docs/fixtures/bifrost/cancellation-report.json
+# The report of the run. The committed fixture is the default of a local
+# run; the CI names its own file, so a run never writes into the tree.
+report=${CANCEL_REPORT:-docs/fixtures/bifrost/cancellation-report.json}
 gateway_port=${GATEWAY_PORT:-18082}
 stub_port=${STUB_PORT:-19091}
 image=${BIFROST_IMAGE:-$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)}
-digest=${BIFROST_DIGEST:-$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)}
-# A local build has no published digest: the report names the image that ran
-# and stays without a digest, so a proof of a local build is never presented
-# as a proof of the published artifact.
-if [ -n "${BIFROST_IMAGE:-}" ]; then digest=""; fi
+digest=${BIFROST_DIGEST-$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)}
+# The digest of the run is the digest of the image it ran against. A local
+# build has none: the report names the image that ran and stays without a
+# digest, so a proof of a local build is never presented as a proof of the
+# published artifact. The caller may name the digest itself.
+if [ -z "${BIFROST_DIGEST+x}" ]; then
+  case "$image" in
+    *@sha256:*) digest="${image##*@sha256:}" ;;
+    *) digest="" ;;
+  esac
+fi
 container=bifrost-cancel-proof
 work=$(mktemp -d)
 stub_pid=
@@ -78,9 +86,19 @@ for mode in early mid; do
     mid)   decision=dec-u2; session=sess-u2 ;;
   esac
   python3 deploy/bifrost-bench/cancel-client.py   "http://127.0.0.1:$gateway_port/v1/chat/completions" "$decision" "$session" "$mode"   > "$work/client-$mode.json"
-  # The gateway needs a moment to notice the caller and to report the attempt.
-  sleep 3
-  curl -fsS "http://127.0.0.1:$stub_port/state" > "$work/state-$mode.json"
+  # The gateway needs a moment to notice the caller and to report the
+  # attempt. The proof waits for the report instead of sleeping: a report
+  # that arrives late is a report, and a sleep that is too short is a proof
+  # that fails without a reason.
+  i=0
+  while [ "$i" -lt 30 ]; do
+    curl -fsS "http://127.0.0.1:$stub_port/state" > "$work/state-$mode.json"
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("usage") else 1)' "$work/state-$mode.json"; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
 done
 
 BENCH_DATE=${BENCH_DATE:-$(date -u +%F)}

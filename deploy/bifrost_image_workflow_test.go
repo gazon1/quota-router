@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -307,7 +308,10 @@ func TestImageWorkflowWritesThePinOnlyWhenItPublishes(t *testing.T) {
 	document := readImageWorkflow(t)
 	for name, job := range document.Jobs {
 		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "deploy/bifrost-image.env") {
+			// The job that publishes writes the file of the pin. A job that
+			// only reads it, to prove the overlay of the pinned digest, writes
+			// nothing.
+			if strings.Contains(step.Run, "cat > deploy/bifrost-image.env") {
 				assert.Equal(t, "publish", name, "the job %q writes the digest of the deployment", name)
 			}
 			if strings.Contains(step.Uses, "create-pull-request") {
@@ -683,5 +687,142 @@ func TestThePullRequestCheckRunsForEveryInputOfTheGeneratedConfiguration(t *test
 	} {
 		assert.Contains(t, paths, want,
 			"a change of %s does not run the check of the image", want)
+	}
+}
+
+// The proof of the image is one entry point, and that entry point runs the
+// proof of the cancellation as well: a run cannot skip it, because the
+// workflow asks for the script and the script does the work itself.
+func TestTheCheckOfTheImageRunsTheProofOfTheCancellation(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("bifrost-spike", "check-image.sh"))
+	require.NoError(t, err, "read the entry point of the proof")
+	script := string(raw)
+	assert.Contains(t, script, "cancel-check.sh",
+		"the entry point of the proof does not run the proof of the cancellation")
+	assert.Contains(t, script, "CANCEL_REPORT",
+		"the entry point of the proof does not name the report of the cancellation")
+	assert.Contains(t, script, "BIFROST_IMAGE",
+		"the proof of the cancellation does not run against the image of the run")
+}
+
+// The reports of a run are compared with the committed evidence and are
+// uploaded as artifacts of the run: a report that nobody reads proves
+// nothing, and a stale fixture that is never compared hides a change of the
+// behaviour of the image.
+func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
+	document := readImageWorkflow(t)
+	fixtures := []string{
+		"docs/fixtures/bifrost/e2e-image-summary.json",
+		"docs/fixtures/bifrost/cancellation-summary.json",
+		"docs/fixtures/bifrost/overlay-summary.json",
+	}
+	for _, name := range []string{"build", "publish"} {
+		job := document.Jobs[name]
+		compared := ""
+		uploaded := map[string]bool{}
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "jq -S '.summary'") {
+				compared += step.Run
+			}
+			if strings.Contains(step.Uses, "upload-artifact") {
+				uploaded[step.With["path"]] = true
+			}
+		}
+		for _, fixture := range fixtures {
+			assert.Contains(t, compared, fixture,
+				"the job %q does not compare the report with %s", name, fixture)
+		}
+		for _, report := range []string{
+			"e2e-report.json",
+			"cancellation-report.json",
+			"overlay-report.json",
+		} {
+			assert.True(t, uploaded[report],
+				"the job %q does not upload %s as an artifact of the run", name, report)
+		}
+	}
+}
+
+// The overlay of the deployment is proved in CI: the proof of the image is
+// not the proof of the deployment. The proof of the overlay of the build of
+// a pull request runs against the pinned digest the deployment runs, and
+// the proof of the overlay of a publication runs against the digest of the
+// run before the pin is written.
+func TestImageWorkflowProvesTheOverlayOfTheDeployment(t *testing.T) {
+	document := readImageWorkflow(t)
+	build := document.Jobs["build"]
+	proof := ""
+	for _, step := range build.Steps {
+		if strings.Contains(step.Run, "overlay-check.py") {
+			proof = step.Run
+		}
+	}
+	assert.Contains(t, proof, "deploy/bifrost-rollout/overlay-check.py",
+		"the build does not prove the overlay of the deployment")
+	assert.Contains(t, proof, "deploy/bifrost-image.env",
+		"the proof of the overlay does not run against the pinned digest")
+
+	publish := document.Jobs["publish"]
+	overlay := -1
+	pin := -1
+	for position, step := range publish.Steps {
+		if strings.Contains(step.Run, "overlay-check.py") {
+			overlay = position
+		}
+		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
+			pin = position
+		}
+	}
+	require.NotEqual(t, -1, overlay, "the publication does not prove the overlay")
+	require.NotEqual(t, -1, pin, "the publication does not write the pin")
+	assert.Less(t, overlay, pin,
+		"the pin is written before the proof of the overlay of the digest")
+	for _, step := range publish.Steps {
+		if strings.Contains(step.Run, "overlay-check.py") {
+			assert.Contains(t, step.Run, "steps.digest.outputs.image",
+				"the overlay is proved against something else than the digest of the run")
+		}
+	}
+}
+
+// The proof of the overlay needs no credential of a provider and no
+// deploy/.env: it proves the overlay of the deployment in a project of its
+// own, with a double as the provider, so the proof cannot read the secret
+// of a real account and cannot be moved off the machine by a file of the
+// environment of the deployment.
+func TestTheProofOfTheOverlayNeedsNoCredentialAndNoEnvFile(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("bifrost-rollout", "overlay-check.py"))
+	require.NoError(t, err, "read the proof of the overlay")
+	proof := string(raw)
+	assert.NotContains(t, proof, `"deploy/.env"`,
+		"the proof of the overlay reads the environment of the deployment")
+	assert.Contains(t, proof, `os.path.join(self.work, ".env")`,
+		"the proof of the overlay does not write an environment of its own")
+	assert.NotContains(t, proof, "os.environ[\"COMMAND_CODE_API_KEY\"]",
+		"the proof of the overlay reads a credential of a provider from the environment")
+}
+
+// The committed evidence is the proof of a green run: every check of it is
+// true. A fixture that holds a failed check is the proof of a broken image.
+func TestTheCommittedEvidenceHoldsOnlyPassedChecks(t *testing.T) {
+	for _, fixture := range []string{
+		"e2e-image-summary.json",
+		"cancellation-summary.json",
+		"overlay-summary.json",
+	} {
+		path := filepath.Join("..", "docs", "fixtures", "bifrost", fixture)
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err, "read the fixture %s", fixture)
+		var summary struct {
+			Status string          `json:"status"`
+			Checks map[string]bool `json:"checks"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &summary), "parse the fixture %s", fixture)
+		assert.Equal(t, "passed", summary.Status,
+			"the fixture %s does not describe a passed run", fixture)
+		require.NotEmpty(t, summary.Checks, "the fixture %s holds no check", fixture)
+		for check, verdict := range summary.Checks {
+			assert.True(t, verdict, "the fixture %s holds the failed check %q", fixture, check)
+		}
 	}
 }

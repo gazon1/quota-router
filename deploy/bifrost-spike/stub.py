@@ -298,4 +298,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("STUB_PORT", "19090"))
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    # The address of the double is the loopback of the host by default. A
+    # double that runs in a container of a deployment is reached by the name
+    # of the service, so it has to listen on every address of the container.
+    host = os.environ.get("STUB_HOST", "127.0.0.1")
+    ThreadingHTTPServer((host, port), Handler).serve_forever()

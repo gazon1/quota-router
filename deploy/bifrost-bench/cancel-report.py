@@ -90,6 +90,16 @@ def main():
         "status": "passed" if not failed else "failed",
         "verdict": "GO" if not failed else "NO-GO",
         "failed_conditions": failed,
+        # The summary is the part of the report that does not change from one
+        # run to the next: the committed fixture is compared with it, so a
+        # proof that lost a condition fails the job.
+        "summary": {
+            "status": "passed" if not failed else "failed",
+            "verdict": "GO" if not failed else "NO-GO",
+            "checks": {"%s: %s" % (case, condition): ok
+                       for case, entry in checks.items()
+                       for condition, ok in entry.items()},
+        },
         "gate": "a cancelled request leaves no open upstream request",
         "conditions": checks,
         "image": os.environ.get("CANCEL_IMAGE", ""),

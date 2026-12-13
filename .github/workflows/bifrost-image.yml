@@ -26,6 +26,9 @@ on:
   pull_request:
     paths:
       - deploy/bifrost-spike/**
+      - deploy/bifrost-bench/**
+      - deploy/bifrost-rollout/**
+      - docs/fixtures/bifrost/**
       - deploy/bifrost-config.json
       - deploy/bifrost-config.source.yaml
       # The configuration of the gateway is generated: the generator and the
@@ -144,14 +147,52 @@ jobs:
         # The build itself runs the tests of the embedded hook, so a hook
         # that does not compile or does not pass fails the build. The script
         # proves the rest of what the image promises: a static binary, the
-        # real UI and a gateway that serves the contract of the deployment.
-        # The same script proves the published digest, so the two paths
-        # cannot drift apart.
-        run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
+        # real UI and a gateway that serves the contract of the deployment,
+        # the stream that arrives event by event, the burst of concurrent
+        # requests, the bounded shutdown and the cancellation. The script is
+        # the single entry point of the proof, and the same script proves the
+        # published digest, so the two paths cannot drift apart.
+        run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json cancellation-report.json
+      - name: The reports of this run match the committed evidence
+        # The committed fixture must describe the results this run produced.
+        # A stale fixture is a failure, not a proof, and CI never rewrites
+        # it. Only the summary of a report is compared: it holds the checks
+        # and their verdict, and not the ports and the moments of the run.
+        run: |
+          set -eu
+          jq -S '.summary' e2e-report.json > /tmp/e2e-summary.json
+          diff -u docs/fixtures/bifrost/e2e-image-summary.json /tmp/e2e-summary.json
+          jq -S '.summary' cancellation-report.json > /tmp/cancellation-summary.json
+          diff -u docs/fixtures/bifrost/cancellation-summary.json /tmp/cancellation-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-e2e-report
           path: e2e-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-cancellation-report
+          path: cancellation-report.json
+          if-no-files-found: error
+      - name: The overlay of the deployment passes the proof
+        # The overlay is proved against the pinned digest of the deployment
+        # and not against the build of this run: the evidence belongs to the
+        # artifact the deployment runs. The proof needs no credential of a
+        # provider and no deploy/.env.
+        run: |
+          set -eu
+          image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
+          test -n "$image"
+          python3 deploy/bifrost-rollout/overlay-check.py "$image" --report overlay-report.json
+      - name: The report of the overlay matches the committed evidence
+        run: |
+          set -eu
+          jq -S '.summary' overlay-report.json > /tmp/overlay-summary.json
+          diff -u docs/fixtures/bifrost/overlay-summary.json /tmp/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-overlay-report
+          path: overlay-report.json
           if-no-files-found: error
 
   publish:
@@ -266,11 +307,40 @@ jobs:
         # refusal of a request without a decision, the dispatch of a request
         # with a decision and the arrival of the usage event. The pin is
         # written only after this proof passed for this digest.
-        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
+        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json cancellation-report.json
+      - name: The reports of the published digest match the committed evidence
+        run: |
+          set -eu
+          jq -S '.summary' e2e-report.json > /tmp/e2e-summary.json
+          diff -u docs/fixtures/bifrost/e2e-image-summary.json /tmp/e2e-summary.json
+          jq -S '.summary' cancellation-report.json > /tmp/cancellation-summary.json
+          diff -u docs/fixtures/bifrost/cancellation-summary.json /tmp/cancellation-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report
           path: e2e-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-cancellation-report
+          path: cancellation-report.json
+          if-no-files-found: error
+      - name: The overlay of the deployment passes the proof
+        # The overlay is proved against the artifact of this build before the
+        # pin is written: a digest that the overlay does not pass never
+        # reaches the deployment.
+        run: |
+          set -eu
+          python3 deploy/bifrost-rollout/overlay-check.py "${{ steps.digest.outputs.image }}" --report overlay-report.json
+      - name: The report of the overlay matches the committed evidence
+        run: |
+          set -eu
+          jq -S '.summary' overlay-report.json > /tmp/overlay-summary.json
+          diff -u docs/fixtures/bifrost/overlay-summary.json /tmp/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-overlay-report
+          path: overlay-report.json
           if-no-files-found: error
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry

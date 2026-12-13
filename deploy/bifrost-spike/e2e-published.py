@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,6 +43,10 @@ CONTROLLER_TOKEN = "e2e-controller-token"
 DECISION = "dec-real"
 SESSION = "sess-real"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
+# The size of a burst of the concurrency proof: eight requests at a time,
+# in two rounds.
+CONCURRENCY = 8
+ROUNDS = 2
 
 
 def free_port():
@@ -83,6 +88,8 @@ class Proof:
         self.work = tempfile.mkdtemp(prefix="bifrost-e2e-")
         self.container = "bifrost-e2e-%d" % os.getpid()
         self.stub = None
+        self.gateway = ""
+        self.stub_port = 0
 
     def check(self, name, ok, detail):
         self.checks.append({"check": name, "ok": bool(ok), "detail": detail})
@@ -125,6 +132,21 @@ class Proof:
         if result.returncode != 0:
             return []
         return [name for name in result.stdout.split() if name.startswith("event-")]
+
+    def spool_events_on_the_volume(self):
+        """List the pending events of the spool from the host.
+
+        A stopped container cannot be asked, and the events of a stopped
+        gateway are exactly the ones the proof is about: the volume of the
+        run is the bind mount of the data directory of the gateway, so the
+        host reads the same files the container reads.
+        """
+        directory = os.path.join(self.work, "usage-outbox")
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return []
+        return sorted(name for name in names if name.startswith("event-"))
 
     def spool_records(self):
         """List the records of the spool from inside the container.
@@ -229,6 +251,7 @@ class Proof:
     def run(self):
         stub_port = free_port()
         gateway_port = free_port()
+        self.stub_port = stub_port
         document = self.config(stub_port)
 
         # The generated configuration is the one of the deployment: the proof
@@ -285,6 +308,7 @@ class Proof:
         os.chmod(self.work, 0o777)
 
         gateway = "http://127.0.0.1:%d" % gateway_port
+        self.gateway = gateway
         healthy = wait_for(gateway + "/health")
         self.check("gateway: the health check answers", healthy, gateway + "/health")
         if not healthy:
@@ -412,13 +436,360 @@ class Proof:
         spool = self.wait_for_spool(after=restarted_at)
         self.check_spool(" after the delivery", spool)
 
+        # The properties of the image that the deployment depends on: the
+        # answer arrives event by event, a burst of requests keeps its own
+        # identity and a stop of the gateway keeps the events of the volume.
+        self.case_streaming()
+        self.case_concurrency()
+        self.case_shutdown()
+
         return all(entry["ok"] for entry in self.checks)
+
+    # The state of the upstream double: the calls it got, the decisions it
+    # consumed, the attempts it admitted and the usage events it recorded.
+    def stub_state(self):
+        status, body = http("GET", "http://127.0.0.1:%d/state" % self.stub_port)
+        if status != 200:
+            return {}
+        try:
+            return json.loads(body)
+        except ValueError:
+            return {}
+
+    def reset_stub(self):
+        http("POST", "http://127.0.0.1:%d/reset" % self.stub_port, {})
+
+    def wait_for_usage(self, count, timeout=90):
+        """Wait until the upstream double holds the number of usage events."""
+        deadline = time.time() + timeout
+        events = []
+        while time.time() < deadline:
+            events = self.stub_state().get("usage") or []
+            if len(events) >= count:
+                return events
+            time.sleep(1)
+        return events
+
+    def stream_request(self, decision, session, model=MODEL, progress=None):
+        """Read one streaming answer of the gateway, event by event.
+
+        The answer is read with the parser of the standard library, one byte
+        at a time, so the moment of every event is the moment it reached the
+        client and not the moment the whole body was there.
+        """
+        payload = {"model": model, "messages": [{"role": "user", "content": "ping"}],
+                   "stream": True, "max_tokens": 16}
+        request = urllib.request.Request(self.gateway + "/v1/chat/completions",
+                                         data=json.dumps(payload).encode(), method="POST")
+        request.add_header("Content-Type", "application/json")
+        request.add_header("x-bf-vk", VIRTUAL_KEY)
+        request.add_header("x-qr-did", decision)
+        request.add_header("x-qr-sid", session)
+        started = time.monotonic()
+        moments = []
+        terminal = False
+        body = b""
+        with urllib.request.urlopen(request, timeout=120) as response:
+            status = response.status
+            while True:
+                piece = response.read(1)
+                if not piece:
+                    break
+                body += piece
+                while b"\n\n" in body:
+                    frame, body = body.split(b"\n\n", 1)
+                    data = frame.strip()
+                    if not data.startswith(b"data:"):
+                        continue
+                    data = data[len("data:"):].strip()
+                    if data == b"[DONE]":
+                        terminal = True
+                        continue
+                    moments.append(round((time.monotonic() - started) * 1000, 1))
+                    if progress is not None and len(moments) == 1:
+                        # The caller of the proof learns that the stream is
+                        # really in flight, and not only that it was started.
+                        progress["first_event_ms"] = moments[0]
+        return {
+            "status": status,
+            "events": len(moments),
+            "first_event_ms": moments[0] if moments else None,
+            "last_event_ms": moments[-1] if moments else None,
+            "terminal_event": terminal,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+        }
+
+    def stream_and_record(self, decision, session, sink):
+        """One request of a burst, and what it ended up with."""
+        try:
+            sink[(decision, session)] = self.stream_request(decision, session)
+        except Exception as error:  # noqa: BLE001 - the report records the failure
+            sink[(decision, session)] = {"status": 0, "events": 0, "terminal_event": False,
+                                         "error": "%s: %s" % (type(error).__name__, error)}
+
+    def stream_and_record_progress(self, decision, session, sink, progress):
+        """One streaming request whose first event the proof waits for."""
+        try:
+            sink[(decision, session)] = self.stream_request(decision, session, progress=progress)
+        except Exception as error:  # noqa: BLE001 - the report records the failure
+            sink[(decision, session)] = {"status": 0, "events": 0, "terminal_event": False,
+                                         "error": "%s: %s" % (type(error).__name__, error)}
+
+    def cancel_request(self, decision, session, sink):
+        """One request of a burst that goes away in the middle of its stream.
+
+        The client of the cancellation is the one of the bench: the proof
+        does not write a second cancellation harness.
+        """
+        command = [sys.executable, os.path.join(REPO, "deploy", "bifrost-bench", "cancel-client.py"),
+                   self.gateway + "/v1/chat/completions", decision, session, "mid", MODEL]
+        # The client of the cancellation authenticates itself the way a
+        # client of the deployment does: a gateway that refuses a caller
+        # without the virtual key never reaches the provider, and the proof
+        # would measure a refusal instead of a cancellation.
+        result = subprocess.run(command, capture_output=True, text=True,
+                                env=dict(os.environ, BIFROST_VIRTUAL_KEY=VIRTUAL_KEY))
+        try:
+            sink[(decision, session)] = json.loads(result.stdout)
+        except ValueError:
+            sink[(decision, session)] = {"status": 0, "error": result.stderr.strip()[:200]}
+
+    def request_and_record(self, decision, session, sink):
+        """One request of a burst that is not allowed to reach a provider."""
+        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
+        status, _ = http("POST", self.gateway + "/v1/chat/completions", payload,
+                         {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session})
+        # The answer of a negative case is kept apart from the answer of the
+        # request of the burst that carries the same decision: a consumed
+        # decision is refused, and the request that used it first was
+        # served.
+        sink[("refused", decision, session)] = {"status": status}
+
+    def case_streaming(self):
+        """The answer of the gateway reaches the client event by event.
+
+        The upstream double produces its events over two seconds, so a body
+        that arrives at once and a body that arrives event by event are not
+        the same thing, and the proof tells them apart.
+        """
+        self.reset_stub()
+        result = self.stream_request("dec-mstream", "sess-mstream")
+        gap = None
+        if result["first_event_ms"] is not None and result["last_event_ms"] is not None:
+            gap = result["last_event_ms"] - result["first_event_ms"]
+        self.check("stream: the request is served", result["status"] == 200,
+                   "status %d" % result["status"])
+        self.check("stream: the answer carries more than one event", result["events"] > 1,
+                   "%d events" % result["events"])
+        self.check("stream: the terminal event reaches the client", result["terminal_event"],
+                   "terminal event")
+        self.check("stream: the first event reaches the client before the last one is produced",
+                   gap is not None and gap > 500,
+                   "%s ms between the first and the last event" % gap)
+
+    def case_concurrency(self):
+        """A burst of concurrent managed requests keeps its own identity.
+
+        Every request of the burst carries a decision of its own, and every
+        decision is consumed once: the requests of a burst cannot exchange
+        their decisions, their attempts or their usage events.
+        """
+        self.reset_stub()
+        rounds = []
+        for round_no in range(ROUNDS):
+            names = []
+            for index in range(CONCURRENCY):
+                name = "mc%d%d" % (round_no, index)
+                names.append(("dec-m" + name, "sess-m" + name))
+            rounds.append(names)
+
+        refused = []
+        cancelled = []
+        # The answer of every request of the burst, whatever the round it
+        # belongs to: the proof looks at the whole burst and not only at the
+        # last round of it.
+        answers = {}
+        for round_no, names in enumerate(rounds):
+            sink = {}
+            threads = []
+            for index, (decision, session) in enumerate(names):
+                if round_no == ROUNDS - 1 and index == CONCURRENCY - 1:
+                    # The last request of the last round goes away in the
+                    # middle of its stream: the cancellation of one request
+                    # must not touch the others of the burst.
+                    cancelled.append((decision, session))
+                    threads.append(threading.Thread(target=self.cancel_request,
+                                                     args=(decision, session, sink)))
+                    continue
+                threads.append(threading.Thread(target=self.stream_and_record,
+                                                 args=(decision, session, sink)))
+            if round_no == ROUNDS - 1:
+                # The negative cases of the burst: a decision the Controller
+                # does not know, a decision that is already consumed and a
+                # decision of another session.
+                refused = [
+                    ("dec-foreign", "sess-foreign"),
+                    (rounds[0][0][0], rounds[0][0][1]),
+                    (names[1][0], "sess-another-session"),
+                ]
+                for decision, session in refused:
+                    threads.append(threading.Thread(target=self.request_and_record,
+                                                     args=(decision, session, sink)))
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(180)
+            answers.update(sink)
+
+        expected = CONCURRENCY * ROUNDS
+        # The usage events of a burst arrive after the requests that caused
+        # them: the proof waits for them instead of reading the state of a
+        # moment that is too early.
+        self.wait_for_usage(expected)
+        state = self.stub_state()
+        calls = state.get("calls") or []
+        usage = state.get("usage") or []
+        admits = state.get("admits") or []
+        identities = {(event.get("request_id"), event.get("attempt")) for event in usage}
+        served = {}
+        for event in usage:
+            served.setdefault(event.get("decision_id"), []).append(event)
+
+        self.check("concurrency: every request reached the provider exactly once",
+                   len(calls) == expected, "%d provider calls" % len(calls))
+        self.check("concurrency: every request produced exactly one usage event",
+                   len(usage) == expected, "%d usage events" % len(usage))
+        self.check("concurrency: the usage events carry distinct identities",
+                   len(identities) == expected, "%d distinct identities" % len(identities))
+        self.check("concurrency: every attempt was admitted once",
+                   len(admits) == expected, "%d admissions" % len(admits))
+        self.check("concurrency: every decision of the burst was accounted once",
+                   len(served) == expected and all(len(events) == 1 for events in served.values()),
+                   "%d accounted decisions" % len(served))
+        self.check("concurrency: the foreign, the consumed and the mismatched decision were refused",
+                   len(refused) == 3 and all(
+                       (answers.get(("refused",) + entry) or {}).get("status") not in (200, 0)
+                       for entry in refused),
+                   "%s" % [((answers.get(("refused",) + entry) or {}).get("status")) for entry in refused])
+        # The cancellation of one request does not change the outcome of the
+        # others: every other request of the burst was served and accounted.
+        cancelled_id = cancelled[0][0] if cancelled else ""
+        outcomes = {}
+        for decision, events in served.items():
+            for event in events:
+                outcomes[str(event.get("outcome"))] = outcomes.get(str(event.get("outcome")), 0) + 1
+        self.check("concurrency: the cancelled request was accounted once",
+                   len(served.get(cancelled_id) or []) == 1,
+                   "%s / %s" % (served.get(cancelled_id), answers.get(cancelled[0] if cancelled else None)))
+        self.check("concurrency: every other request of the burst was accounted once",
+                   len([decision for decision in served if decision != cancelled_id]) == expected - 1,
+                   "%s" % outcomes)
+        # Every request of the burst but the cancelled one is served: the
+        # cancellation of one request leaves the other requests alone, and
+        # they are not merely accounted, they are answered.
+        others = [entry for names in rounds for entry in names if entry not in cancelled]
+        answered = [answers.get(entry) or {} for entry in others]
+        self.check("concurrency: every other request of the burst was served",
+                   len(others) == expected - 1 and all(
+                       entry.get("status") == 200 and (entry.get("events") or 0) > 0
+                       for entry in answered),
+                   "%s" % [entry.get("status") for entry in answered])
+
+    def case_shutdown(self):
+        """The gateway stops inside the grace period and keeps the events.
+
+        The Controller refuses the usage of this round, so the events of the
+        attempts stay on the volume. A stream is in flight when the container
+        is stopped: the client of the stream must not hang, and the events
+        that were not delivered have to be delivered after the restart.
+        """
+        self.reset_stub()
+        http("POST", "http://127.0.0.1:%d/control" % self.stub_port, {"usage_status": 503})
+        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
+        status, _ = http("POST", self.gateway + "/v1/chat/completions", payload,
+                         {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": "dec-mstop", "x-qr-sid": "sess-mstop"})
+        self.check("shutdown: the request before the stop is served", status == 200,
+                   "status %d" % status)
+
+        sink = {}
+        progress = {}
+        thread = threading.Thread(target=self.stream_and_record_progress,
+                                   args=("dec-mstopstream", "sess-mstopstream", sink, progress))
+        thread.start()
+        # The stream is in flight when the container is stopped: the proof
+        # waits for the first event of the stream instead of sleeping and
+        # hoping that the request was already there.
+        deadline = time.time() + 60
+        while time.time() < deadline and not progress.get("first_event_ms"):
+            time.sleep(0.2)
+        self.check("shutdown: the stream is in flight when the container is stopped",
+                   bool(progress.get("first_event_ms")),
+                   "first event %s ms" % progress.get("first_event_ms"))
+
+        started = time.monotonic()
+        stop = subprocess.run(["docker", "stop", "--timeout", "60", self.container],
+                              capture_output=True, text=True)
+        elapsed = time.monotonic() - started
+        self.check("shutdown: the container stops inside the grace period",
+                   stop.returncode == 0 and elapsed < 60, "%.1f s" % elapsed)
+        state = subprocess.run(["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}",
+                                 self.container], capture_output=True, text=True).stdout.strip()
+        self.check("shutdown: the container exited", state.startswith("exited"), state)
+
+        # The client of the stream in flight must not hang: the answer was
+        # drained or the connection ended, and one of the two is enough for
+        # the caller. A client that waits for an answer that will never come
+        # is a broken shutdown.
+        thread.join(60)
+        hung = thread.is_alive()
+        result = sink.get(("dec-mstopstream", "sess-mstopstream")) or {}
+        self.check("shutdown: the client of the stream in flight ends without hanging",
+                   not hung, "%s" % ("the client is still waiting" if hung else result))
+        drained = bool(result.get("terminal_event"))
+        clean = not result.get("error") and int(result.get("events") or 0) > 0
+        self.check("shutdown: the stream in flight was drained or ended cleanly",
+                   drained or clean, "%s" % result)
+
+        # The events of the volume survive the stop of the gateway: they are
+        # the events of the attempts the Controller did not accept, and they
+        # are the ones the restart has to deliver.
+        pending = len(self.spool_events_on_the_volume())
+        self.check("shutdown: the undelivered events are on the volume", pending >= 1,
+                   "%d event files" % pending)
+
+        started = int(time.time())
+        subprocess.run(["docker", "start", self.container], capture_output=True, text=True)
+        healthy = wait_for(self.gateway + "/health")
+        self.check("shutdown: the gateway starts again", healthy, "health after the restart")
+        spool = self.wait_for_spool(after=started)
+        self.check("shutdown: the undelivered events wait on the volume",
+                   (spool.get("pending") or 0) == pending, "pending %r" % spool.get("pending"))
+
+        http("POST", "http://127.0.0.1:%d/control" % self.stub_port, {"usage_status": 0})
+        delivered = []
+        deadline = time.time() + 120
+        while time.time() < deadline and len(delivered) < pending:
+            delivered = self.stub_state().get("usage") or []
+            if not delivered:
+                time.sleep(2)
+        self.check("shutdown: every undelivered event is delivered after the restart",
+                   len(delivered) == pending, "%d usage events of %d" % (len(delivered), pending))
+        records = self.spool_records()
+        self.check("shutdown: the spool holds no record after the delivery", not records,
+                   ", ".join(records))
 
     def write_report(self):
         report = {
             "image": self.image,
             "checks": self.checks,
             "status": "passed" if all(entry["ok"] for entry in self.checks) else "failed",
+            # The summary is the part of the report that does not change from
+            # one run to the next: the committed fixture is compared with it,
+            # so a proof that lost a check fails the job.
+            "summary": {
+                "status": "passed" if all(entry["ok"] for entry in self.checks) else "failed",
+                "checks": {entry["check"]: entry["ok"] for entry in self.checks},
+            },
         }
         if self.report_path:
             os.makedirs(os.path.dirname(os.path.abspath(self.report_path)), exist_ok=True)
