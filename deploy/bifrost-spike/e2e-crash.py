@@ -56,11 +56,12 @@ from harness import (  # noqa: E402 - the module of the proof sits next to it
     describe_provider_call,
     describe_usage_event,
     docker,
-    free_port,
     HttpClient,
+    Ports,
     remove_work,
     stop_process,
     validate_spool_status,
+    with_a_port,
 )
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -83,8 +84,9 @@ class Proof:
         self.container = ""
         self.containers = []
         self.stub = None
-        self.stub_port = free_port()
-        self.gateway_port = free_port()
+        self.ports = Ports()
+        self.stub_port = 0
+        self.gateway_port = 0
         self.client = HttpClient()
 
     def check(self, name, ok, detail):
@@ -98,9 +100,10 @@ class Proof:
         """Remove what the proof left behind and report what it could not remove."""
         for container in self.containers:
             _stdout, error = docker(["rm", "-f", container])
-            if error:
+            if error and "No such container" not in error:
                 self.problem("the container %s was not removed: %s" % (container, error))
         stop_process(self.stub, self.problem)
+        self.ports.release_all()
         remove_work(self.work)
         self.client.close()
 
@@ -153,16 +156,67 @@ class Proof:
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=DOCKER_RUN_TIMEOUT)
         except subprocess.TimeoutExpired:
-            self.check("gateway: the container starts", False, "docker run did not finish")
-            return False
+            return False, "docker run did not finish"
         except OSError as err:
-            self.check("gateway: the container starts", False, "docker run failed: %s" % err)
-            return False
+            return False, "docker run failed: %s" % err
         if result.returncode != 0:
-            self.check("gateway: the container starts", False, result.stderr.strip()[:300])
-            return False
+            return False, result.stderr.strip()[:300]
         os.chmod(work, 0o777)
-        return True
+        return True, "the container started"
+
+    def container_runs(self):
+        """Tell whether the container of the gateway runs.
+
+        A container that started is not a gateway that lives: a gateway
+        that cannot bind its port stops right away, and a proof that
+        goes on with such a container measures nothing.
+        """
+        stdout, error = docker(["inspect", "--format", "{{.State.Running}}", self.container])
+        if error:
+            return False
+        return stdout.strip() == "true"
+
+    def remove_container(self):
+        """Remove the container of the case and forget it.
+
+        The container of a case is removed twice at most: once when the
+        case replaces it and once at the end of the proof. A container
+        that is not there any more is not a failure of the proof.
+        """
+        name = self.container
+        if not name:
+            return
+        _stdout, error = docker(["rm", "-f", name])
+        if error and "No such container" not in error:
+            self.problem("the container %s was not removed: %s" % (name, error))
+
+    def start_gateway(self, work, crash_point=""):
+        """Start the gateway on a port of its own and prove that it listens.
+
+        A container that starts is not a gateway that listens: the port
+        can be taken in the window between the release of the reservation
+        and the bind of the gateway, and the gateway dies then. The proof
+        proves that the container runs and that the gateway answers on
+        the port it was given, and it tries another port when it does not.
+        """
+        def attempt(port):
+            self.gateway_port = port
+            started, detail = self.start_container(work, crash_point)
+            if not started:
+                return False, detail
+            if not self.container_runs():
+                return False, "the container of the gateway stopped right after the start"
+            if not self.wait_for_gateway():
+                return False, "the gateway did not answer on the port %d" % port
+            return True, "the gateway answers on the port %d" % port
+
+        def cleanup():
+            self.remove_container()
+
+        port, ok, detail = with_a_port(self.ports, attempt, cleanup=cleanup)
+        if ok:
+            self.gateway_port = port
+        return ok, detail
 
     def logs(self):
         # Only the tail of the log is read: the log of a gateway of a CI
@@ -442,7 +496,7 @@ class Proof:
         """Wait until the gateway of the run answers its health check."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            status, _body, _error = self.client.request("GET", self.gateway_url() + "/health", timeout=5)
+            status, _body, _error = self.client.request("GET", self.gateway_url() + "/health")
             if status == 200:
                 return True
             time.sleep(1)
@@ -466,7 +520,6 @@ class Proof:
         # and two gateways cannot listen on the same port.
         self.container = "bifrost-crash-%d-%s" % (os.getpid(), name)
         self.containers.append(self.container)
-        self.gateway_port = free_port()
         self.config(work)
         status, _body, error = self.client.request("POST", self.stub_url("/reset"), {})
         if error or status != 200:
@@ -481,11 +534,8 @@ class Proof:
                            error or "the control of the double answered the status %d" % status)
                 return None
 
-        if not self.start_container(work, crash_point):
-            return None
-        healthy = self.wait_for_gateway()
-        if not self.check("gateway: the gateway answers before the crash", healthy,
-                          self.gateway_url() + "/health"):
+        started, detail = self.start_gateway(work, crash_point)
+        if not self.check("gateway: the gateway answers before the crash", started, detail):
             return None
 
         thread = self.send_request(decision, session)
@@ -512,16 +562,9 @@ class Proof:
 
         # The gateway starts again without the seam: the restart of a real
         # deployment has no crash point in its environment.
-        _stdout, error = docker(["rm", "-f", self.container])
-        if error:
-            self.check("gateway: the container of the crash is removed", False, error)
-            return None
-        if not self.start_container(work):
-            return None
-        healthy = self.wait_for_gateway()
-        self.check("gateway: the gateway answers after the crash", healthy,
-                   self.gateway_url() + "/health")
-        if not healthy:
+        self.remove_container()
+        started, detail = self.start_gateway(work)
+        if not self.check("gateway: the gateway answers after the crash", started, detail):
             return None
         spool = self.wait_for_spool()
         if expected is None:
@@ -550,14 +593,7 @@ class Proof:
         }
 
     def run(self):
-        self.stub = subprocess.Popen(
-            [sys.executable, STUB],
-            env=dict(os.environ, STUB_PORT=str(self.stub_port)),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if not self.wait_for_stub():
-            self.check("stub: the double of the Controller answers", False, "no answer")
+        if not self.start_stub():
             return False
 
         self.crash_before_the_dispatch()
@@ -566,10 +602,46 @@ class Proof:
         self.crash_while_the_controller_is_away()
         return self.recorder.ok
 
+    def start_stub(self):
+        """Start the double of the Controller on a port of its own.
+
+        The double binds the port itself, so the port is free before it
+        starts and the proof proves that it answers on it. A port that
+        was taken in between is a conflict and not a proof: the attempt
+        fails, the double is stopped and the next port is tried.
+        """
+        def attempt(port):
+            self.stub_port = port
+            process = subprocess.Popen(
+                [sys.executable, STUB],
+                env=dict(os.environ, STUB_PORT=str(port)),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.stub = process
+            if not self.wait_for_stub():
+                return False, "the double of the Controller did not answer on the port %d" % port
+            return True, "the double of the Controller answers on the port %d" % port
+
+        def cleanup():
+            stop_process(self.stub, self.problem)
+            self.stub = None
+
+        port, ok, detail = with_a_port(self.ports, attempt, cleanup=cleanup)
+        if ok:
+            self.stub_port = port
+        else:
+            self.check("stub: the double of the Controller answers", False, detail)
+        return ok
+
     def wait_for_stub(self, timeout=60):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            status, _body, _error = self.client.request("GET", self.stub_url("/state"), timeout=5)
+            if self.stub is not None and self.stub.poll() is not None:
+                # The double stopped: it could not bind its port, and no
+                # answer will ever come from it.
+                return False
+            status, _body, _error = self.client.request("GET", self.stub_url("/state"))
             if status == 200:
                 return True
             time.sleep(1)

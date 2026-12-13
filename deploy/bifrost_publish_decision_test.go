@@ -58,6 +58,7 @@ func TestTheListOfTheInputsHoldsEveryInputOfTheBuild(t *testing.T) {
 	// The inputs that the build cannot do without.
 	for _, want := range []string{
 		"deploy/bifrost-spike/bifrost-source.lock",
+		"deploy/bifrost-spike/checkout-upstream.sh",
 		"deploy/bifrost-spike/Dockerfile.embedded",
 		"deploy/bifrost-spike/embedded",
 		"deploy/bifrost-config.json",
@@ -82,9 +83,34 @@ func TestTheListOfTheInputsHoldsEveryInputOfTheBuild(t *testing.T) {
 	}
 	assert.NotZero(t, copied, "the build copies no source of the hook: the check is empty")
 
+	// The script that takes the upstream source out of its repository
+	// prepares the context of the build: it decides which commit is built
+	// and it proves that the checkout is the pinned one. A change of it can
+	// change the source that is built, so the list has to hold it.
+	document := readImageWorkflow(t)
+	for _, name := range []string{"build", "reproducible", "publish"} {
+		job, ok := document.Jobs[name]
+		require.True(t, ok, "the workflow has no %s job", name)
+		found := false
+		for _, step := range job.Steps {
+			if !strings.Contains(step.Run, "checkout-upstream.sh") {
+				continue
+			}
+			found = true
+			for _, field := range strings.Fields(step.Run) {
+				if !strings.HasSuffix(field, "checkout-upstream.sh") {
+					continue
+				}
+				assert.True(t, coversInput(inputs, field),
+					"the %s job takes the upstream source with %s and the list of the inputs does not hold it",
+					name, field)
+			}
+		}
+		assert.True(t, found, "the %s job does not take the upstream source", name)
+	}
+
 	// The parameters of the build live in the workflow: the file of the
 	// build and the context of the hook sources are named there.
-	document := readImageWorkflow(t)
 	for _, name := range []string{"build", "publish"} {
 		job, ok := document.Jobs[name]
 		require.True(t, ok, "the workflow has no %s job", name)
@@ -152,6 +178,91 @@ func TestThePublicationPublishesWhenTheComparisonOfTheInputsFails(t *testing.T) 
 	result, err := command.CombinedOutput()
 	require.NoError(t, err, "the decision of the publication failed: %s", result)
 	assert.Equal(t, "publish=true", readGateOutput(t, output))
+}
+
+// The decision follows the inputs of the image: a change of one of them
+// publishes, and a change of a file that the build never reads publishes
+// nothing. The list of the inputs is a file of the repository, so the
+// cases of this test are the files of the repository and not a description
+// of them.
+func TestThePublicationFollowsTheInputsOfTheImage(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  map[string]string
+		publish string
+	}{
+		{
+			name:    "the pinned upstream source changes",
+			change:  map[string]string{"deploy/bifrost-spike/bifrost-source.lock": "commit=other\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the checkout of the upstream source changes",
+			change:  map[string]string{"deploy/bifrost-spike/checkout-upstream.sh": "#!/usr/bin/env bash\n# another checkout\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the build changes",
+			change:  map[string]string{"deploy/bifrost-spike/Dockerfile.embedded": "# another build\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the sources of the hook change",
+			change:  map[string]string{"deploy/bifrost-spike/embedded/quota_decision/plugin.go": "package quota_decision\n\n// a change\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the patch of the hook changes",
+			change:  map[string]string{"deploy/bifrost-spike/embedded/plugins.patch": "--- another patch\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the configuration of the proof changes",
+			change:  map[string]string{"deploy/bifrost-config.json": "{\"another\": true}\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the parameters of the build change",
+			change:  map[string]string{".github/workflows/bifrost-image.yml": "name: Bifrost image\n\non: push\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the list of the inputs changes",
+			change:  map[string]string{"deploy/bifrost-spike/image-inputs.txt": "# a change of the list\n"},
+			publish: "publish=true",
+		},
+		{
+			name:    "the documentation changes",
+			change:  map[string]string{"docs/bifrost-rollout.md": "a line of the runbook\n"},
+			publish: "publish=false",
+		},
+		{
+			name:    "the tests of the repository change",
+			change:  map[string]string{"deploy/bifrost_publish_decision_test.go": "package deploy\n"},
+			publish: "publish=false",
+		},
+		{
+			name:    "the scripts of the publication change",
+			change:  map[string]string{"deploy/bifrost-spike/manifest-digest.py": "# another parser\n"},
+			publish: "publish=false",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repo := newSourcesRepository(t)
+			published := commitSourcesRepository(t, repo, map[string]string{})
+			writeSourceCommit(t, repo, published)
+			commitSourcesRepository(t, repo, testCase.change)
+
+			output := filepath.Join(t.TempDir(), "decision-output")
+			command := exec.Command("bash", filepath.Join(repo, "deploy", "bifrost-spike", "publish-decision.sh"))
+			command.Dir = repo
+			command.Env = append(os.Environ(), "GITHUB_OUTPUT="+output)
+			result, err := command.CombinedOutput()
+			require.NoError(t, err, "the decision of the publication failed: %s", result)
+			assert.Equal(t, testCase.publish, readGateOutput(t, output))
+		})
+	}
 }
 
 // The list of the inputs is an input of the publication itself: a change of

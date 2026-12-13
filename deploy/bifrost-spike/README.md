@@ -17,6 +17,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
 | `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
 | `harness.py` | The observations, the deadlines and the cleanup of the two proofs |
+| `test_harness.py` | The tests of the harness: every request is bounded in time, every port of a run is a port of that run |
 | `permission-answer.py` | Reads the answer of the permission probe, and nothing else |
 | `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
 | `check-reproducible.sh` | Two builds of one commit produce the same digest |
@@ -45,9 +46,11 @@ be read and proven instead of being described. The files fall into three
 groups, and the difference matters:
 
 - **The bytes of the image.** `bifrost-source.lock` pins the upstream
-  commit the gateway and the UI are built from, `Dockerfile.embedded` is the
-  build, and `embedded/` holds the hook sources the build copies into the
-  image. A change of one of them can change the bytes of the artifact.
+  commit the gateway and the UI are built from, `checkout-upstream.sh` is
+  the way that source is taken out of its repository and checked against
+  the lock file, `Dockerfile.embedded` is the build, and `embedded/` holds
+  the hook sources the build copies into the image. A change of one of them
+  can change the bytes of the artifact.
 - **The proof of the image.** `deploy/bifrost-config.json` is the
   configuration the gateway runs, and the proof of the published digest ran
   with it. A change of it does not change the bytes of the image, and it

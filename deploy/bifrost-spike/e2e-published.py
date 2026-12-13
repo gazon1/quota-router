@@ -43,12 +43,13 @@ from harness import (  # noqa: E402 - the module of the proof sits next to it
     Recorder,
     describe_usage_event,
     docker,
-    free_port,
     HttpClient,
+    Ports,
     remove_work,
     run_command,
     stop_process,
     validate_spool_status,
+    with_a_port,
 )
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,6 +78,7 @@ class Proof:
         self.work = tempfile.mkdtemp(prefix="bifrost-e2e-")
         self.container = "bifrost-e2e-%d" % os.getpid()
         self.stub = None
+        self.ports = Ports()
         self.stub_port = 0
         self.gateway_port = 0
         self.client = HttpClient()
@@ -90,9 +92,10 @@ class Proof:
     def cleanup(self):
         """Remove what the proof left behind and report what it could not remove."""
         _stdout, error = docker(["rm", "-f", self.container], timeout=DOCKER_TIMEOUT)
-        if error:
+        if error and "No such container" not in error:
             self.problem("the container %s was not removed: %s" % (self.container, error))
         stop_process(self.stub, self.problem)
+        self.ports.release_all()
         remove_work(self.work)
         self.client.close()
 
@@ -108,7 +111,7 @@ class Proof:
         """Wait until an endpoint of the run answers, or the deadline passes."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            status, _body, _error = self.client.request("GET", url, timeout=5)
+            status, _body, _error = self.client.request("GET", url)
             if status == 200:
                 return True
             time.sleep(1)
@@ -307,8 +310,8 @@ class Proof:
             json.dump(document, handle, indent=2)
         return document
 
-    def start_gateway(self):
-        """Start the gateway of the run and answer whether it started."""
+    def start_gateway(self, port):
+        """Start the gateway of the run on the port and answer whether it started."""
         command = [
             "docker", "run", "-d", "--name", self.container,
             # The gateway and the controller double of the run talk over the
@@ -316,7 +319,7 @@ class Proof:
             # the host and the addresses of the configuration are the ones of
             # the run.
             "--network", "host",
-            "-e", "APP_PORT=%d" % self.gateway_port,
+            "-e", "APP_PORT=%d" % port,
             "-e", "BIFROST_VIRTUAL_KEY=%s" % VIRTUAL_KEY,
             "-e", "QUOTA_ROUTER_TOKEN=%s" % CONTROLLER_TOKEN,
             "-e", "COMMANDCODE_API_KEY_A=stub-key",
@@ -328,9 +331,102 @@ class Proof:
             return False, error
         return True, stdout.strip()[:120]
 
+    def container_runs(self):
+        """Tell whether the container of the gateway runs.
+
+        A container that started is not a gateway that lives: a gateway
+        that cannot bind its port stops right away, and a proof that goes
+        on with such a container measures nothing.
+        """
+        stdout, error = docker(["inspect", "--format", "{{.State.Running}}", self.container])
+        if error:
+            return False
+        return stdout.strip() == "true"
+
+    def start_stub(self):
+        """Start the double of the Controller on a port of its own.
+
+        The double binds the port itself, so the port is free before it
+        starts and the proof proves that it answers on it. A port that
+        was taken in between is a conflict and not a proof: the attempt
+        fails, the double is stopped and the next port is tried.
+        """
+        def attempt(port):
+            self.stub_port = port
+            process = subprocess.Popen([sys.executable, STUB],
+                                       env=dict(os.environ, STUB_PORT=str(port)),
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.stub = process
+            if not self.wait_for_stub():
+                return False, "the double of the Controller did not answer on the port %d" % port
+            return True, "the double of the Controller answers on the port %d" % port
+
+        def cleanup():
+            stop_process(self.stub, self.problem)
+            self.stub = None
+
+        port, ok, detail = with_a_port(self.ports, attempt, cleanup=cleanup)
+        if ok:
+            self.stub_port = port
+        else:
+            self.check("stub: the controller double answers", False, detail)
+        return ok
+
+    def wait_for_stub(self, timeout=60):
+        """Wait until the double of the Controller answers its state.
+
+        A double that stopped will never answer: it could not bind its
+        port, and the proof waits for the state and not for a delay.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.stub is not None and self.stub.poll() is not None:
+                return False
+            status, _body, _error = self.client.request("GET", self.stub_url("/state"))
+            if status == 200:
+                return True
+            time.sleep(1)
+        return False
+
+    def start_gateway_on_a_port_of_its_own(self):
+        """Start the gateway on a port of its own and prove that it listens.
+
+        A container that starts is not a gateway that listens: the port
+        can be taken in the window between the release of the reservation
+        and the bind of the gateway, and the gateway dies then. The proof
+        proves that the container runs and that the gateway answers on
+        the port it was given, and it tries another port when it does not.
+        """
+        def attempt(port):
+            self.gateway_port = port
+            started, detail = self.start_gateway(port)
+            if not started:
+                return False, detail
+            if not self.container_runs():
+                return False, "the container of the gateway stopped right after the start"
+            if not self.wait_for(self.gateway_url() + "/health"):
+                return False, "the gateway did not answer on the port %d" % port
+            return True, "the gateway answers on the port %d" % port
+
+        def cleanup():
+            _stdout, error = docker(["rm", "-f", self.container], timeout=DOCKER_TIMEOUT)
+            if error and "No such container" not in error:
+                self.problem("the container %s was not removed: %s" % (self.container, error))
+
+        port, ok, detail = with_a_port(self.ports, attempt, cleanup=cleanup)
+        if ok:
+            self.gateway_port = port
+            self.check("gateway: the health check answers", True, detail)
+        else:
+            self.check("gateway: the gateway listens on a port of its own", False, detail)
+        return ok
+
     def run(self):
-        self.stub_port = free_port()
-        self.gateway_port = free_port()
+        # The double of the Controller comes first: the configuration of the
+        # run carries its address, and the address of the run is the port of
+        # the double.
+        if not self.start_stub():
+            return False
         document = self.config(self.stub_port)
 
         # The generated configuration is the one of the deployment: the proof
@@ -349,13 +445,6 @@ class Proof:
                    all(instance["network_config"]["max_retries"] == 0
                        for instance in document["providers"].values()), "max_retries=0")
 
-        self.stub = subprocess.Popen([sys.executable, STUB],
-                                     env=dict(os.environ, STUB_PORT=str(self.stub_port)),
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not self.wait_for(self.stub_url("/state")):
-            self.check("stub: the controller double answers", False, "no answer")
-            return False
-
         # The data directory of the gateway is a bind mount, so the ownership
         # of the host directory replaces the ownership of the image. The
         # gateway runs as uid 1000 with the group 0 and it refuses to start
@@ -366,19 +455,13 @@ class Proof:
         # the uid 1000) would make the gateway refuse to start, and the proof
         # would measure the permissions of the host instead of the gateway.
         os.chmod(self.work, 0o777)
-        started, detail = self.start_gateway()
-        if not started:
-            self.check("gateway: the container starts", False, detail)
+        if not self.start_gateway_on_a_port_of_its_own():
+            stdout, _error = docker(["logs", "--tail", "40", self.container], together=True)
+            self.check("gateway: the logs", False, (stdout or "").strip()[-400:])
             return False
         os.chmod(self.work, 0o777)
 
         gateway = self.gateway_url()
-        healthy = self.wait_for(gateway + "/health")
-        self.check("gateway: the health check answers", healthy, gateway + "/health")
-        if not healthy:
-            stdout, _error = docker(["logs", "--tail", "40", self.container], together=True)
-            self.check("gateway: the logs", False, (stdout or "").strip()[-400:])
-            return False
 
         status, _body, _error = self.client.request("POST", gateway + "/v1/chat/completions", {
             "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,

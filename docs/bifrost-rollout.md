@@ -589,9 +589,10 @@ of the repository before anything is built:
    described, and the files fall into three groups:
 
    - the bytes of the image: the pinned upstream commit
-     (`deploy/bifrost-spike/bifrost-source.lock`), the build of the gateway
-     (`deploy/bifrost-spike/Dockerfile.embedded`) and the hook sources the
-     build copies (`deploy/bifrost-spike/embedded`);
+     (`deploy/bifrost-spike/bifrost-source.lock`), the checkout of that
+     source (`deploy/bifrost-spike/checkout-upstream.sh`), the build of the
+     gateway (`deploy/bifrost-spike/Dockerfile.embedded`) and the hook
+     sources the build copies (`deploy/bifrost-spike/embedded`);
    - the proof of the image: the generated configuration of the gateway
      (`deploy/bifrost-config.json`). It does not change the bytes of the
      image, and a change of it republishes because the proof of the published

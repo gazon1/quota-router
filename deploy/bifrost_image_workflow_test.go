@@ -858,6 +858,7 @@ func newSourcesRepository(t *testing.T) string {
 	repo := t.TempDir()
 	files := map[string]string{
 		"deploy/bifrost-spike/bifrost-source.lock":                   "repository=https://example.invalid/bifrost\ntag=transports/v2.9.0\ncommit=0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e\n",
+		"deploy/bifrost-spike/checkout-upstream.sh":                  "#!/usr/bin/env bash\n# a checkout\n",
 		"deploy/bifrost-spike/Dockerfile.embedded":                   "# a build\n",
 		"deploy/bifrost-spike/embedded/quota_decision/plugin.go":     "package quota_decision\n",
 		"deploy/bifrost-spike/embedded/quota_decision/usage_test.go": "package quota_decision\n",

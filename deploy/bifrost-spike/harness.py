@@ -24,12 +24,24 @@ import socket
 import subprocess
 import sys
 
-import httpx
+try:
+    import httpx
+except ImportError:  # the proofs need httpx, the tests of the harness do not
+    httpx = None
+
+# The proofs talk to the gateway and to the double of the Controller with
+# httpx. A proof that runs without it says so at once and does not fail
+# later with a name that means nothing.
+HAS_HTTPX = httpx is not None
 
 # The commands of the proofs are bounded in time.
 DOCKER_TIMEOUT = 60
 DOCKER_RUN_TIMEOUT = 180
 HTTP_TIMEOUT = 20.0
+
+# The attempts of a proof to get a port of its own. The number is bounded:
+# a proof that cannot get a port fails and does not wait.
+PORT_ATTEMPTS = 3
 
 # The fields of the status of the spool the proofs read. Every one of them
 # is mandatory and has to be an integer: a missing field is not a zero.
@@ -77,11 +89,89 @@ class Observation:
         return "unreadable (%s)" % self.error
 
 
-def free_port():
-    """A free port of the loopback of the host."""
+class Ports:
+    """The ports of one run of a proof.
+
+    A port of the loopback is not free because nothing holds it: the
+    kernel hands the same number to the next caller that asks for one,
+    and the caller that asked before has already let it go. The harness
+    holds every port it names with a socket until the proof releases it,
+    so two ports of one run are never the same number and no other
+    process takes one of them while it is held.
+
+    The port is released before the thing that uses it starts, because
+    that thing has to bind the port itself. The window between the
+    release and the bind is the race of the ports, and the proof closes
+    it: it proves that the port was free, that the thing it started
+    listens on it and that the thing is still running.
+    """
+
+    def __init__(self):
+        self._held = {}
+
+    def reserve(self):
+        """Hold a port of the loopback and answer its number."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+        except OSError:
+            sock.close()
+            raise
+        port = sock.getsockname()[1]
+        self._held[port] = sock
+        return port
+
+    def release(self, port):
+        """Give a reserved port back to the system."""
+        sock = self._held.pop(port, None)
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def release_all(self):
+        """Give every reserved port back to the system."""
+        for port in list(self._held):
+            self.release(port)
+
+
+def port_is_free(port):
+    """Tell whether nothing listens on the port of the loopback."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        sock.settimeout(1.0)
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def with_a_port(ports, attempt, attempts=PORT_ATTEMPTS, cleanup=None):
+    """Start a thing on a port of its own and answer the port and the failure.
+
+    The attempt is a function of a port: it starts the thing on that
+    port and answers a pair, the verdict and the evidence. A port that
+    was taken between the release of the reservation and the start of
+    the thing is a conflict and not a proof: the attempt fails, the
+    resources of the attempt are removed and the next port is tried.
+    The attempts are bounded, so a proof that cannot get a port fails
+    instead of waiting for a port that may never come.
+    """
+    detail = "no attempt was made"
+    for _ in range(max(1, attempts)):
+        port = ports.reserve()
+        ports.release(port)
+        if not port_is_free(port):
+            detail = "the port %d was taken before the start" % port
+            continue
+        try:
+            ok, detail = attempt(port)
+        except Exception as err:  # noqa: BLE001 - the proof decides what to do
+            ok, detail = False, "the attempt on the port %d failed: %s" % (port, err)
+        if ok:
+            return port, True, detail
+        if cleanup is not None:
+            cleanup()
+    return 0, False, detail
 
 
 def run_command(args, timeout=DOCKER_TIMEOUT, cwd=None, env=None, together=False):
@@ -183,9 +273,19 @@ class HttpClient:
     The client is httpx: the proofs do not carry a hand written HTTP client
     of their own, and a request that failed is a request with the status
     zero and an error, not an exception that hides the rest of the proof.
+
+    Every request is bounded in time. The client carries the timeout of the
+    proofs and a request that names another timeout uses that one. A request
+    that names no timeout at all never runs without one: httpx reads a
+    timeout of None as no timeout at all, and a proof that waits for an
+    answer that never comes must not wait for it.
     """
 
     def __init__(self, timeout=HTTP_TIMEOUT):
+        if httpx is None:
+            raise RuntimeError(
+                "the proofs of the image need httpx: install the requirements of the proofs")
+        self.timeout = timeout
         self.client = httpx.Client(timeout=timeout, trust_env=False)
 
     def request(self, method, url, body=None, headers=None, timeout=None):
@@ -193,10 +293,13 @@ class HttpClient:
         content = None if body is None else json.dumps(body).encode()
         request_headers = {"Content-Type": "application/json"}
         request_headers.update(headers or {})
+        limit = self.timeout if timeout is None else timeout
         try:
             response = self.client.request(
-                method, url, content=content, headers=request_headers, timeout=timeout
+                method, url, content=content, headers=request_headers, timeout=limit
             )
+        except httpx.TimeoutException as err:
+            return 0, b"", "the request to %s timed out after %ss: %s" % (url, limit, err or "timeout")
         except httpx.HTTPError as err:
             return 0, b"", "the request to %s failed: %s" % (url, err)
         return response.status_code, response.content, None

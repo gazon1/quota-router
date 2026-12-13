@@ -15,6 +15,14 @@
 #   comes from it, and a commit cannot move;
 deploy/bifrost-spike/bifrost-source.lock
 #
+#   the way the upstream source is taken out of its repository: the commit
+#   it checks out, the tag it compares with the lock file and the state of
+#   the checkout it leaves behind. A change of it can change the source
+#   that is built, and a change of it can weaken the proof that the source
+#   is the pinned one, so it is an input of the image and not a tool of the
+#   publication;
+deploy/bifrost-spike/checkout-upstream.sh
+#
 #   the build itself: the stages, the base images (named by their digest),
 #   the arguments, the packages and the commands;
 deploy/bifrost-spike/Dockerfile.embedded

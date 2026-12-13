@@ -14,7 +14,8 @@
 # prove that it holds every input of the build. The list names:
 #
 #   the files that change the bytes of the image: the pinned upstream
-#   commit, the build itself and the hook sources of this repository;
+#   commit, the checkout of that source, the build itself and the hook
+#   sources of this repository;
 #
 #   the files that change the proof of the image: the configuration the
 #   gateway runs, because the proof of the published digest was made with
