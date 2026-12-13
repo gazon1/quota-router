@@ -397,6 +397,78 @@ tell them apart: a gateway that answers `/health` and a spool with a backlog
 is a gateway whose Controller is not answering, and a gateway that does not
 answer `/health` at all is a gateway that is down.
 
+## The durability level of the spool
+
+The spool writes every record the way a database would: the record is
+written to a temporary file, the file is flushed (`fsync`), closed, renamed
+to its name, and the directory of the spool is flushed (`fsync`). The level
+that buys is named here, so that nobody has to read the code to know what the
+deployment can promise.
+
+**The supported level.** The spool survives:
+
+- the crash of the gateway process: the records that were flushed are on the
+  disk, and the recovery of the next run takes them over. This level is
+  proven against the published image by
+  `deploy/bifrost-spike/e2e-crash.py`, which kills the gateway at the points
+  of the state machine where a crash changes what the spool holds;
+- the crash of the host, **when the filesystem of the volume honours the
+  flush of the file and of the directory** and the volume is a local
+  filesystem or a block device whose cache is flushed. The flush of the file
+  makes the content of the record durable, and the flush of the directory
+  makes its name durable: a record that was not renamed is not a record, and a
+  record whose directory entry was not flushed can disappear with the host.
+
+**The level that is not promised.** The spool promises nothing when:
+
+- the filesystem lies about the flush: a network filesystem with a write-back
+  cache (NFS, CIFS, 9p, a FUSE filesystem over an object store) can
+  acknowledge a write that is still in the cache of the client, and a crash
+  of the host loses it;
+- the device has a volatile cache that is never flushed: the flush reaches
+  the cache of the device and not the platter;
+- the volume itself is lost: a deleted volume, a replaced disk or a
+  recreated container without its volume takes the records with it.
+
+The spool is not a backup and it is not a replica. The Controller stays the
+only owner of the quota truth, and the records of the spool are the events
+that did not reach it yet.
+
+**The check the operator runs.** On the host of the deployment:
+
+```sh
+# The filesystem of the volume of the gateway. The level needs a local
+# filesystem: ext4, xfs, btrfs, zfs. A network filesystem (nfs, cifs, 9p,
+# fuse) does not keep the promise.
+findmnt -no SOURCE,FSTYPE --target /var/lib/docker/volumes/<volume>/_data
+
+# The cache of the device of that filesystem. "write back" is fine when the
+# device honours the flush (FLUSH/FUA); a device that acknowledges a write
+# it has not flushed does not keep the promise.
+cat /sys/block/<device>/queue/write_cache
+```
+
+On Kubernetes the same question is asked of the storage class of the
+persistent volume: a `hostPath`, a local SSD or a block device with a
+flushed cache keeps the promise; a network storage class (NFS, CIFS, an
+object store through a FUSE driver) does not.
+
+**The decision when the check fails.** The operator chooses one of the two,
+and the choice is written down in the deployment:
+
+1. the spool moves to a volume that keeps the promise (a named volume or a
+   local disk of the host, a local storage class), and the gateway is
+   restarted against it; or
+2. the deployment does not claim the level: the events that were on the
+   volume when the host died are lost, the Controller keeps the truth, and
+   the operator reconciles the budget of the account with the Controller
+   after every crash of the host.
+
+**The rule.** The spool lives on the volume of the gateway and nowhere else:
+not in the filesystem of the container, not in a `tmpfs`, not in a directory
+of the image. A gateway that starts with a spool that is not on the volume
+keeps nothing.
+
 ## The publication
 
 The image is built and published by
@@ -442,3 +514,103 @@ publishes owns the permissions it needs
 `packages: write` for the registry, `id-token: write` and
 `attestations: write` for the attestation); the other jobs of the workflow
 hold less.
+
+### The permission of the deployment pin
+
+The deployment pin is a pull request, and the pull request is opened by the
+token of the run. The token of a run may not open one: the repository
+setting **"Allow GitHub Actions to create and approve pull requests"**
+(Settings -> Actions -> General -> Workflow permissions) can be off. The
+publication asks the repository before it pushes anything:
+`deploy/bifrost-spike/pin-permission.sh` probes the permission with the
+token of the run and with no secret of its own.
+
+A refusal names the setting, the place to enable it and the fact that
+nothing was published: no image, no digest, no change of the pin. The probe
+leaves nothing behind either - it asks about a branch that does not exist,
+so no branch and no pull request are left over - and the next publication
+opens the pin of its own digest.
+
+The operator who sees the refusal enables the setting and runs the
+publication again. Nothing else is needed: the workflow needs no secret
+beyond the token of the run.
+
+### When a publication is expected
+
+Two questions decide what a run publishes, and both are answered by scripts
+of the repository before anything is built:
+
+1. may this run publish? (`deploy/bifrost-spike/publish-gate.sh`) Only a
+   merge into `main` publishes. A pull request, a push into a feature branch
+   and a manual run that asks for nothing publish nothing.
+2. can the artifact of this run differ from the published one?
+   (`deploy/bifrost-spike/publish-decision.sh`) The sources of the image are
+   the pinned upstream commit (`deploy/bifrost-spike/bifrost-source.lock`),
+   the build of the gateway (`deploy/bifrost-spike/Dockerfile.embedded`), the
+   hook sources the build copies (`deploy/bifrost-spike/embedded`) and the
+   generated configuration of the gateway (`deploy/bifrost-config.json`).
+   The published artifact names the commit it was built from in
+   `deploy/bifrost-image.env`, and the run compares the sources of that
+   commit with the sources of its own commit.
+
+So a publication is expected when the merge changes one of those sources,
+and **no publication is expected** when the merge changes none of them: a
+merge of the pin itself, a merge of a document, a merge of a test. Such a
+merge publishes nothing and opens no pull request, and the published digest
+and its proof stay as they are. A missing publication after such a merge is
+not a mystery: it is the decision, and the run of the gate job says so in
+its log ("the sources of the image are the ones of the published artifact").
+
+The pin of the deployment therefore converges: after the pull request of the
+pin is merged, no further pull request of the pin appears until the artifact
+can really change. A manual run on `main` that asks for a publication of a
+commit that changes nothing of the image publishes nothing as well: the
+decision is the same one, and the operator reads it in the log of the run.
+
+### Rebuilding a published digest
+
+The image is a function of its source, so a published digest can be rebuilt
+from the commit that published it:
+
+```sh
+git clone https://github.com/gazon1/quota-router.git
+cd quota-router
+git checkout <the commit of the published image>
+
+# The pinned upstream source of the image.
+bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
+
+# The build of the image, with the epoch of the build.
+docker buildx build \
+  --output type=oci,dest=/tmp/rebuilt.tar,rewrite-timestamp=true \
+  --build-context quota="$PWD/deploy/bifrost-spike" \
+  -f deploy/bifrost-spike/Dockerfile.embedded \
+  /tmp/bifrost
+
+# The digest of the manifest of the image: the identity of the artifact.
+tar -xOf /tmp/rebuilt.tar index.json | tr ',' '\n' | grep -m1 '"digest"'
+```
+
+The digest of the manifest of the image is the identity of the artifact: it
+is what `deploy/bifrost-image.env` pins and what the proof of the published
+digest runs against. The index that the registry holds also carries the
+attestations of the build (the provenance and the SBOM), and the
+attestations carry the moment of the build, so the digest of the *index*
+moves for a source that did not change - two publications of one commit
+would be two different indexes. The manifest of the image does not move.
+
+The build is reproducible because of three things in the Dockerfile: the
+epoch of the build (`SOURCE_DATE_EPOCH`) with the rewriting of the
+timestamps of the layers (`rewrite-timestamp`), the build of Go without a
+stamp of the checkout (`-buildvcs=false`), and the removal of the log of
+the package installation, which carries the moment of the installation. The
+check of the property is in the continuous integration:
+`deploy/bifrost-spike/check-reproducible.sh` builds the image twice, without
+a cache, and compares the two digests. The check runs outside the path of
+the publication, so the publication still builds the image once per run.
+
+One input of the build is not pinned and cannot be: the index of the
+package manager of the build (Alpine) is read from the network, so a
+rebuild years after the publication may install a newer build of a
+dependency of a pinned package. The two builds that the check compares are
+consecutive, and they see the same index.

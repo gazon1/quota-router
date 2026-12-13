@@ -14,6 +14,16 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
 | `stub.py` | Controller + two-instance upstream double; records routing metadata only |
+| `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
+| `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
+| `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
+| `check-reproducible.sh` | Two builds of one commit produce the same digest |
+| `checkout-upstream.sh` | The checkout of the pinned upstream source of the image |
+| `publish-gate.sh` | May this run publish? Only a merge into `main` publishes |
+| `publish-decision.sh` | Can the artifact of this run differ from the published one? |
+| `publish-digest.sh` | The identity of the artifact: the digest of the manifest of the image |
+| `manifest-digest.py` | Reads the digest of the image out of the index of a publication |
+| `pin-permission.sh` | May the token of this run open the deployment pin? |
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |

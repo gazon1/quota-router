@@ -120,6 +120,25 @@ The wire form of the event is a contract of the repository:
 The gateway writes it, the Controller reads it, and both sides are proved
 against the same file.
 
+## The durability of the spool
+
+The two streams meet in the durable spool of the gateway, and the spool has
+a level: it survives the crash of the gateway process, and it survives the
+crash of the host when the filesystem of the volume honours the flush of the
+file and of the directory and the volume is a local filesystem or a block
+device whose cache is flushed. The level is named, the assumptions of the
+filesystem are named, the check the operator runs and the decision of the
+operator when the check fails are written down in the runbook:
+[`The durability level of the spool`](./bifrost-rollout.md#the-durability-level-of-the-spool).
+
+Two properties of this contract depend on that level and not on the
+sequence of the calls. The evidence of a lost attempt is never deleted by a
+later successful cycle: an ambiguous event is on the disk before it is
+delivered, and a dead letter or a quarantined file stays visible across the
+restarts. And a durable event survives the crash of the gateway and is
+delivered later, exactly once: the crash matrix of the spool is proven
+against the published image, not only against the package.
+
 ## What is out of scope
 
 - The budget policy itself: the admission is charged and is not compensated.

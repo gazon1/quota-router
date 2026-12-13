@@ -104,6 +104,13 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	var name string
 	var err error
 	if v.reservation != "" {
+		// The crash point of the proof of the crash matrix: the attempt
+		// reached the provider and the arming of the reservation was
+		// confirmed, and the terminal event of the attempt is not on the disk
+		// yet. The outcome of the attempt is unknown, so a crash here leaves
+		// exactly one ambiguous event, and the provider is never called again
+		// for the attempt.
+		crashPoint(crashAfterArming)
 		name, err = p.outbox.commit(v.reservation, report)
 	} else {
 		name, err = p.outbox.store(report)
