@@ -1,8 +1,8 @@
 package deploy
 
 import (
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,16 +12,138 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// The workflow of the image is a program too: a mistake in it publishes an
-// image that was never reviewed. The tests below read the workflow and prove
-// that the publication and the deployment pin belong to main alone, and that
-// the digest is recorded only after the proof ran for it.
+// The gate of the publication is a decision of the repository, not a piece
+// of the wiring of the workflow: the script that makes it is tested here
+// with the events and the refs of a real run. The workflow is read only to
+// prove that its jobs follow that answer, and that the digest reaches the
+// deployment pin after the proof of the published digest.
+
+// TestPublishGateDecidesThePublication proves that only a merge into main
+// publishes the image, and that a manual run that asks for the publication
+// of a branch that was never merged is refused with an error instead of
+// ending quietly.
+func TestPublishGateDecidesThePublication(t *testing.T) {
+	cases := []struct {
+		name string
+		// The context of the run: the event, the ref and the answer of the
+		// operator to the input of the manual run.
+		event   string
+		ref     string
+		publish string
+		// The answer of the gate: the run may publish, or it may not, or
+		// the gate refuses the run.
+		wantPublish string
+		wantRefused bool
+	}{
+		{
+			name:        "a merge into main publishes",
+			event:       "push",
+			ref:         "refs/heads/main",
+			publish:     "",
+			wantPublish: "true",
+		},
+		{
+			name:        "a push to a feature branch publishes nothing",
+			event:       "push",
+			ref:         "refs/heads/feature",
+			publish:     "",
+			wantPublish: "false",
+		},
+		{
+			name:        "a pull request publishes nothing",
+			event:       "pull_request",
+			ref:         "refs/pull/187/merge",
+			publish:     "",
+			wantPublish: "false",
+		},
+		{
+			name:        "a manual run of main that asks for a publication publishes",
+			event:       "workflow_dispatch",
+			ref:         "refs/heads/main",
+			publish:     "true",
+			wantPublish: "true",
+		},
+		{
+			name:        "a manual run of main that asks for nothing publishes nothing",
+			event:       "workflow_dispatch",
+			ref:         "refs/heads/main",
+			publish:     "false",
+			wantPublish: "false",
+		},
+		{
+			name:        "a manual run of a feature branch that asks for nothing publishes nothing",
+			event:       "workflow_dispatch",
+			ref:         "refs/heads/feature",
+			publish:     "false",
+			wantPublish: "false",
+		},
+		{
+			name:        "a manual run of a feature branch that asks for a publication is refused",
+			event:       "workflow_dispatch",
+			ref:         "refs/heads/feature",
+			publish:     "true",
+			wantRefused: true,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "gate-output")
+			command := exec.Command("bash", filepath.Join("bifrost-spike", "publish-gate.sh"))
+			command.Env = append(os.Environ(),
+				"GITHUB_EVENT_NAME="+testCase.event,
+				"GITHUB_REF="+testCase.ref,
+				"PUBLISH_INPUT="+testCase.publish,
+				"GITHUB_OUTPUT="+output,
+			)
+			result, err := command.CombinedOutput()
+			if testCase.wantRefused {
+				assert.Error(t, err, "the gate accepted the publication of a branch")
+				assert.Contains(t, string(result), "the publication is the gate of a merge")
+				// The refusal names the reason and publishes nothing.
+				assert.Empty(t, readGateOutput(t, output), "the gate published a refused run")
+				return
+			}
+			require.NoError(t, err, "the gate refused the run: %s", result)
+			assert.Equal(t, "publish="+testCase.wantPublish, readGateOutput(t, output))
+		})
+	}
+}
+
+// readGateOutput reads the answer of the gate.
+func readGateOutput(t *testing.T, path string) string {
+	t.Helper()
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(payload))
+}
 
 // workflowJob is one job of the workflow of the image.
 type workflowJob struct {
 	If          string            `yaml:"if"`
+	Needs       workflowNeeds     `yaml:"needs"`
 	Permissions map[string]string `yaml:"permissions"`
 	Steps       []workflowStep    `yaml:"steps"`
+}
+
+// workflowNeeds is the list of the jobs a job waits for. The workflow names
+// one job or a list of them.
+type workflowNeeds []string
+
+// UnmarshalYAML reads the list of the jobs a job waits for.
+func (n *workflowNeeds) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		*n = workflowNeeds{value.Value}
+	case yaml.SequenceNode:
+		var list []string
+		if err := value.Decode(&list); err != nil {
+			return err
+		}
+		*n = list
+	}
+	return nil
 }
 
 // workflowStep is one step of a job of the workflow.
@@ -46,92 +168,97 @@ func readImageWorkflow(t *testing.T) workflowDocument {
 	return document
 }
 
-// TestImageWorkflowPublishesOnlyFromMain proves that the gate of the
-// publication cannot be opened by a manual run on a branch that was never
-// merged: only main publishes and only main writes the deployment pin.
-func TestImageWorkflowPublishesOnlyFromMain(t *testing.T) {
+// TestImageWorkflowFollowsTheGate proves that the jobs of the workflow follow
+// the answer of the gate: the job that publishes and the job that builds
+// without publishing read the same decision, and the job that decides holds
+// no rights to write anything.
+func TestImageWorkflowFollowsTheGate(t *testing.T) {
 	document := readImageWorkflow(t)
+	gate, ok := document.Jobs["gate"]
+	require.True(t, ok, "the workflow has no gate job")
+	for name, right := range gate.Permissions {
+		assert.NotEqual(t, "write", right, "the gate holds the right %q", name)
+	}
+	found := false
+	for _, step := range gate.Steps {
+		if strings.Contains(step.Run, "publish-gate.sh") {
+			found = true
+		}
+		assert.NotContains(t, step.Uses, "docker/build-push-action", "the gate builds an image")
+		assert.NotContains(t, step.Uses, "create-pull-request", "the gate opens a pull request")
+	}
+	assert.True(t, found, "the gate does not run the script of the decision")
+
 	publish, ok := document.Jobs["publish"]
 	require.True(t, ok, "the workflow has no publish job")
 	build, ok := document.Jobs["build"]
 	require.True(t, ok, "the workflow has no build job")
+	assert.Contains(t, publish.If, "needs.gate.outputs.publish", "the publish job ignores the gate")
+	assert.Contains(t, build.If, "needs.gate.outputs.publish", "the build job ignores the gate")
+	assert.Contains(t, publish.Needs, "gate", "the publish job does not wait for the gate")
+	assert.Contains(t, build.Needs, "gate", "the build job does not wait for the gate")
+}
 
-	cases := []struct {
-		name string
-		// The context of the run: the event, the ref and the answer of the
-		// operator to the input of the manual run.
-		event   string
-		ref     string
-		publish interface{}
-		// The expectations: a run that publishes and a run that builds
-		// without publishing are the only two shapes of a run.
-		wantPublish bool
-		wantBuild   bool
-	}{
-		{
-			name:        "a pull request publishes nothing",
-			event:       "pull_request",
-			ref:         "refs/pull/187/merge",
-			publish:     nil,
-			wantPublish: false,
-			wantBuild:   true,
-		},
-		{
-			name:        "a push to a feature branch publishes nothing",
-			event:       "push",
-			ref:         "refs/heads/feature",
-			publish:     nil,
-			wantPublish: false,
-			wantBuild:   true,
-		},
-		{
-			name:        "a manual run without a publication publishes nothing",
-			event:       "workflow_dispatch",
-			ref:         "refs/heads/main",
-			publish:     false,
-			wantPublish: false,
-			wantBuild:   true,
-		},
-		{
-			name:        "a manual run that asks for a publication on a feature branch publishes nothing",
-			event:       "workflow_dispatch",
-			ref:         "refs/heads/feature",
-			publish:     true,
-			wantPublish: false,
-			wantBuild:   true,
-		},
-		{
-			name:        "a manual run that asks for a publication on main publishes",
-			event:       "workflow_dispatch",
-			ref:         "refs/heads/main",
-			publish:     true,
-			wantPublish: true,
-			wantBuild:   false,
-		},
-		{
-			name:        "a merge into main publishes",
-			event:       "push",
-			ref:         "refs/heads/main",
-			publish:     nil,
-			wantPublish: true,
-			wantBuild:   false,
-		},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			context := map[string]interface{}{
-				"github.event_name": testCase.event,
-				"github.ref":         testCase.ref,
-				"inputs.publish":     testCase.publish,
+// TestImageWorkflowProvesTheDigestBeforeThePin proves that the digest
+// reaches the deployment pin only after the proof ran for the published
+// digest itself, and that the path that publishes nothing proves the image
+// in the same way.
+func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+
+	// The checks of the image: the schema of the configuration, the static
+	// binary, the UI and the proof of the gateway. The path of the
+	// publication may not skip a check that the path of the build runs.
+	for _, name := range []string{"build", "publish"} {
+		job := document.Jobs[name]
+		schema := false
+		checks := 0
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "check-config-schema.py") {
+				schema = true
 			}
-			gotPublish, err := evaluateWorkflowExpression(publish.If, context)
-			require.NoError(t, err, "evaluate the condition of the publish job")
-			assert.Equal(t, testCase.wantPublish, gotPublish, "the publish job runs")
+			if strings.Contains(step.Run, "check-image.sh") {
+				checks++
+			}
+		}
+		assert.True(t, schema, "the job %q does not check the schema of the configuration", name)
+		assert.GreaterOrEqual(t, checks, 1, "the job %q does not run the checks of the image", name)
+	}
 
-			gotBuild, err := evaluateWorkflowExpression(build.If, context)
-			require.NoError(t, err, "evaluate the condition of the build job")
-			assert.Equal(t, testCase.wantBuild, gotBuild, "the build job runs")
-		})
+	// The path of the publication checks the image of the build and the
+	// image the registry serves by its digest: the digest of the
+	// deployment is a digest that was proved twice.
+	built := false
+	digest := false
+	for _, step := range publish.Steps {
+		if !strings.Contains(step.Run, "check-image.sh") {
+			continue
+		}
+		if strings.Contains(step.Run, "steps.image.outputs.image") {
+			digest = true
+			continue
+		}
+		built = true
+	}
+	assert.True(t, built, "the publication does not check the image of the build")
+	assert.True(t, digest, "the publication does not check the published digest")
+
+	// The pin comes after the proof of the digest.
+	digestCheck := -1
+	for position, step := range publish.Steps {
+		if strings.Contains(step.Run, "check-image.sh") && strings.Contains(step.Run, "steps.image.outputs.image") {
+			digestCheck = position
+		}
+	}
+	require.NotEqual(t, -1, digestCheck, "the publication does not check the published digest")
+	for position, step := range publish.Steps {
+		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
+			assert.Greater(t, position, digestCheck, "the pin is written before the proof of the digest")
+		}
+		if strings.Contains(step.Uses, "create-pull-request") {
+			assert.Greater(t, position, digestCheck, "the pull request of the pin comes before the proof of the digest")
+		}
 	}
 }
 
@@ -144,9 +271,13 @@ func TestImageWorkflowKeepsTheRightsOfThePublication(t *testing.T) {
 	assert.Equal(t, "write", publish.Permissions["contents"], "the publish job writes a branch")
 	assert.Equal(t, "write", publish.Permissions["pull-requests"], "the publish job opens a pull request")
 
-	build := document.Jobs["build"]
-	for name, right := range build.Permissions {
-		assert.NotEqual(t, "write", right, "the build job holds the right %q", name)
+	for name, job := range document.Jobs {
+		if name == "publish" {
+			continue
+		}
+		for right, value := range job.Permissions {
+			assert.NotEqual(t, "write", value, "the job %q holds the right %q", name, right)
+		}
 	}
 }
 
@@ -168,288 +299,4 @@ func TestImageWorkflowWritesThePinOnlyWhenItPublishes(t *testing.T) {
 			}
 		}
 	}
-}
-
-// TestImageWorkflowProvesTheDigestBeforeThePin proves that the digest
-// reaches the deployment pin only after the proof ran for the published
-// digest itself: the steps that write the pin come after the checks of the
-// pulled image.
-func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
-	document := readImageWorkflow(t)
-	publish := document.Jobs["publish"]
-
-	index := -1
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "check-image.sh") {
-			index = position
-			break
-		}
-	}
-	require.NotEqual(t, -1, index, "the publish job does not run the checks of the image")
-
-	// The checks of the image the registry serves by its digest are the last
-	// proof before the pin.
-	digestChecks := -1
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "check-image.sh") && strings.Contains(step.Run, "steps.image.outputs.image") {
-			digestChecks = position
-		}
-	}
-	require.NotEqual(t, -1, digestChecks, "the publish job does not check the published digest")
-	assert.Greater(t, digestChecks, index, "the digest is checked after the image of the build")
-
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
-			assert.Greater(t, position, digestChecks, "the pin is written after the proof of the digest")
-		}
-		if strings.Contains(step.Uses, "create-pull-request") {
-			assert.Greater(t, position, digestChecks, "the pull request of the pin comes after the proof of the digest")
-		}
-	}
-
-	// The build that publishes nothing proves the image in the same way.
-	build := document.Jobs["build"]
-	found := false
-	for _, step := range build.Steps {
-		if strings.Contains(step.Run, "check-image.sh") {
-			found = true
-		}
-	}
-	assert.True(t, found, "the build job does not run the checks of the image")
-}
-
-// evaluateWorkflowExpression evaluates the condition of a job of a GitHub
-// workflow against a context of the run.
-//
-// The expressions of the workflow of the image use the operators of the
-// language of GitHub: the negation, the conjunction, the disjunction, the
-// equality and the parentheses. The evaluator knows exactly these, so a
-// condition that uses anything else fails the test instead of passing it by
-// accident.
-func evaluateWorkflowExpression(expression string, context map[string]interface{}) (bool, error) {
-	text := strings.TrimSpace(expression)
-	text = strings.TrimPrefix(text, "${{")
-	text = strings.TrimSuffix(text, "}}")
-	parser := &workflowExpressionParser{tokens: tokenizeWorkflowExpression(text)}
-	parser.context = context
-	value, err := parser.parseOr()
-	if err != nil {
-		return false, err
-	}
-	if parser.position != len(parser.tokens) {
-		return false, fmt.Errorf("the expression has an unread tail")
-	}
-	return workflowTruth(value), nil
-}
-
-// workflowTruth reports the truth of a value of an expression: an empty
-// string and a missing value are false, everything else is true.
-func workflowTruth(value interface{}) bool {
-	switch typed := value.(type) {
-	case nil:
-		return false
-	case bool:
-		return typed
-	case string:
-		return typed != ""
-	default:
-		return true
-	}
-}
-
-// workflowText is the text of a value of an expression. A boolean and a
-// missing value have a text as well, so the comparison of two values of
-// different kinds is the comparison of their texts.
-func workflowText(value interface{}) string {
-	switch typed := value.(type) {
-	case nil:
-		return ""
-	case bool:
-		if typed {
-			return "true"
-		}
-		return "false"
-	case string:
-		return typed
-	default:
-		return fmt.Sprintf("%v", typed)
-	}
-}
-
-// workflowEqual reports the equality of two values of an expression. The
-// comparison is loose, as it is in GitHub: a boolean and its text are the
-// same value.
-func workflowEqual(left, right interface{}) bool {
-	if left == nil && right == nil {
-		return true
-	}
-	return workflowText(left) == workflowText(right)
-}
-
-// workflowToken is one token of an expression of a workflow.
-type workflowToken struct {
-	text string
-	// The kind of the token: an operator or a value.
-	kind string
-}
-
-// tokenizeWorkflowExpression splits an expression into its tokens.
-func tokenizeWorkflowExpression(expression string) []workflowToken {
-	var tokens []workflowToken
-	for index := 0; index < len(expression); {
-		character := expression[index]
-		switch {
-		case character == ' ' || character == '\t' || character == '\n':
-			index++
-		case strings.HasPrefix(expression[index:], "&&"), strings.HasPrefix(expression[index:], "||"),
-			strings.HasPrefix(expression[index:], "=="), strings.HasPrefix(expression[index:], "!="):
-			tokens = append(tokens, workflowToken{text: expression[index : index+2], kind: "operator"})
-			index += 2
-		case character == '!', character == '(' || character == ')':
-			tokens = append(tokens, workflowToken{text: string(character), kind: "operator"})
-			index++
-		case character == '\'' || character == '"':
-			end := index + 1
-			for end < len(expression) && expression[end] != character {
-				end++
-			}
-			if end >= len(expression) {
-				tokens = append(tokens, workflowToken{text: expression[index:], kind: "value"})
-				index = len(expression)
-				break
-			}
-			tokens = append(tokens, workflowToken{text: expression[index+1 : end], kind: "string"})
-			index = end + 1
-		default:
-			end := index
-			for end < len(expression) && (expression[end] == '.' || expression[end] == '_' ||
-				(expression[end] >= 'a' && expression[end] <= 'z') ||
-				(expression[end] >= 'A' && expression[end] <= 'Z') ||
-				(expression[end] >= '0' && expression[end] <= '9')) {
-				end++
-			}
-			if end == index {
-				tokens = append(tokens, workflowToken{text: string(character), kind: "value"})
-				index++
-				continue
-			}
-			tokens = append(tokens, workflowToken{text: expression[index:end], kind: "value"})
-			index = end
-		}
-	}
-	return tokens
-}
-
-// workflowExpressionParser reads the tokens of an expression of a workflow.
-type workflowExpressionParser struct {
-	tokens   []workflowToken
-	position int
-	context  map[string]interface{}
-}
-
-// parseOr reads a disjunction.
-func (p *workflowExpressionParser) parseOr() (interface{}, error) {
-	left, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	for p.accept("||") {
-		right, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		left = workflowTruth(left) || workflowTruth(right)
-	}
-	return left, nil
-}
-
-// parseAnd reads a conjunction.
-func (p *workflowExpressionParser) parseAnd() (interface{}, error) {
-	left, err := p.parseUnary()
-	if err != nil {
-		return nil, err
-	}
-	for p.accept("&&") {
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		left = workflowTruth(left) && workflowTruth(right)
-	}
-	return left, nil
-}
-
-// parseUnary reads a negation or a value.
-func (p *workflowExpressionParser) parseUnary() (interface{}, error) {
-	if p.accept("!") {
-		value, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		return !workflowTruth(value), nil
-	}
-	left, err := p.parsePrimary()
-	if err != nil {
-		return nil, err
-	}
-	if p.accept("==") {
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		return workflowEqual(left, right), nil
-	}
-	if p.accept("!=") {
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		return !workflowEqual(left, right), nil
-	}
-	return left, nil
-}
-
-// parsePrimary reads a value or a parenthesised expression.
-func (p *workflowExpressionParser) parsePrimary() (interface{}, error) {
-	if p.accept("(") {
-		value, err := p.parseOr()
-		if err != nil {
-			return nil, err
-		}
-		if !p.accept(")") {
-			return nil, fmt.Errorf("the expression has an unclosed parenthesis")
-		}
-		return value, nil
-	}
-	if p.position >= len(p.tokens) {
-		return nil, fmt.Errorf("the expression ends too early")
-	}
-	token := p.tokens[p.position]
-	p.position++
-	if token.kind == "string" {
-		return token.text, nil
-	}
-	if token.kind != "value" {
-		return nil, fmt.Errorf("the expression has the unexpected token %q", token.text)
-	}
-	switch token.text {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
-	}
-	value, ok := p.context[token.text]
-	if !ok {
-		return nil, nil
-	}
-	return value, nil
-}
-
-// accept consumes the next token when it is the given operator.
-func (p *workflowExpressionParser) accept(operator string) bool {
-	if p.position < len(p.tokens) && p.tokens[p.position].text == operator {
-		p.position++
-		return true
-	}
-	return false
 }

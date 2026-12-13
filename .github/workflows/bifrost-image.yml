@@ -9,9 +9,11 @@ name: Bifrost image
 # request, a push to a feature branch and a manual run build the image and
 # prove that it works, but publish nothing. Only a merge into main publishes,
 # and a manual run publishes only when the operator asks for it explicitly
-# on main. A manual run on any other ref builds the image and proves that it
-# works and publishes nothing: an unreviewed commit never reaches the
-# registry and never reaches the deployment pin.
+# on main. The decision is one decision, made by the script of the gate job,
+# and every job of the workflow follows it. A manual run that asks for a
+# publication of any other ref fails with an error that says so: an
+# unreviewed commit never reaches the registry and never reaches the
+# deployment pin.
 #
 # The image is built once per run. The published bytes are the bytes the
 # proof runs against: the workflow pulls the image by its digest, deletes the
@@ -52,6 +54,32 @@ jobs:
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
 
+  gate:
+    # The decision to publish is one decision, made once, by a script of the
+    # repository: only a merge into main publishes the image and writes the
+    # deployment pin. The job that publishes and the job that builds
+    # without publishing read the same answer, so the two paths cannot
+    # disagree about what the run may do.
+    #
+    # The job holds no rights to write anything and writes nothing but the
+    # answer. A manual run that asks for the publication of a branch that
+    # was never merged fails here with an error that names the reason: an
+    # operator who asks for a publication has to know that the artifact was
+    # not published.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The publication belongs to main
+        id: gate
+        run: bash deploy/bifrost-spike/publish-gate.sh
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+
   build:
     # The image is built from the pinned commit of the upstream source and
     # from the hook sources of this repository. Nothing else decides what the
@@ -60,7 +88,8 @@ jobs:
     # The job runs when nothing is published: a pull request, a push to a
     # feature branch and a manual run prove that the image works and publish
     # nothing.
-    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true)) }}
+    needs: gate
+    if: ${{ needs.gate.outputs.publish != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -121,11 +150,11 @@ jobs:
     # project registry, with provenance and an SBOM, and a proof that ran
     # against the published digest itself.
     #
-    # Only main publishes. A manual run on a branch that was not merged runs
-    # the build job above: it proves that the image works and publishes
-    # nothing, and it writes no deployment pin.
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true) }}
-    needs: lint
+    # Only main publishes, and the answer of the gate above is the only
+    # condition of this job: the publication and the deployment pin follow
+    # one decision.
+    needs: [lint, gate]
+    if: ${{ needs.gate.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
