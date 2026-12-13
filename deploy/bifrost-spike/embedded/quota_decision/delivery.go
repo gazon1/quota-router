@@ -85,8 +85,13 @@ const (
 	// the disk as a dead letter with the reason of the refusal.
 	usageTerminal
 	// usageDuplicate means the Controller already holds the event: the
-	// request id and the attempt are on record. The event is not lost, so it
-	// leaves the spool, but the delivery is not a fresh acknowledgement.
+	// request id and the attempt are on record. The answer belongs to the
+	// identity of the request it was asked about and to nothing else, so it
+	// settles that attempt alone: the Controller keeps the row it has and
+	// keeps the disagreement as a conflict record, and the gateway never
+	// resolves it, because it holds no second copy of the truth of the
+	// Controller. The event is not lost, so it leaves the spool, but the
+	// delivery is not a fresh acknowledgement.
 	usageDuplicate
 )
 

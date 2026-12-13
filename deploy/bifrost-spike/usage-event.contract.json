@@ -1,0 +1,49 @@
+{
+  "comment": [
+    "The wire form of one usage event of the Bifrost gateway.",
+    "",
+    "The gateway writes this document and the Controller reads it, so the two",
+    "sides are proved against the same file: a change of the form on one side",
+    "fails the test of the other side instead of reaching the deployment.",
+    "",
+    "The two events are two attempts of one request: they share the request",
+    "id and differ in the attempt and in the identity of the admission that",
+    "the Controller charged for them."
+  ],
+  "events": [
+    {
+      "request_id": "req-contract-1",
+      "attempt": 1,
+      "attempt_id": "attempt-contract-1",
+      "provider": "commandcode-account-a",
+      "model": "gpt-4o",
+      "route_source": "controller",
+      "source": "bifrost.quota_decision",
+      "decision_id": "dec-contract-1",
+      "latency_ms": 120,
+      "input_tokens": 11,
+      "input_provenance": "provider_reported",
+      "output_tokens": 7,
+      "output_provenance": "provider_reported",
+      "outcome": "SUCCESS",
+      "stream_state": "complete"
+    },
+    {
+      "request_id": "req-contract-1",
+      "attempt": 2,
+      "attempt_id": "attempt-contract-2",
+      "provider": "commandcode-account-a",
+      "model": "gpt-4o",
+      "route_source": "controller",
+      "source": "bifrost.quota_decision",
+      "decision_id": "dec-contract-1",
+      "latency_ms": 140,
+      "input_tokens": 13,
+      "input_provenance": "provider_reported",
+      "output_tokens": 9,
+      "output_provenance": "provider_reported",
+      "outcome": "SUCCESS",
+      "stream_state": "complete"
+    }
+  ]
+}

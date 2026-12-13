@@ -303,6 +303,13 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// consumes it. A successful admission stays charged when the durable
 	// arming below fails: the ledger counts admitted attempts, not provider
 	// calls, and it has no compensating undo. This is the documented policy.
+	//
+	// The admission and the usage telemetry are two streams, and they are
+	// not in a one-to-one relation: an attempt that was admitted and never
+	// dispatched is charged and has no usage event, because it never
+	// reached a provider. The contract of the two streams is written down in
+	// docs/bifrost-admission-usage-contract-adr.md, and no claim of this
+	// code may say that every admission has a usage record.
 	if err := p.admit(ctx, v.decisionID, v.sessionID, v.attemptID); err != nil {
 		status := http.StatusServiceUnavailable
 		var af admissionFailure

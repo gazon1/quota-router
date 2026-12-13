@@ -29,7 +29,10 @@ type usageEvent struct {
 	// AttemptID is the identity of the attempt the Controller charged
 	// against the daily request budget of the account. The Controller
 	// matches the usage of the attempt with the charge, so the identity
-	// travels with the event from the reservation to the delivery.
+	// travels with the event from the reservation to the delivery. It is
+	// the same identity on every stage of the attempt, and an event that
+	// carries another one is never committed: the Controller would
+	// attribute the observation to an attempt nobody charged.
 	AttemptID   string `json:"attempt_id,omitempty"`
 	Provider    string `json:"provider"`
 	Model       string `json:"model"`
@@ -251,6 +254,12 @@ type outboxEntry struct {
 	name   string
 	size   int64
 	reason string
+	// requestID, attempt and attemptID are the identity of the record. The
+	// identity of a reservation is the identity of the attempt it promises:
+	// the event that replaces it may not carry another one.
+	requestID string
+	attempt   int
+	attemptID string
 	// state is the durable state of a reservation. It is empty for the other
 	// kinds of records.
 	state string
@@ -571,6 +580,9 @@ func (o *usageOutbox) recoverReservations() {
 		}
 		entry.at = reservation.At
 		entry.state = reservation.State
+		entry.requestID = reservation.RequestID
+		entry.attempt = reservation.Attempt
+		entry.attemptID = reservation.AttemptID
 		if entry.state == "" {
 			// A reservation written by a gateway that did not know about the
 			// arming state is treated as armed: that attempt may have reached
@@ -689,6 +701,15 @@ func (o *usageOutbox) recoverReservations() {
 			// provider, so there is nothing to report. The reservation is
 			// dropped instead of becoming an ambiguous event, and the attempt
 			// that never happened is never billed to the Controller.
+			//
+			// The admission of the attempt may have happened already: the
+			// Controller charged it and does not undo the charge. The budget
+			// and the telemetry are two streams, and the telemetry of an
+			// attempt that never reached a provider does not exist. The
+			// state of the spool says nothing about the charge: it reports
+			// the events it holds, and a dropped reservation is not a
+			// delivery. The contract of the two streams is written down in
+			// docs/bifrost-admission-usage-contract-adr.md.
 			if err := o.dropReservation(name, entry); err != nil {
 				o.recoveryError(fmt.Sprintf("usage outbox reservation %s could not be removed: %v", name, err))
 			}
@@ -1255,7 +1276,10 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 		o.undoWrite(name)
 		return "", err
 	}
-	o.reservations[name] = &outboxEntry{name: name, size: int64(len(payload)), at: reservation.At, state: reservationStateReserved}
+	o.reservations[name] = &outboxEntry{
+		name: name, size: int64(len(payload)), at: reservation.At, state: reservationStateReserved,
+		requestID: event.RequestID, attempt: event.Attempt, attemptID: event.AttemptID,
+	}
 	o.bytes += int64(len(payload))
 	return name, nil
 }
@@ -1510,6 +1534,13 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	reservedSize := int64(0)
 	if hasReservation {
 		reservedSize = reserved.size
+		// The event replaces the reservation of one attempt, so it carries
+		// the identity of that attempt. An event with another identity would
+		// be delivered as the observation of another attempt, and the
+		// Controller would attribute it to the wrong charge.
+		if err := checkReservationIdentity(reserved, event); err != nil {
+			return "", err
+		}
 	}
 	old, known := o.pending[name]
 	oldSize := int64(0)
@@ -1560,6 +1591,35 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 		return name, err
 	}
 	return name, nil
+}
+
+// checkReservationIdentity compares the identity of a reservation with the
+// identity of the event that replaces it.
+//
+// The identity of an attempt is the pair of the request and the attempt, and
+// the identity of the admission is the attempt id the Controller charged the
+// attempt with. The event of an attempt carries both, from the reservation to
+// the row of the Controller, so the two halves of the identity meet in one
+// record. An event that carries another identity is refused: it would be
+// delivered as the observation of an attempt nobody charged.
+//
+// A reservation without an attempt id belongs to a gateway that did not know
+// about it, and the identity of the admission cannot be compared then. The
+// identity of the attempt is always compared.
+func checkReservationIdentity(reservation *outboxEntry, event usageEvent) error {
+	if reservation.requestID == "" && reservation.attempt == 0 {
+		// The identity of the reservation is unknown, so there is nothing to
+		// compare. The name of the record still carries the identity of the
+		// attempt, and the recovery checks it.
+		return nil
+	}
+	if reservation.requestID != event.RequestID || reservation.attempt != event.Attempt {
+		return fmt.Errorf("usage outbox reservation %s belongs to another attempt", reservation.name)
+	}
+	if reservation.attemptID != "" && event.AttemptID != "" && reservation.attemptID != event.AttemptID {
+		return fmt.Errorf("usage outbox reservation %s belongs to another admission", reservation.name)
+	}
+	return nil
 }
 
 // markCommitFailed makes a reservation whose terminal event did not become a
