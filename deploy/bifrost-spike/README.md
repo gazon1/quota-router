@@ -103,6 +103,15 @@ embedded plugin alone. The contract of the delivery is explicit:
   payload, and every other failure is terminal and never reported as
   delivered.
 
+The provider invocation carries the same dispatch identity. The embedded hook
+uses Bifrost's public `schemas.BifrostContextKeyExtraHeaders` extension point
+to set `X-Quota-Request-ID` and `X-Quota-Attempt` on the upstream request. The
+values come from the request state bound before admission, not from either
+incoming header: a caller-supplied value under the same name is replaced. The
+Controller admission and the usage event carry the same pair, with the
+Controller's opaque `attempt_id` linking the admission to the usage row. A
+retry keeps the request id and advances the attempt number.
+
 CommandCode's native Responses stream has a provider-side framing defect for
 the large tool echo of a real Codex CLI request: it truncates an event's JSON
 and starts the next `event:` inside it. The managed streaming route therefore

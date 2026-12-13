@@ -220,6 +220,31 @@ func TestImageWorkflowFollowsTheGate(t *testing.T) {
 	assert.Contains(t, build.If, "needs.gate.outputs.publish", "the build job ignores the gate")
 	assert.Contains(t, publish.Needs, "gate", "the publish job does not wait for the gate")
 	assert.Contains(t, build.Needs, "gate", "the build job does not wait for the gate")
+
+	buildPushes := stepsUsing(build, "docker/build-push-action")
+	require.NotEmpty(t, buildPushes, "the build job does not build an image")
+	for _, step := range buildPushes {
+		assert.Equal(t, "false", step.With["push"],
+			"a pull request build publishes an image")
+	}
+	publishPushes := stepsUsing(publish, "docker/build-push-action")
+	require.NotEmpty(t, publishPushes, "the publish job does not build an image")
+	for _, step := range publishPushes {
+		assert.Equal(t, "true", step.With["push"],
+			"the publish job builds without publishing")
+	}
+}
+
+// stepsUsing returns the steps that invoke an action. The tests describe the
+// action of a step, not its display name or position in the file.
+func stepsUsing(job workflowJob, action string) []workflowStep {
+	var found []workflowStep
+	for _, step := range job.Steps {
+		if strings.Contains(step.Uses, action) {
+			found = append(found, step)
+		}
+	}
+	return found
 }
 
 // TestImageWorkflowProvesTheDigestBeforeThePin proves that the digest
@@ -236,33 +261,33 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 	for _, name := range []string{"build", "publish"} {
 		job := document.Jobs[name]
 		schema := false
-		checks := 0
+		checks := false
 		for _, step := range job.Steps {
 			if strings.Contains(step.Run, "check-config-schema.py") {
 				schema = true
 			}
 			if strings.Contains(step.Run, "check-image.sh") {
-				checks++
+				checks = true
 			}
 		}
 		assert.True(t, schema, "the job %q does not check the schema of the configuration", name)
-		assert.GreaterOrEqual(t, checks, 1, "the job %q does not run the checks of the image", name)
+		assert.True(t, checks, "the job %q does not run the checks of the image", name)
 	}
 
 	// The path of the publication checks the artifact of the run by its
 	// digest: the digest of the deployment is a digest that was proved.
 	// Nothing is proved by a tag, because a tag is a name that the next
 	// publication moves.
-	checks := 0
+	checked := false
 	for _, step := range publish.Steps {
 		if !strings.Contains(step.Run, "check-image.sh") {
 			continue
 		}
-		checks++
+		checked = true
 		assert.Contains(t, step.Run, "steps.digest.outputs.image",
 			"a check of the publication does not name the artifact by the digest of the run")
 	}
-	assert.GreaterOrEqual(t, checks, 1, "the publication does not check the published artifact")
+	assert.True(t, checked, "the publication does not check the published artifact")
 
 	// The pin comes after the proof of the digest.
 	digestCheck := -1

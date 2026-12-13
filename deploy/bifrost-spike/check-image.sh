@@ -46,14 +46,17 @@ fi
 # The UI is served by the gateway: the root of the gateway answers with the
 # built dashboard and the health check answers.
 container="bifrost-image-check-$$"
-# The port of the host is a port that is free right now: two proofs of the
-# image can run at the same time without fighting for a port.
-port=$(python3 -c 'import socket
-sock = socket.socket()
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()')
-docker run -d --name "$container" --network host -e APP_PORT="$port" "$image" >/dev/null
+# Docker owns the published port. The image listens on its normal port and
+# Docker assigns a loopback port to this run, so parallel proofs cannot pick
+# the same number and one cannot take the number the other selected.
+docker run -d --name "$container" -p 127.0.0.1::8080 -e APP_PORT=8080 "$image" >/dev/null
+port=
+for _ in $(seq 1 60); do
+  port=$(docker port "$container" 8080/tcp 2>/dev/null | sed -n 's/^.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  [ -n "$port" ] && break
+  sleep 0.2
+done
+[ -n "$port" ] || { echo "Docker did not publish the gateway of $image" >&2; exit 1; }
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 ready=0
 for _ in $(seq 1 60); do

@@ -79,6 +79,12 @@ def provider_calls(state):
     return list(state.get("calls") or [])
 
 
+def provider_identities(state):
+    """The (request id, attempt) identities of the provider dispatches."""
+    return [(call.get("quota_request_id"), call.get("quota_attempt"))
+            for call in provider_calls(state)]
+
+
 def usage_events(state):
     """The usage events the provider double received."""
     return list(state.get("usage") or [])
@@ -86,7 +92,13 @@ def usage_events(state):
 
 def usage_identities(events):
     """The (request id, attempt) identities of the usage events."""
-    return [(event.get("request_id"), event.get("attempt")) for event in events]
+    return [(event.get("request_id"), str(event.get("attempt"))) for event in events]
+
+
+def admission_identities(state):
+    """The (request id, attempt) identities of the Controller admissions."""
+    return [(admit.get("request_id"), admit.get("attempt_number"))
+            for admit in (state.get("admits") or [])]
 
 
 def usage_by_decision(events):

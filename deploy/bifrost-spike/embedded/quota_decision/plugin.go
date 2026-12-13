@@ -273,6 +273,8 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	if provider != v.provider || model != v.model || len(fallbacks) != 0 {
 		return req, shortCircuit("request is not bound to the Go decision"), nil
 	}
+	attemptNo := attempt(ctx)
+	setDispatchIdentityHeaders(ctx, v.requestID, attemptNo)
 
 	// The attempt is reserved before the dispatch. The reservation is durable
 	// and it takes a place in the bound of the spool, so an attempt that
@@ -281,7 +283,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	if p.outbox != nil && p.cfg.UsageURL != "" {
 		name, err := p.outbox.reserve(usageEvent{
 			RequestID:  v.requestID,
-			Attempt:    attempt(ctx),
+			Attempt:    attemptNo,
 			AttemptID:  v.attemptID,
 			Provider:   string(v.provider),
 			Model:      v.model,
@@ -310,7 +312,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// reached a provider. The contract of the two streams is written down in
 	// docs/bifrost-admission-usage-contract-adr.md, and no claim of this
 	// code may say that every admission has a usage record.
-	if err := p.admit(ctx, v.decisionID, v.sessionID, v.attemptID); err != nil {
+	if err := p.admit(ctx, v.decisionID, v.sessionID, v.attemptID, v.requestID, attemptNo); err != nil {
 		status := http.StatusServiceUnavailable
 		var af admissionFailure
 		if errors.As(err, &af) && af.statusCode != 0 {

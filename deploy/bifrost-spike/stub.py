@@ -49,7 +49,7 @@ STATE = {
 # proof of the concurrency needs to tell which dispatch belongs to which
 # request of the burst, and the identity of the request is the only thing
 # the provider sees of it.
-IDENTITY_HEADERS = ("x-request-id", "request-id", "x-bf-request-id", "x-requestid")
+IDENTITY_HEADERS = ("x-quota-request-id", "x-request-id", "request-id", "x-bf-request-id", "x-requestid")
 
 
 def hold_streams(instance, hold):
@@ -283,6 +283,8 @@ class Handler(BaseHTTPRequestHandler):
                     "id": decision_id,
                     "session": request.get("session_id", ""),
                     "attempt": request.get("attempt_id", ""),
+                    "request_id": self.headers.get("x-quota-request-id", "")[:256],
+                    "attempt_number": self.headers.get("x-quota-attempt", "")[:16],
                 })
             self._json(200, {"admitted": True, "reason": "", "scope": "day", "reset_at": ""})
             return
@@ -302,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
         instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
         auth = self.headers.get("Authorization", "")
         identity = ""
+        request_id = self.headers.get("x-quota-request-id", "")
+        attempt_number = self.headers.get("x-quota-attempt", "")
         for name in IDENTITY_HEADERS:
             value = self.headers.get(name)
             if value:
@@ -315,6 +319,8 @@ class Handler(BaseHTTPRequestHandler):
                 "stream": bool(request.get("stream")),
                 "auth": auth[:32],
                 "request_id": identity,
+                "quota_request_id": request_id[:256],
+                "quota_attempt": attempt_number[:16],
                 "header_names": sorted(name.lower() for name in self.headers.keys()),
                 "fallbacks": request.get("fallbacks"),
             })

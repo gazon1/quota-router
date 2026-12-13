@@ -389,6 +389,65 @@ func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 	}
 }
 
+func TestDispatchIdentityHeadersUseTheTrustedRequest(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+		"x-quota-request-id": {"spoofed-request"},
+		"X-Quota-Attempt":    {"99"},
+		"x-other":            {"kept"},
+	})
+	setDispatchIdentityHeaders(ctx, "request-1", 1)
+	headers, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if got := headers[requestIDHeader]; len(got) != 1 || got[0] != "request-1" {
+		t.Fatalf("request identity = %v, want the trusted request", got)
+	}
+	if got := headers[attemptHeader]; len(got) != 1 || got[0] != "1" {
+		t.Fatalf("attempt identity = %v, want 1", got)
+	}
+	if got := headers["x-other"]; len(got) != 1 || got[0] != "kept" {
+		t.Fatalf("unrelated extra header = %v, want it kept", got)
+	}
+}
+
+func TestDispatchIdentityKeepsTheRequestAcrossAttempts(t *testing.T) {
+	first := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	first.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
+	second := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	second.SetValue(schemas.BifrostContextKeyNumberOfRetries, 1)
+
+	setDispatchIdentityHeaders(first, "request-1", attempt(first))
+	setDispatchIdentityHeaders(second, "request-1", attempt(second))
+	firstHeaders, _ := first.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	secondHeaders, _ := second.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if firstHeaders[requestIDHeader][0] != secondHeaders[requestIDHeader][0] {
+		t.Fatalf("the attempts changed the request identity: %v and %v",
+			firstHeaders[requestIDHeader], secondHeaders[requestIDHeader])
+	}
+	if firstHeaders[attemptHeader][0] != "1" || secondHeaders[attemptHeader][0] != "2" {
+		t.Fatalf("attempt identities = %v and %v, want 1 and 2",
+			firstHeaders[attemptHeader], secondHeaders[attemptHeader])
+	}
+}
+
+func TestAdmissionCarriesTheDispatchIdentity(t *testing.T) {
+	seen := make(chan [2]string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- [2]string{r.Header.Get(requestIDHeader), r.Header.Get(attemptHeader)}
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"admitted":true,"reason":"","reset_at":""}`))
+	}))
+	defer server.Close()
+	plugin := &Plugin{cfg: Config{ControllerURL: server.URL}, client: server.Client()}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	if err := plugin.admit(ctx, "dec-a", "sess-a", "attempt-a", "request-a", 1); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	got := <-seen
+	if got != [2]string{"request-a", "1"} {
+		t.Fatalf("admission identity = %v, want request-a/1", got)
+	}
+}
+
 // The decision document is checked field by field: an empty deployment and a
 // session that does not belong to the decision are refused on their own.
 func TestFetchRejectsAnEmptyDeploymentAndAForeignSession(t *testing.T) {

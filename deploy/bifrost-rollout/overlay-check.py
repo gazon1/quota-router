@@ -30,14 +30,11 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEPLOY = os.path.join(REPO, "deploy")
@@ -48,6 +45,14 @@ CONTROLLER_CONFIG = os.path.join(DEPLOY, "bifrost-config.source.yaml")
 LITELLM_CONFIG = os.path.join(DEPLOY, "litellm-config.yaml")
 STUB = os.path.join(DEPLOY, "bifrost-spike", "stub.py")
 USAGE_ROWS = os.path.join(DEPLOY, "bifrost-rollout", "usage-rows.py")
+SPIKE = os.path.join(DEPLOY, "bifrost-spike")
+sys.path.insert(0, SPIKE)
+from proof_support import (  # noqa: E402
+    http,
+    join_threads,
+    wait_for,
+    wait_for_url,
+)
 
 # The ports inside the containers are the ports of the deployment, and they
 # do not change: the proof publishes them on the ports of the host that
@@ -68,75 +73,41 @@ ALIAS = "free-coding"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 
 
-def http(method, url, body=None, headers=None, timeout=30):
-    """One HTTP request of the proof. The status 0 is a failure to talk."""
-    data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, method=method)
-    request.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        request.add_header(key, value)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.read()
-    except Exception as err:  # noqa: BLE001 - the report records the failure
-        return 0, str(err).encode()
+def parse_published_ports(document, allow_dynamic=False):
+    """Validate the normalized Compose view of every published port.
 
-
-def wait_for(url, timeout=180):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        status, _ = http("GET", url, timeout=5)
-        if status == 200:
-            return True
-        time.sleep(2)
-    return False
-
-
-def reserve_ports(count):
-    """Reserve the ports of the host the run publishes on.
-
-    The ports are free right now, and they are reserved together, so two
-    ports of the same run are never the same port. The run keeps them for
-    its whole life: a service that is stopped and started again comes back
-    on the same port of the host, and the proof keeps talking to it.
+    Compose has already resolved short syntax, long syntax, variables and
+    anchors. The proof consumes that document instead of parsing YAML. A
+    missing host binding, a malformed port or an empty deployment is a
+    failure, never a partial success.
     """
-    socks = []
-    ports = []
-    try:
-        for _ in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind(("127.0.0.1", 0))
-            ports.append(sock.getsockname()[1])
-            socks.append(sock)
-    finally:
-        for sock in socks:
-            sock.close()
-    return ports
-
-
-def published_ports(paths):
-    """The published ports of the deployment, as its own files name them.
-
-    The proof reads the ports of the deployment from the files of the
-    deployment: the binding of a published port is a property of the
-    configuration, and the proof of the overlay says so even when the run
-    of the proof publishes its own ports somewhere else.
-    """
+    services = document.get("services") if isinstance(document, dict) else None
+    if not isinstance(services, dict) or not services:
+        raise ValueError("the Compose configuration has no services")
     found = []
-    for path in paths:
-        try:
-            with open(path) as handle:
-                text = handle.read()
-        except OSError:
+    for service, spec in services.items():
+        ports = spec.get("ports", []) if isinstance(spec, dict) else None
+        if ports in (None, []):
             continue
-        for match in re.finditer(r'^\s*-\s*"([0-9a-zA-Z_.:\[\]-]+):(\d+):(\d+)"\s*$',
-                                 text, re.MULTILINE):
-            found.append({"file": os.path.basename(path),
-                          "host_ip": match.group(1),
-                          "host_port": int(match.group(2)),
-                          "container_port": int(match.group(3))})
+        if not isinstance(ports, list):
+            raise ValueError("service %s has a malformed ports block" % service)
+        for entry in ports:
+            if not isinstance(entry, dict):
+                raise ValueError("service %s has a malformed published port" % service)
+            host_ip = str(entry.get("host_ip") or "")
+            if not host_ip:
+                raise ValueError("service %s has no host binding" % service)
+            try:
+                target = int(entry.get("target"))
+            except (TypeError, ValueError):
+                raise ValueError("service %s has no target port" % service)
+            published = entry.get("published")
+            if published in (None, "") and not allow_dynamic:
+                raise ValueError("service %s has no published port" % service)
+            found.append({"service": service, "host_ip": host_ip,
+                          "published": str(published or "dynamic"), "target": target})
+    if not found:
+        raise ValueError("the Compose configuration publishes no ports")
     return found
 
 
@@ -185,16 +156,8 @@ class Proof:
         # Docker after the project is up, so a proof that runs next to
         # another one never fights for a port.
         self.ports = {}
+        self.bindings = {}
         self.cleaned = False
-        # The ports of the host the run publishes on. They are free right
-        # now and they belong to the run for its whole life.
-        reserved = reserve_ports(4)
-        self.host_ports = {
-            "bifrost": reserved[0],
-            "quota-controller": reserved[1],
-            "litellm": reserved[2],
-            "upstream": reserved[3],
-        }
 
     # The verdict of the proof. Every condition of the gate is a check, and
     # a check that does not hold fails the report and the run.
@@ -203,24 +166,18 @@ class Proof:
         print("%-58s %s %s" % (name, "ok" if ok else "FAILED", str(detail)[:120]), flush=True)
         return bool(ok)
 
-    def published_port(self, service, container_port):
-        """The port of the host the service is published on.
-
-        The port is read from Docker and not from the configuration of the
-        run: Docker is the one that assigns it, and the proof uses the
-        port it really got.
-        """
+    def published_binding(self, service, container_port):
+        """The host IP and port Docker assigned to a published service port."""
         result = subprocess.run(self.compose("port", service, str(container_port)),
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
-            return 0
+            return {}
         for line in result.stdout.splitlines():
-            value = line.strip().rsplit(":", 1)[-1]
-            try:
-                return int(value)
-            except ValueError:
+            host, _, port = line.strip().rpartition(":")
+            if not host or not port.isdigit():
                 continue
-        return 0
+            return {"host_ip": host.strip("[]"), "host_port": int(port)}
+        return {}
 
     def service_url(self, service, path=""):
         """The address of a service of the run on the loopback of the host."""
@@ -233,16 +190,17 @@ class Proof:
         return ["docker", "compose", "-p", self.project,
                 "-f", COMPOSE_FILE, "-f", OVERLAY_FILE, "-f", self.override] + list(args)
 
-    def compose_run(self, *args, check=True):
+    def compose_run(self, *args, check=True, timeout=600):
         result = subprocess.run(self.compose(*args), capture_output=True, text=True,
-                                env=self.environment())
+                                env=self.environment(), timeout=timeout)
         if check and result.returncode != 0:
             raise RuntimeError("docker compose %s failed: %s" % (
                 " ".join(args), (result.stderr or result.stdout).strip()[:400]))
         return result
 
     def container_id(self, service):
-        result = subprocess.run(self.compose("ps", "-q", service), capture_output=True, text=True)
+        result = subprocess.run(self.compose("ps", "-q", service), capture_output=True,
+                                text=True, timeout=30)
         return result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
 
     def health_of(self, service):
@@ -252,7 +210,7 @@ class Proof:
         result = subprocess.run(
             ["docker", "inspect", "--format",
              "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", container],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=30)
         return result.stdout.strip()
 
     def wait_for_health(self, service, timeout=180):
@@ -262,18 +220,17 @@ class Proof:
         it has a start period: the health of the container is not known
         before the first check of the check.
         """
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            health = self.health_of(service)
-            if health in ("healthy", "unhealthy"):
-                return health
-            time.sleep(2)
+        ready, health = wait_for(
+            lambda: (lambda value: value if value in ("healthy", "unhealthy") else "")(
+                self.health_of(service)), timeout=timeout, interval=2)
+        if ready:
+            return health
         return self.health_of(service)
 
     def spool_state(self):
         result = subprocess.run(
             self.compose("exec", "-T", "bifrost", "cat", "/app/data/usage-outbox/status.json"),
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
             return {}
         try:
@@ -282,12 +239,11 @@ class Proof:
             return {}
 
     def wait_for_spool(self, healthy=True, timeout=120):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            spool = self.spool_state()
-            if spool and (spool.get("healthy") is True) == healthy:
-                return spool
-            time.sleep(2)
+        ready, spool = wait_for(
+            lambda: (lambda value: value if value and (value.get("healthy") is True) == healthy else {})(
+                self.spool_state()), timeout=timeout, interval=2)
+        if ready:
+            return spool
         return self.spool_state()
 
     def volume_records(self):
@@ -300,8 +256,37 @@ class Proof:
         result = subprocess.run(
             ["docker", "run", "--rm", "-v", "%s:/data" % self.volume, "alpine:3", "sh", "-c",
              "ls /data/usage-outbox 2>/dev/null | grep -E '^(event|dead|resv|corrupt)-' | sort"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+    def volume_events(self):
+        """Read the pending usage events from the volume by their content."""
+        script = """import glob,json,os
+events=[]
+for path in sorted(glob.glob('/data/usage-outbox/event-*')):
+    try:
+        with open(path) as handle:
+            event=json.load(handle)
+    except (OSError, ValueError):
+        continue
+    events.append({'file': os.path.basename(path),
+                   'decision_id': event.get('decision_id'),
+                   'request_id': event.get('request_id'),
+                   'attempt': event.get('attempt'),
+                   'attempt_id': event.get('attempt_id'),
+                   'outcome': event.get('outcome')})
+print(json.dumps(events))
+"""
+        result = subprocess.run(
+            ["docker", "run", "--rm", "-v", "%s:/data" % self.volume,
+             STUB_IMAGE, "python3", "-c", script],
+            capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            return []
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return []
 
     def stub_state(self):
         status, body = http("GET", self.service_url("upstream", "/state"), timeout=10)
@@ -313,11 +298,18 @@ class Proof:
             return {}
 
     def reset_stub(self):
-        http("POST", self.service_url("upstream", "/reset"), {}, timeout=10)
+        status, _ = http("POST", self.service_url("upstream", "/reset"), {}, timeout=10)
+        return status == 200
 
     def stub_behavior(self, mode):
-        http("POST", self.service_url("upstream", "/control"),
-             {"instance": "a", "mode": mode}, timeout=10)
+        status, _ = http("POST", self.service_url("upstream", "/control"),
+                         {"instance": "a", "mode": mode}, timeout=10)
+        return status == 200
+
+    def wait_for_provider_call(self, timeout=60):
+        """Wait for the provider boundary event that starts the rollback."""
+        return wait_for(lambda: self.stub_state().get("calls") or [],
+                        timeout=timeout, interval=0.5)
 
     def environment(self):
         """The environment of the compose run of the proof."""
@@ -374,13 +366,13 @@ services:
   bifrost:
     image: %s
     ports: !override
-      - "127.0.0.1:%d:%d"
+      - "127.0.0.1::%d"
     volumes:
       - bifrost-data:/app/data
       - %s:/app/data/config.json:ro
   quota-controller:
     ports: !override
-      - "127.0.0.1:%d:%d"
+      - "127.0.0.1::%d"
     volumes:
       - controller-db:/var/lib/quota-router
       - %s:/etc/quota-router/config.yaml:ro
@@ -389,7 +381,7 @@ services:
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
   litellm:
     ports: !override
-      - "127.0.0.1:%d:%d"
+      - "127.0.0.1::%d"
     env_file: !override
       - %s
     volumes:
@@ -402,21 +394,21 @@ services:
     command: ["python3", "/app/stub.py"]
     networks: [internal]
     ports:
-      - "127.0.0.1:%d:%d"
+      - "127.0.0.1::%d"
     volumes:
       - %s:/app/stub.py:ro
     environment:
       STUB_PORT: "%d"
       STUB_HOST: "0.0.0.0"
-""" % (self.image, self.host_ports["bifrost"], GATEWAY_SERVICE_PORT, gateway_config,
-       self.host_ports["quota-controller"], CONTROLLER_SERVICE_PORT, CONTROLLER_CONFIG,
-       self.host_ports["litellm"], LITELLM_SERVICE_PORT, env_file,
+""" % (self.image, GATEWAY_SERVICE_PORT, gateway_config,
+       CONTROLLER_SERVICE_PORT, CONTROLLER_CONFIG,
+       LITELLM_SERVICE_PORT, env_file,
        litellm_config,
        os.path.join(DEPLOY, "custom_callbacks.py"),
        os.path.join(plugin, "alias_slice_plugin.py"),
        os.path.join(plugin, "alias_slice_policy.py"),
        STUB_IMAGE,
-       self.host_ports["upstream"], STUB_SERVICE_PORT,
+       STUB_SERVICE_PORT,
        STUB, STUB_SERVICE_PORT))
 
     def ask_decision(self, session):
@@ -442,13 +434,13 @@ services:
         status, body = http("GET", self.service_url("quota-controller", "/v1/usage"),
                             None, {"authorization": "Bearer " + self.token}, timeout=30)
         if status != 200:
-            return {"rows": 0, "attempts": [], "outcomes": []}
+            return {"rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
         result = subprocess.run([sys.executable, USAGE_ROWS, decision], input=body.decode("utf-8", "replace"),
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=30)
         try:
             return json.loads(result.stdout)
         except ValueError:
-            return {"rows": 0, "attempts": [], "outcomes": []}
+            return {"rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
 
     def managed_request(self, decision, session, timeout=60):
         payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
@@ -464,7 +456,7 @@ services:
         result = subprocess.run(
             ["docker", "inspect", "--format",
              "{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{end}}", container],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=30)
         return result.stdout.strip()
 
     def request_from_a_container(self, network):
@@ -490,7 +482,7 @@ services:
             "    print(0)\n" % MODEL)
         result = subprocess.run(
             ["docker", "run", "--rm", "--network", network, STUB_IMAGE, "python3", "-c", script],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         try:
             return int(result.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -502,7 +494,7 @@ services:
             return []
         result = subprocess.run(
             ["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", container],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=30)
         try:
             ports = json.loads(result.stdout)
         except ValueError:
@@ -531,20 +523,29 @@ services:
             return
         # The containers of the project go away first: a container that is
         # still running keeps its volume and its ports.
-        subprocess.run(self.compose("down", "-v", "--remove-orphans"), capture_output=True, text=True,
-                       env=self.environment())
+        errors = []
+        result = subprocess.run(self.compose("down", "-v", "--remove-orphans"),
+                                capture_output=True, text=True,
+                                env=self.environment(), timeout=180)
+        if result.returncode != 0:
+            errors.append("compose down: " + (result.stderr or result.stdout).strip()[:200])
         # A container that survived the stop of the project is removed by its
         # name, and only by its name: the resources of another run are not
         # touched.
         leftovers = subprocess.run(
             ["docker", "ps", "-aq", "--filter",
              "label=com.docker.compose.project=%s" % self.project],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         names = [line.strip() for line in leftovers.stdout.splitlines() if line.strip()]
         if names:
-            subprocess.run(["docker", "rm", "-f"] + names,
-                           capture_output=True, text=True)
+            result = subprocess.run(["docker", "rm", "-f"] + names,
+                                    capture_output=True, text=True, timeout=120)
+            if result.returncode != 0:
+                errors.append("leftover containers: " + (result.stderr or result.stdout).strip()[:200])
         shutil.rmtree(self.work, ignore_errors=True)
+        if errors:
+            self.check("overlay: cleanup removed the resources of the run", False,
+                       "; ".join(errors))
 
     def read_ports(self):
         """The ports of the host the services of the run are published on.
@@ -552,22 +553,34 @@ services:
         The ports are the ones Docker assigned: the proof does not guess a
         port and does not fight for one with another run of the proof.
         """
-        self.ports = {
-            "bifrost": self.published_port("bifrost", GATEWAY_SERVICE_PORT),
-            "quota-controller": self.published_port("quota-controller", CONTROLLER_SERVICE_PORT),
-            "litellm": self.published_port("litellm", LITELLM_SERVICE_PORT),
-            "upstream": self.published_port("upstream", STUB_SERVICE_PORT),
+        services = {
+            "bifrost": GATEWAY_SERVICE_PORT,
+            "quota-controller": CONTROLLER_SERVICE_PORT,
+            "litellm": LITELLM_SERVICE_PORT,
+            "upstream": STUB_SERVICE_PORT,
         }
+        self.bindings = {service: self.published_binding(service, port)
+                         for service, port in services.items()}
+        self.ports = {service: binding.get("host_port", 0)
+                      for service, binding in self.bindings.items()}
         return self.ports
 
-    def ports_match(self):
-        """The ports of the host are the ones the run asked for.
+    def published_ports(self):
+        """The published ports of the normalized Compose deployment."""
+        result = self.compose_run("config", "--format", "json", timeout=120)
+        try:
+            document = json.loads(result.stdout)
+        except ValueError as error:
+            raise RuntimeError("docker compose config did not return JSON: %s" % error)
+        return parse_published_ports(document, allow_dynamic=True)
 
-        The proof asks for the ports of the host it reserved, and it reads
-        the ports Docker published. The two are the same, and a proof that
-        talks to another port talks to another run.
-        """
-        return self.ports == self.host_ports
+    def running_on_loopback(self, services=None):
+        """The selected service ports are published on host loopback."""
+        selected = [self.bindings.get(service, {}) for service in services] if services else list(
+            self.bindings.values())
+        return bool(selected) and all(
+            binding.get("host_ip") in ("127.0.0.1", "::1") and binding.get("host_port")
+            for binding in selected)
 
     def run(self):
         self.write_files()
@@ -578,20 +591,20 @@ services:
                    all(ports.values()), "%s" % ports)
         if not all(ports.values()):
             return False
-        self.check("overlay: the run publishes the ports it reserved",
-                   self.ports_match(), "%s of %s" % (self.ports, self.host_ports))
-        if not self.ports_match():
+        self.check("overlay: Docker bound every published port to the loopback",
+                   self.running_on_loopback(), "%s" % self.bindings)
+        if not self.running_on_loopback():
             return False
 
         controller = self.service_url("quota-controller")
         litellm = self.service_url("litellm")
 
         self.check("overlay: the controller becomes healthy",
-                   wait_for(controller + "/health"), controller + "/health")
+                   wait_for_url(controller + "/health"), controller + "/health")
         self.check("overlay: the gateway becomes healthy",
-                   wait_for(self.gateway_url() + "/health"), self.gateway_url() + "/health")
+                   wait_for_url(self.gateway_url() + "/health"), self.gateway_url() + "/health")
         self.check("overlay: the baseline becomes healthy",
-                   wait_for(litellm + "/health/liveliness"), litellm + "/health/liveliness")
+                   wait_for_url(litellm + "/health/liveliness"), litellm + "/health/liveliness")
         health = self.wait_for_health("bifrost")
         self.check("overlay: the health check of the gateway is healthy",
                    health == "healthy", health)
@@ -604,7 +617,8 @@ services:
 
         # The authentication is the boundary of the inference endpoint: a
         # caller without the virtual key is refused and reaches no provider.
-        self.reset_stub()
+        self.check("overlay: the authentication probe starts from an empty provider",
+                   self.reset_stub(), "reset")
         status, _ = http("POST", self.gateway_url() + "/v1/chat/completions",
                          {"model": MODEL, "messages": [{"role": "user", "content": "ping"}]}, timeout=30)
         self.check("overlay: a caller without the virtual key is refused", status == 401,
@@ -623,7 +637,8 @@ services:
 
         # The managed path: one decision, one dispatch, one usage event, and
         # a spool that drains afterwards.
-        self.reset_stub()
+        self.check("overlay: the managed request starts from an empty provider",
+                   self.reset_stub(), "reset")
         decision = self.ask_decision("overlay-managed")
         self.check("overlay: the controller publishes a decision", bool(decision), decision)
         status, _ = self.managed_request(decision, "overlay-managed")
@@ -637,11 +652,21 @@ services:
         instance = calls[0].get("instance") if calls else ""
         self.check("overlay: the managed request reached the intended provider instance",
                    instance == "a", "instance %r" % instance)
+        provider_identity = ((calls[0].get("quota_request_id"), calls[0].get("quota_attempt"))
+                             if calls else ("", ""))
+        self.check("overlay: the provider carries a request identity",
+                   bool(provider_identity[0]) and provider_identity[1] == "1",
+                   "provider %s" % (provider_identity,))
         rows = self.usage_rows(decision)
         self.check("overlay: the usage event reaches the controller", rows.get("rows") == 1,
                    "%s" % rows)
         self.check("overlay: the usage event carries the attempt", rows.get("attempts") == ["1"],
                    "%s" % rows)
+        self.check("overlay: the usage event carries the same request identity",
+                   rows.get("requests") == [provider_identity[0]]
+                   and rows.get("attempts") == [provider_identity[1]]
+                   and bool(rows.get("attempt_ids")) and rows["attempt_ids"][0],
+                   "%s of %s" % (rows, provider_identity))
         spool = self.wait_for_spool()
         self.check("overlay: the spool drains after the managed request",
                    spool.get("healthy") is True and spool.get("pending") == 0,
@@ -652,9 +677,14 @@ services:
         # deployment: the run of the proof publishes its own ports
         # somewhere else, and the security of the deployment is a property
         # of the configuration, not of the run of the proof.
-        published = published_ports([COMPOSE_FILE, OVERLAY_FILE])
+        try:
+            published = self.published_ports()
+            publish_error = ""
+        except Exception as error:  # noqa: BLE001 - the report records the failure
+            published = []
+            publish_error = "%s: %s" % (type(error).__name__, error)
         self.check("overlay: the deployment publishes its ports", bool(published),
-                   "%s" % published)
+                   "%s" % (published or publish_error))
         self.check("overlay: every published port of the deployment is bound to the loopback",
                    bool(published) and all(entry["host_ip"] in ("127.0.0.1", "::1")
                                            for entry in published),
@@ -681,10 +711,9 @@ services:
         stopped, so the attempt is dispatched and its usage event cannot be
         delivered.
         """
-        # The Controller is stopped while the provider is slow: the attempt
-        # is dispatched, and the event of the attempt cannot be delivered.
-        self.reset_stub()
-        self.stub_behavior("timeout")
+        self.check("rollback: the provider starts from an empty state", self.reset_stub(), "reset")
+        self.check("rollback: the provider is made slow before the request",
+                   self.stub_behavior("timeout"), "timeout")
         decision = self.ask_decision("overlay-undelivered")
         if not decision:
             self.check("rollback: the controller publishes a decision", False, "no decision")
@@ -694,77 +723,111 @@ services:
         def send():
             outcome["status"] = self.managed_request(decision, "overlay-undelivered", timeout=90)[0]
 
-        thread = threading.Thread(target=send)
+        thread = threading.Thread(target=send, name="overlay-rollback-request")
+        expected = None
+        hung = []
         thread.start()
-        # The proof waits for the call of the provider: the request is
-        # dispatched, and only then the Controller goes away.
-        deadline = time.time() + 60
-        while time.time() < deadline and not (self.stub_state().get("calls") or []):
-            time.sleep(0.5)
-        self.compose_run("stop", "quota-controller")
-        thread.join(120)
-        self.stub_behavior("ok")
-        self.check("rollback: the dispatched request was served", outcome.get("status") == 200,
-                   "status %r" % outcome.get("status"))
+        try:
+            # The Controller is stopped only after the provider call is an
+            # observed event. A started request is not a dispatch.
+            seen, calls = self.wait_for_provider_call(timeout=60)
+            if not seen:
+                self.check("rollback: the dispatched request reached the provider", False,
+                           "no provider call within 60s")
+                return
+            provider_call = calls[0]
+            expected = (decision, provider_call.get("quota_request_id"),
+                        str(provider_call.get("quota_attempt")))
+            self.check("rollback: the provider carries a request identity",
+                       bool(expected[1]) and expected[2] == "1", "%s" % (expected,))
 
-        # The event of the attempt is on the volume and cannot be delivered:
-        # the Controller is gone.
-        records = self.volume_records()
-        self.check("rollback: the undelivered event is on the volume", len(records) >= 1,
-                   "%d records" % len(records))
+            self.compose_run("stop", "quota-controller", timeout=120)
+            hung = join_threads([thread], 120)
+            self.check("rollback: the request worker finished before the state is read",
+                       not hung, "%d worker(s) still running" % len(hung))
+            if hung:
+                return
+            self.check("rollback: the dispatched request was served",
+                       outcome.get("status") == 200, "status %r" % outcome.get("status"))
 
-        # The rollback: the gateway goes away. The Controller comes back and
-        # stays healthy, and the baseline of the deployment answers again.
-        self.compose_run("stop", "bifrost")
-        status, _ = http("GET", self.gateway_url() + "/health", timeout=10)
-        self.check("rollback: the gateway is gone after the stop", status == 0, "status %d" % status)
-        self.compose_run("up", "-d", "quota-controller")
-        self.check("rollback: the controller answers after the stop",
-                   wait_for(self.service_url("quota-controller", "/health")),
-                   "the health of the controller")
-        status, _ = http("GET", self.service_url("litellm", "/health/liveliness"), timeout=30)
-        self.check("rollback: the baseline answers after the stop", status == 200, "status %d" % status)
+            events_seen, events = wait_for(
+                lambda: [event for event in self.volume_events()
+                         if (event.get("decision_id"), event.get("request_id"),
+                             str(event.get("attempt"))) == expected], timeout=60)
+            self.check("rollback: the expected event is on the volume",
+                       bool(events_seen) and len(events) == 1, "%s" % events)
+            if not events_seen or len(events) != 1:
+                return
+            expected_event = events[0]
+            self.check("rollback: the volume event carries the provider identity",
+                       (expected_event.get("request_id"), str(expected_event.get("attempt")))
+                       == (expected[1], expected[2]), "%s" % expected_event)
 
-        baseline_decision = self.ask_decision("overlay-rollback")
-        status, body = http("POST", self.service_url("litellm", "/v1/chat/completions"),
-                            {"model": ALIAS, "messages": [{"role": "user", "content": "ping"}],
-                             "metadata": {"decision_id": baseline_decision, "session_id": "overlay-rollback"}},
-                            {"authorization": "Bearer " + self.master_key}, timeout=60)
-        outcome = classify_baseline(status, body)
-        self.check("rollback: the baseline answers the request of the alias",
-                   outcome in ("served", "refused_by_the_routing_contract"),
-                   "%s (status %d)" % (outcome, status))
+            # The rollback: the gateway goes away. The Controller comes back
+            # and stays healthy, and the baseline answers again.
+            self.compose_run("stop", "bifrost", timeout=120)
+            status, _ = http("GET", self.gateway_url() + "/health", timeout=10)
+            self.check("rollback: the gateway is gone after the stop", status == 0,
+                       "status %d" % status)
+            self.compose_run("up", "-d", "quota-controller", timeout=180)
+            self.read_ports()
+            self.check("rollback: Docker republished the controller on loopback",
+                       self.running_on_loopback(["quota-controller"]), "%s" % self.bindings)
+            self.check("rollback: the controller answers after the stop",
+                       wait_for_url(self.service_url("quota-controller", "/health")),
+                       "the health of the controller")
+            status, _ = http("GET", self.service_url("litellm", "/health/liveliness"), timeout=30)
+            self.check("rollback: the baseline answers after the stop", status == 200,
+                       "status %d" % status)
 
-        # The records of the volume survive the stop of the gateway.
-        records_after = self.volume_records()
-        self.check("rollback: the records of the spool survive the stop",
-                   bool(records) and set(records).issubset(set(records_after)),
-                   "%s" % records_after)
+            baseline_decision = self.ask_decision("overlay-rollback")
+            status, body = http("POST", self.service_url("litellm", "/v1/chat/completions"),
+                                {"model": ALIAS, "messages": [{"role": "user", "content": "ping"}],
+                                 "metadata": {"decision_id": baseline_decision,
+                                              "session_id": "overlay-rollback"}},
+                                {"authorization": "Bearer " + self.master_key}, timeout=60)
+            baseline = classify_baseline(status, body)
+            self.check("rollback: the baseline answers the request of the alias",
+                       baseline in ("served", "refused_by_the_routing_contract"),
+                       "%s (status %d)" % (baseline, status))
 
-        # The gateway comes back on the same volume and recovers the records
-        # it did not deliver: the event of the undelivered attempt reaches
-        # the Controller exactly once.
-        self.compose_run("up", "-d", "bifrost")
-        self.check("rollback: the gateway starts again",
-                   wait_for(self.gateway_url() + "/health"), "the health of the gateway")
-        rows = {"rows": 0, "attempts": [], "outcomes": []}
-        deadline = time.time() + 120
-        while time.time() < deadline and rows.get("rows") != 1:
-            time.sleep(2)
-            rows = self.usage_rows(decision)
-        self.check("rollback: the recovered event reaches the controller", rows.get("rows") == 1,
-                   "%s" % rows)
-        # The event of the attempt is delivered once: the recovery of the
-        # volume does not repeat a delivery, and the row carries the
-        # request of the attempt it belongs to.
-        requests = rows.get("requests") or []
-        self.check("rollback: the recovered event is delivered exactly once",
-                   len(requests) == 1 and len(set(requests)) == 1,
-                   "%s" % rows)
-        spool = self.wait_for_spool()
-        self.check("rollback: the spool drains after the recovery",
-                   spool.get("healthy") is True and spool.get("pending") == 0,
-                   "pending %r healthy %r" % (spool.get("pending"), spool.get("healthy")))
+            survived, after_stop = wait_for(
+                lambda: [event for event in self.volume_events()
+                         if (event.get("decision_id"), event.get("request_id"),
+                             str(event.get("attempt"))) == expected], timeout=30)
+            self.check("rollback: exactly the expected event survives the stop",
+                       bool(survived) and len(after_stop) == 1, "%s" % after_stop)
+
+            # The gateway comes back on the same volume and delivers exactly
+            # the event whose identity was observed on the volume.
+            self.compose_run("up", "-d", "bifrost", timeout=180)
+            self.read_ports()
+            self.check("rollback: Docker republished the gateway on loopback",
+                       self.running_on_loopback(["bifrost", "quota-controller", "litellm"]),
+                       "%s" % self.bindings)
+            self.check("rollback: the gateway starts again",
+                       wait_for_url(self.gateway_url() + "/health"), "the health of the gateway")
+            rows = {"rows": 0, "attempts": [], "requests": [], "attempt_ids": []}
+            matched, rows = wait_for(
+                lambda: (lambda value: value if value.get("requests") == [expected[1]]
+                         and value.get("attempts") == [expected[2]]
+                         and value.get("attempt_ids") == [expected_event.get("attempt_id")]
+                         else {}) (self.usage_rows(decision)), timeout=120, interval=1)
+            self.check("rollback: the recovered event is delivered exactly once",
+                       bool(matched) and rows.get("rows") == 1, "%s" % rows)
+            records = self.volume_records()
+            self.check("rollback: the recovered spool event is removed", not records,
+                       "%s" % records)
+            spool = self.wait_for_spool()
+            self.check("rollback: the spool drains after the recovery",
+                       spool.get("healthy") is True and spool.get("pending") == 0,
+                       "pending %r healthy %r" % (spool.get("pending"), spool.get("healthy")))
+        finally:
+            # Upstream behavior is restored on every path so a failed
+            # rollback does not leave the double slow for the next check.
+            self.stub_behavior("ok")
+            if thread.is_alive():
+                join_threads([thread], 30)
 
 
 def write_report(path, image, checks):
@@ -813,6 +876,7 @@ def main():
     finally:
         proof.cleanup()
         report = write_report(args.report, args.image, proof.checks)
+        ok = all(entry["ok"] for entry in proof.checks)
     print(json.dumps(report["summary"], indent=2, sort_keys=True))
     sys.exit(0 if ok else 1)
 

@@ -71,6 +71,17 @@ def case(work, mode):
         "upstream_calls_of_the_instance": len(calls),
         "upstream_calls_in_the_run": len(state.get("calls") or []),
         "other_calls_in_the_run": len(other_calls),
+        "load_expected": int(os.environ.get("CANCEL_LOAD", "0") or 0),
+        "load_requests_reached_provider": len(other_calls),
+        "load_identities": sorted({
+            (call.get("quota_request_id"), call.get("quota_attempt")) for call in other_calls
+        }),
+        "provider_identity": ((calls[0].get("quota_request_id"), calls[0].get("quota_attempt"))
+                              if calls else ("", "")),
+        "admission_identity": ((admits[0].get("request_id"), admits[0].get("attempt_number"))
+                               if admits else ("", "")),
+        "usage_identity": ((usage[0].get("request_id"), str(usage[0].get("attempt")))
+                           if usage else ("", "")),
         "streams_finished_at_the_upstream": state.get("complete", 0),
         "streams_open_at_the_upstream": state.get("open_streams", 0),
         "upstream_connections_broken": state.get("disconnects", 0),
@@ -85,6 +96,7 @@ def case(work, mode):
         "admissions": len(admits),
         "attempt_of_the_admission": (admits[0].get("attempt") if admits else ""),
         "attempt_of_the_usage": (usage[0].get("attempt_id") if usage else ""),
+        "attempt_number_of_the_usage": (str(usage[0].get("attempt")) if usage else ""),
     }
 
 
@@ -101,10 +113,15 @@ def conditions(entry, mode):
     checks = {
         "the caller cancelled the request": bool(client.get("cancelled")),
         "the upstream got exactly one request": entry["upstream_calls"] == 1,
-        # The cancellation is measured while the gateway serves other
-        # requests: a cancellation that only works on an idle gateway is not
-        # the cancellation a deployment sees.
-        "the gateway was serving other requests": entry["other_calls_in_the_run"] >= 1,
+        # The cancellation is measured while the gateway serves its load.
+        # The load has to reach the provider with its own authenticated
+        # identities: a refused curl is not evidence of concurrency.
+        "the gateway was serving the load at the provider":
+            entry["load_requests_reached_provider"] == entry["load_expected"],
+        "every load request had its own identity":
+            len(entry["load_identities"]) == entry["load_expected"]
+            and all(request_id and attempt for request_id, attempt in entry["load_identities"])
+            and entry["provider_identity"] not in entry["load_identities"],
         "the connection of the upstream broke": entry["upstream_connections_broken"] >= 1,
         "no stream was left running at the upstream":
             entry["streams_finished_at_the_upstream"] == 0
@@ -121,6 +138,9 @@ def conditions(entry, mode):
         "the usage event carries the attempt of the admission":
             bool(entry["attempt_of_the_admission"])
             and entry["attempt_of_the_usage"] == entry["attempt_of_the_admission"],
+        "the provider, the admission and the usage carry one request identity":
+            bool(entry["provider_identity"][0])
+            and entry["provider_identity"] == entry["admission_identity"] == entry["usage_identity"],
     }
     if mode == "early":
         checks["the caller left before the first event of the stream"] = bool(

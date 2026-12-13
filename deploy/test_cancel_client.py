@@ -50,11 +50,15 @@ class FakeGateway:
         self.steps = steps
         self.closed_early = False
         self.request = b""
+        self.request_received = threading.Event()
+        self.finished = threading.Event()
         self._listener = socket.socket()
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._listener.bind(("127.0.0.1", 0))
         self._listener.listen(1)
+        self._listener.settimeout(0.1)
         self.port = self._listener.getsockname()[1]
+        self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
 
@@ -63,9 +67,16 @@ class FakeGateway:
         return "http://127.0.0.1:%d/v1/chat/completions" % self.port
 
     def _serve(self):
-        try:
-            connection, _ = self._listener.accept()
-        except OSError:
+        connection = None
+        while connection is None and not self._stopped.is_set():
+            try:
+                connection, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+        if connection is None:
+            self.finished.set()
             return
         try:
             while b"\r\n\r\n" not in self.request:
@@ -73,9 +84,13 @@ class FakeGateway:
                 if not piece:
                     return
                 self.request += piece
+            self.request_received.set()
             for action, value in self.steps:
                 if action == "send":
                     connection.sendall(value)
+                elif action == "wait":
+                    if not value.wait(10):
+                        raise AssertionError("the test did not release the gateway")
                 else:
                     self._watch(connection, value)
         except OSError:
@@ -89,6 +104,27 @@ class FakeGateway:
                 self._listener.close()
             except OSError:
                 pass
+            self.finished.set()
+
+    def join(self, timeout=10):
+        """Wait for the server to finish and fail if it is still running."""
+        if not self.finished.wait(timeout):
+            raise AssertionError("the fake gateway did not finish within %ss" % timeout)
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise AssertionError("the fake gateway thread is still running")
+        if not self.request_received.is_set():
+            raise AssertionError("the fake gateway did not receive the request")
+
+    def stop(self, timeout=10):
+        """Stop a gateway that the client never connected to."""
+        self._stopped.set()
+        try:
+            self._listener.close()
+        finally:
+            self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise AssertionError("the fake gateway thread is still running")
 
     def _watch(self, connection, seconds):
         """Wait and see whether the caller went away in the meantime."""
@@ -112,6 +148,8 @@ class CancelClientTest(unittest.TestCase):
 
     def setUp(self):
         self.client = load_client()
+        self.head_deadline = self.client.HEAD_DEADLINE
+        self.addCleanup(setattr, self.client, "HEAD_DEADLINE", self.head_deadline)
 
     def measure(self, steps, mode="mid"):
         """The measurement of the client against a fake gateway."""
@@ -119,7 +157,36 @@ class CancelClientTest(unittest.TestCase):
         try:
             result = self.client.run(gateway.url(), "dec-u1", "sess-u1", mode)
         finally:
-            gateway._thread.join(timeout=5)
+            gateway.join()
+        return result, gateway
+
+    def measure_gated(self, steps, release, mode="mid", before_release=None):
+        """Run the client while the test controls a server-side barrier."""
+        gateway = FakeGateway(steps)
+        result = {}
+        error = []
+
+        def run_client():
+            try:
+                result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", mode))
+            except Exception as exc:  # noqa: BLE001 - the test reports it
+                error.append(exc)
+
+        client = threading.Thread(target=run_client)
+        client.start()
+        try:
+            self.assertTrue(gateway.request_received.wait(5), "the gateway received no request")
+            if before_release is not None:
+                before_release(client)
+            release.set()
+            client.join(5)
+            self.assertFalse(client.is_alive(), "the client did not finish")
+            if error:
+                raise error[0]
+        finally:
+            release.set()
+            client.join(5)
+            gateway.join()
         return result, gateway
 
     def test_a_frame_over_several_http_chunks_is_one_event(self):
@@ -177,12 +244,13 @@ class CancelClientTest(unittest.TestCase):
         would close the connection and the watch would see it.
         """
         frame = b'data: {"choices": []}\n\n'
+        release = threading.Event()
         steps = [
             ("send", HEAD + chunk(frame[:12])),
-            ("watch", 0.4),
+            ("wait", release),
             ("send", chunk(frame[12:])),
         ]
-        result, gateway = self.measure(steps)
+        result, gateway = self.measure_gated(steps, release)
         self.assertFalse(gateway.closed_early)
         self.assertEqual(1, result["sse_events"])
         self.assertTrue(result["cancelled"])
@@ -217,8 +285,11 @@ class CancelClientTest(unittest.TestCase):
     def test_an_unknown_mode_is_refused(self):
         """A mode that is not a proof of anything is not run."""
         gateway = FakeGateway([("send", HEAD)])
-        with self.assertRaises(self.client.ProtocolError):
-            self.client.run(gateway.url(), "dec-u1", "sess-u1", "later")
+        try:
+            with self.assertRaises(self.client.ProtocolError):
+                self.client.run(gateway.url(), "dec-u1", "sess-u1", "later")
+        finally:
+            gateway.stop()
 
     def test_the_early_client_leaves_before_the_first_event(self):
         """The early client does not read the answer and goes away."""
@@ -226,7 +297,7 @@ class CancelClientTest(unittest.TestCase):
         try:
             result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
         finally:
-            gateway._thread.join(timeout=5)
+            gateway.join()
         self.assertEqual(0, result["sse_events"])
         self.assertTrue(result["cancelled"])
         self.assertTrue(result["closed_before_the_first_event"])
@@ -241,11 +312,23 @@ class CancelClientTest(unittest.TestCase):
         watches the connection, so the test sees a client that went away too
         early.
         """
-        gateway = FakeGateway([("watch", 0.4), ("send", HEAD + chunk(b'data: {"n": 1}\n\n'))])
+        release = threading.Event()
+        gateway = FakeGateway([("wait", release), ("send", HEAD + chunk(b'data: {"n": 1}\n\n'))])
+        result = {}
+
+        def run_client():
+            result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "early"))
+
+        client = threading.Thread(target=run_client)
+        client.start()
         try:
-            result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+            self.assertTrue(gateway.request_received.wait(5))
+            self.assertTrue(client.is_alive(), "the client left before the gateway answered")
         finally:
-            gateway._thread.join(timeout=5)
+            release.set()
+            client.join(5)
+            gateway.join()
+        self.assertFalse(client.is_alive())
         self.assertFalse(gateway.closed_early)
         self.assertEqual(0, result["sse_events"])
         self.assertTrue(result["cancelled"])
@@ -257,7 +340,7 @@ class CancelClientTest(unittest.TestCase):
             with self.assertRaises(self.client.ProtocolError):
                 self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
         finally:
-            gateway._thread.join(timeout=5)
+            gateway.join()
 
     def test_the_early_client_gives_up_on_a_silent_gateway(self):
         """A gateway that says nothing is not a cancellation.
@@ -267,11 +350,23 @@ class CancelClientTest(unittest.TestCase):
         and it does not wait forever either.
         """
         self.client.HEAD_DEADLINE = 0.3
-        gateway = FakeGateway([("watch", 1.0)])
+        release = threading.Event()
+        gateway = FakeGateway([("wait", release)])
+        result = {}
+
+        def run_client():
+            result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "early"))
+
+        client = threading.Thread(target=run_client)
+        client.start()
         try:
-            result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+            self.assertTrue(gateway.request_received.wait(5))
+            client.join(5)
+            self.assertFalse(client.is_alive(), "the client outlasted its head deadline")
         finally:
-            gateway._thread.join(timeout=5)
+            release.set()
+            client.join(5)
+            gateway.join()
         self.assertEqual(0, result["status"])
         self.assertEqual(0, result["bytes_received"])
 
@@ -281,7 +376,7 @@ class CancelClientTest(unittest.TestCase):
         try:
             code = self.client.main([gateway.url(), "dec-u1", "sess-u1", "mid"])
         finally:
-            gateway._thread.join(timeout=5)
+            gateway.join()
         self.assertNotEqual(0, code)
 
 
