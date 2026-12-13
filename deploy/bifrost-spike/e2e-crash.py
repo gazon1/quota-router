@@ -15,6 +15,13 @@ spool after the restart:
   * a crash while the Controller is unavailable leaves the event on the
     volume and delivers it exactly once after the Controller is back.
 
+Every case ends in a terminal state and not in a moment: the events of the
+decision are delivered, the spool holds no record that waits and the status
+of the spool agrees with the records of the disk. The proof waits for that
+state with a deadline and reports the state it stopped in when the state
+does not come: the log of the gateway, the state of the Controller and the
+state of the spool are the three halves of the proof.
+
 The crash is a kill of the process and not a graceful restart: the graceful
 restart is proven by e2e-published.py, and a graceful stop flushes what a
 crash leaves behind.
@@ -69,8 +76,8 @@ def http(method, url, body=None, headers=None, timeout=20):
 
 
 def wait_for(url, timeout=60):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         status, _ = http("GET", url, timeout=5)
         if status == 200:
             return True
@@ -163,15 +170,19 @@ class Proof:
         result = subprocess.run(["docker", "logs", self.container], capture_output=True, text=True)
         return result.stdout + result.stderr
 
-    def wait_for_crash_point(self, point, timeout=120):
+    def wait_for_crash_point(self, point, timeout=300):
         """Wait until the gateway says that it reached the seam.
 
         The proof kills the container at a named point of the state machine.
         A gateway that never reached the seam is not a crash at that point,
-        and the proof says so instead of killing it anywhere.
+        and the proof says so instead of killing it anywhere. The gateway
+        reaches the seam after the round trip to the provider, and a slow
+        runner makes that round trip slow, so the wait is generous and the
+        proof never mistakes a slow gateway for a gateway that never
+        reached the seam.
         """
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             logs = self.logs()
             if ('%s "%s"' % (CRASH_MARKER, point)) in logs:
                 return True
@@ -232,8 +243,8 @@ class Proof:
                 if name and not name.startswith("status.json")]
 
     def wait_for_spool(self, timeout=60):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             spool = self.spool_status()
             if spool:
                 return spool
@@ -253,20 +264,88 @@ class Proof:
         return [event for event in self.stub_state().get("usage", [])
                 if event.get("decision_id") == decision]
 
-    def wait_for_usage(self, decision, timeout=120):
-        """Wait until the Controller holds the events of a decision.
+    def state_of(self, decision):
+        """Read the state a case ends in: the Controller, the spool, the disk.
 
-        The delivery of the spool is a background cycle of the gateway, so
-        the event of a recovered attempt arrives a moment after the restart
-        and not with it. The proof waits for the delivery instead of
-        measuring the moment it happened to look.
+        The state of a case is one reading: the events the Controller holds,
+        the status of the spool and the records of the spool are read
+        together, so a state that is never held by the gateway is never seen
+        as a state of the case.
         """
-        deadline = time.time() + timeout
-        events = self.usage_events(decision)
-        while time.time() < deadline and not events:
+        return {
+            "events": self.usage_events(decision),
+            "spool": self.spool_status(),
+            "records": self.spool_records(),
+        }
+
+    def wait_for_terminal(self, decision, expected, timeout=180):
+        """Wait for the terminal state of a case.
+
+        The terminal state of a case is a state and not a moment: the events
+        of the decision are delivered, the spool holds no record that waits,
+        and the status of the spool agrees with the records of the disk. The
+        delivery of the spool is a background cycle of the gateway, so the
+        state of a case is reached a moment after the restart and not with
+        it: the proof waits for the state instead of measuring the moment it
+        happened to look.
+
+        The answer is the state itself and whether it was reached, so a case
+        that never reaches it is reported with the state it stopped in.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.state_of(decision)
+            if self.is_terminal(state, expected):
+                return True, state
+            if time.monotonic() >= deadline:
+                return False, state
             time.sleep(2)
-            events = self.usage_events(decision)
-        return events
+
+    def wait_for_state(self, decision, predicate, timeout=180):
+        """Wait for a state of a case that is named by the caller.
+
+        The proof waits for a state and never for a delay: a delay is not a
+        proof of anything, and the state is the thing the case is about.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.state_of(decision)
+            if predicate(state):
+                return True, state
+            if time.monotonic() >= deadline:
+                return False, state
+            time.sleep(2)
+
+    def is_terminal(self, state, expected):
+        """Tell whether a state is the terminal state of a case."""
+        if len(state["events"]) != expected["events"]:
+            return False
+        if state["records"]:
+            return False
+        spool = state["spool"]
+        if spool.get("pending", 0) != expected.get("pending", 0):
+            return False
+        if spool.get("reservations", 0) != expected.get("reservations", 0):
+            return False
+        return True
+
+    def diagnostics(self, decision, state):
+        """Describe the state a case stopped in.
+
+        A case that does not reach its terminal state has to say where it
+        stopped: the log of the gateway, the state of the Controller and the
+        state of the spool are the three halves of the proof, and a timeout
+        without them is a timeout nobody can act on.
+        """
+        logs = self.logs().splitlines()
+        tail = "\n".join(logs[-25:])
+        controller = json.dumps(self.stub_state(), indent=2)[:2000]
+        spool = json.dumps(state.get("spool", {}), indent=2)
+        records = ", ".join(state.get("records", []))
+        events = len(self.usage_events(decision))
+        return ("the gateway said:\n%s\nthe Controller holds %d usage events:\n%s\n"
+                "the spool says:\n%s\nthe records of the spool: %s"
+                % (tail, events, controller, spool, records))
 
     def send_request(self, decision, session):
         """Send a request with a decision and wait for its answer.
@@ -288,12 +367,14 @@ class Proof:
         thread.start()
         return thread
 
-    def crash(self, name, crash_point, decision, session, usage_status=0):
+    def crash(self, name, crash_point, decision, session, expected, usage_status=0):
         """Run one case of the matrix: crash at the seam and start again.
 
         The observations of the case are returned: the records the crash left
         on the disk, the state of the spool after the restart and the state
-        of the double of the Controller.
+        of the double of the Controller. The case ends in its terminal state
+        or it does not end at all: a case that waits for a state that never
+        comes is a case that failed, and it says where it stopped.
         """
         work = os.path.join(self.work, name)
         os.makedirs(work, exist_ok=True)
@@ -340,10 +421,31 @@ class Proof:
         if not healthy:
             return None
         spool = self.wait_for_spool()
+        if expected is None:
+            # The case does not end here: the Controller is away and the
+            # event waits for it. The state of the case is read by the case
+            # itself, which knows what it waits for.
+            return {
+                "records": records,
+                "terminal": self.state_of(decision),
+                "spool": spool,
+                "state": self.stub_state(),
+                "events": self.usage_events(decision),
+            }
+        reached, state = self.wait_for_terminal(decision, expected)
+        self.check("%s: the case reached its terminal state" % name, reached,
+                   "%d usage events, %d records, spool %s"
+                   % (len(state["events"]), len(state["records"]), state["spool"]))
+        if not reached:
+            self.check("%s: the state the case stopped in" % name, False,
+                       self.diagnostics(decision, state))
+            return None
         return {
             "records": records,
-            "spool": spool,
+            "terminal": state,
+            "spool": state["spool"],
             "state": self.stub_state(),
+            "events": state["events"],
         }
 
     def run(self):
@@ -364,11 +466,12 @@ class Proof:
     # attempt never reached a provider, so nothing is reported for it.
     def crash_before_the_dispatch(self):
         decision = "dec-mc1"
-        outcome = self.crash("before-the-dispatch", "after-admission", decision, "sess-mc1")
+        outcome = self.crash("before-the-dispatch", "after-admission", decision, "sess-mc1",
+                             {"events": 0, "pending": 0, "reservations": 0})
         if outcome is None:
             return
         state = outcome["state"]
-        events = self.usage_events(decision)
+        events = outcome["events"]
         self.check("crash before the dispatch: the provider was never called",
                    len(state.get("calls", [])) == 0, "%d provider calls" % len(state.get("calls", [])))
         self.check("crash before the dispatch: no usage event was reported",
@@ -377,18 +480,19 @@ class Proof:
                    outcome["spool"].get("reservations", 0) == 0,
                    "reservations %r" % outcome["spool"].get("reservations"))
         self.check("crash before the dispatch: the spool holds no record",
-                   not self.spool_records(), ", ".join(self.spool_records()))
+                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
 
     # A crash after the confirmed arming and before the terminal event: the
     # attempt reached the provider and its outcome is unknown, so the
     # attempt is reported once and the provider is never called again.
     def crash_after_the_arming(self):
         decision = "dec-mc2"
-        outcome = self.crash("after-the-arming", "after-arming", decision, "sess-mc2")
+        outcome = self.crash("after-the-arming", "after-arming", decision, "sess-mc2",
+                             {"events": 1, "pending": 0, "reservations": 0})
         if outcome is None:
             return
         state = outcome["state"]
-        events = self.wait_for_usage(decision)
+        events = outcome["events"]
         self.check("crash after the arming: the provider was called once",
                    len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
         self.check("crash after the arming: exactly one usage event",
@@ -401,18 +505,19 @@ class Proof:
         self.check("crash after the arming: the provider was not called again",
                    len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
         self.check("crash after the arming: the spool holds no record",
-                   not self.spool_records(), ", ".join(self.spool_records()))
+                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
 
     # A crash after the durable write of the event and before the removal of
     # the reservation: both files are on the disk, the event wins and the
     # reservation is dropped.
     def crash_after_the_write_of_the_event(self):
         decision = "dec-mc3"
-        outcome = self.crash("after-the-write-of-the-event", "after-event-write", decision, "sess-mc3")
+        outcome = self.crash("after-the-write-of-the-event", "after-event-write", decision, "sess-mc3",
+                             {"events": 1, "pending": 0, "reservations": 0})
         if outcome is None:
             return
         state = outcome["state"]
-        events = self.wait_for_usage(decision)
+        events = outcome["events"]
         self.check("crash after the write of the event: the event and the reservation were on the disk",
                    any(name.startswith("event-") for name in outcome["records"]) and
                    any(name.startswith("resv-") for name in outcome["records"]),
@@ -428,43 +533,68 @@ class Proof:
                    outcome["spool"].get("reservations", 0) == 0,
                    "reservations %r" % outcome["spool"].get("reservations"))
         self.check("crash after the write of the event: the spool holds no record",
-                   not self.spool_records(), ", ".join(self.spool_records()))
+                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
 
     # A crash while the Controller is unavailable: the event stays on the
     # volume and it is delivered exactly once when the Controller is back.
     def crash_while_the_controller_is_away(self):
         decision = "dec-mc4"
         outcome = self.crash("while-the-controller-is-away", "after-event-write",
-                              decision, "sess-mc4", usage_status=503)
+                              decision, "sess-mc4", None, usage_status=503)
         if outcome is None:
             return
         state = outcome["state"]
         self.check("crash with the controller away: the event is on the volume",
                    any(name.startswith("event-") for name in outcome["records"]),
                    ", ".join(outcome["records"]))
+
+        # The Controller is away: the event waits on the volume and nothing
+        # is delivered. The proof waits for that state, so the case shows
+        # that the event survived the crash while the Controller was
+        # unavailable, and not only that it was delivered afterwards.
+        waiting, held = self.wait_for_state(
+            decision,
+            lambda state: (state["spool"].get("pending") == 1 and
+                           len(state["events"]) == 0 and
+                           any(name.startswith("event-") for name in state["records"])))
+        self.check("crash with the controller away: the event waits on the volume",
+                   waiting, "pending %r, %d usage events, %s"
+                   % (held["spool"].get("pending"), len(held["events"]),
+                      ", ".join(held["records"])))
+        if not waiting:
+            self.check("crash with the controller away: the state the case stopped in",
+                       False, self.diagnostics(decision, held))
+            return
         self.check("crash with the controller away: the event was not delivered",
-                   len(self.usage_events(decision)) == 0,
-                   "%d usage events" % len(self.usage_events(decision)))
+                   len(held["events"]) == 0,
+                   "%d usage events" % len(held["events"]))
         spool = outcome["spool"]
         self.check("crash with the controller away: the event waits for the delivery",
                    spool.get("pending") == 1, "pending %r" % spool.get("pending"))
 
+        # The Controller is back: the event is delivered exactly once and
+        # the spool holds no record any more.
         http("POST", self.stub_url("/control"), {"usage_status": 0})
-        delivered = []
-        deadline = time.time() + 120
-        while time.time() < deadline and not delivered:
-            delivered = self.usage_events(decision)
-            if not delivered:
-                time.sleep(2)
+        reached, final = self.wait_for_terminal(decision, {"events": 1, "pending": 0, "reservations": 0})
+        self.check("crash with the controller away: the case reached its terminal state",
+                   reached, "%d usage events, %d records, spool %s"
+                   % (len(final["events"]), len(final["records"]), final["spool"]))
+        if not reached:
+            self.check("crash with the controller away: the state the case stopped in",
+                       False, self.diagnostics(decision, final))
+            return
+        delivered = final["events"]
         self.check("crash with the controller away: the event was delivered exactly once",
                    len(delivered) == 1, "%d usage events" % len(delivered))
         if delivered:
             self.check("crash with the controller away: the event is not ambiguous",
                        delivered[0].get("outcome") != "AMBIGUOUS", "outcome %r" % delivered[0].get("outcome"))
+        final_state = self.stub_state()
         self.check("crash with the controller away: the provider was called once",
-                   len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
+                   len(final_state.get("calls", [])) == 1,
+                   "%d provider calls" % len(final_state.get("calls", [])))
         self.check("crash with the controller away: the spool holds no record",
-                   not self.spool_records(), ", ".join(self.spool_records()))
+                   not final["records"], ", ".join(final["records"]))
 
     def write_report(self):
         report = {

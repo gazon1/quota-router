@@ -531,9 +531,28 @@ leaves nothing behind either - it asks about a branch that does not exist,
 so no branch and no pull request are left over - and the next publication
 opens the pin of its own digest.
 
-The operator who sees the refusal enables the setting and runs the
-publication again. Nothing else is needed: the workflow needs no secret
-beyond the token of the run.
+The probe reads the status and the body of the answer of the API, and it
+tells the refusals apart, because they are not the same fault:
+
+* `422` with an error of the field `head` and the code `invalid` - the
+  API was reached and the only thing it refused is the branch of the
+  probe, which does not exist: the token may open the pin;
+* `403` *"GitHub Actions is not permitted to create or approve pull
+  requests"* - the setting of the repository is off, and only that answer
+  names the setting;
+* `403` *"Resource not accessible by integration"* - the token of the
+  job does not hold the right `pull-requests: write`; the answer says
+  nothing about the setting of the repository, so the setting is not
+  named;
+* anything else - a `422` of another field, a `5xx`, a network error, an
+  answer that is not understood: the permission is *unknown*, and an
+  unknown permission is no permission: the publication stops before it
+  pushes anything.
+
+The operator who sees a refusal enables the setting or the right and runs
+the publication again. Nothing else is needed: the workflow needs no secret
+beyond the token of the run. A refusal of an unknown kind is a question
+for the operator, not a guess about the settings of the repository.
 
 ### When a publication is expected
 
@@ -548,14 +567,29 @@ of the repository before anything is built:
    the pinned upstream commit (`deploy/bifrost-spike/bifrost-source.lock`),
    the build of the gateway (`deploy/bifrost-spike/Dockerfile.embedded`), the
    hook sources the build copies (`deploy/bifrost-spike/embedded`) and the
-   generated configuration of the gateway (`deploy/bifrost-config.json`).
+   generated configuration of the gateway (`deploy/bifrost-config.json`),
+   and the workflow of the build
+   (`.github/workflows/bifrost-image.yml`): the context, the arguments, the
+   platforms, the settings of BuildKit, the provenance and the SBOM of the
+   build are all read from it, so a change of the workflow can change the
+   bytes of the artifact even when no file of the build changes.
+   The tests of the hook are a part of `deploy/bifrost-spike/embedded`: the
+   build runs them, so a change of them is a change of an input of the
+   build and not a decoration of it.
    The published artifact names the commit it was built from in
    `deploy/bifrost-image.env`, and the run compares the sources of that
    commit with the sources of its own commit.
 
+   The comparison is a comparison of the trees of the two commits, so a
+   change that cancels another change is seen for what it is: no change of
+   the artifact. A pin that names no commit, a commit that cannot be read
+   here and a checkout without a commit of its own are all unknown states,
+   and an unknown state publishes.
+
 So a publication is expected when the merge changes one of those sources,
 and **no publication is expected** when the merge changes none of them: a
-merge of the pin itself, a merge of a document, a merge of a test. Such a
+merge of the pin itself, a merge of a document, a merge of a test that the
+build never runs. Such a
 merge publishes nothing and opens no pull request, and the published digest
 and its proof stay as they are. A missing publication after such a merge is
 not a mystery: it is the decision, and the run of the gate job says so in
@@ -588,8 +622,25 @@ docker buildx build \
   /tmp/bifrost
 
 # The digest of the manifest of the image: the identity of the artifact.
-tar -xOf /tmp/rebuilt.tar index.json | tr ',' '\n' | grep -m1 '"digest"'
+tar -xOf /tmp/rebuilt.tar index.json \
+  | python3 deploy/bifrost-spike/manifest-digest.py
 ```
+
+The parser of the repository is the only parser of the index of an OCI
+archive: it reads the index, refuses an index that does not hold exactly
+one manifest of the image, ignores the attestations and refuses an index
+it does not understand. `deploy/bifrost-spike/check-reproducible.sh` uses
+the same parser, so the digest of the check and the digest of the rebuild
+are read the same way.
+
+The rebuild above writes an archive without attestations, and the index of
+such an archive names the manifest of the image directly. An archive *with*
+attestations (a build with `--provenance`) nests the index of the image in
+the index of the archive, and the parser refuses that shape on purpose: an
+index it does not understand must not yield a digest that was never proven.
+The registry, not the archive, is where the attestations live: the index of
+the published image names the manifest of the image and the attestations
+side by side, and the parser reads the manifest of the image out of it.
 
 The digest of the manifest of the image is the identity of the artifact: it
 is what `deploy/bifrost-image.env` pins and what the proof of the published
@@ -603,8 +654,11 @@ The build is reproducible because of three things in the Dockerfile: the
 epoch of the build (`SOURCE_DATE_EPOCH`) with the rewriting of the
 timestamps of the layers (`rewrite-timestamp`), the build of Go without a
 stamp of the checkout (`-buildvcs=false`), and the removal of the log of
-the package installation, which carries the moment of the installation. The
-check of the property is in the continuous integration:
+the package installation, which carries the moment of the installation.
+`SOURCE_DATE_EPOCH` stands before the first `FROM`, so it is a build
+argument and not an environment variable of the stages: the exporter of the
+layers reads it, and no stage of the build reads it. The check of the
+property is in the continuous integration:
 `deploy/bifrost-spike/check-reproducible.sh` builds the image twice, without
 a cache, and compares the two digests. The check runs outside the path of
 the publication, so the publication still builds the image once per run.

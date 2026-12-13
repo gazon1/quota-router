@@ -14,6 +14,13 @@
 # build pretends to happen: the exporter rewrites the timestamps of the layers
 # to it, so a checkout of a fresh clone and a build of a warm cache produce
 # the same bytes. The epoch never changes, so one source has one digest.
+#
+# The argument stands before the first FROM, so it is a build argument and
+# not an environment variable of the stages: the exporter of the layers reads
+# it, and no stage of this build reads it. The times that are inside a stage
+# are normalized by the stage itself: the log of the installation of the
+# packages is removed, and the binary is built without a stamp of the
+# checkout.
 ARG SOURCE_DATE_EPOCH=1700000000
 
 FROM node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS ui-builder

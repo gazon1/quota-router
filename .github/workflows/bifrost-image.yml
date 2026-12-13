@@ -108,11 +108,15 @@ jobs:
     # from the hook sources of this repository. Nothing else decides what the
     # image contains.
     #
-    # The job runs when nothing is published: a pull request, a push to a
-    # feature branch and a manual run prove that the image works and publish
-    # nothing.
+    # The job runs when this run publishes nothing: a pull request, a push to
+    # a feature branch, a manual run and a merge that cannot change the
+    # artifact all prove that the image works and publish nothing. A merge
+    # that changes none of the sources of the image does not publish, and it
+    # does not skip the proof of the sources either: the sources of a merge
+    # into main are checked by the same job that checks them in a pull
+    # request.
     needs: gate
-    if: ${{ needs.gate.outputs.publish != 'true' }}
+    if: ${{ needs.gate.outputs.publish != 'true' || needs.gate.outputs.can_change != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -160,6 +164,18 @@ jobs:
         # tests of the package. The proof kills the gateway of the image at
         # the points where a crash changes what the spool holds.
         run: python3 deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
+      - name: The report of the crash matrix
+        # The report of the crash matrix is a report of its own: it says
+        # what the crash did to the spool, and it is read apart from the
+        # report of the checks of the image. It is uploaded even when the
+        # proof failed, because the state the proof stopped in is the thing
+        # that has to be looked at.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-crash-report
+          path: crash-report.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-e2e-report
@@ -174,9 +190,11 @@ jobs:
     # The check runs outside the path of the publication: the publication
     # builds the image once per run, and the property is proven by the runs
     # that publish nothing. The check is in the continuous integration, so
-    # the property cannot rot between two publications.
+    # the property cannot rot between two publications. A merge that cannot
+    # change the artifact publishes nothing and checks the sources anyway:
+    # the absence of a publication is not a reason to skip a proof.
     needs: [lint, gate]
-    if: ${{ needs.gate.outputs.publish != 'true' }}
+    if: ${{ needs.gate.outputs.publish != 'true' || needs.gate.outputs.can_change != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -290,15 +308,15 @@ jobs:
           BUILD_DIGEST: ${{ steps.publish.outputs.digest }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
           DIGEST_FILE: image-digest.txt
-      - name: The published image passes the checks
-        # The checks run on the artifact of this build, named by its digest:
-        # the digest of an image that failed a check never reaches the
-        # deployment pin.
-        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
       - name: The published image is pulled by its digest
         # The proof runs against what the registry serves. The local copy of
         # the image is deleted first, so the proof cannot measure a build
         # that happens to be in the cache of the runner.
+        #
+        # The proof of the image runs after the pull and not before it: the
+        # checks of the published image and the pull are one proof, and the
+        # image is proved once. A digest of an image that failed a check
+        # never reaches the deployment pin.
         run: |
           set -eu
           image="${{ steps.digest.outputs.image }}"
@@ -321,6 +339,18 @@ jobs:
         # the points where a crash changes what the spool holds, and the
         # state of the spool after the restart is checked.
         run: python3 deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
+      - name: The report of the crash matrix
+        # The report of the crash matrix is a report of its own: it says what
+        # the crash did to the spool, and it is read apart from the report of
+        # the checks of the image. It is uploaded even when the proof
+        # failed, because the state the proof stopped in is the thing that
+        # has to be looked at.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-crash-report
+          path: crash-report.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report

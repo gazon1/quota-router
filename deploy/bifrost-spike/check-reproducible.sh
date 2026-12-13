@@ -9,6 +9,13 @@
 # without a cache, and compares the digests of the two manifests. A source
 # that yields two digests is not a source that can be rebuilt.
 #
+# The digest that is compared is the digest of the manifest of the image and
+# not the digest of the index: the index carries the attestations of the
+# build, and the attestations carry the moment of the build. The index is
+# read by the parser of the repository, the same parser that reads the index
+# of the registry when the publication names its artifact, so the digest of
+# the proof is the digest the deployment pins.
+#
 # The script takes the checkout of the pinned upstream source and the
 # context of the hook sources:
 #
@@ -19,27 +26,29 @@
 #   digest=sha256:<64 hex>
 #
 # The build needs a builder that can write an OCI archive (the builder of the
-# workflow is one): the digest of the proof is the digest of the manifest of
-# the image, and the manifest of the registry is built from the same bytes.
+# workflow is one).
 set -eu
 
 source=${1:?the checkout of the pinned upstream source is missing}
 quota=${2:?the context of the hook sources is missing}
 output=${GITHUB_OUTPUT:-/dev/stdout}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+parser="$root/deploy/bifrost-spike/manifest-digest.py"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# digest_of reads the digest of the manifest of an OCI archive.
+# digest_of reads the digest of the manifest of the image out of an OCI
+# archive. The index of the archive is read by the parser of the repository:
+# the structure of an index is not read with a text search, because a text
+# search takes the first digest it finds and the first digest of an index is
+# not necessarily the digest of the image.
 digest_of() {
-  tar -xOf "$1" index.json \
-    | tr ',' '\n' \
-    | grep -m1 '"digest"' \
-    | sed 's/.*"sha256:/sha256:/; s/".*//'
+  tar -xOf "$1" index.json | python3 "$parser"
 }
 
 # The build of the proof is the build of the publication: the same context,
-# the same Dockerfile and the same epoch, without a cache, so that the two
-# builds cannot share a layer.
+# the same Dockerfile, the same epoch of the exporter and no cache, so that
+# the two builds cannot share a layer.
 build() {
   docker buildx build \
     --no-cache \
@@ -52,10 +61,16 @@ build() {
 build "$work/first.tar"
 build "$work/second.tar"
 
-first=$(digest_of "$work/first.tar")
-second=$(digest_of "$work/second.tar")
+if ! first=$(digest_of "$work/first.tar"); then
+  echo "the build of the proof reported no digest of the manifest of the image" >&2
+  exit 1
+fi
+if ! second=$(digest_of "$work/second.tar"); then
+  echo "the build of the proof reported no digest of the manifest of the image" >&2
+  exit 1
+fi
 if [ -z "$first" ] || [ -z "$second" ]; then
-  echo "the build of the proof reported no digest of the manifest" >&2
+  echo "the build of the proof reported no digest of the manifest of the image" >&2
   exit 1
 fi
 if [ "$first" != "$second" ]; then

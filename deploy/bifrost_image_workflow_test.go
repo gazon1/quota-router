@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -344,9 +345,8 @@ func TestThePublicationNamesTheArtifactByTheDigestOfItsOwnBuild(t *testing.T) {
 			manifest := "sha256:" + strings.Repeat("c", 64)
 			index := filepath.Join(dir, "index.json")
 			require.NoError(t, os.WriteFile(index, []byte(
-				"{\"manifests\":[{\"digest\":\"sha256:"+strings.Repeat("d", 64)+
-					"\",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}},"+
-					"{\"digest\":\""+manifest+"\"}]}"), 0o600))
+				"{\"manifests\":["+attestationManifest(strings.Repeat("d", 64))+","+
+					imageManifest(strings.Repeat("c", 64))+"]}"), 0o600))
 			fakeDocker(t, dir, index)
 
 			output := filepath.Join(dir, "digest-output")
@@ -716,6 +716,11 @@ func TestThePullRequestCheckRunsForEveryInputOfTheGeneratedConfiguration(t *test
 // merge that changes one of them publishes. The test runs the script
 // against a repository of its own, so the decision is proven and not only
 // described.
+//
+// Every input of the build is a source of the image, and the workflow is one
+// of them: it names the context, the arguments, the platforms and the
+// settings of BuildKit, so a change of it can change the bytes of the
+// artifact even when no file of the build changes.
 func TestThePublicationDecidesFromTheSourcesOfTheImage(t *testing.T) {
 	cases := []struct {
 		name string
@@ -724,13 +729,28 @@ func TestThePublicationDecidesFromTheSourcesOfTheImage(t *testing.T) {
 		wantPublish string
 	}{
 		{
-			name:        "a merge that changes nothing of the image publishes nothing",
+			name:        "a merge that changes the documentation publishes nothing",
 			change:      map[string]string{"docs/bifrost-rollout.md": "a line of the runbook\n"},
+			wantPublish: "false",
+		},
+		{
+			name:        "a merge that changes the tests of the repository publishes nothing",
+			change:      map[string]string{"deploy/bifrost_image_workflow_test.go": "a line of a test\n"},
 			wantPublish: "false",
 		},
 		{
 			name:        "a merge that changes the hook sources publishes",
 			change:      map[string]string{"deploy/bifrost-spike/embedded/quota_decision/plugin.go": "// a change\n"},
+			wantPublish: "true",
+		},
+		{
+			name:        "a merge that changes the patch of the hook publishes",
+			change:      map[string]string{"deploy/bifrost-spike/embedded/plugins.patch": "// a change\n"},
+			wantPublish: "true",
+		},
+		{
+			name:        "a merge that changes the tests of the hook publishes",
+			change:      map[string]string{"deploy/bifrost-spike/embedded/quota_decision/usage_test.go": "// a change\n"},
 			wantPublish: "true",
 		},
 		{
@@ -746,6 +766,11 @@ func TestThePublicationDecidesFromTheSourcesOfTheImage(t *testing.T) {
 		{
 			name:        "a merge that changes the configuration publishes",
 			change:      map[string]string{"deploy/bifrost-config.json": "{\"changed\":true}\n"},
+			wantPublish: "true",
+		},
+		{
+			name:        "a merge that changes the workflow of the image publishes",
+			change:      map[string]string{".github/workflows/bifrost-image.yml": "# a change of the parameters of the build\n"},
 			wantPublish: "true",
 		},
 	}
@@ -773,18 +798,22 @@ func TestThePublicationDecidesFromTheSourcesOfTheImage(t *testing.T) {
 func TestThePublicationPublishesWhenThePublishedSourceIsUnknown(t *testing.T) {
 	cases := []struct {
 		name string
-		// the content of the file of the pin
-		pin string
+		// the content of the file of the pin, and whether the file is there
+		pin    string
+		absent bool
 	}{
 		{name: "the pin names no source commit", pin: "BIFROST_IMAGE=ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded\n"},
 		{name: "the pin names a commit that is not here", pin: "BIFROST_SOURCE_COMMIT=0000000000000000000000000000000000000000\n"},
+		{name: "the pin is not there at all", absent: true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			repo := newSourcesRepository(t)
 			commitSourcesRepository(t, repo, map[string]string{})
-			require.NoError(t, os.WriteFile(filepath.Join(repo, "deploy", "bifrost-image.env"),
-				[]byte(testCase.pin), 0o600))
+			if !testCase.absent {
+				require.NoError(t, os.WriteFile(filepath.Join(repo, "deploy", "bifrost-image.env"),
+					[]byte(testCase.pin), 0o600))
+			}
 
 			output := filepath.Join(t.TempDir(), "decision-output")
 			command := exec.Command("bash", filepath.Join(repo, "deploy", "bifrost-spike", "publish-decision.sh"))
@@ -803,10 +832,13 @@ func newSourcesRepository(t *testing.T) string {
 	t.Helper()
 	repo := t.TempDir()
 	files := map[string]string{
-		"deploy/bifrost-spike/bifrost-source.lock":               "repository=https://example.invalid/bifrost\ntag=transports/v2.9.0\ncommit=0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e\n",
-		"deploy/bifrost-spike/Dockerfile.embedded":               "# a build\n",
-		"deploy/bifrost-spike/embedded/quota_decision/plugin.go": "package quota_decision\n",
-		"deploy/bifrost-config.json":                             "{}\n",
+		"deploy/bifrost-spike/bifrost-source.lock":                   "repository=https://example.invalid/bifrost\ntag=transports/v2.9.0\ncommit=0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e\n",
+		"deploy/bifrost-spike/Dockerfile.embedded":                   "# a build\n",
+		"deploy/bifrost-spike/embedded/quota_decision/plugin.go":     "package quota_decision\n",
+		"deploy/bifrost-spike/embedded/quota_decision/usage_test.go": "package quota_decision\n",
+		"deploy/bifrost-spike/embedded/plugins.patch":                "--- a patch\n",
+		"deploy/bifrost-config.json":                                 "{}\n",
+		".github/workflows/bifrost-image.yml":                        "name: Bifrost image\n",
 	}
 	for name, content := range files {
 		path := filepath.Join(repo, name)
@@ -860,36 +892,84 @@ func writeSourceCommit(t *testing.T, repo string, commit string) {
 }
 
 // The publication asks the repository whether it may open the deployment
-// pin before it publishes anything, and the refusal names the setting that
-// has to be enabled.
+// pin before it publishes anything.
+//
+// The answers of the API are the ones of the real API: the API checks the
+// permission before it checks the branch, so a token that may open a pull
+// request is refused with the validation of the branch of the probe that
+// does not exist, and a token that may not is refused with a 403 that names
+// the reason. The test proves that the script reads those answers apart: a
+// refusal of any other kind is not a permission, and the script never tells
+// the operator that a setting of the repository is off unless the API says
+// so.
 func TestThePublicationProbesThePermissionOfThePinBeforeItPushes(t *testing.T) {
 	cases := []struct {
 		name string
-		// the answer of the API of the repository
+		// the answer of the API of the repository, headers and body
 		answer string
-		// the refusal is expected
-		wantRefused bool
+		// the exit of the client of the API
+		exit int
+		// the permission is granted
+		wantAllowed bool
+		// the refusal has to say this
+		wantRefusal string
+		// the refusal must not say this
+		wantNotRefusal string
 	}{
 		{
-			name: "the repository may not open the pull request",
-			answer: "{\"message\":\"GitHub Actions is not permitted to create or approve pull requests.\"," +
-				"\"status\":\"403\"}",
-			wantRefused: true,
+			name: "the token may open the deployment pin",
+			answer: "HTTP/2.0 422 Unprocessable Entity\r\n\r\n" +
+				"{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\"," +
+				"\"field\":\"head\",\"code\":\"invalid\"}],\"status\":\"422\"}",
+			exit:        1,
+			wantAllowed: true,
 		},
 		{
-			name: "the API refuses the token without naming the reason",
-			answer: "{\"message\":\"Resource not accessible by integration\"," +
-				"\"status\":\"403\"}",
-			wantRefused: true,
+			name: "the repository setting is off",
+			answer: "HTTP/2.0 403 Forbidden\r\n\r\n" +
+				"{\"message\":\"GitHub Actions is not permitted to create or approve pull requests.\"," +
+				"\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}",
+			exit:        1,
+			wantRefusal: "Allow GitHub Actions to create and approve pull requests",
 		},
 		{
-			name:        "the API answers with something else",
-			answer:      "{\"message\":\"Server Error\",\"status\":\"500\"}",
-			wantRefused: true,
+			name: "the token does not hold the right to open a pull request",
+			answer: "HTTP/2.0 403 Forbidden\r\n\r\n" +
+				"{\"message\":\"Resource not accessible by integration\"," +
+				"\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}",
+			exit:        1,
+			wantRefusal: "pull-requests: write",
+			// The right of the token is not the setting of the repository, and
+			// the answer of the API does not prove anything about it.
+			wantNotRefusal: "Allow GitHub Actions to create and approve pull requests",
 		},
 		{
-			name:   "the repository may open the pull request",
-			answer: "{\"message\":\"Validation Failed\",\"status\":\"422\"}",
+			name: "the API refuses for another reason than the branch that does not exist",
+			answer: "HTTP/2.0 422 Unprocessable Entity\r\n\r\n" +
+				"{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\"," +
+				"\"field\":\"base\",\"code\":\"invalid\"}],\"status\":\"422\"}",
+			exit:           1,
+			wantRefusal:    "unknown",
+			wantNotRefusal: "Allow GitHub Actions to create and approve pull requests",
+		},
+		{
+			name: "the API failed",
+			answer: "HTTP/2.0 500 Internal Server Error\r\n\r\n" +
+				"{\"message\":\"Server Error\",\"status\":\"500\"}",
+			exit:        1,
+			wantRefusal: "unknown",
+		},
+		{
+			name:        "the API was not reached",
+			answer:      "",
+			exit:        1,
+			wantRefusal: "unknown",
+		},
+		{
+			name:        "the answer of the API is not an answer",
+			answer:      "HTTP/2.0 403 Forbidden\r\n\r\nthis is not a body of an answer",
+			exit:        1,
+			wantRefusal: "unknown",
 		},
 	}
 	for _, testCase := range cases {
@@ -898,7 +978,9 @@ func TestThePublicationProbesThePermissionOfThePinBeforeItPushes(t *testing.T) {
 			calls := filepath.Join(dir, "calls.txt")
 			answer := filepath.Join(dir, "answer.json")
 			require.NoError(t, os.WriteFile(answer, []byte(testCase.answer), 0o600))
-			script := "#!/usr/bin/env bash\nset -eu\necho \"$@\" >> \"$GH_CALLS\"\ncat \"$GH_ANSWER\"\nexit 1\n"
+			script := "#!/usr/bin/env bash\nset -eu\necho \"$@\" >> \"$GH_CALLS\"\n" +
+				"if [ -s \"$GH_ANSWER\" ]; then cat \"$GH_ANSWER\"; printf '\\n'; fi\n" +
+				"exit " + strconv.Itoa(testCase.exit) + "\n"
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700))
 
 			command := exec.Command("bash", filepath.Join("bifrost-spike", "pin-permission.sh"))
@@ -910,14 +992,18 @@ func TestThePublicationProbesThePermissionOfThePinBeforeItPushes(t *testing.T) {
 				"GITHUB_REPOSITORY=gazon1/quota-router",
 			)
 			result, err := command.CombinedOutput()
-			if testCase.wantRefused {
+			if !testCase.wantAllowed {
 				assert.Error(t, err, "the publication continued without the permission of the pin")
-				assert.Contains(t, string(result), "Allow GitHub Actions to create and approve pull requests",
-					"the refusal does not name the setting")
-				assert.Contains(t, string(result), "Settings -> Actions -> General -> Workflow permissions",
-					"the refusal does not name the place of the setting")
+				assert.Contains(t, string(result), testCase.wantRefusal,
+					"the refusal does not say what the answer of the API says")
+				if testCase.wantNotRefusal != "" {
+					assert.NotContains(t, string(result), testCase.wantNotRefusal,
+						"the refusal names a setting the answer of the API does not prove")
+				}
 				assert.Contains(t, string(result), "no image was published",
 					"the refusal does not say that nothing was published")
+				assert.Contains(t, string(result), "the deployment pin was not changed",
+					"the refusal does not say that the pin did not move")
 				return
 			}
 			require.NoError(t, err, "the probe refused a repository that may open the pin: %s", result)
@@ -935,7 +1021,8 @@ func TestThePublicationProbesThePermissionOfThePinBeforeItPushes(t *testing.T) {
 // The probe needs the token of the run and no secret of its own.
 func TestTheProbeOfThePermissionNeedsNoSecretOfItsOwn(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/usr/bin/env bash\nset -eu\necho '{\"message\":\"Validation Failed\",\"status\":\"422\"}'\nexit 1\n"
+	script := "#!/usr/bin/env bash\nset -eu\necho '{\"message\":\"Validation Failed\",\"errors\":[{" +
+		"\"resource\":\"PullRequest\",\"field\":\"head\",\"code\":\"invalid\"}],\"status\":\"422\"}'\nexit 1\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700))
 	command := exec.Command("bash", filepath.Join("bifrost-spike", "pin-permission.sh"))
 	command.Env = append(os.Environ(),
@@ -957,6 +1044,41 @@ func TestTheProbeOfThePermissionNeedsNoSecretOfItsOwn(t *testing.T) {
 	result, err = command.CombinedOutput()
 	assert.Error(t, err, "the probe asked the repository without a token")
 	assert.Contains(t, string(result), "no image was published")
+}
+
+// The probe has to leave the repository as it found it: a probe that opened
+// a pull request closes it again and deletes the branch it opened, and the
+// run stops either way.
+func TestTheProbeOfThePermissionLeavesNothingBehind(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls.txt")
+	answer := filepath.Join(dir, "answer.json")
+	require.NoError(t, os.WriteFile(answer, []byte(
+		"HTTP/2.0 201 Created\r\n\r\n{\"number\":42,\"head\":{\"ref\":"+
+			"\"bifrost-image/permission-probe-branch-that-does-not-exist\"}}"), 0o600))
+	script := "#!/usr/bin/env bash\nset -eu\necho \"$@\" >> \"$GH_CALLS\"\ncat \"$GH_ANSWER\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700))
+
+	command := exec.Command("bash", filepath.Join("bifrost-spike", "pin-permission.sh"))
+	command.Env = append(os.Environ(),
+		"GH_COMMAND="+filepath.Join(dir, "gh"),
+		"GH_CALLS="+calls,
+		"GH_ANSWER="+answer,
+		"GH_TOKEN=a-token-of-the-run",
+		"GITHUB_REPOSITORY=gazon1/quota-router",
+	)
+	result, err := command.CombinedOutput()
+	assert.Error(t, err, "the publication continued after the probe opened a pull request")
+	assert.Contains(t, string(result), "no image was published",
+		"the refusal does not say that nothing was published")
+
+	recorded, err := os.ReadFile(calls)
+	require.NoError(t, err, "read the calls of the repository")
+	assert.Contains(t, string(recorded), "pr close 42",
+		"the pull request of the probe was not closed")
+	assert.Contains(t, string(recorded),
+		"-X DELETE repos/gazon1/quota-router/git/refs/heads/bifrost-image/permission-probe-branch-that-does-not-exist",
+		"the branch of the probe was not deleted")
 }
 
 // The workflow proves the permission of the pin before it pushes the image,
@@ -1091,16 +1213,23 @@ func TestTheManifestOfTheImageIsTheIdentityOfTheArtifact(t *testing.T) {
 		want string
 	}{
 		{
+			name:  "the index carries the image alone",
+			index: "{\"manifests\":[" + imageManifest(strings.Repeat("c", 64)) + "]}",
+			want:  "sha256:" + strings.Repeat("c", 64),
+		},
+		{
 			name: "the index carries the image and the attestation of the build",
-			index: "{\"manifests\":[{\"digest\":\"sha256:" + strings.Repeat("d", 64) +
-				"\",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}}," +
-				"{\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
+			index: "{\"manifests\":[" + attestationManifest(strings.Repeat("d", 64)) + "," +
+				imageManifest(strings.Repeat("c", 64)) + "]}",
 			want: "sha256:" + strings.Repeat("c", 64),
 		},
 		{
-			name:  "the index carries the image alone",
-			index: "{\"manifests\":[{\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
-			want:  "sha256:" + strings.Repeat("c", 64),
+			name: "the image of the index carries annotations of its own",
+			index: "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+				"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"annotations\":{" +
+				"\"org.opencontainers.image.created\":\"2026-01-01T00:00:00Z\"}," +
+				"\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}]}",
+			want: "sha256:" + strings.Repeat("c", 64),
 		},
 	}
 	for _, testCase := range cases {
@@ -1114,22 +1243,46 @@ func TestTheManifestOfTheImageIsTheIdentityOfTheArtifact(t *testing.T) {
 	}
 }
 
-// An index without an image is not the index of a publication: the artifact
-// of the run would be an artifact nobody can name.
+// imageManifest is one entry of an index that names the image of a build.
+func imageManifest(digest string) string {
+	return "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:" + digest +
+		"\",\"size\":1434,\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"
+}
+
+// attestationManifest is one entry of an index that names an attestation of
+// a build. The attestation carries the moment of the build, so it is not the
+// image and it is not the identity of the artifact.
+func attestationManifest(digest string) string {
+	return "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:" + digest +
+		"\",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}," +
+		"\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"}}"
+}
+
+// An index without one image of this repository is not the index of a
+// publication: the artifact of the run would be an artifact nobody can name,
+// or an artifact of another build.
 func TestTheManifestOfTheImageRefusesAnIndexWithoutAnImage(t *testing.T) {
 	for name, index := range map[string]string{
 		"the index carries no manifest":   "{\"manifests\":[]}",
-		"the index carries only proofs":   "{\"manifests\":[{\"digest\":\"sha256:abc\",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}}]}",
+		"the index carries only proofs":   "{\"manifests\":[" + attestationManifest(strings.Repeat("d", 64)) + "]}",
 		"the index is not an index":       "{\"not\":\"an index\"}",
-		"the index carries two images":    "{\"manifests\":[{\"digest\":\"sha256:aaa\"},{\"digest\":\"sha256:bbb\"}]}",
+		"the index carries two images":    "{\"manifests\":[" + imageManifest(strings.Repeat("a", 64)) + "," + imageManifest(strings.Repeat("b", 64)) + "]}",
 		"the index cannot be read at all": "not json",
+		"the digest of the image is not a digest": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:abc\",\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}]}",
+		"the index does not name the platform of the image": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
+		"the image of the index is for another platform": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}}]}",
+		"the index carries an index and not an image": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			command := exec.Command("python3", filepath.Join("bifrost-spike", "manifest-digest.py"))
 			command.Stdin = strings.NewReader(index)
 			result, err := command.CombinedOutput()
 			assert.Error(t, err, "the script accepted an index without an image")
-			assert.NotContains(t, string(result), "sha256:aaa")
+			assert.NotContains(t, string(result), "sha256:"+strings.Repeat("a", 64))
 		})
 	}
 }
