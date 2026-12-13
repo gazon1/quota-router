@@ -219,9 +219,14 @@ go run ./cmd/outbox-admin archive --dir /app/data/usage-outbox \
 reasons without payloads. `export` is an explicit diagnostic copy. `archive`
 moves a dead letter, corrupt record or explicitly uncertain reservation to the
 sibling `usage-outbox-archive` directory. Pending events and confirmed armed
-reservations cannot be archived. Nothing is cleaned by TTL or by a successful
-flush. Readiness returns only after the operator resolves retained errors and
-a new process writes a healthy status without the old fault counters.
+reservations cannot be archived. The archive never overwrites an earlier
+archive: the name of the destination is created by the kernel itself, and a
+name that is taken is suffixed (`.archived`, `.archived.2`, ...) until a free
+one is found. The record leaves the spool only after the archive holds it and
+the archive directory is flushed, so a failed move leaves the only copy of the
+record in place. Nothing is cleaned by TTL or by a successful flush.
+Readiness returns only after the operator resolves retained errors and a new
+process writes a healthy status without the old fault counters.
 
 The script is a test, not only a collector. Every acceptance condition of the
 canary is checked explicitly - the unauthorised request is refused with
