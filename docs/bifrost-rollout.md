@@ -407,23 +407,29 @@ this repository. The workflow:
 1. checks out the pinned commit and refuses a source that moved under a moved
    tag;
 2. builds the image **once**, runs the tests of the embedded hook during the
-   build, and proves that the image carries a static binary and the real UI;
+   build, and runs the checks of the image (`deploy/bifrost-spike/check-image.sh`:
+   the static binary, the UI, the health, the authentication, the refusal of
+   a request without a decision, the dispatch of a request with a decision and
+   the arrival of the usage event);
 3. publishes that build with provenance and an SBOM and reads its digest;
 4. removes the local image from the cache and pulls the **published** image
    back **by digest**;
-5. runs the end-to-end test of the gateway against the pulled image: the
-   configuration is loaded, the plugin is loaded, `/health` answers, an
-   unauthorised request is refused, a request without a decision is refused,
-   a request with a valid decision reaches the provider and its usage event
-   arrives in the Controller;
+5. runs the same checks against the pulled image: the configuration is
+   loaded, the plugin is loaded, `/health` answers, an unauthorised request is
+   refused, a request without a decision is refused, a request with a valid
+   decision reaches the provider and its usage event arrives in the
+   Controller;
 6. writes `deploy/bifrost-image.env` and opens a pull request with the digest.
 
 There is no second build. The artifact that is tested is the artifact that is
 published: the digest of the test is the digest of the deployment. The
-publication happens only on a merge into `main` (or on a manual run that asks
-for it explicitly); a pull request and a push into a feature branch build and
-test the image and publish nothing: an unreviewed commit must not become a
-published artifact. The job that publishes owns the permissions it needs
+publication happens only on a merge into `main` (or on a manual run on `main`
+that asks for it explicitly); a pull request, a push into a feature branch and
+a manual run on any other ref build and test the image and publish nothing: an
+unreviewed commit must not become a published artifact, and it must not reach
+the deployment pin either. The digest is written into the pin only after the
+checks passed for the published digest itself; a failure of a check leaves the
+registry without a pin. The job that publishes owns the permissions it needs
 (`contents: write` and `pull-requests: write` for the pull request,
 `packages: write` for the registry, `id-token: write` and
 `attestations: write` for the attestation); the other jobs of the workflow

@@ -6,14 +6,17 @@ name: Bifrost image
 # published digest.
 #
 # The publication is a gate of a merge, not a side effect of a push: a pull
-# request and a push to a feature branch build the image and prove that it
-# works, but publish nothing. Only a merge into main publishes, and a manual
-# run publishes only when the operator asks for it explicitly.
+# request, a push to a feature branch and a manual run build the image and
+# prove that it works, but publish nothing. Only a merge into main publishes,
+# and a manual run publishes only when the operator asks for it explicitly
+# on main. A manual run on any other ref builds the image and proves that it
+# works and publishes nothing: an unreviewed commit never reaches the
+# registry and never reaches the deployment pin.
 #
-# The image is built once. The published bytes are the bytes the proof runs
-# against: the workflow pulls the image by its digest, deletes the local
-# copy, and runs the proof on what the registry serves. A digest that no
-# proof ever ran against is never recorded and never deployed.
+# The image is built once per run. The published bytes are the bytes the
+# proof runs against: the workflow pulls the image by its digest, deletes the
+# local copy, and runs the proof on what the registry serves. A digest that
+# no proof ever ran against is never recorded and never deployed.
 
 on:
   push:
@@ -54,9 +57,10 @@ jobs:
     # from the hook sources of this repository. Nothing else decides what the
     # image contains.
     #
-    # The job runs when nothing is published: a pull request and a push to a
-    # feature branch prove that the image works and publish nothing.
-    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    # The job runs when nothing is published: a pull request, a push to a
+    # feature branch and a manual run prove that the image works and publish
+    # nothing.
+    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -98,36 +102,14 @@ jobs:
           tags: bifrost-image:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: The image carries the static binary, the UI and the hook
+      - name: The image passes the checks
         # The build itself runs the tests of the embedded hook, so a hook
-        # that does not compile or does not pass fails the build. This step
-        # proves the three things the image promises: a static binary, the
-        # real UI and the gateway that serves it.
-        run: |
-          set -eu
-          # The binary is static: the loader of the image finds no shared
-          # object in it.
-          if docker run --rm --entrypoint /bin/sh bifrost-image:ci -c 'ldd /app/main 2>&1' | grep -q '=>'; then
-            echo "the binary of the image is dynamically linked" >&2
-            exit 1
-          fi
-          # The UI is served by the gateway: the root of the gateway answers
-          # with the built dashboard.
-          docker run -d --name bifrost-image-check --network host -e APP_PORT=18099 bifrost-image:ci >/dev/null
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18099/health >/dev/null 2>&1; then break; fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:18099/health
-          curl -fsS http://127.0.0.1:18099/ | grep -qi '<html\|<!doctype html'
-          docker rm -f bifrost-image-check >/dev/null
-      - name: The image is a working gateway
-        # The proof runs the image the way a deployment runs it: the
-        # generated configuration, the environment of the deployment and the
-        # plugin of the embedded hook. It proves the authentication, the
-        # refusal of a request without a decision, the dispatch of a request
-        # with a decision and the arrival of the usage event.
-        run: python3 deploy/bifrost-spike/e2e-published.py bifrost-image:ci --report e2e-report.json
+        # that does not compile or does not pass fails the build. The script
+        # proves the rest of what the image promises: a static binary, the
+        # real UI and a gateway that serves the contract of the deployment.
+        # The same script proves the published digest, so the two paths
+        # cannot drift apart.
+        run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-e2e-report
@@ -138,7 +120,11 @@ jobs:
     # The publication is the gate of issue #180: an immutable digest in the
     # project registry, with provenance and an SBOM, and a proof that ran
     # against the published digest itself.
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    #
+    # Only main publishes. A manual run on a branch that was not merged runs
+    # the build job above: it proves that the image works and publishes
+    # nothing, and it writes no deployment pin.
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true) }}
     needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -164,6 +150,15 @@ jobs:
           git -C /tmp/bifrost checkout "$commit"
           test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The generated configuration matches the schema of Bifrost
+        # The schema of the pinned upstream commit is the contract of the
+        # gateway that is published: a document the gateway would refuse
+        # never reaches a registry.
+        run: |
+          set -eu
+          python3 -m pip install --quiet jsonschema
+          python3 deploy/bifrost-spike/check-config-schema.py \
+            deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
       - name: The registry
         # The push needs a credential. Without it the push is anonymous and
         # the registry refuses it.
@@ -179,6 +174,9 @@ jobs:
           build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
           file: deploy/bifrost-spike/Dockerfile.embedded
           push: true
+          # The image is loaded into the runner as well, so the checks below
+          # run on the bytes of this build before the digest is recorded.
+          load: true
           # The tag names the bytes of this commit and never moves. The
           # release tag is published only by a merge into main, so an
           # unreviewed commit never carries the release name.
@@ -191,14 +189,26 @@ jobs:
         id: image
         run: |
           set -eu
-          digest='${{ steps.publish.outputs.digest }}'
           tag='${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}'
-          image="ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME:$tag"
+          image="ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:$tag"
+          # The registry is the authority of the digest: it names the bytes
+          # it serves, and the deployment pulls exactly those bytes.
+          digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+          test -n "$digest"
           # The reference a deployment uses names the tag and the digest: the
           # tag names the release and the digest names the bytes.
           echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$digest" > image-digest.txt
+      - name: The published image passes the checks
+        # The checks run on the image of this build, before the digest is
+        # recorded: the digest of an image that failed a check never reaches
+        # the deployment pin.
+        run: |
+          set -eu
+          tag='${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}'
+          bash deploy/bifrost-spike/check-image.sh \
+            "ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:$tag" e2e-report.json
       - name: The published image is pulled by its digest
         # The proof runs against what the registry serves. The local copy of
         # the image is deleted first, so the proof cannot measure a build
@@ -207,17 +217,18 @@ jobs:
           set -eu
           image="${{ steps.image.outputs.image }}"
           digest=$(cat image-digest.txt)
-          docker rmi "$image" >/dev/null 2>&1 || true
+          docker rmi "${image%@*}" >/dev/null 2>&1 || true
           docker pull "$image"
           # The tag and the digest name the same image: the tag is not a
           # moving pointer to another build.
           test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
-      - name: The published image is a working gateway
-        # The proof of the published digest: the gateway starts with the
-        # generated configuration, refuses a caller without the virtual key
-        # and a request without a decision, dispatches a request with a
-        # decision and reports the usage of the attempt to the Controller.
-        run: python3 deploy/bifrost-spike/e2e-published.py "${{ steps.image.outputs.image }}" --report e2e-report.json
+      - name: The published digest passes the checks
+        # The same checks, on the image the registry serves by its digest:
+        # the static binary, the UI, the health, the authentication, the
+        # refusal of a request without a decision, the dispatch of a request
+        # with a decision and the arrival of the usage event. The pin is
+        # written only after this proof passed for this digest.
+        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.image.outputs.image }}" e2e-report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report
