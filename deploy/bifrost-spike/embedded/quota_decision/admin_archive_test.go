@@ -92,6 +92,38 @@ func TestArchiveOutboxRecordKeepsTheEarlierArchive(t *testing.T) {
 	}
 }
 
+// TestArchiveOutboxRecordKeepsAnExistingName proves that an archive that is
+// already there under the name of the record is not overwritten and not
+// reused: the record lands under the next free name.
+func TestArchiveOutboxRecordKeepsAnExistingName(t *testing.T) {
+	dir := t.TempDir()
+	archive := dir + "-archive"
+	payload := `{"reason":"terminal refusal","event":{"request_id":"req-1","attempt":1}}`
+	name := archiveTestRecord(t, dir, payload)
+	if err := os.MkdirAll(archive, 0o700); err != nil {
+		t.Fatalf("create the archive: %v", err)
+	}
+	kept := `{"reason":"the archive of an earlier operator","event":{"request_id":"req-1","attempt":1}}`
+	keptName := name + ".archived"
+	if err := os.WriteFile(filepath.Join(archive, keptName), []byte(kept), 0o600); err != nil {
+		t.Fatalf("write the earlier archive: %v", err)
+	}
+
+	target, err := ArchiveOutboxRecord(dir, name)
+	if err != nil {
+		t.Fatalf("archive the record: %v", err)
+	}
+	if want := filepath.Join(archive, name); target != want {
+		t.Fatalf("the archive target = %q, want %q", target, want)
+	}
+	if got := archiveTestPayload(filepath.Join(archive, keptName)); got != kept {
+		t.Fatalf("the earlier archive holds %q, want %q", got, kept)
+	}
+	if got := archiveTestPayload(target); got != payload {
+		t.Fatalf("the archive holds %q, want %q", got, payload)
+	}
+}
+
 // TestArchiveOutboxRecordFailureKeepsTheRecord proves that a failure of the
 // archiving never costs the only copy of a record.
 func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
@@ -99,6 +131,10 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 	cases := []struct {
 		name string
 		ops  func(dir string, ops archiveOps) archiveOps
+		// The copies of the record that have to be there after the failure:
+		// the record in the spool and the record in the archive.
+		wantSpool   bool
+		wantArchive bool
 	}{
 		{
 			name: "the archive directory cannot be created",
@@ -108,6 +144,7 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				}
 				return ops
 			},
+			wantSpool: true,
 		},
 		{
 			name: "the record cannot be moved",
@@ -117,6 +154,7 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				}
 				return ops
 			},
+			wantSpool: true,
 		},
 		{
 			name: "the archive cannot be flushed",
@@ -129,6 +167,8 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				}
 				return ops
 			},
+			wantSpool:   true,
+			wantArchive: true,
 		},
 		{
 			name: "the spool cannot be flushed",
@@ -141,6 +181,7 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				}
 				return ops
 			},
+			wantArchive: true,
 		},
 		{
 			name: "the record cannot leave the spool",
@@ -150,6 +191,8 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				}
 				return ops
 			},
+			wantSpool:   true,
+			wantArchive: true,
 		},
 	}
 	for _, testCase := range cases {
@@ -160,10 +203,18 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 				t.Fatal("the archiving reported success")
 			}
 			// The record is not lost: the content is in the spool or in the
-			// archive.
-			if archiveTestPayload(filepath.Join(dir, name)) != payload &&
-				!archiveHoldsPayload(t, dir+"-archive", payload) {
+			// archive, and every copy that was made before the failure is
+			// still there.
+			inSpool := archiveTestPayload(filepath.Join(dir, name)) == payload
+			inArchive := archiveHoldsPayload(t, dir+"-archive", payload)
+			if !inSpool && !inArchive {
 				t.Fatal("the record was lost")
+			}
+			if testCase.wantSpool && !inSpool {
+				t.Fatal("the only copy of the record left the spool")
+			}
+			if testCase.wantArchive && !inArchive {
+				t.Fatal("the archive copy of the record is gone")
 			}
 		})
 	}
