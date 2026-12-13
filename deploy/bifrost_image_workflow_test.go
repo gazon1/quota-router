@@ -373,8 +373,8 @@ func TestThePublicationNamesTheArtifactByTheDigestOfItsOwnBuild(t *testing.T) {
 			manifest := "sha256:" + strings.Repeat("c", 64)
 			index := filepath.Join(dir, "index.json")
 			require.NoError(t, os.WriteFile(index, []byte(
-				"{\"manifests\":["+attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64))+","+
-					imageManifest(strings.Repeat("c", 64))+"]}"), 0o600))
+				indexOf(attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)),
+					imageManifest(strings.Repeat("c", 64)))), 0o600))
 			fakeDocker(t, dir, index)
 
 			output := filepath.Join(dir, "digest-output")
@@ -870,6 +870,12 @@ func newSourcesRepository(t *testing.T) string {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	}
+	// The list of the inputs of the image is a file of the repository: the
+	// decision reads it, so the test copies it too.
+	list, err := os.ReadFile(filepath.Join("bifrost-spike", "image-inputs.txt"))
+	require.NoError(t, err, "read the list of the inputs of the image")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "deploy", "bifrost-spike", "image-inputs.txt"),
+		list, 0o600))
 	// The script of the decision is the one of the repository: the test
 	// runs it where it lives.
 	script, err := os.ReadFile(filepath.Join("bifrost-spike", "publish-decision.sh"))
@@ -1045,29 +1051,34 @@ func TestTheManifestOfTheImageIsTheIdentityOfTheArtifact(t *testing.T) {
 	}{
 		{
 			name:  "the index carries the image alone",
-			index: "{\"manifests\":[" + imageManifest(strings.Repeat("c", 64)) + "]}",
+			index: indexOf(imageManifest(strings.Repeat("c", 64))),
 			want:  "sha256:" + strings.Repeat("c", 64),
 		},
 		{
 			name: "the index carries the image and the attestation of the build",
-			index: "{\"manifests\":[" + attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)) + "," +
-				imageManifest(strings.Repeat("c", 64)) + "]}",
+			index: indexOf(attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)),
+				imageManifest(strings.Repeat("c", 64))),
 			want: "sha256:" + strings.Repeat("c", 64),
 		},
 		{
 			name: "the index carries the image and two attestations of the build",
-			index: "{\"manifests\":[" + attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)) + "," +
-				attestationManifest(strings.Repeat("e", 64), strings.Repeat("c", 64)) + "," +
-				imageManifest(strings.Repeat("c", 64)) + "]}",
+			index: indexOf(attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)),
+				attestationManifest(strings.Repeat("e", 64), strings.Repeat("c", 64)),
+				imageManifest(strings.Repeat("c", 64))),
 			want: "sha256:" + strings.Repeat("c", 64),
 		},
 		{
 			name: "the image of the index carries annotations of its own",
-			index: "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			index: indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
 				"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"annotations\":{" +
 				"\"org.opencontainers.image.created\":\"2026-01-01T00:00:00Z\"}," +
-				"\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}]}",
+				"\"size\":1434,\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"),
 			want: "sha256:" + strings.Repeat("c", 64),
+		},
+		{
+			name:  "the index of an archive names no media type",
+			index: "{\"schemaVersion\":2,\"manifests\":[" + imageManifest(strings.Repeat("c", 64)) + "]}",
+			want:  "sha256:" + strings.Repeat("c", 64),
 		},
 	}
 	for _, testCase := range cases {
@@ -1079,6 +1090,14 @@ func TestTheManifestOfTheImageIsTheIdentityOfTheArtifact(t *testing.T) {
 			assert.Equal(t, testCase.want, strings.TrimSpace(string(result)))
 		})
 	}
+}
+
+// indexOf is the index of a publication with the entries it names. The
+// index of Buildx carries the version of the specification and the media
+// type of an index, and the parser refuses an index of another shape.
+func indexOf(entries ...string) string {
+	return "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[" +
+		strings.Join(entries, ",") + "]}"
 }
 
 // imageManifest is one entry of an index that names the image of a build.
@@ -1095,6 +1114,7 @@ func attestationManifest(digest string, image string) string {
 	return "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:" + digest +
 		"\",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"," +
 		"\"vnd.docker.reference.digest\":\"sha256:" + image + "\"}," +
+		"\"size\":1111," +
 		"\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"}}"
 }
 
@@ -1103,36 +1123,66 @@ func attestationManifest(digest string, image string) string {
 // or an artifact of another build.
 func TestTheManifestOfTheImageRefusesAnIndexWithoutAnImage(t *testing.T) {
 	for name, index := range map[string]string{
-		"the index carries no manifest":   "{\"manifests\":[]}",
-		"the index carries only proofs":   "{\"manifests\":[" + attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64)) + "]}",
+		"the index carries no manifest":   indexOf(),
+		"the index carries only proofs":   indexOf(attestationManifest(strings.Repeat("d", 64), strings.Repeat("c", 64))),
 		"the index is not an index":       "{\"not\":\"an index\"}",
-		"the index carries two images":    "{\"manifests\":[" + imageManifest(strings.Repeat("a", 64)) + "," + imageManifest(strings.Repeat("b", 64)) + "]}",
+		"the index carries two images":    indexOf(imageManifest(strings.Repeat("a", 64)), imageManifest(strings.Repeat("b", 64))),
 		"the index cannot be read at all": "not json",
-		"the digest of the image is not a digest": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
-			"\"digest\":\"sha256:abc\",\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}]}",
-		"the index does not name the platform of the image": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
-		"the image of the index is for another platform": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}}]}",
-		"the index carries an index and not an image": "{\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}]}",
-		"the index carries an image and a manifest of an unknown media type": "{\"manifests\":[" +
-			imageManifest(strings.Repeat("c", 64)) + ",{\"mediaType\":\"application/vnd.example.artifact+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("f", 64) + "\"}]}",
-		"the index carries an image and an index of an index": "{\"manifests\":[" +
-			imageManifest(strings.Repeat("c", 64)) + ",{\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("f", 64) + "\"}]}",
-		"the index carries an image and an attestation without the digest of the image": "{\"manifests\":[" +
-			imageManifest(strings.Repeat("c", 64)) + ",{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
-			"\"digest\":\"sha256:" + strings.Repeat("f", 64) + "\",\"annotations\":{" +
-			"\"vnd.docker.reference.type\":\"attestation-manifest\"}}]}",
-		"the index carries an image and an attestation of another manifest": "{\"manifests\":[" +
-			imageManifest(strings.Repeat("c", 64)) + "," +
-			attestationManifest(strings.Repeat("f", 64), strings.Repeat("a", 64)) + "]}",
-		"the index carries an image and an attestation without a digest": "{\"manifests\":[" +
-			imageManifest(strings.Repeat("c", 64)) + ",{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
-			"\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"," +
-			"\"vnd.docker.reference.digest\":\"sha256:" + strings.Repeat("c", 64) + "\"}}]}",
+		"the index has no version of the specification": "{\"manifests\":[" +
+			imageManifest(strings.Repeat("c", 64)) + "]}",
+		"the index is of another version of the specification": "{\"schemaVersion\":1,\"manifests\":[" +
+			imageManifest(strings.Repeat("c", 64)) + "]}",
+		"the index is of an unexpected media type": "{\"schemaVersion\":2," +
+			"\"mediaType\":\"application/vnd.example.index+json\",\"manifests\":[" +
+			imageManifest(strings.Repeat("c", 64)) + "]}",
+		"the digest of the image is not a digest": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:abc\",\"size\":1434,\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"),
+		"the size of the image is not a size": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"size\":-1," +
+			"\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"),
+		"the size of the image is not a number": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"size\":\"1434\"," +
+			"\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"),
+		"the manifest has no size at all": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\"," +
+			"\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}"),
+		"the index does not name the platform of the image": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"size\":1434}}"),
+		"the image of the index is for another platform": indexOf("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"size\":1434," +
+			"\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}}"),
+		"the index carries an index and not an image": indexOf("{\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," +
+			"\"digest\":\"sha256:" + strings.Repeat("c", 64) + "\",\"size\":1434}"),
+		"the index carries an image and a manifest of an unknown media type": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"{\"mediaType\":\"application/vnd.example.artifact+json\","+
+				"\"digest\":\"sha256:"+strings.Repeat("f", 64)+"\",\"size\":1434}"),
+		"the index carries an image and an index of an index": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"{\"mediaType\":\"application/vnd.oci.image.index.v1+json\","+
+				"\"digest\":\"sha256:"+strings.Repeat("f", 64)+"\",\"size\":1434}"),
+		"the index carries an image and an artifact of an unknown kind": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","+
+				"\"digest\":\"sha256:"+strings.Repeat("f", 64)+"\",\"size\":1434,"+
+				"\"annotations\":{\"vnd.docker.reference.type\":\"sbom-manifest\","+
+				"\"vnd.docker.reference.digest\":\"sha256:"+strings.Repeat("c", 64)+"\"}}"),
+		"the index carries an image and an attestation without the digest of the image": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","+
+				"\"digest\":\"sha256:"+strings.Repeat("f", 64)+"\",\"size\":1434,"+
+				"\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}}"),
+		"the index carries an image and an attestation of another manifest": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			attestationManifest(strings.Repeat("f", 64), strings.Repeat("a", 64))),
+		"the index carries an image and an attestation without a digest": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","+
+				"\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\","+
+				"\"vnd.docker.reference.digest\":\"sha256:"+strings.Repeat("c", 64)+"\"}}"),
+		"the index carries an image and a descriptor that is not a descriptor": indexOf(
+			imageManifest(strings.Repeat("c", 64)),
+			"\"not a descriptor\""),
 	} {
 		t.Run(name, func(t *testing.T) {
 			command := exec.Command("python3", filepath.Join("bifrost-spike", "manifest-digest.py"))

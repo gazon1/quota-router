@@ -30,6 +30,8 @@ STATE = {
     "disconnects": 0,
     "complete": 0,
     "usage": [],
+    "usage_conflicts": 0,
+    "usage_duplicates": 0,
     "usage_status": 0,
     "behavior": {
         "a": {"status": 0, "mode": "ok"},
@@ -136,6 +138,8 @@ def reset_state() -> None:
         STATE["disconnects"] = 0
         STATE["complete"] = 0
         STATE["usage"].clear()
+        STATE["usage_conflicts"] = 0
+        STATE["usage_duplicates"] = 0
         STATE["usage_status"] = 0
         STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
 
@@ -183,14 +187,50 @@ async def admit_decision(decision_id: str, request: Request) -> Response:
 
 @post("/v1/usage")
 async def usage(request: Request) -> Response:
+    """Record a usage event, once per attempt of a request.
+
+    The double keeps the contract of the Controller of the deployment: the
+    identity of an attempt is the request and the number of the attempt, and
+    a repeated delivery of that identity is not a second observation. A
+    repeated delivery of the same identity with a different content is a
+    conflict and not a retry, and it is refused.
+
+    The proof of the crash matrix redelivers the events of the spool, and a
+    double that counts every delivery would hide a double accounting.
+    """
     body = await read_body(request)
     with LOCK:
         usage_status = STATE["usage_status"]
         if not usage_status:
+            identity = usage_identity(body)
+            for known in STATE["usage"]:
+                if usage_identity(known) != identity:
+                    continue
+                if known == body:
+                    # The same event, delivered again: one observation.
+                    STATE["usage_duplicates"] += 1
+                    return Response({"ok": True, "duplicate": True}, status_code=202)
+                # The same identity, another content: a conflict.
+                STATE["usage_conflicts"] += 1
+                return Response({"error": "usage event id already reported with different content"},
+                                status_code=409)
             STATE["usage"].append(body)
     # A refusal of the Controller does not record the event: the gateway has
     # to keep it and deliver it again later.
     return Response({"ok": True}, status_code=usage_status or 202)
+
+
+def usage_identity(body):
+    """The identity of the attempt an event belongs to.
+
+    The Controller of the deployment deduplicates on the request and the
+    number of the attempt, so the double does the same: a delivery of the
+    same attempt is the same observation, whatever the moment of the
+    delivery is.
+    """
+    if not isinstance(body, dict):
+        return (None, None)
+    return (body.get("request_id"), body.get("attempt"))
 
 
 @post("/reset")

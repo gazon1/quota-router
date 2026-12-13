@@ -82,6 +82,9 @@ if ! command -v "$gh" >/dev/null 2>&1; then
   refuse "the run has no GitHub client to ask the repository about the permission of the pin"
 fi
 
+# The parser of the answer of the API lives in the repository, and the
+# script runs from the root of it.
+root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -90,33 +93,13 @@ trap 'rm -rf "$work"' EXIT
 # somebody else may open a pull request of somebody else.
 branch="bifrost-image/permission-probe-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 
-# status_of reads the status of the answer of the API out of its headers.
-status_of() {
-  python3 - "$1" <<'PY'
-import sys
-
-
-raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
-if "\r\n\r\n" in raw:
-    head = raw.partition("\r\n\r\n")[0]
-else:
-    head = raw.partition("\n\n")[0]
-status = ""
-for line in head.splitlines():
-    parts = line.split(" ", 2)
-    if len(parts) >= 2 and parts[0].startswith("HTTP/") and parts[1].isdigit():
-        status = parts[1]
-print(status)
-PY
-}
-
 # The probe owns no branch, so it checks that the ref of this run does not
 # exist before it asks the API about it. A ref that exists stops the probe
 # without a word to the API and without touching anything.
 set +e
 "$gh" api --include "repos/$repository/git/ref/heads/$branch" >"$work/ref-answer" 2>"$work/ref-error"
 set -e
-ref_status=$(status_of "$work/ref-answer")
+ref_status=$(python3 "$root/deploy/bifrost-spike/permission-answer.py" --status <"$work/ref-answer")
 case "$ref_status" in
   404)
     # The ref of this run does not exist: the probe may ask about it.
@@ -141,91 +124,7 @@ set -e
 # The answer is read by the parser of the repository: the status and the
 # errors of the API are a structure, and a text that is cut in the middle is
 # not a proof of anything.
-answer=$(python3 - "$work/answer" "$branch" <<'PY'
-import json
-import sys
-
-
-def read_answer(path):
-    """Read the status and the body of the answer of the API."""
-    with open(path, "rb") as handle:
-        raw = handle.read().decode("utf-8", "replace")
-    if "\r\n\r\n" in raw:
-        head, _, body = raw.partition("\r\n\r\n")
-    else:
-        head, _, body = raw.partition("\n\n")
-    status = ""
-    for line in head.splitlines():
-        parts = line.split(" ", 2)
-        if len(parts) >= 2 and parts[0].startswith("HTTP/") and parts[1].isdigit():
-            status = parts[1]
-    return status, body.strip()
-
-
-def classify(header_status, body):
-    """Name the answer of the API."""
-    if not body:
-        # The API answered nothing: it was not reached.
-        return "network", "", ""
-    try:
-        document = json.loads(body)
-    except ValueError:
-        document = None
-    if not isinstance(document, dict):
-        return "unknown", "", ""
-    # The status of the response is in the header of the answer, and the
-    # body of an error of the API carries it as well. The header is the
-    # answer of the server, the body is the answer of the API, and the two
-    # are told apart by the answer of the server.
-    status = header_status
-    if not status:
-        carried = document.get("status")
-        if isinstance(carried, int):
-            status = str(carried)
-        elif isinstance(carried, str) and carried.isdigit():
-            status = carried
-    if not status:
-        return "unknown", "", ""
-    if status == "201":
-        number = document.get("number")
-        number = str(number) if isinstance(number, int) and number > 0 else ""
-        head = document.get("head")
-        ref = head.get("ref") if isinstance(head, dict) else ""
-        return "created", number, ref if isinstance(ref, str) else ""
-    message = document.get("message")
-    message = message if isinstance(message, str) else ""
-    if status == "422":
-        errors = document.get("errors")
-        if not isinstance(errors, list) or not errors:
-            return "unknown", "", ""
-        # The proof is the refusal of the branch of the probe: every error
-        # of the validation has to be about that head branch, and one of
-        # them has to say that the branch is invalid. An error of another
-        # kind is a refusal of another kind, and the permission is unknown.
-        for entry in errors:
-            if not isinstance(entry, dict):
-                return "unknown", "", ""
-            if (entry.get("resource") != "PullRequest" or
-                    entry.get("field") != "head" or
-                    entry.get("code") != "invalid"):
-                return "unexpected", "", ""
-        return "allowed", "", ""
-    if status == "403":
-        if "not permitted to create or approve pull requests" in message:
-            return "setting-off", "", ""
-        if "Resource not accessible by integration" in message:
-            return "token-denied", "", ""
-        return "unknown", "", ""
-    if status in ("500", "502", "503", "504"):
-        return "server-error", "", ""
-    return "unknown", "", ""
-
-
-status, body = read_answer(sys.argv[1])
-decision, number, ref = classify(status, body)
-print("%s %s %s" % (decision, number, ref))
-PY
-)
+answer=$(python3 "$root/deploy/bifrost-spike/permission-answer.py" <"$work/answer")
 
 decision=$(printf '%s' "$answer" | cut -d' ' -f1)
 number=$(printf '%s' "$answer" | cut -d' ' -f2)
@@ -249,24 +148,30 @@ case "$decision" in
       # The answer does not name the pull request. The probe looks for the
       # pull request of its own head ref, and it does not assume that the
       # cleanup happened when it cannot find it.
-      probe=$("$gh" pr list --state all --head "$branch" --json number --jq '.[0].number // empty' 2>/dev/null || true)
-      if [ -z "$probe" ]; then
-        unclean "the API opened a pull request for the probe and the answer does not name it: the repository may hold it open"
+      found=$("$gh" pr list --state all --head "$branch" --json number --jq '.[].number' 2>/dev/null || true)
+      count=$(printf '%s\n' "$found" | grep -c '[0-9]' || true)
+      if [ "$count" != "1" ]; then
+        unclean "the API opened a pull request for the probe, the answer does not name it and the search found $count pull requests: the repository may hold it open"
       fi
+      probe=$(printf '%s\n' "$found" | grep '[0-9]' | head -n 1)
     fi
     if [ -n "$head_ref" ] && [ "$head_ref" != "$branch" ]; then
       unclean "the API opened the pull request $probe with the head $head_ref and not with the ref of the probe: it was not closed"
     fi
     # The pull request has to be the one of the probe: the probe closes its
     # own pull request and never the pull request of somebody else.
-    pr_head=$("$gh" pr view "$probe" --json headRefName --jq '.headRefName' 2>/dev/null || true)
+    if ! pr_head=$("$gh" pr view "$probe" --json headRefName --jq '.headRefName' 2>/dev/null); then
+      unclean "the pull request $probe that the API opened cannot be read: the repository may hold it open"
+    fi
     if [ -z "$pr_head" ] || [ "$pr_head" != "$branch" ]; then
       unclean "the pull request $probe that the API opened does not carry the ref of the probe: it was not closed"
     fi
     if ! "$gh" pr close "$probe" --comment "the probe of the permission of the deployment pin" >/dev/null 2>&1; then
       unclean "the pull request $probe of the probe could not be closed: the repository may still hold it open"
     fi
-    pr_state=$("$gh" pr view "$probe" --json state --jq '.state' 2>/dev/null || true)
+    if ! pr_state=$("$gh" pr view "$probe" --json state --jq '.state' 2>/dev/null); then
+      unclean "the state of the pull request $probe cannot be read: the repository may hold it open"
+    fi
     if [ "$pr_state" != "CLOSED" ]; then
       unclean "the pull request $probe of the probe is not closed (state ${pr_state:-unknown}): the repository may still hold it open"
     fi

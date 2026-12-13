@@ -38,14 +38,30 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-import httpx
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from harness import (  # noqa: E402 - the module of the proof sits next to it
+    DOCKER_RUN_TIMEOUT,
+    DOCKER_TIMEOUT,
+    HTTP_TIMEOUT,
+    Observation,
+    ReadError,
+    Recorder,
+    describe_provider_call,
+    describe_usage_event,
+    docker,
+    free_port,
+    HttpClient,
+    remove_work,
+    stop_process,
+    validate_spool_status,
+)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG = os.path.join(REPO, "deploy", "bifrost-config.json")
@@ -58,173 +74,34 @@ MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 # machine and not at an arbitrary moment of the attempt.
 CRASH_MARKER = "the crash point"
 
-# The commands of the proof are bounded in time: a docker command that hangs
-# must not hang the proof of the crash.
-DOCKER_TIMEOUT = 60
-DOCKER_RUN_TIMEOUT = 180
-HTTP_TIMEOUT = 20.0
-
-# The fields of the status of the spool the proof reads. Every one of them
-# is mandatory and has to be an integer: a missing field is not a zero.
-SPOOL_INT_FIELDS = (
-    "pending",
-    "delivered",
-    "dead_letter",
-    "corrupt",
-    "reservations",
-    "uncertain",
-    "storage_errors",
-    "recovery_errors",
-)
-
-
-class ReadError(Exception):
-    """A reading that did not happen. It is never an empty reading."""
-
-
-class Observation:
-    """The result of a reading: a value, or the error that stopped it."""
-
-    __slots__ = ("value", "error")
-
-    def __init__(self, value=None, error=None):
-        self.value = value
-        self.error = error
-
-    @property
-    def ok(self):
-        return self.error is None
-
-    def require(self, what):
-        """The value of the reading, or the failure of the reading."""
-        if self.error is not None:
-            raise ReadError("%s: %s" % (what, self.error))
-        return self.value
-
-    def describe(self):
-        if self.ok:
-            return json.dumps(self.value)[:800]
-        return "unreadable (%s)" % self.error
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def run_docker(args, timeout=DOCKER_TIMEOUT, together=False):
-    """Run a docker command and answer its output or the error that stopped it."""
-    command = ["docker"] + list(args)
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, "docker %s did not finish in %ds" % (" ".join(args), timeout)
-    except OSError as err:
-        return None, "docker %s could not start: %s" % (" ".join(args), err)
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()[:600]
-        return None, "docker %s failed (%d): %s" % (" ".join(args), result.returncode, detail)
-    if together:
-        # The log of the gateway is written on its standard error, so the
-        # two streams are read together when the log is what is wanted.
-        return result.stdout + result.stderr, None
-    return result.stdout, None
-
-
-def validate_spool_status(document):
-    """Check the status of the spool and answer it, or refuse it."""
-    if not isinstance(document, dict):
-        raise ReadError("the status of the spool is not an object")
-    healthy = document.get("healthy")
-    if not isinstance(healthy, bool):
-        raise ReadError("the status of the spool has no boolean healthy field")
-    for field in SPOOL_INT_FIELDS:
-        value = document.get(field)
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ReadError("the status of the spool has no integer %s field" % field)
-    return document
-
-
-class Client:
-    """The HTTP client of the proof.
-
-    The client is httpx: the proof does not carry a hand written HTTP client
-    of its own, and the answer of the API is parsed as JSON or refused.
-    """
-
-    def __init__(self, timeout=HTTP_TIMEOUT):
-        self.client = httpx.Client(timeout=timeout, trust_env=False)
-
-    def request(self, method, url, body=None, headers=None, timeout=None):
-        """Answer the status, the body and the error of a request."""
-        content = None if body is None else json.dumps(body).encode()
-        request_headers = {"Content-Type": "application/json"}
-        request_headers.update(headers or {})
-        try:
-            response = self.client.request(
-                method, url, content=content, headers=request_headers, timeout=timeout
-            )
-        except httpx.HTTPError as err:
-            return 0, b"", "the request to %s failed: %s" % (url, err)
-        return response.status_code, response.content, None
-
-    def json(self, method, url, body=None, headers=None, timeout=None):
-        """Answer the parsed body of a request, or the error that stopped it."""
-        status, content, error = self.request(method, url, body, headers, timeout)
-        if error:
-            return None, error
-        try:
-            document = json.loads(content)
-        except ValueError as err:
-            return None, "the answer of %s is not JSON: %s" % (url, err)
-        return document, None
-
-    def close(self):
-        self.client.close()
-
-
 class Proof:
     def __init__(self, image, report):
         self.image = image
         self.report_path = report
-        self.checks = []
-        self.problems = []
+        self.recorder = Recorder()
         self.work = tempfile.mkdtemp(prefix="bifrost-crash-")
         self.container = ""
         self.containers = []
         self.stub = None
         self.stub_port = free_port()
         self.gateway_port = free_port()
-        self.client = Client()
+        self.client = HttpClient()
 
     def check(self, name, ok, detail):
-        self.checks.append({"check": name, "ok": bool(ok), "detail": str(detail)})
-        print("%-56s %s %s" % (name, "ok" if ok else "FAILED", detail), flush=True)
-        return bool(ok)
+        return self.recorder.check(name, ok, detail)
 
     def problem(self, message):
         """A problem of the harness itself: it is reported and never hidden."""
-        self.problems.append(str(message))
-        print("HARNESS PROBLEM: %s" % message, file=sys.stderr, flush=True)
+        self.recorder.problem(message)
 
     def cleanup(self):
         """Remove what the proof left behind and report what it could not remove."""
         for container in self.containers:
-            _stdout, error = run_docker(["rm", "-f", container])
+            _stdout, error = docker(["rm", "-f", container])
             if error:
                 self.problem("the container %s was not removed: %s" % (container, error))
-        if self.stub is not None:
-            self.stub.terminate()
-            try:
-                self.stub.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.stub.kill()
-                try:
-                    self.stub.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.problem("the double of the Controller did not stop")
-        shutil.rmtree(self.work, ignore_errors=True)
+        stop_process(self.stub, self.problem)
+        remove_work(self.work)
         self.client.close()
 
     # The gateway of the run and the double of the Controller talk over the
@@ -288,7 +165,9 @@ class Proof:
         return True
 
     def logs(self):
-        stdout, _error = run_docker(["logs", self.container], together=True)
+        # Only the tail of the log is read: the log of a gateway of a CI
+        # runner can be long, and the proof polls it many times.
+        stdout, _error = docker(["logs", "--tail", "200", self.container], together=True)
         return stdout or ""
 
     def wait_for_crash_point(self, point, timeout=300):
@@ -319,10 +198,10 @@ class Proof:
         crash: a gateway that is still alive would write behind the back
         of the proof.
         """
-        _stdout, error = run_docker(["kill", self.container])
+        _stdout, error = docker(["kill", self.container])
         if error:
             return False, error
-        state, error = run_docker(["inspect", "--format", "{{.State.Running}}", self.container])
+        state, error = docker(["inspect", "--format", "{{.State.Running}}", self.container])
         if error:
             return False, "the container cannot be inspected: %s" % error
         if state.strip() != "false":
@@ -339,7 +218,7 @@ class Proof:
         of the reading and not an empty spool.
         """
         target = tempfile.mkdtemp(prefix="bifrost-crash-copy-")
-        _stdout, error = run_docker(["cp", "%s:/app/data/usage-outbox" % self.container, target])
+        _stdout, error = docker(["cp", "%s:/app/data/usage-outbox" % self.container, target])
         if error:
             shutil.rmtree(target, ignore_errors=True)
             return Observation(error=error)
@@ -353,7 +232,7 @@ class Proof:
 
     def spool_status(self):
         """Read the status of the spool from inside the container."""
-        stdout, error = run_docker(["exec", self.container, "cat", "/app/data/usage-outbox/status.json"])
+        stdout, error = docker(["exec", self.container, "cat", "/app/data/usage-outbox/status.json"])
         if error:
             return Observation(error=error)
         try:
@@ -368,7 +247,7 @@ class Proof:
 
     def spool_records(self):
         """List the records of the spool from inside the container."""
-        stdout, error = run_docker(["exec", self.container, "ls", "/app/data/usage-outbox"])
+        stdout, error = docker(["exec", self.container, "ls", "/app/data/usage-outbox"])
         if error:
             return Observation(error=error)
         names = [name for name in stdout.split() if name and not name.startswith("status.json")]
@@ -384,25 +263,49 @@ class Proof:
         return observation
 
     def stub_state(self):
-        """Read the state of the double of the Controller."""
+        """Read the state of the double of the Controller.
+
+        The state is a structure: the calls of the provider and the usage
+        events are the two halves of the proof, and a state that does not
+        carry them is not a state of the double. A missing list is not an
+        empty list: a double that answers half of the question has not
+        answered it.
+        """
         document, error = self.client.json("GET", self.stub_url("/state"))
         if error:
             return Observation(error=error)
         if not isinstance(document, dict):
             return Observation(error="the state of the Controller is not an object")
+        for field in ("calls", "usage"):
+            value = document.get(field)
+            if not isinstance(value, list):
+                return Observation(error="the state of the Controller has no list of %s" % field)
+        for call in document["calls"]:
+            problem = describe_provider_call(call)
+            if problem:
+                return Observation(error="the Controller holds a provider call that is not one: %s" % problem)
         return Observation(value=document)
 
     def usage_events(self, decision):
-        """The usage events the Controller holds for a decision."""
+        """The usage events the Controller holds for a decision.
+
+        Every event the double holds has to be an event the proof can read:
+        an event that is not a structure is a damaged double, and it is not
+        dropped on the way, because a dropped event is an event nobody
+        counted. An event of another decision is not a mistake and is left
+        alone.
+        """
         state = self.stub_state()
         if not state.ok:
             return Observation(error=state.error)
-        events = state.value.get("usage", [])
-        if not isinstance(events, list):
-            return Observation(error="the usage events of the Controller are not a list")
+        events = state.value["usage"]
+        for event in events:
+            problem = describe_usage_event(event)
+            if problem:
+                return Observation(error="the Controller holds a usage event that is not one: %s" % problem)
         return Observation(value=[
             event for event in events
-            if isinstance(event, dict) and event.get("decision_id") == decision
+            if event["decision_id"] == decision
         ])
 
     def state_of(self, decision):
@@ -565,9 +468,18 @@ class Proof:
         self.containers.append(self.container)
         self.gateway_port = free_port()
         self.config(work)
-        self.client.request("POST", self.stub_url("/reset"), {})
+        status, _body, error = self.client.request("POST", self.stub_url("/reset"), {})
+        if error or status != 200:
+            self.check("controller: the double of the Controller is reset", False,
+                       error or "the reset of the double answered the status %d" % status)
+            return None
         if usage_status:
-            self.client.request("POST", self.stub_url("/control"), {"usage_status": usage_status})
+            status, _body, error = self.client.request(
+                "POST", self.stub_url("/control"), {"usage_status": usage_status})
+            if error or status != 200:
+                self.check("controller: the double of the Controller is told to refuse the usage", False,
+                           error or "the control of the double answered the status %d" % status)
+                return None
 
         if not self.start_container(work, crash_point):
             return None
@@ -587,12 +499,20 @@ class Proof:
         self.check("gateway: the process of the gateway is killed", killed, detail)
         if not killed:
             return None
-        thread.join(30)
+        # The request of the case has to end with the process of the
+        # gateway. A request that is still running after the kill means the
+        # harness lost the thread, and a case that goes on with a thread that
+        # may still write is a case that proves nothing.
+        thread.join(60)
+        if thread.is_alive():
+            self.check("gateway: the request of the case ended with the process", False,
+                       "the request of the case is still running after the kill")
+            return None
         records = self.records_of_the_crash()
 
         # The gateway starts again without the seam: the restart of a real
         # deployment has no crash point in its environment.
-        _stdout, error = run_docker(["rm", "-f", self.container])
+        _stdout, error = docker(["rm", "-f", self.container])
         if error:
             self.check("gateway: the container of the crash is removed", False, error)
             return None
@@ -644,7 +564,7 @@ class Proof:
         self.crash_after_the_arming()
         self.crash_after_the_write_of_the_event()
         self.crash_while_the_controller_is_away()
-        return all(entry["ok"] for entry in self.checks)
+        return self.recorder.ok
 
     def wait_for_stub(self, timeout=60):
         deadline = time.monotonic() + timeout
@@ -817,7 +737,12 @@ class Proof:
 
         # The Controller is back: the event is delivered exactly once and
         # the spool holds no record any more.
-        self.client.request("POST", self.stub_url("/control"), {"usage_status": 0})
+        status, _body, error = self.client.request(
+            "POST", self.stub_url("/control"), {"usage_status": 0})
+        if error or status != 200:
+            self.check("crash with the controller away: the Controller is told to answer again", False,
+                       error or "the control of the double answered the status %d" % status)
+            return
         reached, final = self.wait_for_terminal(decision, {"events": 1, "pending": 0, "reservations": 0})
         self.check("crash with the controller away: the case reached its terminal state",
                    reached, "%s" % self.describe_state(final))
@@ -844,18 +769,7 @@ class Proof:
                    not final["records"].value, ", ".join(final["records"].value))
 
     def write_report(self):
-        report = {
-            "image": self.image,
-            "checks": self.checks,
-            "problems": self.problems,
-            "status": "passed" if all(entry["ok"] for entry in self.checks) and not self.problems else "failed",
-        }
-        if self.report_path:
-            os.makedirs(os.path.dirname(os.path.abspath(self.report_path)), exist_ok=True)
-            with open(self.report_path, "w") as handle:
-                json.dump(report, handle, indent=2)
-                handle.write("\n")
-        return report
+        return self.recorder.write_report(self.report_path, {"image": self.image})
 
 
 def main():

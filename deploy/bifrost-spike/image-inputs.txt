@@ -1,0 +1,42 @@
+# The inputs of the publication of the Bifrost image.
+#
+# A path on a line is an input of the publication: a change of it makes the
+# artifact of the run differ from the published one, or it makes the proof
+# of the artifact stale. A change of any of them publishes again, because
+# the answer of the publication is only "nothing changed" when it can prove
+# that every one of them is the one of the published artifact.
+#
+# The lines that start with a # are comments, and the empty lines are
+# ignored.
+#
+# The bytes of the image:
+#
+#   the pinned upstream commit. The content of the gateway and of the UI
+#   comes from it, and a commit cannot move;
+deploy/bifrost-spike/bifrost-source.lock
+#
+#   the build itself: the stages, the base images (named by their digest),
+#   the arguments, the packages and the commands;
+deploy/bifrost-spike/Dockerfile.embedded
+#
+#   the hook sources of this repository and the patch that registers them
+#   in the upstream. The tests of the hook are part of it as well: the
+#   build runs them, so they are an input of the build and not a
+#   decoration of it;
+deploy/bifrost-spike/embedded
+#
+# The proof of the image:
+#
+#   the configuration the gateway runs and the proof runs it with. It does
+#   not change the bytes of the image, and a change of it publishes again
+#   because the proof of the published digest was made with the other one.
+deploy/bifrost-config.json
+#
+# The parameters of the build:
+#
+#   the context, the build arguments, the platforms, the settings of
+#   BuildKit, the provenance and the SBOM. A change of the workflow can
+#   change the bytes of the artifact even when no file of the build
+#   changes, so the workflow is an input of the image and not a decoration
+#   of the publication.
+.github/workflows/bifrost-image.yml

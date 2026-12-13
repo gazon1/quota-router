@@ -74,7 +74,7 @@ case "$*" in
     ;;
   *"pr view"*)
     case "$*" in
-      *"--json headRefName"*) cat "$GH_CALLS.head" ;;
+      *"--json headRefName"*) if [ -n "${GH_PR_HEAD:-}" ]; then printf '%s' "$GH_PR_HEAD"; else cat "${GH_CALLS}.head"; fi ;;
       *"--json state"*) printf '%s' "${GH_PR_STATE:-CLOSED}" ;;
     esac
     exit "${GH_PR_VIEW_EXIT:-0}"
@@ -204,6 +204,18 @@ func TestThePublicationProbesThePermissionOfThePinBeforeItPushes(t *testing.T) {
 		{
 			name:        "the answer of the API is not an answer",
 			answer:      "HTTP/2.0 403 Forbidden\r\n\r\nthis is not a body of an answer",
+			wantRefusal: "unknown",
+		},
+		{
+			name: "the answer of the API carries several answers",
+			answer: "HTTP/2.0 302 Found\r\n\r\nHTTP/2.0 422 Unprocessable Entity\r\n\r\n" +
+				"{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\"," +
+				"\"field\":\"head\",\"code\":\"invalid\"}],\"status\":\"422\"}",
+			wantRefusal: "unknown",
+		},
+		{
+			name:        "the answer of the API has no status",
+			answer:      "the client answered something that is not an answer",
 			wantRefusal: "unknown",
 		},
 	}
@@ -374,4 +386,112 @@ func TestTheProbeOfThePermissionReportsAnUncleanRepository(t *testing.T) {
 				"the refusal does not say that nothing was published")
 		})
 	}
+}
+
+// The pull request of the probe is closed only when it is the pull request
+// of the ref of this run: a pull request of somebody else is never closed,
+// and a repository that holds one is not clean.
+func TestTheProbeOfThePermissionClosesOnlyItsOwnPullRequest(t *testing.T) {
+	cases := []struct {
+		name string
+		// the answer of the API
+		answer string
+		// the answer of the repository about the head of the pull request
+		head string
+		// what the refusal has to say
+		want string
+	}{
+		{
+			name:   "the API opened a pull request of another ref",
+			answer: "HTTP/2.0 201 Created\r\n\r\n{\"number\":42,\"head\":{\"ref\":\"a-ref-of-somebody-else\"}}",
+			want:   "and not with the ref of the probe",
+		},
+		{
+			name:   "the pull request of the number carries another ref",
+			answer: "HTTP/2.0 201 Created\r\n\r\n{\"number\":42,\"head\":{\"ref\":\"@HEAD@\"}}",
+			head:   "a-ref-of-somebody-else",
+			want:   "does not carry the ref of the probe",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repository := newProbeRepository(t, refNotFound, testCase.answer)
+			extra := []string{"GH_PR_HEAD=" + testCase.head}
+			result, err := repository.run(t, extra...)
+			assert.Error(t, err, "the publication continued after the probe opened a pull request")
+			assert.Contains(t, result, testCase.want,
+				"the refusal does not say that the pull request is not the one of the probe")
+			assert.Contains(t, result, "may hold a leftover of the probe",
+				"the refusal does not say that the repository has to be looked at")
+			recorded := repository.recorded(t)
+			assert.NotContains(t, recorded, "pr close",
+				"the probe closed a pull request that is not its own")
+		})
+	}
+}
+
+// The answer of the API does not name the pull request it opened, and the
+// search by the ref of the run finds more than one: the probe does not
+// guess which one is its own and does not close any of them.
+func TestTheProbeOfThePermissionDoesNotGuessThePullRequestItOpened(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{
+			name:  "the search finds two pull requests",
+			extra: []string{"GH_PR_LIST=42\n43"},
+			want:  "found 2 pull requests",
+		},
+		{
+			name:  "the search finds none",
+			extra: []string{"GH_PR_LIST="},
+			want:  "found 0 pull requests",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repository := newProbeRepository(t, refNotFound,
+				"HTTP/2.0 201 Created\r\n\r\n{\"head\":{\"ref\":\"@HEAD@\"}}")
+			result, err := repository.run(t, testCase.extra...)
+			assert.Error(t, err, "the publication continued after the probe opened a pull request")
+			assert.Contains(t, result, testCase.want,
+				"the refusal does not say what the search found")
+			assert.Contains(t, result, "may hold a leftover of the probe",
+				"the refusal does not say that the repository has to be looked at")
+			recorded := repository.recorded(t)
+			assert.NotContains(t, recorded, "pr close",
+				"the probe closed a pull request it did not find")
+		})
+	}
+}
+
+// The answer of the API is not a body the probe can read: the probe looks
+// for the pull request of its own ref and closes that one.
+func TestTheProbeOfThePermissionClosesThePullRequestItFindsAfterAnUnreadableAnswer(t *testing.T) {
+	repository := newProbeRepository(t, refNotFound,
+		"HTTP/2.0 201 Created\r\n\r\nthis is not the pull request of the probe")
+	result, err := repository.run(t, "GH_PR_LIST=42")
+	assert.Error(t, err, "the publication continued after the probe opened a pull request")
+	assert.Contains(t, result, "no image was published")
+
+	recorded := repository.recorded(t)
+	assert.Contains(t, recorded, "pr list",
+		"the probe did not look for the pull request of its own ref")
+	assert.Contains(t, recorded, "pr close 42",
+		"the pull request of the probe was not closed")
+}
+
+// The state of the pull request cannot be read: the probe does not claim
+// that the pull request is closed.
+func TestTheProbeOfThePermissionDoesNotClaimACleanRepositoryItCannotProve(t *testing.T) {
+	repository := newProbeRepository(t, refNotFound,
+		"HTTP/2.0 201 Created\r\n\r\n{\"number\":42,\"head\":{\"ref\":\"@HEAD@\"}}")
+	result, err := repository.run(t, "GH_PR_VIEW_EXIT=1")
+	assert.Error(t, err, "the publication continued after the probe opened a pull request")
+	assert.Contains(t, result, "may hold a leftover of the probe",
+		"the refusal does not say that the repository has to be looked at")
+	assert.NotContains(t, result, "the repository is clean",
+		"the probe claims a clean repository it cannot prove")
 }

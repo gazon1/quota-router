@@ -82,6 +82,15 @@ gateway configuration cannot reach a deployment.
    retries and dead-letter transitions, so a Controller outage never delays a
    completed inference response. An event leaves the spool only after a 2xx or
    a confirmed duplicate.
+
+   The delivery is **at-least-once**, and the Controller handles it
+   **idempotently**: the identity of an attempt is `request_id` +
+   `attempt`, the `attempt_id` is checked, a repeated delivery of one event
+   is one stored observation, and a repeated identity with another content is
+   refused as a conflict instead of overwriting what is stored. The
+   guarantee is therefore the pair, and not an exactly-once HTTP delivery:
+   the spool delivers an event again when it cannot prove that the Controller
+   took it, and the Controller counts it once.
 8. **Production cannot fall back to memory.** `Init` requires both
    `usage_outbox_path` and `usage_url`, and it fails when the initial status
    cannot be written. A failed runtime status write removes the stale healthy
@@ -574,28 +583,40 @@ of the repository before anything is built:
    merge into `main` publishes. A pull request, a push into a feature branch
    and a manual run that asks for nothing publish nothing.
 2. can the artifact of this run differ from the published one?
-   (`deploy/bifrost-spike/publish-decision.sh`) The sources of the image are
-   the pinned upstream commit (`deploy/bifrost-spike/bifrost-source.lock`),
-   the build of the gateway (`deploy/bifrost-spike/Dockerfile.embedded`), the
-   hook sources the build copies (`deploy/bifrost-spike/embedded`) and the
-   generated configuration of the gateway (`deploy/bifrost-config.json`),
-   and the workflow of the build
-   (`.github/workflows/bifrost-image.yml`): the context, the arguments, the
-   platforms, the settings of BuildKit, the provenance and the SBOM of the
-   build are all read from it, so a change of the workflow can change the
-   bytes of the artifact even when no file of the build changes.
+   (`deploy/bifrost-spike/publish-decision.sh`) The inputs of the image are
+   the files that `deploy/bifrost-spike/image-inputs.txt` names. The list
+   is a file of the repository, so it can be read and proven instead of being
+   described, and the files fall into three groups:
+
+   - the bytes of the image: the pinned upstream commit
+     (`deploy/bifrost-spike/bifrost-source.lock`), the build of the gateway
+     (`deploy/bifrost-spike/Dockerfile.embedded`) and the hook sources the
+     build copies (`deploy/bifrost-spike/embedded`);
+   - the proof of the image: the generated configuration of the gateway
+     (`deploy/bifrost-config.json`). It does not change the bytes of the
+     image, and a change of it republishes because the proof of the published
+     digest was made with the other one;
+   - the parameters of the build: the workflow of the build
+     (`.github/workflows/bifrost-image.yml`): the context, the arguments, the
+     platforms, the settings of BuildKit, the provenance and the SBOM of the
+     build are all read from it, so a change of the workflow can change the
+     bytes of the artifact even when no file of the build changes.
+
+   The scripts of the publication are none of the three: a change of them
+   changes how the publication decides and proves, and not what the image is.
    The tests of the hook are a part of `deploy/bifrost-spike/embedded`: the
    build runs them, so a change of them is a change of an input of the
    build and not a decoration of it.
    The published artifact names the commit it was built from in
-   `deploy/bifrost-image.env`, and the run compares the sources of that
-   commit with the sources of its own commit.
+   `deploy/bifrost-image.env`, and the run compares the inputs of that
+   commit with the inputs of its own commit.
 
    The comparison is a comparison of the trees of the two commits, so a
    change that cancels another change is seen for what it is: no change of
    the artifact. A pin that names no commit, a commit that cannot be read
-   here and a checkout without a commit of its own are all unknown states,
-   and an unknown state publishes.
+   here, a checkout without a commit of its own, a failed comparison and a
+   missing list are all unknown states, and an unknown state publishes. Only
+   a proven identity of every input publishes nothing.
 
 So a publication is expected when the merge changes one of those sources,
 and **no publication is expected** when the merge changes none of them: a
