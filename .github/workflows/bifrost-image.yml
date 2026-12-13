@@ -129,6 +129,11 @@ jobs:
         id: upstream
         run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The dependencies of the proofs
+        # The double of the Controller is a Litestar application and the
+        # proofs talk to it with httpx. The versions are pinned: a proof
+        # that changes with the day is not a proof.
+        run: python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
       - name: The generated configuration matches the schema of Bifrost
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is built: a document the gateway would refuse never
@@ -157,12 +162,14 @@ jobs:
         # real UI and a gateway that serves the contract of the deployment.
         # The same script proves the published digest, so the two paths
         # cannot drift apart.
+        id: proof
         run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
       - name: The crash matrix of the spool
         # The state machine of the package and the behavior of the artifact
         # are two different things, and only the first one is proven by the
         # tests of the package. The proof kills the gateway of the image at
         # the points where a crash changes what the spool holds.
+        id: crash
         run: python3 deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
       - name: The report of the crash matrix
         # The report of the crash matrix is a report of its own: it says
@@ -249,6 +256,7 @@ jobs:
         # so a repository that cannot open the pin never publishes an
         # artifact that no deployment can be pointed at, and the refusal
         # names the setting that has to be enabled.
+        id: permission
         run: bash deploy/bifrost-spike/pin-permission.sh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -257,6 +265,11 @@ jobs:
         id: upstream
         run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The dependencies of the proofs
+        # The double of the Controller is a Litestar application and the
+        # proofs talk to it with httpx. The versions are pinned: a proof
+        # that changes with the day is not a proof.
+        run: python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
       - name: The generated configuration matches the schema of Bifrost
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is published: a document the gateway would refuse
@@ -317,6 +330,7 @@ jobs:
         # checks of the published image and the pull are one proof, and the
         # image is proved once. A digest of an image that failed a check
         # never reaches the deployment pin.
+        id: pull
         run: |
           set -eu
           image="${{ steps.digest.outputs.image }}"
@@ -326,18 +340,28 @@ jobs:
           # The registry serves exactly the bytes of this build: the digest
           # of the reference is the digest of the build of this run.
           test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
+          # The manifest that is pinned is the manifest of the image that
+          # was pulled: the configuration of the manifest is the identity of
+          # the image Docker loaded. A digest of another manifest would pull
+          # another image, and the proof would run against another artifact.
+          manifest=$(docker buildx imagetools inspect "$image" --raw)
+          config=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
+          pulled=$(docker image inspect --format '{{.Id}}' "$image")
+          test "$config" = "$pulled"
       - name: The published digest passes the checks
         # The same checks, on the image the registry serves by its digest:
         # the static binary, the UI, the health, the authentication, the
         # refusal of a request without a decision, the dispatch of a request
         # with a decision and the arrival of the usage event. The pin is
         # written only after this proof passed for this digest.
+        id: proof
         run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
       - name: The crash matrix of the spool
         # The crash matrix runs against the published digest, in the same
         # gate that proves every published digest: the gateway is killed at
         # the points where a crash changes what the spool holds, and the
         # state of the spool after the restart is checked.
+        id: crash
         run: python3 deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
       - name: The report of the crash matrix
         # The report of the crash matrix is a report of its own: it says what
@@ -361,6 +385,7 @@ jobs:
         # credential, so the package must be readable without one. The
         # credential of the runner is thrown away first: a pull that only
         # works with a token is not the pull the deployment does.
+        id: anonymous-pull
         run: |
           set -eu
           docker logout ghcr.io >/dev/null 2>&1 || true
@@ -379,6 +404,7 @@ jobs:
         # well: the next run compares the sources of that commit with the
         # sources of its own commit, and a merge that changes none of them
         # publishes nothing.
+        id: pin-file
         run: |
           set -eu
           cat > deploy/bifrost-image.env <<EOF
@@ -402,6 +428,7 @@ jobs:
         # The overlay and the record name the same artifact: a deployment
         # runs the bytes the record names, and the file and the overlay
         # cannot drift apart.
+        id: pin-overlay
         run: |
           set -eu
           sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.digest.outputs.image }}|" \
@@ -430,6 +457,7 @@ jobs:
         #
         # The pull request of the pin itself is never closed: it holds the
         # newest digest, because every publication updates it.
+        id: close
         env:
           GH_TOKEN: ${{ github.token }}
           CLOSE: ${{ steps.pin.outputs.close }}
@@ -445,6 +473,7 @@ jobs:
         # pull request. A branch per publication would leave several pull
         # requests open, and merging an older one would roll the deployment
         # back to an older image.
+        id: pin-pr
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           branch: ${{ steps.pin.outputs.branch }}

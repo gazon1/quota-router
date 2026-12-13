@@ -13,7 +13,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/quota_decision/` | Embedded Go hook and its validation tests |
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
-| `stub.py` | Controller + two-instance upstream double; records routing metadata only |
+| `stub.py` | Controller + two-instance upstream double (Litestar); records routing metadata only |
 | `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
 | `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
 | `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
@@ -27,6 +27,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
+| `requirements.txt` | The dependencies of the proofs: Litestar, uvicorn and httpx |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
 | `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
@@ -160,6 +161,19 @@ that the router forwards the decision headers cannot be skipped.
 The embedded hook tests run during the image build with:
 
 Run:
+
+The proofs need the dependencies of `requirements.txt`:
+
+```sh
+python3 -m pip install -r deploy/bifrost-spike/requirements.txt
+```
+
+The double of the Controller and of the upstream (`stub.py`) is a Litestar
+application served by uvicorn, the same framework the provider double of the
+end-to-end deployment uses (`deploy/e2e/stub_provider.py`). The proofs talk
+to it and to the gateway with httpx, so the proofs carry no hand written
+HTTP client and no hand written HTTP server. The versions are pinned: a
+proof that changes with the day is not a proof.
 
 ```sh
 git clone --depth 1 --branch transports/v2.9.0 \

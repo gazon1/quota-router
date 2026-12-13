@@ -16,11 +16,16 @@ spool after the restart:
     volume and delivers it exactly once after the Controller is back.
 
 Every case ends in a terminal state and not in a moment: the events of the
-decision are delivered, the spool holds no record that waits and the status
-of the spool agrees with the records of the disk. The proof waits for that
-state with a deadline and reports the state it stopped in when the state
-does not come: the log of the gateway, the state of the Controller and the
-state of the spool are the three halves of the proof.
+decision are delivered, the spool holds no record that waits, the status of
+the spool agrees with the records of the disk and the spool is healthy. The
+proof waits for that state with a deadline and reports the state it stopped
+in when the state does not come: the log of the gateway, the state of the
+Controller and the state of the spool are the three halves of the proof.
+
+A reading that failed is never an empty reading. The proof does not accept
+an unreadable spool as an empty spool and does not accept an unreadable
+Controller as a Controller without events: an unknown state is a failure of
+the proof and not a result of the case.
 
 The crash is a kill of the process and not a graceful restart: the graceful
 restart is proven by e2e-published.py, and a graceful stop flushes what a
@@ -39,8 +44,8 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+
+import httpx
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG = os.path.join(REPO, "deploy", "bifrost-config.json")
@@ -53,6 +58,54 @@ MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 # machine and not at an arbitrary moment of the attempt.
 CRASH_MARKER = "the crash point"
 
+# The commands of the proof are bounded in time: a docker command that hangs
+# must not hang the proof of the crash.
+DOCKER_TIMEOUT = 60
+DOCKER_RUN_TIMEOUT = 180
+HTTP_TIMEOUT = 20.0
+
+# The fields of the status of the spool the proof reads. Every one of them
+# is mandatory and has to be an integer: a missing field is not a zero.
+SPOOL_INT_FIELDS = (
+    "pending",
+    "delivered",
+    "dead_letter",
+    "corrupt",
+    "reservations",
+    "uncertain",
+    "storage_errors",
+    "recovery_errors",
+)
+
+
+class ReadError(Exception):
+    """A reading that did not happen. It is never an empty reading."""
+
+
+class Observation:
+    """The result of a reading: a value, or the error that stopped it."""
+
+    __slots__ = ("value", "error")
+
+    def __init__(self, value=None, error=None):
+        self.value = value
+        self.error = error
+
+    @property
+    def ok(self):
+        return self.error is None
+
+    def require(self, what):
+        """The value of the reading, or the failure of the reading."""
+        if self.error is not None:
+            raise ReadError("%s: %s" % (what, self.error))
+        return self.value
+
+    def describe(self):
+        if self.ok:
+            return json.dumps(self.value)[:800]
+        return "unreadable (%s)" % self.error
+
 
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -60,29 +113,75 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def http(method, url, body=None, headers=None, timeout=20):
-    data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, method=method)
-    request.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        request.add_header(key, value)
+def run_docker(args, timeout=DOCKER_TIMEOUT, together=False):
+    """Run a docker command and answer its output or the error that stopped it."""
+    command = ["docker"] + list(args)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.read()
-    except Exception as err:  # noqa: BLE001 - the report records the failure
-        return 0, str(err).encode()
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "docker %s did not finish in %ds" % (" ".join(args), timeout)
+    except OSError as err:
+        return None, "docker %s could not start: %s" % (" ".join(args), err)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:600]
+        return None, "docker %s failed (%d): %s" % (" ".join(args), result.returncode, detail)
+    if together:
+        # The log of the gateway is written on its standard error, so the
+        # two streams are read together when the log is what is wanted.
+        return result.stdout + result.stderr, None
+    return result.stdout, None
 
 
-def wait_for(url, timeout=60):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        status, _ = http("GET", url, timeout=5)
-        if status == 200:
-            return True
-        time.sleep(1)
-    return False
+def validate_spool_status(document):
+    """Check the status of the spool and answer it, or refuse it."""
+    if not isinstance(document, dict):
+        raise ReadError("the status of the spool is not an object")
+    healthy = document.get("healthy")
+    if not isinstance(healthy, bool):
+        raise ReadError("the status of the spool has no boolean healthy field")
+    for field in SPOOL_INT_FIELDS:
+        value = document.get(field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ReadError("the status of the spool has no integer %s field" % field)
+    return document
+
+
+class Client:
+    """The HTTP client of the proof.
+
+    The client is httpx: the proof does not carry a hand written HTTP client
+    of its own, and the answer of the API is parsed as JSON or refused.
+    """
+
+    def __init__(self, timeout=HTTP_TIMEOUT):
+        self.client = httpx.Client(timeout=timeout, trust_env=False)
+
+    def request(self, method, url, body=None, headers=None, timeout=None):
+        """Answer the status, the body and the error of a request."""
+        content = None if body is None else json.dumps(body).encode()
+        request_headers = {"Content-Type": "application/json"}
+        request_headers.update(headers or {})
+        try:
+            response = self.client.request(
+                method, url, content=content, headers=request_headers, timeout=timeout
+            )
+        except httpx.HTTPError as err:
+            return 0, b"", "the request to %s failed: %s" % (url, err)
+        return response.status_code, response.content, None
+
+    def json(self, method, url, body=None, headers=None, timeout=None):
+        """Answer the parsed body of a request, or the error that stopped it."""
+        status, content, error = self.request(method, url, body, headers, timeout)
+        if error:
+            return None, error
+        try:
+            document = json.loads(content)
+        except ValueError as err:
+            return None, "the answer of %s is not JSON: %s" % (url, err)
+        return document, None
+
+    def close(self):
+        self.client.close()
 
 
 class Proof:
@@ -90,28 +189,43 @@ class Proof:
         self.image = image
         self.report_path = report
         self.checks = []
+        self.problems = []
         self.work = tempfile.mkdtemp(prefix="bifrost-crash-")
-        self.container = "bifrost-crash-%d" % os.getpid()
+        self.container = ""
         self.containers = []
         self.stub = None
         self.stub_port = free_port()
         self.gateway_port = free_port()
+        self.client = Client()
 
     def check(self, name, ok, detail):
-        self.checks.append({"check": name, "ok": bool(ok), "detail": detail})
-        print("%-52s %s %s" % (name, "ok" if ok else "FAILED", detail), flush=True)
+        self.checks.append({"check": name, "ok": bool(ok), "detail": str(detail)})
+        print("%-56s %s %s" % (name, "ok" if ok else "FAILED", detail), flush=True)
         return bool(ok)
 
+    def problem(self, message):
+        """A problem of the harness itself: it is reported and never hidden."""
+        self.problems.append(str(message))
+        print("HARNESS PROBLEM: %s" % message, file=sys.stderr, flush=True)
+
     def cleanup(self):
+        """Remove what the proof left behind and report what it could not remove."""
         for container in self.containers:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        if self.stub:
+            _stdout, error = run_docker(["rm", "-f", container])
+            if error:
+                self.problem("the container %s was not removed: %s" % (container, error))
+        if self.stub is not None:
             self.stub.terminate()
             try:
                 self.stub.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.stub.kill()
+                try:
+                    self.stub.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.problem("the double of the Controller did not stop")
         shutil.rmtree(self.work, ignore_errors=True)
+        self.client.close()
 
     # The gateway of the run and the double of the Controller talk over the
     # loopback of the host, so the container shares the network of the host.
@@ -159,16 +273,23 @@ class Proof:
         if crash_point:
             command += ["-e", "QUOTA_ROUTER_CRASH_POINT=%s" % crash_point]
         command.append(self.image)
-        result = subprocess.run(command, capture_output=True, text=True)
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=DOCKER_RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.check("gateway: the container starts", False, "docker run did not finish")
+            return False
+        except OSError as err:
+            self.check("gateway: the container starts", False, "docker run failed: %s" % err)
+            return False
         if result.returncode != 0:
-            self.check("gateway: the container starts", False, result.stderr.strip()[:200])
+            self.check("gateway: the container starts", False, result.stderr.strip()[:300])
             return False
         os.chmod(work, 0o777)
         return True
 
     def logs(self):
-        result = subprocess.run(["docker", "logs", self.container], capture_output=True, text=True)
-        return result.stdout + result.stderr
+        stdout, _error = run_docker(["logs", self.container], together=True)
+        return stdout or ""
 
     def wait_for_crash_point(self, point, timeout=300):
         """Wait until the gateway says that it reached the seam.
@@ -182,23 +303,31 @@ class Proof:
         reached the seam.
         """
         deadline = time.monotonic() + timeout
+        marker = '%s "%s"' % (CRASH_MARKER, point)
         while time.monotonic() < deadline:
-            logs = self.logs()
-            if ('%s "%s"' % (CRASH_MARKER, point)) in logs:
+            if marker in self.logs():
                 return True
             time.sleep(1)
         return False
 
     def kill_container(self):
-        """Kill the process of the gateway.
+        """Kill the process of the gateway and prove that it stopped.
 
         The kill is not a stop: the process of a stopped container flushes
-        what it holds, and a crash does not.
+        what it holds, and a crash does not. The proof checks that the
+        container does not run any more before it reads the disk of the
+        crash: a gateway that is still alive would write behind the back
+        of the proof.
         """
-        result = subprocess.run(["docker", "kill", self.container], capture_output=True, text=True)
-        if result.returncode != 0:
-            return False, result.stderr.strip()[:200]
-        return True, "the container was killed"
+        _stdout, error = run_docker(["kill", self.container])
+        if error:
+            return False, error
+        state, error = run_docker(["inspect", "--format", "{{.State.Running}}", self.container])
+        if error:
+            return False, "the container cannot be inspected: %s" % error
+        if state.strip() != "false":
+            return False, "the container still runs after the kill (state %r)" % state.strip()
+        return True, "the container was killed and it does not run any more"
 
     def records_of_the_crash(self):
         """List the records of the spool of the killed container.
@@ -206,77 +335,120 @@ class Proof:
         The files of the spool belong to the uid of the image, so the runner
         of the proof cannot read them through the bind mount. The daemon of
         Docker can: the copy leaves the container as it was, and the files
-        are the files the crash left behind.
+        are the files the crash left behind. A copy that fails is an error
+        of the reading and not an empty spool.
         """
         target = tempfile.mkdtemp(prefix="bifrost-crash-copy-")
-        result = subprocess.run(["docker", "cp", "%s:/app/data/usage-outbox" % self.container, target],
-                                capture_output=True, text=True)
-        if result.returncode != 0:
-            return []
-        names = []
-        for name in os.listdir(os.path.join(target, "usage-outbox")):
-            if name and not name.startswith("status.json"):
-                names.append(name)
-        shutil.rmtree(target, ignore_errors=True)
-        return sorted(names)
+        _stdout, error = run_docker(["cp", "%s:/app/data/usage-outbox" % self.container, target])
+        if error:
+            shutil.rmtree(target, ignore_errors=True)
+            return Observation(error=error)
+        try:
+            names = os.listdir(os.path.join(target, "usage-outbox"))
+        except OSError as err:
+            return Observation(error="the records of the spool cannot be listed: %s" % err)
+        finally:
+            shutil.rmtree(target, ignore_errors=True)
+        return Observation(value=sorted(name for name in names if name and not name.startswith("status.json")))
 
     def spool_status(self):
         """Read the status of the spool from inside the container."""
-        result = subprocess.run(
-            ["docker", "exec", self.container, "cat", "/app/data/usage-outbox/status.json"],
-            capture_output=True, text=True)
-        if result.returncode != 0:
-            return {}
+        stdout, error = run_docker(["exec", self.container, "cat", "/app/data/usage-outbox/status.json"])
+        if error:
+            return Observation(error=error)
         try:
-            return json.loads(result.stdout)
-        except ValueError:
-            return {}
+            document = json.loads(stdout)
+        except ValueError as err:
+            return Observation(error="the status of the spool is not JSON: %s" % err)
+        try:
+            validate_spool_status(document)
+        except ReadError as err:
+            return Observation(error=str(err))
+        return Observation(value=document)
 
     def spool_records(self):
         """List the records of the spool from inside the container."""
-        result = subprocess.run(
-            ["docker", "exec", self.container, "ls", "/app/data/usage-outbox"],
-            capture_output=True, text=True)
-        if result.returncode != 0:
-            return []
-        return [name for name in result.stdout.split()
-                if name and not name.startswith("status.json")]
+        stdout, error = run_docker(["exec", self.container, "ls", "/app/data/usage-outbox"])
+        if error:
+            return Observation(error=error)
+        names = [name for name in stdout.split() if name and not name.startswith("status.json")]
+        return Observation(value=sorted(names))
 
     def wait_for_spool(self, timeout=60):
+        """Wait until the spool writes a status that can be read."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            spool = self.spool_status()
-            if spool:
-                return spool
+        observation = self.spool_status()
+        while not observation.ok and time.monotonic() < deadline:
             time.sleep(1)
-        return self.spool_status()
+            observation = self.spool_status()
+        return observation
 
     def stub_state(self):
-        status, body = http("GET", self.stub_url("/state"))
-        if status != 200:
-            return {}
-        try:
-            return json.loads(body)
-        except ValueError:
-            return {}
+        """Read the state of the double of the Controller."""
+        document, error = self.client.json("GET", self.stub_url("/state"))
+        if error:
+            return Observation(error=error)
+        if not isinstance(document, dict):
+            return Observation(error="the state of the Controller is not an object")
+        return Observation(value=document)
 
     def usage_events(self, decision):
-        return [event for event in self.stub_state().get("usage", [])
-                if event.get("decision_id") == decision]
+        """The usage events the Controller holds for a decision."""
+        state = self.stub_state()
+        if not state.ok:
+            return Observation(error=state.error)
+        events = state.value.get("usage", [])
+        if not isinstance(events, list):
+            return Observation(error="the usage events of the Controller are not a list")
+        return Observation(value=[
+            event for event in events
+            if isinstance(event, dict) and event.get("decision_id") == decision
+        ])
 
     def state_of(self, decision):
         """Read the state a case ends in: the Controller, the spool, the disk.
 
-        The state of a case is one reading: the events the Controller holds,
-        the status of the spool and the records of the spool are read
-        together, so a state that is never held by the gateway is never seen
-        as a state of the case.
+        The reading is a consistent observation and not a snapshot: the three
+        halves are read one after the other, and the proof polls until they
+        agree. Every half is valid on its own: a half that could not be
+        read is an error of the reading and not an empty half.
         """
         return {
             "events": self.usage_events(decision),
             "spool": self.spool_status(),
             "records": self.spool_records(),
         }
+
+    def is_terminal(self, state, expected):
+        """Tell whether a state is the terminal state of a case.
+
+        The terminal state is a healthy spool with nothing left in it: no
+        event waits, no record is on the disk, no reservation is open, no
+        event was lost, no file was quarantined and the arming of no attempt
+        is in doubt. A state that could not be read is not a terminal state.
+        """
+        events = state["events"]
+        spool = state["spool"]
+        records = state["records"]
+        if not (events.ok and spool.ok and records.ok):
+            return False
+        if len(events.value) != expected["events"]:
+            return False
+        if records.value:
+            return False
+        status = spool.value
+        if status["healthy"] is not True:
+            return False
+        for field in ("dead_letter", "corrupt", "uncertain", "storage_errors", "recovery_errors"):
+            if status[field] != 0:
+                return False
+        if status["pending"] != expected.get("pending", 0):
+            return False
+        if status["reservations"] != expected.get("reservations", 0):
+            return False
+        if status["delivered"] != expected["events"]:
+            return False
+        return True
 
     def wait_for_terminal(self, decision, expected, timeout=180):
         """Wait for the terminal state of a case.
@@ -316,18 +488,15 @@ class Proof:
                 return False, state
             time.sleep(2)
 
-    def is_terminal(self, state, expected):
-        """Tell whether a state is the terminal state of a case."""
-        if len(state["events"]) != expected["events"]:
-            return False
-        if state["records"]:
-            return False
-        spool = state["spool"]
-        if spool.get("pending", 0) != expected.get("pending", 0):
-            return False
-        if spool.get("reservations", 0) != expected.get("reservations", 0):
-            return False
-        return True
+    def describe_state(self, state):
+        parts = []
+        for name in ("events", "spool", "records"):
+            observation = state.get(name)
+            if observation is None:
+                parts.append("%s: not read" % name)
+            else:
+                parts.append("%s: %s" % (name, observation.describe()))
+        return "; ".join(parts)
 
     def diagnostics(self, decision, state):
         """Describe the state a case stopped in.
@@ -337,15 +506,10 @@ class Proof:
         state of the spool are the three halves of the proof, and a timeout
         without them is a timeout nobody can act on.
         """
-        logs = self.logs().splitlines()
-        tail = "\n".join(logs[-25:])
-        controller = json.dumps(self.stub_state(), indent=2)[:2000]
-        spool = json.dumps(state.get("spool", {}), indent=2)
-        records = ", ".join(state.get("records", []))
-        events = len(self.usage_events(decision))
-        return ("the gateway said:\n%s\nthe Controller holds %d usage events:\n%s\n"
-                "the spool says:\n%s\nthe records of the spool: %s"
-                % (tail, events, controller, spool, records))
+        tail = "\n".join(self.logs().splitlines()[-25:])
+        controller = self.stub_state()
+        return ("the gateway said:\n%s\nthe Controller said: %s\nthe case reads: %s"
+                % (tail, controller.describe(), self.describe_state(state)))
 
     def send_request(self, decision, session):
         """Send a request with a decision and wait for its answer.
@@ -357,24 +521,38 @@ class Proof:
         answer = {}
 
         def run():
-            answer["status"], answer["body"] = http(
+            status, body, error = self.client.request(
                 "POST", self.gateway_url() + "/v1/chat/completions",
                 {"model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8},
                 {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session},
-                timeout=180)
+                timeout=180,
+            )
+            answer["status"] = status
+            answer["body"] = body
+            answer["error"] = error
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         return thread
 
+    def wait_for_gateway(self, timeout=90):
+        """Wait until the gateway of the run answers its health check."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status, _body, _error = self.client.request("GET", self.gateway_url() + "/health", timeout=5)
+            if status == 200:
+                return True
+            time.sleep(1)
+        return False
+
     def crash(self, name, crash_point, decision, session, expected, usage_status=0):
         """Run one case of the matrix: crash at the seam and start again.
 
-        The observations of the case are returned: the records the crash left
-        on the disk, the state of the spool after the restart and the state
-        of the double of the Controller. The case ends in its terminal state
-        or it does not end at all: a case that waits for a state that never
-        comes is a case that failed, and it says where it stopped.
+        The observations of the case are returned: the records the crash
+        left on the disk, the state of the spool after the restart and the
+        state of the double of the Controller. The case ends in its terminal
+        state or it does not end at all: a case that waits for a state that
+        never comes is a case that failed, and it says where it stopped.
         """
         work = os.path.join(self.work, name)
         os.makedirs(work, exist_ok=True)
@@ -387,13 +565,13 @@ class Proof:
         self.containers.append(self.container)
         self.gateway_port = free_port()
         self.config(work)
-        http("POST", self.stub_url("/reset"), {})
+        self.client.request("POST", self.stub_url("/reset"), {})
         if usage_status:
-            http("POST", self.stub_url("/control"), {"usage_status": usage_status})
+            self.client.request("POST", self.stub_url("/control"), {"usage_status": usage_status})
 
         if not self.start_container(work, crash_point):
             return None
-        healthy = wait_for(self.gateway_url() + "/health")
+        healthy = self.wait_for_gateway()
         if not self.check("gateway: the gateway answers before the crash", healthy,
                           self.gateway_url() + "/health"):
             return None
@@ -407,15 +585,20 @@ class Proof:
 
         killed, detail = self.kill_container()
         self.check("gateway: the process of the gateway is killed", killed, detail)
+        if not killed:
+            return None
         thread.join(30)
         records = self.records_of_the_crash()
 
         # The gateway starts again without the seam: the restart of a real
         # deployment has no crash point in its environment.
-        subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
+        _stdout, error = run_docker(["rm", "-f", self.container])
+        if error:
+            self.check("gateway: the container of the crash is removed", False, error)
+            return None
         if not self.start_container(work):
             return None
-        healthy = wait_for(self.gateway_url() + "/health")
+        healthy = self.wait_for_gateway()
         self.check("gateway: the gateway answers after the crash", healthy,
                    self.gateway_url() + "/health")
         if not healthy:
@@ -427,15 +610,13 @@ class Proof:
             # itself, which knows what it waits for.
             return {
                 "records": records,
-                "terminal": self.state_of(decision),
                 "spool": spool,
                 "state": self.stub_state(),
                 "events": self.usage_events(decision),
             }
         reached, state = self.wait_for_terminal(decision, expected)
         self.check("%s: the case reached its terminal state" % name, reached,
-                   "%d usage events, %d records, spool %s"
-                   % (len(state["events"]), len(state["records"]), state["spool"]))
+                   "%s" % self.describe_state(state))
         if not reached:
             self.check("%s: the state the case stopped in" % name, False,
                        self.diagnostics(decision, state))
@@ -449,11 +630,14 @@ class Proof:
         }
 
     def run(self):
-        self.stub = subprocess.Popen([sys.executable, STUB],
-                                     env=dict(os.environ, STUB_PORT=str(self.stub_port)),
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not wait_for(self.stub_url("/state")):
-            self.check("stub: the controller double answers", False, "no answer")
+        self.stub = subprocess.Popen(
+            [sys.executable, STUB],
+            env=dict(os.environ, STUB_PORT=str(self.stub_port)),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if not self.wait_for_stub():
+            self.check("stub: the double of the Controller answers", False, "no answer")
             return False
 
         self.crash_before_the_dispatch()
@@ -461,6 +645,15 @@ class Proof:
         self.crash_after_the_write_of_the_event()
         self.crash_while_the_controller_is_away()
         return all(entry["ok"] for entry in self.checks)
+
+    def wait_for_stub(self, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status, _body, _error = self.client.request("GET", self.stub_url("/state"), timeout=5)
+            if status == 200:
+                return True
+            time.sleep(1)
+        return False
 
     # A crash after the admission and before the confirmed arming: the
     # attempt never reached a provider, so nothing is reported for it.
@@ -472,15 +665,27 @@ class Proof:
             return
         state = outcome["state"]
         events = outcome["events"]
+        if not state.ok:
+            self.check("crash before the dispatch: the state of the Controller is readable",
+                       False, state.describe())
+            return
+        if not events.ok:
+            self.check("crash before the dispatch: the usage events are readable", False, events.describe())
+            return
         self.check("crash before the dispatch: the provider was never called",
-                   len(state.get("calls", [])) == 0, "%d provider calls" % len(state.get("calls", [])))
+                   len(state.value.get("calls", [])) == 0,
+                   "%d provider calls" % len(state.value.get("calls", [])))
         self.check("crash before the dispatch: no usage event was reported",
-                   len(events) == 0, "%d usage events" % len(events))
+                   len(events.value) == 0, "%d usage events" % len(events.value))
+        spool = outcome["spool"]
+        if not spool.ok:
+            self.check("crash before the dispatch: the status of the spool is readable", False, spool.describe())
+            return
         self.check("crash before the dispatch: the reservation was dropped",
-                   outcome["spool"].get("reservations", 0) == 0,
-                   "reservations %r" % outcome["spool"].get("reservations"))
+                   spool.value["reservations"] == 0, "reservations %r" % spool.value["reservations"])
         self.check("crash before the dispatch: the spool holds no record",
-                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
+                   not outcome["terminal"]["records"].value,
+                   ", ".join(outcome["terminal"]["records"].value))
 
     # A crash after the confirmed arming and before the terminal event: the
     # attempt reached the provider and its outcome is unknown, so the
@@ -493,19 +698,29 @@ class Proof:
             return
         state = outcome["state"]
         events = outcome["events"]
+        if not state.ok:
+            self.check("crash after the arming: the state of the Controller is readable",
+                       False, state.describe())
+            return
+        if not events.ok:
+            self.check("crash after the arming: the usage events are readable", False, events.describe())
+            return
+        calls = state.value.get("calls", [])
         self.check("crash after the arming: the provider was called once",
-                   len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
+                   len(calls) == 1, "%d provider calls" % len(calls))
         self.check("crash after the arming: exactly one usage event",
-                   len(events) == 1, "%d usage events" % len(events))
-        if events:
+                   len(events.value) == 1, "%d usage events" % len(events.value))
+        if events.value:
             self.check("crash after the arming: the event is ambiguous",
-                       events[0].get("outcome") == "AMBIGUOUS", "outcome %r" % events[0].get("outcome"))
+                       events.value[0].get("outcome") == "AMBIGUOUS",
+                       "outcome %r" % events.value[0].get("outcome"))
             self.check("crash after the arming: the event carries the attempt",
-                       events[0].get("attempt") == 1, "attempt %r" % events[0].get("attempt"))
+                       events.value[0].get("attempt") == 1, "attempt %r" % events.value[0].get("attempt"))
         self.check("crash after the arming: the provider was not called again",
-                   len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
+                   len(calls) == 1, "%d provider calls" % len(calls))
         self.check("crash after the arming: the spool holds no record",
-                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
+                   not outcome["terminal"]["records"].value,
+                   ", ".join(outcome["terminal"]["records"].value))
 
     # A crash after the durable write of the event and before the removal of
     # the reservation: both files are on the disk, the event wins and the
@@ -518,22 +733,42 @@ class Proof:
             return
         state = outcome["state"]
         events = outcome["events"]
+        records = outcome["records"]
+        if not records.ok:
+            self.check("crash after the write of the event: the records of the crash are readable",
+                       False, records.describe())
+            return
+        if not state.ok:
+            self.check("crash after the write of the event: the state of the Controller is readable",
+                       False, state.describe())
+            return
+        if not events.ok:
+            self.check("crash after the write of the event: the usage events are readable",
+                       False, events.describe())
+            return
         self.check("crash after the write of the event: the event and the reservation were on the disk",
-                   any(name.startswith("event-") for name in outcome["records"]) and
-                   any(name.startswith("resv-") for name in outcome["records"]),
-                   ", ".join(outcome["records"]))
+                   any(name.startswith("event-") for name in records.value) and
+                   any(name.startswith("resv-") for name in records.value),
+                   ", ".join(records.value))
         self.check("crash after the write of the event: the provider was called once",
-                   len(state.get("calls", [])) == 1, "%d provider calls" % len(state.get("calls", [])))
+                   len(state.value.get("calls", [])) == 1,
+                   "%d provider calls" % len(state.value.get("calls", [])))
         self.check("crash after the write of the event: the event was delivered exactly once",
-                   len(events) == 1, "%d usage events" % len(events))
-        if events:
+                   len(events.value) == 1, "%d usage events" % len(events.value))
+        if events.value:
             self.check("crash after the write of the event: the event is not ambiguous",
-                       events[0].get("outcome") != "AMBIGUOUS", "outcome %r" % events[0].get("outcome"))
+                       events.value[0].get("outcome") != "AMBIGUOUS",
+                       "outcome %r" % events.value[0].get("outcome"))
+        spool = outcome["spool"]
+        if not spool.ok:
+            self.check("crash after the write of the event: the status of the spool is readable",
+                       False, spool.describe())
+            return
         self.check("crash after the write of the event: the reservation was dropped",
-                   outcome["spool"].get("reservations", 0) == 0,
-                   "reservations %r" % outcome["spool"].get("reservations"))
+                   spool.value["reservations"] == 0, "reservations %r" % spool.value["reservations"])
         self.check("crash after the write of the event: the spool holds no record",
-                   not outcome["terminal"]["records"], ", ".join(outcome["terminal"]["records"]))
+                   not outcome["terminal"]["records"].value,
+                   ", ".join(outcome["terminal"]["records"].value))
 
     # A crash while the Controller is unavailable: the event stays on the
     # volume and it is delivered exactly once when the Controller is back.
@@ -543,64 +778,77 @@ class Proof:
                               decision, "sess-mc4", None, usage_status=503)
         if outcome is None:
             return
-        state = outcome["state"]
+        records = outcome["records"]
+        if not records.ok:
+            self.check("crash with the controller away: the records of the crash are readable",
+                       False, records.describe())
+            return
         self.check("crash with the controller away: the event is on the volume",
-                   any(name.startswith("event-") for name in outcome["records"]),
-                   ", ".join(outcome["records"]))
+                   any(name.startswith("event-") for name in records.value),
+                   ", ".join(records.value))
 
         # The Controller is away: the event waits on the volume and nothing
         # is delivered. The proof waits for that state, so the case shows
         # that the event survived the crash while the Controller was
         # unavailable, and not only that it was delivered afterwards.
-        waiting, held = self.wait_for_state(
-            decision,
-            lambda state: (state["spool"].get("pending") == 1 and
-                           len(state["events"]) == 0 and
-                           any(name.startswith("event-") for name in state["records"])))
+        def waiting(state):
+            events, spool, disk = state["events"], state["spool"], state["records"]
+            if not (events.ok and spool.ok and disk.ok):
+                return False
+            status = spool.value
+            return (status["healthy"] is False and
+                    status["pending"] == 1 and
+                    status["delivered"] == 0 and
+                    len(events.value) == 0 and
+                    any(name.startswith("event-") for name in disk.value))
+
+        reached, held = self.wait_for_state(decision, waiting)
         self.check("crash with the controller away: the event waits on the volume",
-                   waiting, "pending %r, %d usage events, %s"
-                   % (held["spool"].get("pending"), len(held["events"]),
-                      ", ".join(held["records"])))
-        if not waiting:
+                   reached, "%s" % self.describe_state(held))
+        if not reached:
             self.check("crash with the controller away: the state the case stopped in",
                        False, self.diagnostics(decision, held))
             return
         self.check("crash with the controller away: the event was not delivered",
-                   len(held["events"]) == 0,
-                   "%d usage events" % len(held["events"]))
-        spool = outcome["spool"]
+                   len(held["events"].value) == 0, "%d usage events" % len(held["events"].value))
         self.check("crash with the controller away: the event waits for the delivery",
-                   spool.get("pending") == 1, "pending %r" % spool.get("pending"))
+                   held["spool"].value["pending"] == 1,
+                   "pending %r" % held["spool"].value["pending"])
 
         # The Controller is back: the event is delivered exactly once and
         # the spool holds no record any more.
-        http("POST", self.stub_url("/control"), {"usage_status": 0})
+        self.client.request("POST", self.stub_url("/control"), {"usage_status": 0})
         reached, final = self.wait_for_terminal(decision, {"events": 1, "pending": 0, "reservations": 0})
         self.check("crash with the controller away: the case reached its terminal state",
-                   reached, "%d usage events, %d records, spool %s"
-                   % (len(final["events"]), len(final["records"]), final["spool"]))
+                   reached, "%s" % self.describe_state(final))
         if not reached:
             self.check("crash with the controller away: the state the case stopped in",
                        False, self.diagnostics(decision, final))
             return
-        delivered = final["events"]
+        delivered = final["events"].value
         self.check("crash with the controller away: the event was delivered exactly once",
                    len(delivered) == 1, "%d usage events" % len(delivered))
         if delivered:
             self.check("crash with the controller away: the event is not ambiguous",
-                       delivered[0].get("outcome") != "AMBIGUOUS", "outcome %r" % delivered[0].get("outcome"))
+                       delivered[0].get("outcome") != "AMBIGUOUS",
+                       "outcome %r" % delivered[0].get("outcome"))
         final_state = self.stub_state()
+        if not final_state.ok:
+            self.check("crash with the controller away: the state of the Controller is readable",
+                       False, final_state.describe())
+            return
         self.check("crash with the controller away: the provider was called once",
-                   len(final_state.get("calls", [])) == 1,
-                   "%d provider calls" % len(final_state.get("calls", [])))
+                   len(final_state.value.get("calls", [])) == 1,
+                   "%d provider calls" % len(final_state.value.get("calls", [])))
         self.check("crash with the controller away: the spool holds no record",
-                   not final["records"], ", ".join(final["records"]))
+                   not final["records"].value, ", ".join(final["records"].value))
 
     def write_report(self):
         report = {
             "image": self.image,
             "checks": self.checks,
-            "status": "passed" if all(entry["ok"] for entry in self.checks) else "failed",
+            "problems": self.problems,
+            "status": "passed" if all(entry["ok"] for entry in self.checks) and not self.problems else "failed",
         }
         if self.report_path:
             os.makedirs(os.path.dirname(os.path.abspath(self.report_path)), exist_ok=True)
@@ -616,8 +864,13 @@ def main():
     parser.add_argument("--report", default="", help="where the report is written")
     args = parser.parse_args()
     proof = Proof(args.image, args.report)
+    ok = False
     try:
         ok = proof.run()
+    except Exception as err:  # noqa: BLE001 - the report records the failure
+        proof.problem("the proof stopped with an error: %r" % (err,))
+        proof.check("the proof ran to the end", False, repr(err))
+        ok = False
     finally:
         proof.cleanup()
         report = proof.write_report()

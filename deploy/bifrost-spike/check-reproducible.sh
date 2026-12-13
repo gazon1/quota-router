@@ -3,11 +3,19 @@
 # produce the same digest.
 #
 # A published digest is the digest of its source, so the source can be
-# rebuilt, audited and compared. The build is reproducible when the
-# timestamps of the layers are rewritten to the epoch of the build and the
-# binary carries no stamp of the checkout: the proof builds the image twice,
-# without a cache, and compares the digests of the two manifests. A source
-# that yields two digests is not a source that can be rebuilt.
+# rebuilt, audited and compared. The proof builds the image twice, without a
+# cache, and compares the digests of the two manifests. A source that yields
+# two digests is not a source that can be rebuilt.
+#
+# The property the proof proves is a property of this environment: two builds
+# of one commit in the same runner produce the same manifest. The proof does
+# not promise that the same commit yields the same bytes on another machine
+# in another year: the packages of the base image come from a network index
+# that moves, and a proof that promised that would be a promise nobody can
+# keep. What the proof keeps is the part this repository controls: the
+# timestamps of the layers are rewritten, the binary carries no stamp of the
+# checkout, and the digest that is published is the digest of the bytes that
+# were built.
 #
 # The digest that is compared is the digest of the manifest of the image and
 # not the digest of the index: the index carries the attestations of the
@@ -46,6 +54,16 @@ digest_of() {
   tar -xOf "$1" index.json | python3 "$parser"
 }
 
+# digest_of_the_bytes reads the digest of the bytes of the manifest of the
+# image out of the archive itself. The digest of the index is the digest of
+# the manifest of the image, and the bytes of that manifest are in the
+# archive: the proof compares the two, so the digest of the index is proved
+# to be the digest of the image and not the digest of something else.
+digest_of_the_bytes() {
+  hex=${1#sha256:}
+  tar -xOf "$2" "blobs/sha256/$hex" | sha256sum | cut -d' ' -f1
+}
+
 # The build of the proof is the build of the publication: the same context,
 # the same Dockerfile, the same epoch of the exporter and no cache, so that
 # the two builds cannot share a layer.
@@ -79,5 +97,18 @@ if [ "$first" != "$second" ]; then
   exit 1
 fi
 
+# The digest of the index is the digest of the bytes of the manifest of the
+# image: the archive holds the manifest, and the proof reads its bytes and
+# hashes them.
+for archive in "$work/first.tar" "$work/second.tar"; do
+  bytes="sha256:$(digest_of_the_bytes "$first" "$archive")"
+  if [ "$bytes" != "$first" ]; then
+    echo "the digest of the index ($first) is not the digest of the bytes of the manifest ($bytes)" >&2
+    echo "the image of the proof is not the image the index names" >&2
+    exit 1
+  fi
+done
+
 echo "two builds of one commit produced the same digest: $first"
+echo "the digest is the digest of the bytes of the manifest of the image"
 echo "digest=$first" >> "$output"

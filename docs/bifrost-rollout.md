@@ -527,16 +527,27 @@ token of the run and with no secret of its own.
 
 A refusal names the setting, the place to enable it and the fact that
 nothing was published: no image, no digest, no change of the pin. The probe
-leaves nothing behind either - it asks about a branch that does not exist,
-so no branch and no pull request are left over - and the next publication
-opens the pin of its own digest.
+leaves nothing behind either, and the next publication opens the pin of its
+own digest.
+
+The probe owns nothing of the repository. The head branch of the probe is a
+random ref that the run invented, and the probe checks that the ref does not
+exist before it asks the API about it: a ref that exists stops the probe
+without a word to the API, and nothing of somebody else is touched. The
+probe never deletes a branch - it never created one. The API may open a pull
+request anyway, and then the probe closes **that** pull request, proves that
+it is closed and stops: a pull request that could not be closed is reported
+as an unclean repository with its number, and the probe never claims that the
+repository is clean when it is not.
 
 The probe reads the status and the body of the answer of the API, and it
 tells the refusals apart, because they are not the same fault:
 
-* `422` with an error of the field `head` and the code `invalid` - the
-  API was reached and the only thing it refused is the branch of the
-  probe, which does not exist: the token may open the pin;
+* `422` with an error of the resource `PullRequest`, of the field `head` and
+  of the code `invalid`, and with nothing else - the API was reached and the
+  only thing it refused is the branch of the probe, which does not exist: the
+  token may open the pin. A `422` with another error, or with an error of
+  another kind beside it, is a refusal of another kind and proves nothing;
 * `403` *"GitHub Actions is not permitted to create or approve pull
   requests"* - the setting of the repository is off, and only that answer
   names the setting;
@@ -661,7 +672,11 @@ layers reads it, and no stage of the build reads it. The check of the
 property is in the continuous integration:
 `deploy/bifrost-spike/check-reproducible.sh` builds the image twice, without
 a cache, and compares the two digests. The check runs outside the path of
-the publication, so the publication still builds the image once per run.
+the publication, so the publication still builds the image once per run. The
+check reads the digest of the manifest of the image out of the index of the
+archive **and** hashes the bytes of that manifest in the archive: the digest
+of the index is the digest of the image, and not the digest of something
+else that the index names beside it.
 
 One input of the build is not pinned and cannot be: the index of the
 package manager of the build (Alpine) is read from the network, so a

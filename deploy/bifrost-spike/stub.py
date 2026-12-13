@@ -4,13 +4,21 @@
 Each upstream instance has its own path (/a, /b), credential and recorded call
 list. The controller returns instance-qualified deployment identities. Only
 routing metadata and call counts are recorded; prompts are never stored.
+
+The double is a Litestar application served by uvicorn, the same framework
+the provider double of the end-to-end deployment uses
+(deploy/e2e/stub_provider.py). The dependencies are declared in
+deploy/bifrost-spike/requirements.txt.
 """
+import asyncio
 import json
 import os
 import threading
 import time
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import uvicorn
+from litestar import Litestar, Request, Response, get, post
+from litestar.response import Stream
 
 LOCK = threading.Lock()
 STATE = {
@@ -97,205 +105,231 @@ def consume(decision_id, session_id):
             return 409, {"error": "decision already consumed"}
         STATE["consumed"][decision_id] = session_id
         STATE["consumes"].append({"id": decision_id, "session": session_id, "status": 200})
-    provider = doc["chosen_deployment"].split("/", 1)[0]
+    provider_name = doc["chosen_deployment"].split("/", 1)[0]
     return 200, {
         "decision_id": decision_id,
         "session_id": session_id,
         "consumed": True,
-        "selected_alias": provider,
-        "selected_provider": provider,
+        "selected_alias": provider_name,
+        "selected_provider": provider_name,
         "selected_deployment": doc["chosen_deployment"],
     }
 
 
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+async def read_body(request: Request) -> dict:
+    """The parsed JSON object of the request; anything unparsable is empty."""
+    raw = await request.body()
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
 
-    def log_message(self, *_args):
-        return
 
-    def _body(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        return self.rfile.read(length)
+def reset_state() -> None:
+    with LOCK:
+        STATE["calls"].clear()
+        STATE["controller"].clear()
+        STATE["consumes"].clear()
+        STATE["admits"].clear()
+        STATE["consumed"].clear()
+        STATE["disconnects"] = 0
+        STATE["complete"] = 0
+        STATE["usage"].clear()
+        STATE["usage_status"] = 0
+        STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
 
-    def _json(self, status, value):
-        data = json.dumps(value).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
 
-    def do_GET(self):
-        if self.path == "/state":
-            with LOCK:
-                data = json.dumps(STATE).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+@get("/state")
+async def state() -> Response:
+    """The whole state of the double, read by the proofs."""
+    with LOCK:
+        return Response(dict(STATE), status_code=200)
 
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path.startswith("/v1/alias/decisions/"):
-            decision_id = parsed.path.rsplit("/", 1)[-1]
-            session_id = urllib.parse.parse_qs(parsed.query).get("session_id", [""])[0]
-            with LOCK:
-                STATE["controller"].append({"id": decision_id, "session": session_id})
-            self._json(*decision_for(decision_id, session_id))
-            return
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
-    def do_POST(self):
-        if self.path == "/reset":
-            with LOCK:
-                STATE["calls"].clear()
-                STATE["controller"].clear()
-                STATE["consumes"].clear()
-                STATE["admits"].clear()
-                STATE["consumed"].clear()
-                STATE["disconnects"] = 0
-                STATE["complete"] = 0
-                STATE["usage"].clear()
-                STATE["usage_status"] = 0
-                STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
-            self._json(200, {"ok": True})
-            return
-        if self.path == "/control":
-            try:
-                control = json.loads(self._body() or b"{}")
-            except Exception:
-                control = {}
-            instance = control.get("instance")
-            if "usage_status" in control:
-                with LOCK:
-                    STATE["usage_status"] = int(control.get("usage_status") or 0)
-                self._json(200, {"ok": True, "usage_status": STATE["usage_status"]})
-                return
-            if instance not in ("a", "b"):
-                self._json(400, {"error": "instance must be a or b"})
-                return
-            with LOCK:
-                STATE["behavior"][instance] = {
-                    "status": int(control.get("status", 0)),
-                    "mode": control.get("mode", "ok"),
-                }
-            self._json(200, {"ok": True, "behavior": STATE["behavior"]})
-            return
+@get("/v1/alias/decisions/{decision_id:str}")
+async def read_decision(decision_id: str, request: Request) -> Response:
+    session_id = request.query_params.get("session_id", "")
+    with LOCK:
+        STATE["controller"].append({"id": decision_id, "session": session_id})
+    status, doc = decision_for(decision_id, session_id)
+    return Response(doc, status_code=status)
 
-        body = self._body()
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path.startswith("/v1/alias/decisions/") and parsed.path.endswith("/consume"):
-            decision_id = parsed.path[len("/v1/alias/decisions/"):-len("/consume")]
-            try:
-                request = json.loads(body or b"{}")
-            except Exception:
-                request = {}
-            self._json(*consume(decision_id, request.get("session_id", "")))
-            return
-        if parsed.path.startswith("/v1/alias/decisions/") and parsed.path.endswith("/admit"):
-            # The daily request budget of the account is charged before the
-            # dispatch. The double admits every attempt of a decision it
-            # knows and refuses the attempts of an unknown decision.
-            decision_id = parsed.path[len("/v1/alias/decisions/"):-len("/admit")]
-            try:
-                request = json.loads(body or b"{}")
-            except Exception:
-                request = {}
-            status, _doc = decision_for(decision_id, request.get("session_id", ""))
-            if status != 200:
-                self._json(status, {"error": "not found"})
-                return
-            with LOCK:
-                STATE["admits"].append({
-                    "id": decision_id,
-                    "session": request.get("session_id", ""),
-                    "attempt": request.get("attempt_id", ""),
-                })
-            self._json(200, {"admitted": True, "reason": "", "scope": "day", "reset_at": ""})
-            return
-        try:
-            request = json.loads(body)
-        except Exception:
-            request = {}
-        if self.path == "/v1/usage":
-            with LOCK:
-                usage_status = STATE["usage_status"]
-                if not usage_status:
-                    STATE["usage"].append(request)
-            # A refusal of the Controller does not record the event: the
-            # gateway has to keep it and deliver it again later.
-            self._json(usage_status or 202, {"ok": True})
-            return
-        instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
-        auth = self.headers.get("Authorization", "")
-        with LOCK:
-            STATE["calls"].append({
-                "instance": instance,
-                "path": self.path,
-                "model": request.get("model"),
-                "stream": bool(request.get("stream")),
-                "auth": auth[:32],
-                "fallbacks": request.get("fallbacks"),
-            })
-            behavior = dict(STATE["behavior"].get(instance, {"status": 0, "mode": "ok"}))
 
-        if behavior["mode"] == "timeout":
-            time.sleep(10)
-        if behavior["status"]:
-            self._json(behavior["status"], {"error": {"type": "stub_error", "message": "stub returned an error"}})
-            return
+@post("/v1/alias/decisions/{decision_id:str}/consume")
+async def consume_decision(decision_id: str, request: Request) -> Response:
+    body = await read_body(request)
+    status, doc = consume(decision_id, body.get("session_id", ""))
+    return Response(doc, status_code=status)
 
-        if request.get("stream"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            limit = 3 if behavior["mode"] in ("stream_error", "partial") else 40
-            try:
-                for index in range(limit):
-                    payload = json.dumps({
-                        "id": "stub",
-                        "object": "chat.completion.chunk",
-                        "created": 1,
-                        "model": request.get("model"),
-                        "choices": [{"index": 0, "delta": {"content": f"{index} "}, "finish_reason": None}],
-                    })
-                    chunk = ("data: " + payload + "\n\n").encode()
-                    self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
-                    self.wfile.flush()
-                    time.sleep(0.05)
-                if behavior["mode"] in ("stream_error", "partial"):
-                    self.close_connection = True
-                    return
-                usage = json.dumps({"id":"stub","object":"chat.completion.chunk","created":1,"model":request.get("model"),"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
-                chunk = ("data: "+usage+"\n\n").encode()
-                self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
-                self.wfile.flush()
-                done = b"data: [DONE]\n\n"
-                self.wfile.write(("%x\r\n" % len(done)).encode() + done + b"\r\n0\r\n\r\n")
-                self.wfile.flush()
-                with LOCK:
-                    STATE["complete"] += 1
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                with LOCK:
-                    STATE["disconnects"] += 1
-            return
 
-        self._json(200, {
-            "id": "stub",
-            "object": "chat.completion",
-            "created": 1,
-            "model": request.get("model"),
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+@post("/v1/alias/decisions/{decision_id:str}/admit")
+async def admit_decision(decision_id: str, request: Request) -> Response:
+    # The daily request budget of the account is charged before the
+    # dispatch. The double admits every attempt of a decision it knows and
+    # refuses the attempts of an unknown decision.
+    body = await read_body(request)
+    status, _doc = decision_for(decision_id, body.get("session_id", ""))
+    if status != 200:
+        return Response({"error": "not found"}, status_code=status)
+    with LOCK:
+        STATE["admits"].append({
+            "id": decision_id,
+            "session": body.get("session_id", ""),
+            "attempt": body.get("attempt_id", ""),
         })
+    return Response({"admitted": True, "reason": "", "scope": "day", "reset_at": ""}, status_code=200)
+
+
+@post("/v1/usage")
+async def usage(request: Request) -> Response:
+    body = await read_body(request)
+    with LOCK:
+        usage_status = STATE["usage_status"]
+        if not usage_status:
+            STATE["usage"].append(body)
+    # A refusal of the Controller does not record the event: the gateway has
+    # to keep it and deliver it again later.
+    return Response({"ok": True}, status_code=usage_status or 202)
+
+
+@post("/reset")
+async def reset() -> Response:
+    reset_state()
+    return Response({"ok": True}, status_code=200)
+
+
+@post("/control")
+async def control(request: Request) -> Response:
+    body = await read_body(request)
+    if "usage_status" in body:
+        with LOCK:
+            STATE["usage_status"] = int(body.get("usage_status") or 0)
+            answer = STATE["usage_status"]
+        return Response({"ok": True, "usage_status": answer}, status_code=200)
+    instance = body.get("instance")
+    if instance not in ("a", "b"):
+        return Response({"error": "instance must be a or b"}, status_code=400)
+    with LOCK:
+        STATE["behavior"][instance] = {
+            "status": int(body.get("status", 0)),
+            "mode": body.get("mode", "ok"),
+        }
+        behavior = dict(STATE["behavior"])
+    return Response({"ok": True, "behavior": behavior}, status_code=200)
+
+
+def sse_chunk(model, content, finish_reason=None):
+    """One chunk of an OpenAI-shaped stream."""
+    chunk = {
+        "id": "stub",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish_reason}],
+    }
+    return b"data: " + json.dumps(chunk).encode() + b"\n\n"
+
+
+class TruncatedStream(Exception):
+    """The stream of the upstream stops in the middle of the answer."""
+
+
+def stream_response(model, limit, truncated):
+    """A streamed answer of the upstream instance."""
+
+    async def whole():
+        try:
+            for index in range(limit):
+                yield sse_chunk(model, "%d " % index)
+                await asyncio.sleep(0.05)
+            if truncated:
+                # The answer of the upstream stops in the middle: the
+                # response is aborted, so the client sees a stream that
+                # began and did not arrive whole.
+                raise TruncatedStream()
+            yield sse_chunk(model, "", "stop")
+            yield b"data: [DONE]\n\n"
+        except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError):
+            # The caller walked away in the middle of the answer.
+            with LOCK:
+                STATE["disconnects"] += 1
+            raise
+        with LOCK:
+            STATE["complete"] += 1
+
+    return Stream(whole(), status_code=200, media_type="text/event-stream",
+                  headers={"Cache-Control": "no-cache"})
+
+
+def provider_answer(body, instance, path, auth, behavior):
+    """The answer of an upstream instance of the double."""
+    with LOCK:
+        STATE["calls"].append({
+            "instance": instance,
+            "path": path,
+            "model": body.get("model"),
+            "stream": bool(body.get("stream")),
+            "auth": auth[:32],
+            "fallbacks": body.get("fallbacks"),
+        })
+    if behavior["mode"] == "timeout":
+        time.sleep(10)
+    if behavior["status"]:
+        return Response({"error": {"type": "stub_error", "message": "stub returned an error"}},
+                        status_code=behavior["status"])
+    if body.get("stream"):
+        limit = 3 if behavior["mode"] in ("stream_error", "partial") else 40
+        return stream_response(body.get("model"), limit,
+                               behavior["mode"] in ("stream_error", "partial"))
+    return Response({
+        "id": "stub",
+        "object": "chat.completion",
+        "created": 1,
+        "model": body.get("model"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"},
+                      "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }, status_code=200)
+
+
+@post("/a/{path:path}")
+async def provider_a(request: Request) -> Response:
+    body = await read_body(request)
+    with LOCK:
+        behavior = dict(STATE["behavior"].get("a", {"status": 0, "mode": "ok"}))
+    return provider_answer(body, "a", request.url.path,
+                            request.headers.get("Authorization", ""), behavior)
+
+
+@post("/b/{path:path}")
+async def provider_b(request: Request) -> Response:
+    body = await read_body(request)
+    with LOCK:
+        behavior = dict(STATE["behavior"].get("b", {"status": 0, "mode": "ok"}))
+    return provider_answer(body, "b", request.url.path,
+                            request.headers.get("Authorization", ""), behavior)
+
+
+app = Litestar(route_handlers=[
+    state,
+    read_decision,
+    consume_decision,
+    admit_decision,
+    usage,
+    reset,
+    control,
+    provider_a,
+    provider_b,
+])
+
+
+def main() -> None:
+    port = int(os.environ.get("STUB_PORT", "19090"))
+    # The access log is off: it writes the path of the request back, and the
+    # path is untrusted input.
+    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("STUB_PORT", "19090"))
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    main()

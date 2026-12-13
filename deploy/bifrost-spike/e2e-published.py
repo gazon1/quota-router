@@ -28,8 +28,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+
+import httpx
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG = os.path.join(REPO, "deploy", "bifrost-config.json")
@@ -50,18 +50,23 @@ def free_port():
         return sock.getsockname()[1]
 
 
+CLIENT = httpx.Client(timeout=20, trust_env=False)
+
+
 def http(method, url, body=None, headers=None, timeout=20):
+    """Answer the status and the body of a request.
+
+    The client is httpx: the proof does not carry a hand written HTTP client
+    of its own, and a request that fails is a request with the status zero
+    and not an exception that hides the rest of the proof.
+    """
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, method=method)
-    request.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        request.add_header(key, value)
+    request_headers = {"Content-Type": "application/json"}
+    request_headers.update(headers or {})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.read()
-    except Exception as err:  # noqa: BLE001 - the report records the failure
+        response = CLIENT.request(method, url, content=data, headers=request_headers, timeout=timeout)
+        return response.status_code, response.content
+    except httpx.HTTPError as err:
         return 0, str(err).encode()
 
 
@@ -106,24 +111,31 @@ class Proof:
         proof cannot read it through the bind mount of the data
         directory: the state of the spool is read the way an operator
         reads it, through the container itself.
+
+        A reading that failed is not an empty status: the proof refuses to
+        pass a spool it could not read, and an unknown state is not a
+        healthy state.
         """
         result = subprocess.run(
             ["docker", "exec", self.container, "cat", "/app/data/usage-outbox/status.json"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return {}
+            return None
         try:
-            return json.loads(result.stdout)
+            document = json.loads(result.stdout)
         except ValueError:
-            return {}
+            return None
+        if not isinstance(document, dict):
+            return None
+        return document
 
     def spool_events(self):
         """List the pending events of the spool from inside the container."""
         result = subprocess.run(
             ["docker", "exec", self.container, "ls", "/app/data/usage-outbox"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return []
+            return None
         return [name for name in result.stdout.split() if name.startswith("event-")]
 
     def spool_records(self):
@@ -136,9 +148,9 @@ class Proof:
         """
         result = subprocess.run(
             ["docker", "exec", self.container, "ls", "/app/data/usage-outbox"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return []
+            return None
         return [name for name in result.stdout.split()
                 if name and not name.startswith("status.json")]
 
@@ -188,6 +200,9 @@ class Proof:
         deadline = time.time() + 60
         while time.time() < deadline:
             spool = self.spool_status()
+            if spool is None:
+                time.sleep(1)
+                continue
             updated = spool.get("updated_at_unix") or 0
             if spool and updated >= after:
                 return spool
@@ -196,7 +211,17 @@ class Proof:
 
     def check_spool(self, name, spool):
         """Check the state of the spool against the contract of the spool."""
+        if spool is None:
+            self.check("spool: the state of the spool is readable%s" % name, False,
+                       "the status of the spool could not be read")
+            return False
         self.check("spool: the state of the spool is written", bool(spool), name)
+        for field in ("healthy", "pending", "delivered", "dead_letter", "corrupt",
+                      "reservations", "uncertain", "storage_errors", "recovery_errors"):
+            if field not in spool:
+                self.check("spool: the state of the spool is complete%s" % name, False,
+                           "the status of the spool has no field %s" % field)
+                return False
         self.check("spool: the backlog is empty%s" % name, spool.get("pending") == 0,
                    "pending %r" % spool.get("pending"))
         self.check("spool: nothing is dead lettered%s" % name, spool.get("dead_letter") == 0,
@@ -205,6 +230,8 @@ class Proof:
                    "corrupt %r" % spool.get("corrupt"))
         self.check("spool: no reservation is left%s" % name, spool.get("reservations", 0) == 0,
                    "reservations %r" % spool.get("reservations"))
+        self.check("spool: no arming is in doubt%s" % name, spool.get("uncertain", 0) == 0,
+                   "uncertain %r" % spool.get("uncertain"))
         self.check("spool: the file system of the spool works%s" % name,
                    spool.get("storage_errors", 0) == 0, "storage errors %r" % spool.get("storage_errors"))
         self.check("spool: the recovery of the spool finished%s" % name,
@@ -368,9 +395,17 @@ class Proof:
         self.check("controller: the refused usage was not recorded", len(state["usage"]) == 0,
                    "%d usage events" % len(state["usage"]))
         events = self.spool_events()
+        if events is None:
+            self.check("spool: the records of the spool are readable", False,
+                       "the records of the spool could not be read")
+            return False
         self.check("spool: the undelivered event is on the volume", len(events) == 1,
                    "%d event files" % len(events))
         records = self.spool_records()
+        if records is None:
+            self.check("spool: the records of the spool are readable", False,
+                       "the records of the spool could not be read")
+            return False
         self.check("spool: the spool holds the event and nothing else",
                    len(records) == 1 and records[0].startswith("event-"),
                    ", ".join(records))
@@ -383,6 +418,10 @@ class Proof:
         healthy = wait_for(gateway + "/health")
         self.check("gateway: the gateway restarts with an undelivered event", healthy, "health after the restart")
         spool = self.wait_for_spool(after=restarted_at)
+        if spool is None:
+            self.check("spool: the state of the spool is readable after the restart", False,
+                       "the status of the spool could not be read")
+            return False
         self.check("spool: the event waits for the delivery after the restart",
                    spool.get("pending") == 1, "pending %r" % spool.get("pending"))
         http("POST", "http://127.0.0.1:%d/control" % stub_port, {"usage_status": 0})
@@ -407,6 +446,10 @@ class Proof:
             self.check("controller: the event is not ambiguous", event.get("outcome") != "AMBIGUOUS",
                        "outcome %r" % event.get("outcome"))
         records = self.spool_records()
+        if records is None:
+            self.check("spool: the records of the spool are readable", False,
+                       "the records of the spool could not be read")
+            return False
         self.check("spool: the spool holds no record after the delivery", not records,
                    ", ".join(records))
         spool = self.wait_for_spool(after=restarted_at)
