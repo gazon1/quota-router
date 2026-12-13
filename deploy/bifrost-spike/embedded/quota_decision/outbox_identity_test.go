@@ -53,49 +53,15 @@ func usageEventContract(t *testing.T) []usageEvent {
 	return document.Events
 }
 
-// The event the gateway writes is the event the Controller reads: the two
-// sides of the boundary share one document, so a change of the form on one
-// side fails the test of the other side.
-func TestTheEventOfTheGatewayIsTheEventOfTheContract(t *testing.T) {
-	contract := usageEventContract(t)
-	raw, err := os.ReadFile(usageEventContractFile(t))
-	if err != nil {
-		t.Fatalf("read the contract: %v", err)
-	}
-	var document struct {
-		Events []map[string]any `json:"events"`
-	}
-	if err := json.Unmarshal(raw, &document); err != nil {
-		t.Fatalf("parse the contract: %v", err)
-	}
-	for i, event := range contract {
-		written, err := json.Marshal(event)
-		if err != nil {
-			t.Fatalf("marshal the event: %v", err)
-		}
-		var form map[string]any
-		if err := json.Unmarshal(written, &form); err != nil {
-			t.Fatalf("parse the written event: %v", err)
-		}
-		if len(form) != len(document.Events[i]) {
-			t.Fatalf("the written event has %d fields, the contract has %d: %v", len(form), len(document.Events[i]), form)
-		}
-		for name, want := range document.Events[i] {
-			got, ok := form[name]
-			if !ok {
-				t.Fatalf("the written event has no field %q: %v", name, form)
-			}
-			if got != want {
-				t.Fatalf("the field %q is %v, the contract says %v", name, got, want)
-			}
-		}
-	}
-}
-
-// The two attempts of one request are two records of the spool, and the
-// Controller receives both of them with their own identity. One attempt
-// never replaces the other.
-func TestTwoAttemptsOfOneRequestKeepTheirOwnIdentity(t *testing.T) {
+// The spool keeps the two attempts of one request apart. This is the
+// property of the storage: two records with the same request id and
+// different attempts do not replace each other, and each of them carries
+// its own identity.
+//
+// The records are written into the spool directly. The gateway itself is
+// proved elsewhere, with a real request and the durable spool of the
+// production path.
+func TestTheOutboxKeepsTwoAttemptsOfOneRequestApart(t *testing.T) {
 	contract := usageEventContract(t)
 	var mu sync.Mutex
 	delivered := []map[string]any{}

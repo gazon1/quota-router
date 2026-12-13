@@ -99,7 +99,6 @@ func TestTheCrashBetweenTheAdmissionAndTheArmingChargesOnceAndReportsNothing(t *
 	if err != nil {
 		t.Fatalf("the gateway did not start: %v", err)
 	}
-	defer instance.Shutdown()
 
 	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
@@ -125,13 +124,30 @@ func TestTheCrashBetweenTheAdmissionAndTheArmingChargesOnceAndReportsNothing(t *
 		t.Fatalf("reservations on the disk = %d, want 1", reservations)
 	}
 
-	// The gateway restarts. The reservation was never armed, so the attempt
-	// never reached a provider and there is nothing to report.
+	// The gateway stops. The attempt is on the disk and the gateway that
+	// admitted it is gone.
+	instance.Shutdown()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("the gateway did not stop: %v", err)
+	}
+
+	// The gateway restarts: a new plugin opens the same spool and a new
+	// gateway serves the requests. The reservation was never armed, so the
+	// attempt never reached a provider and there is nothing to report.
 	reopened, err := openUsageOutbox(dir, 10, 1<<20)
 	if err != nil {
 		t.Fatalf("reopen the spool: %v", err)
 	}
-	state := reopened.status()
+	restarted := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+		outbox: reopened,
+	}
+	state := restarted.outbox.status()
 	if state.Pending != 0 {
 		t.Fatalf("pending = %d, want 0: an attempt that never reached a provider is not an event", state.Pending)
 	}
@@ -141,18 +157,27 @@ func TestTheCrashBetweenTheAdmissionAndTheArmingChargesOnceAndReportsNothing(t *
 	if state.Delivered != 0 {
 		t.Fatalf("delivered = %d, want 0: the spool must not present the missing telemetry as a delivery", state.Delivered)
 	}
-	if events := reopened.events(); len(events) != 0 {
+	if events := restarted.outbox.events(); len(events) != 0 {
 		t.Fatalf("events = %d, want 0 after the restart", len(events))
 	}
+	restartedInstance, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{restarted},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start again: %v", err)
+	}
+	defer restartedInstance.Shutdown()
 
-	// The same request comes again: the decision is consumed, so the
-	// gateway refuses it before the admission and before the dispatch. The
-	// attempt of the window is not charged twice and no provider is called.
+	// The same request comes again to the restarted gateway: the decision is
+	// consumed, so the gateway refuses it before the admission and before the
+	// dispatch. The attempt of the window is not charged twice and no
+	// provider is called.
 	ctx2 := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 	ctx2.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
 		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
 	})
-	if _, bifrostErr := instance.ChatCompletionRequest(ctx2, chatRequest()); bifrostErr == nil {
+	if _, bifrostErr := restartedInstance.ChatCompletionRequest(ctx2, chatRequest()); bifrostErr == nil {
 		t.Fatal("the gateway accepted a request whose decision was consumed already")
 	}
 	if admissions.Load() != 1 {
