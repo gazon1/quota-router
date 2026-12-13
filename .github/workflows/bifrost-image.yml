@@ -28,6 +28,15 @@ on:
       - deploy/bifrost-spike/**
       - deploy/bifrost-config.json
       - deploy/bifrost-config.source.yaml
+      # The configuration of the gateway is generated: the generator and the
+      # catalogue it projects are the inputs of the document, so a change of
+      # them has to run the check of the image like a change of the document
+      # itself does.
+      - internal/bifrostconfig/**
+      - internal/config/**
+      - internal/settings/**
+      - cmd/bifrost-config/**
+      - config.example.yaml
       - .github/workflows/bifrost-image.yml
   workflow_dispatch:
     inputs:
@@ -157,6 +166,13 @@ jobs:
     if: ${{ needs.gate.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    concurrency:
+      # Two publications of the same branch must not compete for the
+      # deployment pin: the second one waits for the first. A publication
+      # that already started is never cancelled, so the registry never keeps
+      # a half written artifact and the proof of the first one still runs.
+      group: bifrost-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       # The digest reaches the repository through a pull request, so the job
       # needs to write a branch and to open a pull request. The rights are
@@ -203,53 +219,46 @@ jobs:
           build-contexts: quota=${{ github.workspace }}/deploy/bifrost-spike
           file: deploy/bifrost-spike/Dockerfile.embedded
           push: true
-          # The image is loaded into the runner as well, so the checks below
-          # run on the bytes of this build before the digest is recorded.
-          load: true
           # The tag names the bytes of this commit and never moves. The
           # release tag is published only by a merge into main, so an
-          # unreviewed commit never carries the release name.
+          # unreviewed commit never carries the release name. The tag is a
+          # name, not an identity: the identity of the artifact is the digest
+          # of the build below, and nothing is proven or pinned by the tag.
           tags: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
           # The provenance and the SBOM are published with the image, so the
           # artifact carries what it is and what it is made of.
           provenance: mode=max
           sbom: true
-      - name: The published digest
-        id: image
+      - name: The published digest of this run
+        # The digest comes from the build of this run and not from the
+        # registry: a tag is a name that the next publication moves, and a
+        # run that read the tag could prove the build of another run. The
+        # reference the proof and the pin use names the bytes of this build.
+        id: digest
         run: |
           set -eu
-          tag='${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}'
-          image="ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:$tag"
-          # The registry is the authority of the digest: it names the bytes
-          # it serves, and the deployment pulls exactly those bytes.
-          digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
-          test -n "$digest"
-          # The reference a deployment uses names the tag and the digest: the
-          # tag names the release and the digest names the bytes.
-          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "$digest" > image-digest.txt
+          bash deploy/bifrost-spike/publish-digest.sh
+        env:
+          BUILD_DIGEST: ${{ steps.publish.outputs.digest }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
+          DIGEST_FILE: image-digest.txt
       - name: The published image passes the checks
-        # The checks run on the image of this build, before the digest is
-        # recorded: the digest of an image that failed a check never reaches
-        # the deployment pin.
-        run: |
-          set -eu
-          tag='${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}'
-          bash deploy/bifrost-spike/check-image.sh \
-            "ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:$tag" e2e-report.json
+        # The checks run on the artifact of this build, named by its digest:
+        # the digest of an image that failed a check never reaches the
+        # deployment pin.
+        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
       - name: The published image is pulled by its digest
         # The proof runs against what the registry serves. The local copy of
         # the image is deleted first, so the proof cannot measure a build
         # that happens to be in the cache of the runner.
         run: |
           set -eu
-          image="${{ steps.image.outputs.image }}"
+          image="${{ steps.digest.outputs.image }}"
           digest=$(cat image-digest.txt)
-          docker rmi "${image%@*}" >/dev/null 2>&1 || true
+          docker rmi "$image" >/dev/null 2>&1 || true
           docker pull "$image"
-          # The tag and the digest name the same image: the tag is not a
-          # moving pointer to another build.
+          # The registry serves exactly the bytes of this build: the digest
+          # of the reference is the digest of the build of this run.
           test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
       - name: The published digest passes the checks
         # The same checks, on the image the registry serves by its digest:
@@ -257,7 +266,7 @@ jobs:
         # refusal of a request without a decision, the dispatch of a request
         # with a decision and the arrival of the usage event. The pin is
         # written only after this proof passed for this digest.
-        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.image.outputs.image }}" e2e-report.json
+        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report
@@ -271,8 +280,8 @@ jobs:
         run: |
           set -eu
           docker logout ghcr.io >/dev/null 2>&1 || true
-          docker rmi "${{ steps.image.outputs.image }}" >/dev/null 2>&1 || true
-          docker pull "${{ steps.image.outputs.image }}"
+          docker rmi "${{ steps.digest.outputs.image }}" >/dev/null 2>&1 || true
+          docker pull "${{ steps.digest.outputs.image }}"
       - name: The digest of this run
         if: always()
         run: cat image-digest.txt
@@ -292,8 +301,8 @@ jobs:
           #
           # The file is written by .github/workflows/bifrost-image.yml after a
           # publication and checked by deploy/compose.bifrost_test.go.
-          BIFROST_IMAGE=${{ steps.image.outputs.image }}
-          BIFROST_DIGEST=${{ steps.image.outputs.digest }}
+          BIFROST_IMAGE=${{ steps.digest.outputs.image }}
+          BIFROST_DIGEST=${{ steps.digest.outputs.digest }}
           EOF
       - name: Pin the digest in the deployment overlay
         # The overlay and the record name the same artifact: a deployment
@@ -301,25 +310,25 @@ jobs:
         # cannot drift apart.
         run: |
           set -eu
-          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.image.outputs.image }}|" \
+          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.digest.outputs.image }}|" \
             deploy/compose.bifrost.override.yaml
-          grep -q "${{ steps.image.outputs.digest }}" deploy/compose.bifrost.override.yaml
+          grep -q "${{ steps.digest.outputs.digest }}" deploy/compose.bifrost.override.yaml
       - name: Record the digest in a pull request
         # The digest reaches the repository through a reviewable change
         # instead of a write to a branch nobody reads.
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           branch: bifrost-image/${{ github.sha }}
-          title: "Bifrost image ${{ steps.image.outputs.digest }}"
+          title: "Bifrost image ${{ steps.digest.outputs.digest }}"
           body: |
             The published digest of the Bifrost gateway image.
 
-            - image: ${{ steps.image.outputs.image }}
-            - digest: ${{ steps.image.outputs.digest }}
+            - image: ${{ steps.digest.outputs.image }}
+            - digest: ${{ steps.digest.outputs.digest }}
 
             The deployment overlay pins this digest. The proof of the
             published digest is the report of this run.
-          commit-message: "chore(bifrost): pin the image digest ${{ steps.image.outputs.digest }}"
+          commit-message: "chore(bifrost): pin the image digest ${{ steps.digest.outputs.digest }}"
           add-paths: |
             deploy/bifrost-image.env
             deploy/compose.bifrost.override.yaml

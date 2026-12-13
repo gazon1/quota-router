@@ -124,7 +124,16 @@ type workflowJob struct {
 	If          string            `yaml:"if"`
 	Needs       workflowNeeds     `yaml:"needs"`
 	Permissions map[string]string `yaml:"permissions"`
+	Concurrency workflowConc      `yaml:"concurrency"`
 	Steps       []workflowStep    `yaml:"steps"`
+}
+
+// workflowConc is the concurrency control of a job. The group names the
+// queue of the runs, and the flag says whether a run that waits cancels the
+// one that runs.
+type workflowConc struct {
+	Group            string `yaml:"group"`
+	CancelInProgress *bool  `yaml:"cancel-in-progress"`
 }
 
 // workflowNeeds is the list of the jobs a job waits for. The workflow names
@@ -148,14 +157,26 @@ func (n *workflowNeeds) UnmarshalYAML(value *yaml.Node) error {
 
 // workflowStep is one step of a job of the workflow.
 type workflowStep struct {
-	Name string `yaml:"name"`
-	Run  string `yaml:"run"`
-	Uses string `yaml:"uses"`
+	Name string            `yaml:"name"`
+	Run  string            `yaml:"run"`
+	Uses string            `yaml:"uses"`
+	Env  map[string]string `yaml:"env"`
 }
 
 // workflowDocument is the workflow of the image.
 type workflowDocument struct {
+	On   workflowOn             `yaml:"on"`
 	Jobs map[string]workflowJob `yaml:"jobs"`
+}
+
+// workflowOn are the events that start the workflow.
+type workflowOn struct {
+	PullRequest workflowPullRequest `yaml:"pull_request"`
+}
+
+// workflowPullRequest is the pull request trigger of the workflow.
+type workflowPullRequest struct {
+	Paths []string `yaml:"paths"`
 }
 
 // readImageWorkflow reads the workflow of the image.
@@ -226,28 +247,25 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 		assert.GreaterOrEqual(t, checks, 1, "the job %q does not run the checks of the image", name)
 	}
 
-	// The path of the publication checks the image of the build and the
-	// image the registry serves by its digest: the digest of the
-	// deployment is a digest that was proved twice.
-	built := false
-	digest := false
+	// The path of the publication checks the artifact of the run by its
+	// digest: the digest of the deployment is a digest that was proved.
+	// Nothing is proved by a tag, because a tag is a name that the next
+	// publication moves.
+	checks := 0
 	for _, step := range publish.Steps {
 		if !strings.Contains(step.Run, "check-image.sh") {
 			continue
 		}
-		if strings.Contains(step.Run, "steps.image.outputs.image") {
-			digest = true
-			continue
-		}
-		built = true
+		checks++
+		assert.Contains(t, step.Run, "steps.digest.outputs.image",
+			"a check of the publication does not name the artifact by the digest of the run")
 	}
-	assert.True(t, built, "the publication does not check the image of the build")
-	assert.True(t, digest, "the publication does not check the published digest")
+	assert.GreaterOrEqual(t, checks, 1, "the publication does not check the published artifact")
 
 	// The pin comes after the proof of the digest.
 	digestCheck := -1
 	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "check-image.sh") && strings.Contains(step.Run, "steps.image.outputs.image") {
+		if strings.Contains(step.Run, "check-image.sh") && strings.Contains(step.Run, "steps.digest.outputs.image") {
 			digestCheck = position
 		}
 	}
@@ -298,5 +316,148 @@ func TestImageWorkflowWritesThePinOnlyWhenItPublishes(t *testing.T) {
 				assert.Equal(t, "publish", name, "the job %q changes the overlay of the deployment", name)
 			}
 		}
+	}
+}
+
+// The digest of the artifact is the digest of the build of the run, and not
+// the digest a mutable tag happens to point at. The script of the repository
+// makes that decision, so the test runs it: two runs with two different
+// builds and one tag must each name their own artifact.
+func TestThePublicationNamesTheArtifactByTheDigestOfItsOwnBuild(t *testing.T) {
+	const tag = "ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded"
+	runs := []struct {
+		name   string
+		digest string
+	}{
+		{"the first run", "sha256:" + strings.Repeat("a", 64)},
+		{"the second run", "sha256:" + strings.Repeat("b", 64)},
+	}
+	for _, run := range runs {
+		t.Run(run.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "digest-output")
+			digestFile := filepath.Join(t.TempDir(), "image-digest.txt")
+			command := exec.Command("bash", filepath.Join("bifrost-spike", "publish-digest.sh"))
+			command.Env = append(os.Environ(),
+				"BUILD_DIGEST="+run.digest,
+				"IMAGE="+tag,
+				"GITHUB_OUTPUT="+output,
+				"DIGEST_FILE="+digestFile,
+			)
+			result, err := command.CombinedOutput()
+			require.NoError(t, err, "the digest of the run was refused: %s", result)
+			answer := readGateOutput(t, output)
+			assert.Contains(t, answer, "digest="+run.digest,
+				"the run did not record the digest of its own build")
+			assert.Contains(t, answer, "image="+tag+"@"+run.digest,
+				"the run did not name the artifact by the digest of its own build")
+			// The file of the run names the same digest: the record of the run
+			// and the reference of the run cannot drift apart.
+			recorded, err := os.ReadFile(digestFile)
+			require.NoError(t, err, "read the digest file of the run")
+			assert.Equal(t, run.digest, strings.TrimSpace(string(recorded)))
+		})
+	}
+}
+
+// A build that reported no usable digest is a failed run: the proof and the
+// pin of an artifact nobody can name would be a proof of nothing.
+func TestThePublicationRefusesABuildWithoutADigest(t *testing.T) {
+	for name, digest := range map[string]string{
+		"no digest":       "",
+		"a truncated one": "sha256:abc",
+		"a tag":           "v2.9.0-embedded",
+		"another form":    "sha512:" + strings.Repeat("a", 64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "digest-output")
+			command := exec.Command("bash", filepath.Join("bifrost-spike", "publish-digest.sh"))
+			command.Env = append(os.Environ(),
+				"BUILD_DIGEST="+digest,
+				"IMAGE=ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded",
+				"GITHUB_OUTPUT="+output,
+			)
+			result, err := command.CombinedOutput()
+			assert.Error(t, err, "the run accepted a build without a usable digest")
+			assert.Contains(t, string(result), "no image was proven")
+			assert.Empty(t, readGateOutput(t, output), "the refused run named an artifact")
+		})
+	}
+}
+
+// The workflow takes the digest of the artifact from the build of the run and
+// uses the immutable reference everywhere the artifact is proven, pulled and
+// pinned. A tag is never the source of the identity of the artifact.
+func TestTheWorkflowProvesAndPinsTheImmutableReference(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	require.NotEmpty(t, publish.Steps, "the publish job has no steps")
+
+	// The digest of the run comes from the build of the run.
+	fromBuild := false
+	for _, step := range publish.Steps {
+		if step.Env["BUILD_DIGEST"] != "" {
+			fromBuild = true
+			assert.Contains(t, step.Env["BUILD_DIGEST"], "steps.publish.outputs.digest",
+				"the digest of the run does not come from the build of the run")
+		}
+	}
+	assert.True(t, fromBuild, "the publication does not take the digest of its own build")
+
+	// Every use of the artifact names it by the digest of the run.
+	for _, step := range publish.Steps {
+		if strings.Contains(step.Run, "imagetools inspect") {
+			assert.Contains(t, step.Run, "steps.digest.outputs.image",
+				"a lookup of the registry names the artifact by a mutable tag")
+		}
+		if strings.Contains(step.Run, "docker pull") || strings.Contains(step.Run, "check-image.sh") {
+			assert.Contains(t, step.Run, "steps.digest.outputs.image",
+				"the artifact is used without the digest of the run")
+		}
+	}
+
+	// The pin of the deployment names the same artifact.
+	pin := ""
+	for _, step := range publish.Steps {
+		if strings.Contains(step.Run, "deploy/bifrost-image.env") || strings.Contains(step.Run, "compose.bifrost.override.yaml") {
+			pin += step.Run
+		}
+	}
+	assert.Contains(t, pin, "steps.digest.outputs.image",
+		"the deployment pin does not name the artifact by the digest of the run")
+	assert.NotContains(t, pin, "steps.publish.outputs.digest",
+		"the deployment pin reads the digest of the build directly")
+}
+
+// Two publications of the same branch must not compete for the deployment
+// pin, and a publication that already started must not be cancelled.
+func TestThePublicationDoesNotRaceTheDeploymentPin(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	assert.NotEmpty(t, publish.Concurrency.Group, "the publication has no concurrency control")
+	assert.Contains(t, publish.Concurrency.Group, "github.ref",
+		"the concurrency control does not separate the branches")
+	if publish.Concurrency.CancelInProgress != nil {
+		assert.False(t, *publish.Concurrency.CancelInProgress,
+			"a publication that started would be cancelled")
+	}
+}
+
+// The configuration of the gateway is generated. A change of the generator
+// or of the catalogue it projects changes the document the gateway runs, so
+// the check of the image has to run for it like it runs for the document.
+func TestThePullRequestCheckRunsForEveryInputOfTheGeneratedConfiguration(t *testing.T) {
+	document := readImageWorkflow(t)
+	paths := document.On.PullRequest.Paths
+	require.NotEmpty(t, paths, "the workflow does not filter the pull requests by their paths")
+	for _, want := range []string{
+		"internal/bifrostconfig/**",
+		"internal/config/**",
+		"internal/settings/**",
+		"cmd/bifrost-config/**",
+		"deploy/bifrost-config.json",
+		"config.example.yaml",
+	} {
+		assert.Contains(t, paths, want,
+			"a change of %s does not run the check of the image", want)
 	}
 }
