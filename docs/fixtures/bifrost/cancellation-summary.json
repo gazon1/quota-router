@@ -1,19 +1,28 @@
 {
   "checks": {
     "cancelled_after_the_first_event: no stream was left running at the upstream": true,
+    "cancelled_after_the_first_event: the attempt was admitted once": true,
     "cancelled_after_the_first_event: the attempt was reported as a cancellation": true,
     "cancelled_after_the_first_event: the attempt was reported once": true,
     "cancelled_after_the_first_event: the caller cancelled the request": true,
     "cancelled_after_the_first_event: the caller left after the first event of the stream": true,
     "cancelled_after_the_first_event: the connection of the upstream broke": true,
+    "cancelled_after_the_first_event: the decision was consumed once": true,
+    "cancelled_after_the_first_event: the gateway was serving other requests": true,
     "cancelled_after_the_first_event: the upstream got exactly one request": true,
+    "cancelled_after_the_first_event: the usage event carries the attempt of the admission": true,
     "cancelled_before_the_first_event: no stream was left running at the upstream": true,
+    "cancelled_before_the_first_event: the attempt was admitted once": true,
     "cancelled_before_the_first_event: the attempt was reported as a cancellation": true,
     "cancelled_before_the_first_event: the attempt was reported once": true,
     "cancelled_before_the_first_event: the caller cancelled the request": true,
     "cancelled_before_the_first_event: the caller left before the first event of the stream": true,
+    "cancelled_before_the_first_event: the caller read nothing of the answer": true,
     "cancelled_before_the_first_event: the connection of the upstream broke": true,
-    "cancelled_before_the_first_event: the upstream got exactly one request": true
+    "cancelled_before_the_first_event: the decision was consumed once": true,
+    "cancelled_before_the_first_event: the gateway was serving other requests": true,
+    "cancelled_before_the_first_event: the upstream got exactly one request": true,
+    "cancelled_before_the_first_event: the usage event carries the attempt of the admission": true
   },
   "status": "passed",
   "verdict": "GO"

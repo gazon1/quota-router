@@ -231,6 +231,49 @@ class CancelClientTest(unittest.TestCase):
         self.assertTrue(result["cancelled"])
         self.assertTrue(result["closed_before_the_first_event"])
         self.assertFalse(result["closed_after_the_first_event"])
+        self.assertEqual(0, result["bytes_received"])
+
+    def test_the_early_client_waits_for_the_answer_of_the_gateway(self):
+        """The early client does not go away before the gateway answered.
+
+        A client that closes the connection before the gateway answered
+        cancels nothing: the request was never dispatched. The fake gateway
+        watches the connection, so the test sees a client that went away too
+        early.
+        """
+        gateway = FakeGateway([("watch", 0.4), ("send", HEAD + chunk(b'data: {"n": 1}\n\n'))])
+        try:
+            result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+        finally:
+            gateway._thread.join(timeout=5)
+        self.assertFalse(gateway.closed_early)
+        self.assertEqual(0, result["sse_events"])
+        self.assertTrue(result["cancelled"])
+
+    def test_the_early_client_refuses_an_answer_that_is_not_a_stream(self):
+        """The gateway refused the request: there was no stream to leave."""
+        gateway = FakeGateway([("send", b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")])
+        try:
+            with self.assertRaises(self.client.ProtocolError):
+                self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+        finally:
+            gateway._thread.join(timeout=5)
+
+    def test_the_early_client_gives_up_on_a_silent_gateway(self):
+        """A gateway that says nothing is not a cancellation.
+
+        The client waits for the answer of the gateway for a bounded time
+        and goes away. It does not read a byte of an answer that never came,
+        and it does not wait forever either.
+        """
+        self.client.HEAD_DEADLINE = 0.3
+        gateway = FakeGateway([("watch", 1.0)])
+        try:
+            result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+        finally:
+            gateway._thread.join(timeout=5)
+        self.assertEqual(0, result["status"])
+        self.assertEqual(0, result["bytes_received"])
 
     def test_a_protocol_error_gives_a_failed_exit_code(self):
         """A broken answer is a failed run, not a successful cancellation."""

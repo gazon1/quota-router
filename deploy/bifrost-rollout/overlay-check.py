@@ -29,6 +29,8 @@ import os
 import re
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -47,13 +49,16 @@ LITELLM_CONFIG = os.path.join(DEPLOY, "litellm-config.yaml")
 STUB = os.path.join(DEPLOY, "bifrost-spike", "stub.py")
 USAGE_ROWS = os.path.join(DEPLOY, "bifrost-rollout", "usage-rows.py")
 
-# The port of the gateway is the port of the overlay: the proof does not
-# publish it somewhere else, because the binding of that port is one of the
-# things the proof is about.
-GATEWAY_PORT = 8081
-CONTROLLER_PORT = 18090
-LITELLM_PORT = 14010
-STUB_PORT = 19099
+# The ports inside the containers are the ports of the deployment, and they
+# do not change: the proof publishes them on the ports of the host that
+# Docker assigns, so two proofs of the overlay can run at the same time
+# without fighting for a port. The binding of the published port is still
+# one of the things the proof is about: the ports of the host are read from
+# Docker after the run, and the binding of the ports of the deployment is
+# read from the files of the deployment.
+GATEWAY_SERVICE_PORT = 8080
+CONTROLLER_SERVICE_PORT = 8080
+LITELLM_SERVICE_PORT = 4000
 STUB_SERVICE_PORT = 8099
 # The image of the double of the provider. It is a python of the same shape
 # as the one of the spike, so the proof pulls nothing that the deployment
@@ -89,8 +94,50 @@ def wait_for(url, timeout=180):
     return False
 
 
-def gateway_url():
-    return "http://127.0.0.1:%d" % GATEWAY_PORT
+def reserve_ports(count):
+    """Reserve the ports of the host the run publishes on.
+
+    The ports are free right now, and they are reserved together, so two
+    ports of the same run are never the same port. The run keeps them for
+    its whole life: a service that is stopped and started again comes back
+    on the same port of the host, and the proof keeps talking to it.
+    """
+    socks = []
+    ports = []
+    try:
+        for _ in range(count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            ports.append(sock.getsockname()[1])
+            socks.append(sock)
+    finally:
+        for sock in socks:
+            sock.close()
+    return ports
+
+
+def published_ports(paths):
+    """The published ports of the deployment, as its own files name them.
+
+    The proof reads the ports of the deployment from the files of the
+    deployment: the binding of a published port is a property of the
+    configuration, and the proof of the overlay says so even when the run
+    of the proof publishes its own ports somewhere else.
+    """
+    found = []
+    for path in paths:
+        try:
+            with open(path) as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for match in re.finditer(r'^\s*-\s*"([0-9a-zA-Z_.:\[\]-]+):(\d+):(\d+)"\s*$',
+                                 text, re.MULTILINE):
+            found.append({"file": os.path.basename(path),
+                          "host_ip": match.group(1),
+                          "host_port": int(match.group(2)),
+                          "container_port": int(match.group(3))})
+    return found
 
 
 def classify_baseline(status, body):
@@ -134,6 +181,20 @@ class Proof:
         self.token = "overlay-token-%s" % secrets.token_hex(12)
         self.master_key = "sk-litellm-overlay-%s" % secrets.token_hex(12)
         self.override = os.path.join(self.work, "overlay-proof.yaml")
+        # The ports of the host the run publishes on. They are read from
+        # Docker after the project is up, so a proof that runs next to
+        # another one never fights for a port.
+        self.ports = {}
+        self.cleaned = False
+        # The ports of the host the run publishes on. They are free right
+        # now and they belong to the run for its whole life.
+        reserved = reserve_ports(4)
+        self.host_ports = {
+            "bifrost": reserved[0],
+            "quota-controller": reserved[1],
+            "litellm": reserved[2],
+            "upstream": reserved[3],
+        }
 
     # The verdict of the proof. Every condition of the gate is a check, and
     # a check that does not hold fails the report and the run.
@@ -141,6 +202,32 @@ class Proof:
         self.checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:200]})
         print("%-58s %s %s" % (name, "ok" if ok else "FAILED", str(detail)[:120]), flush=True)
         return bool(ok)
+
+    def published_port(self, service, container_port):
+        """The port of the host the service is published on.
+
+        The port is read from Docker and not from the configuration of the
+        run: Docker is the one that assigns it, and the proof uses the
+        port it really got.
+        """
+        result = subprocess.run(self.compose("port", service, str(container_port)),
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            return 0
+        for line in result.stdout.splitlines():
+            value = line.strip().rsplit(":", 1)[-1]
+            try:
+                return int(value)
+            except ValueError:
+                continue
+        return 0
+
+    def service_url(self, service, path=""):
+        """The address of a service of the run on the loopback of the host."""
+        return "http://127.0.0.1:%d%s" % (self.ports.get(service, 0), path)
+
+    def gateway_url(self):
+        return self.service_url("bifrost")
 
     def compose(self, *args):
         return ["docker", "compose", "-p", self.project,
@@ -217,7 +304,7 @@ class Proof:
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
     def stub_state(self):
-        status, body = http("GET", "http://127.0.0.1:%d/state" % STUB_PORT, timeout=10)
+        status, body = http("GET", self.service_url("upstream", "/state"), timeout=10)
         if status != 200:
             return {}
         try:
@@ -226,10 +313,10 @@ class Proof:
             return {}
 
     def reset_stub(self):
-        http("POST", "http://127.0.0.1:%d/reset" % STUB_PORT, {}, timeout=10)
+        http("POST", self.service_url("upstream", "/reset"), {}, timeout=10)
 
     def stub_behavior(self, mode):
-        http("POST", "http://127.0.0.1:%d/control" % STUB_PORT,
+        http("POST", self.service_url("upstream", "/control"),
              {"instance": "a", "mode": mode}, timeout=10)
 
     def environment(self):
@@ -286,12 +373,14 @@ class Proof:
 services:
   bifrost:
     image: %s
+    ports: !override
+      - "127.0.0.1:%d:%d"
     volumes:
       - bifrost-data:/app/data
       - %s:/app/data/config.json:ro
   quota-controller:
     ports: !override
-      - "127.0.0.1:%d:8080"
+      - "127.0.0.1:%d:%d"
     volumes:
       - controller-db:/var/lib/quota-router
       - %s:/etc/quota-router/config.yaml:ro
@@ -300,7 +389,7 @@ services:
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
   litellm:
     ports: !override
-      - "127.0.0.1:%d:4000"
+      - "127.0.0.1:%d:%d"
     env_file: !override
       - %s
     volumes:
@@ -319,15 +408,15 @@ services:
     environment:
       STUB_PORT: "%d"
       STUB_HOST: "0.0.0.0"
-""" % (self.image, gateway_config,
-       CONTROLLER_PORT, CONTROLLER_CONFIG,
-       LITELLM_PORT, env_file,
+""" % (self.image, self.host_ports["bifrost"], GATEWAY_SERVICE_PORT, gateway_config,
+       self.host_ports["quota-controller"], CONTROLLER_SERVICE_PORT, CONTROLLER_CONFIG,
+       self.host_ports["litellm"], LITELLM_SERVICE_PORT, env_file,
        litellm_config,
        os.path.join(DEPLOY, "custom_callbacks.py"),
        os.path.join(plugin, "alias_slice_plugin.py"),
        os.path.join(plugin, "alias_slice_policy.py"),
        STUB_IMAGE,
-       STUB_PORT, STUB_SERVICE_PORT,
+       self.host_ports["upstream"], STUB_SERVICE_PORT,
        STUB, STUB_SERVICE_PORT))
 
     def ask_decision(self, session):
@@ -337,7 +426,7 @@ services:
         """
         payload = {"version": 1, "session_id": session, "capabilities": {},
                    "override": {"model_alias": ALIAS}}
-        status, body = http("POST", "http://127.0.0.1:%d/v1/routing/select" % CONTROLLER_PORT,
+        status, body = http("POST", self.service_url("quota-controller", "/v1/routing/select"),
                             payload, {"authorization": "Bearer " + self.token}, timeout=30)
         if status != 200:
             return ""
@@ -350,7 +439,7 @@ services:
 
     def usage_rows(self, decision):
         """The rows of the Controller for one decision."""
-        status, body = http("GET", "http://127.0.0.1:%d/v1/usage" % CONTROLLER_PORT,
+        status, body = http("GET", self.service_url("quota-controller", "/v1/usage"),
                             None, {"authorization": "Bearer " + self.token}, timeout=30)
         if status != 200:
             return {"rows": 0, "attempts": [], "outcomes": []}
@@ -364,7 +453,7 @@ services:
     def managed_request(self, decision, session, timeout=60):
         payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
                    "max_tokens": 8}
-        return http("POST", gateway_url() + "/v1/chat/completions", payload,
+        return http("POST", self.gateway_url() + "/v1/chat/completions", payload,
                     {"x-bf-vk": self.virtual_key, "x-qr-did": decision, "x-qr-sid": session},
                     timeout=timeout)
 
@@ -426,25 +515,81 @@ services:
         return bindings
 
     def cleanup(self):
+        """Remove the resources of the run, and nothing else.
+
+        The cleanup runs whatever the run did: an error in the files, in
+        the start of the project or in a check of the proof leaves the same
+        resources behind as a run that passed. The project of the run has a
+        name of its own, so the cleanup never touches the resources of
+        another run.
+        """
+        if self.cleaned:
+            return
+        self.cleaned = True
         if os.environ.get("OVERLAY_KEEP"):
             print("the project %s is kept for the inspection of the run" % self.project, flush=True)
             return
+        # The containers of the project go away first: a container that is
+        # still running keeps its volume and its ports.
         subprocess.run(self.compose("down", "-v", "--remove-orphans"), capture_output=True, text=True,
                        env=self.environment())
+        # A container that survived the stop of the project is removed by its
+        # name, and only by its name: the resources of another run are not
+        # touched.
+        leftovers = subprocess.run(
+            ["docker", "ps", "-aq", "--filter",
+             "label=com.docker.compose.project=%s" % self.project],
+            capture_output=True, text=True)
+        names = [line.strip() for line in leftovers.stdout.splitlines() if line.strip()]
+        if names:
+            subprocess.run(["docker", "rm", "-f"] + names,
+                           capture_output=True, text=True)
         shutil.rmtree(self.work, ignore_errors=True)
+
+    def read_ports(self):
+        """The ports of the host the services of the run are published on.
+
+        The ports are the ones Docker assigned: the proof does not guess a
+        port and does not fight for one with another run of the proof.
+        """
+        self.ports = {
+            "bifrost": self.published_port("bifrost", GATEWAY_SERVICE_PORT),
+            "quota-controller": self.published_port("quota-controller", CONTROLLER_SERVICE_PORT),
+            "litellm": self.published_port("litellm", LITELLM_SERVICE_PORT),
+            "upstream": self.published_port("upstream", STUB_SERVICE_PORT),
+        }
+        return self.ports
+
+    def ports_match(self):
+        """The ports of the host are the ones the run asked for.
+
+        The proof asks for the ports of the host it reserved, and it reads
+        the ports Docker published. The two are the same, and a proof that
+        talks to another port talks to another run.
+        """
+        return self.ports == self.host_ports
 
     def run(self):
         self.write_files()
         self.compose_run("build", "quota-controller")
         self.compose_run("up", "-d")
+        ports = self.read_ports()
+        self.check("overlay: the run publishes the ports of the host",
+                   all(ports.values()), "%s" % ports)
+        if not all(ports.values()):
+            return False
+        self.check("overlay: the run publishes the ports it reserved",
+                   self.ports_match(), "%s of %s" % (self.ports, self.host_ports))
+        if not self.ports_match():
+            return False
 
-        controller = "http://127.0.0.1:%d" % CONTROLLER_PORT
-        litellm = "http://127.0.0.1:%d" % LITELLM_PORT
+        controller = self.service_url("quota-controller")
+        litellm = self.service_url("litellm")
 
         self.check("overlay: the controller becomes healthy",
                    wait_for(controller + "/health"), controller + "/health")
         self.check("overlay: the gateway becomes healthy",
-                   wait_for(gateway_url() + "/health"), gateway_url() + "/health")
+                   wait_for(self.gateway_url() + "/health"), self.gateway_url() + "/health")
         self.check("overlay: the baseline becomes healthy",
                    wait_for(litellm + "/health/liveliness"), litellm + "/health/liveliness")
         health = self.wait_for_health("bifrost")
@@ -460,7 +605,7 @@ services:
         # The authentication is the boundary of the inference endpoint: a
         # caller without the virtual key is refused and reaches no provider.
         self.reset_stub()
-        status, _ = http("POST", gateway_url() + "/v1/chat/completions",
+        status, _ = http("POST", self.gateway_url() + "/v1/chat/completions",
                          {"model": MODEL, "messages": [{"role": "user", "content": "ping"}]}, timeout=30)
         self.check("overlay: a caller without the virtual key is refused", status == 401,
                    "status %d" % status)
@@ -501,6 +646,19 @@ services:
         self.check("overlay: the spool drains after the managed request",
                    spool.get("healthy") is True and spool.get("pending") == 0,
                    "pending %r healthy %r" % (spool.get("pending"), spool.get("healthy")))
+
+        # The published ports of the deployment itself are bound to the
+        # loopback of the host. The proof reads them from the files of the
+        # deployment: the run of the proof publishes its own ports
+        # somewhere else, and the security of the deployment is a property
+        # of the configuration, not of the run of the proof.
+        published = published_ports([COMPOSE_FILE, OVERLAY_FILE])
+        self.check("overlay: the deployment publishes its ports", bool(published),
+                   "%s" % published)
+        self.check("overlay: every published port of the deployment is bound to the loopback",
+                   bool(published) and all(entry["host_ip"] in ("127.0.0.1", "::1")
+                                           for entry in published),
+                   "%s" % published)
 
         # The port of the gateway is published on the loopback of the host.
         # The network of the deployment is not an isolation boundary: the
@@ -558,17 +716,17 @@ services:
         # The rollback: the gateway goes away. The Controller comes back and
         # stays healthy, and the baseline of the deployment answers again.
         self.compose_run("stop", "bifrost")
-        status, _ = http("GET", gateway_url() + "/health", timeout=10)
+        status, _ = http("GET", self.gateway_url() + "/health", timeout=10)
         self.check("rollback: the gateway is gone after the stop", status == 0, "status %d" % status)
         self.compose_run("up", "-d", "quota-controller")
         self.check("rollback: the controller answers after the stop",
-                   wait_for("http://127.0.0.1:%d/health" % CONTROLLER_PORT),
+                   wait_for(self.service_url("quota-controller", "/health")),
                    "the health of the controller")
-        status, _ = http("GET", "http://127.0.0.1:%d/health/liveliness" % LITELLM_PORT, timeout=30)
+        status, _ = http("GET", self.service_url("litellm", "/health/liveliness"), timeout=30)
         self.check("rollback: the baseline answers after the stop", status == 200, "status %d" % status)
 
         baseline_decision = self.ask_decision("overlay-rollback")
-        status, body = http("POST", "http://127.0.0.1:%d/v1/chat/completions" % LITELLM_PORT,
+        status, body = http("POST", self.service_url("litellm", "/v1/chat/completions"),
                             {"model": ALIAS, "messages": [{"role": "user", "content": "ping"}],
                              "metadata": {"decision_id": baseline_decision, "session_id": "overlay-rollback"}},
                             {"authorization": "Bearer " + self.master_key}, timeout=60)
@@ -588,13 +746,20 @@ services:
         # the Controller exactly once.
         self.compose_run("up", "-d", "bifrost")
         self.check("rollback: the gateway starts again",
-                   wait_for(gateway_url() + "/health"), "the health of the gateway")
+                   wait_for(self.gateway_url() + "/health"), "the health of the gateway")
         rows = {"rows": 0, "attempts": [], "outcomes": []}
         deadline = time.time() + 120
         while time.time() < deadline and rows.get("rows") != 1:
             time.sleep(2)
             rows = self.usage_rows(decision)
         self.check("rollback: the recovered event reaches the controller", rows.get("rows") == 1,
+                   "%s" % rows)
+        # The event of the attempt is delivered once: the recovery of the
+        # volume does not repeat a delivery, and the row carries the
+        # request of the attempt it belongs to.
+        requests = rows.get("requests") or []
+        self.check("rollback: the recovered event is delivered exactly once",
+                   len(requests) == 1 and len(set(requests)) == 1,
                    "%s" % rows)
         spool = self.wait_for_spool()
         self.check("rollback: the spool drains after the recovery",
@@ -630,8 +795,21 @@ def main():
     parser.add_argument("--report", default="", help="where the report is written")
     args = parser.parse_args()
     proof = Proof(args.image, args.report)
+
+    def on_signal(number, _frame):
+        # A proof that is killed leaves nothing behind: the resources of
+        # the run are removed before the proof leaves.
+        proof.cleanup()
+        os.kill(os.getpid(), number)
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, on_signal)
     try:
         ok = proof.run()
+    except Exception as error:  # noqa: BLE001 - the report records the failure
+        proof.check("overlay: the proof ran to the end", False,
+                    "%s: %s" % (type(error).__name__, error))
+        ok = False
     finally:
         proof.cleanup()
         report = write_report(args.report, args.image, proof.checks)

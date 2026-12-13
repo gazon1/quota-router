@@ -721,7 +721,8 @@ func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
 		compared := ""
 		uploaded := map[string]bool{}
 		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "jq -S '.summary'") {
+			if strings.Contains(step.Run, "compare-report.py") ||
+				strings.Contains(step.Run, "jq -S '.summary'") {
 				compared += step.Run
 			}
 			if strings.Contains(step.Uses, "upload-artifact") {
@@ -741,6 +742,80 @@ func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
 				"the job %q does not upload %s as an artifact of the run", name, report)
 		}
 	}
+}
+
+// The three proofs of the workflow are three facts and not one: the image
+// of the build of the run, the digest the deployment pins and the digest
+// the registry serves for the build of the run. A proof of the build of a
+// pull request says nothing about the artifact the deployment runs, and the
+// workflow says so in the names of its steps.
+func TestImageWorkflowProvesTheBuildAndThePinnedDigestApart(t *testing.T) {
+	document := readImageWorkflow(t)
+	build := document.Jobs["build"]
+	buildProof := ""
+	pinnedProof := ""
+	for _, step := range build.Steps {
+		if !strings.Contains(step.Run, "check-image.sh") {
+			continue
+		}
+		if strings.Contains(step.Run, "bifrost-image:ci") {
+			buildProof = step.Run
+		}
+		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
+			pinnedProof = step.Run
+		}
+	}
+	require.NotEmpty(t, buildProof,
+		"the build does not prove the image it built")
+	require.NotEmpty(t, pinnedProof,
+		"the build does not prove the digest the deployment pins")
+	assert.NotContains(t, pinnedProof, "bifrost-image:ci",
+		"the proof of the pinned digest runs against the build of the run")
+
+	// The overlay of the build job runs against the pinned digest: the
+	// evidence of the overlay belongs to the artifact the deployment runs.
+	overlay := ""
+	for _, step := range build.Steps {
+		if strings.Contains(step.Run, "overlay-check.py") {
+			overlay = step.Run
+		}
+	}
+	require.NotEmpty(t, overlay, "the build does not prove the overlay")
+	assert.Contains(t, overlay, "deploy/bifrost-image.env",
+		"the proof of the overlay does not run against the pinned digest")
+
+	// The publication proves the digest of its own build before the pin is
+	// written: the two are different facts and the workflow keeps them
+	// apart.
+	publish := document.Jobs["publish"]
+	published := ""
+	for _, step := range publish.Steps {
+		if strings.Contains(step.Run, "check-image.sh") &&
+			strings.Contains(step.Run, "steps.digest.outputs.image") {
+			published = step.Run
+		}
+	}
+	require.NotEmpty(t, published,
+		"the publication does not prove the digest of its own build")
+}
+
+// The comparison of a report with the committed evidence is strict: a
+// report that failed never passes it, a check that is missing is a failure
+// and a check that the fixture does not know is a failure too. The script
+// of the comparison is the one of the repository, and it never writes the
+// fixture.
+func TestTheComparisonOfTheReportsIsStrict(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("bifrost-spike", "compare-report.py"))
+	require.NoError(t, err, "read the comparison of the reports")
+	comparison := string(raw)
+	assert.Contains(t, comparison, "is not a passed proof",
+		"the comparison lets a failed report pass")
+	assert.Contains(t, comparison, "is missing from the report",
+		"the comparison lets a missing check pass")
+	assert.Contains(t, comparison, "is not in the fixture",
+		"the comparison lets an unknown check pass")
+	assert.NotContains(t, comparison, "open(sys.argv[2], ",
+		"the comparison writes the fixture it compares with")
 }
 
 // The overlay of the deployment is proved in CI: the proof of the image is

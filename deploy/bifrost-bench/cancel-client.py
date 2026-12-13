@@ -8,8 +8,9 @@ is kept: the client prints the status, the number of bytes it had received and
 the moment of the first event of the stream.
 
 The two modes are proofs of two different facts:
-  early: the caller closes the connection before the first event of the
-         stream reaches it;
+  early: the caller closes the connection without reading a single byte of
+         the answer, after the gateway has answered that the stream has
+         begun;
   mid:   the caller reads the first event of the stream and only then closes
          the connection with a reset.
 
@@ -44,8 +45,11 @@ MODES = ("early", "mid")
 MODEL = "stub-account-a/alias-name"
 # The deadline of the whole answer of the gateway.
 STREAM_DEADLINE = 15.0
-# The moment the early client goes away: before the answer of the gateway.
-EARLY_MOMENT = 0.05
+# The deadline of the status line of the answer of the gateway. The early
+# client waits for it: the answer that says the stream has begun is the
+# proof that the request was dispatched, and a client that closes the
+# connection before it has been dispatched cancels nothing.
+HEAD_DEADLINE = 15.0
 
 
 class ProtocolError(Exception):
@@ -255,6 +259,24 @@ def peek_status(sock):
     return None
 
 
+def wait_for_status(sock, deadline):
+    """The status of the answer of the gateway, waited for and not read.
+
+    The status line is looked at, never taken: the caller of the early mode
+    goes away without reading a single byte of the answer. The wait is
+    bounded: a gateway that says nothing is a gateway that has no stream to
+    cancel, and the proof of the cancellation says so on the side of the
+    provider.
+    """
+    while True:
+        status = peek_status(sock)
+        if status is not None:
+            return status
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.005)
+
+
 def reset(sock):
     """Kill the connection with a reset: the abrupt end of a caller."""
     try:
@@ -315,9 +337,13 @@ def run(url, decision, session, mode, model=MODEL):
         sock.settimeout(0.2)
         if mode == "early":
             # The caller goes away without reading the answer: the proof is
-            # that no event of the stream reached the caller at all.
-            time.sleep(EARLY_MOMENT)
-            status = peek_status(sock) or 0
+            # that no event of the stream reached the caller at all. The
+            # caller waits for the status line of the answer - the answer
+            # that says the stream has begun - and closes the connection
+            # without reading a byte of it. A fixed sleep would close the
+            # connection before the gateway has dispatched the request, and
+            # the cancellation would then measure nothing.
+            status = wait_for_status(sock, started + HEAD_DEADLINE) or 0
             if status and not 200 <= status < 300:
                 raise ProtocolError("the gateway answered %s" % status)
             cancelled = True

@@ -143,7 +143,7 @@ jobs:
           tags: bifrost-image:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: The image passes the checks
+      - name: The image of this build passes the proof
         # The build itself runs the tests of the embedded hook, so a hook
         # that does not compile or does not pass fails the build. The script
         # proves the rest of what the image promises: a static binary, the
@@ -152,18 +152,34 @@ jobs:
         # requests, the bounded shutdown and the cancellation. The script is
         # the single entry point of the proof, and the same script proves the
         # published digest, so the two paths cannot drift apart.
+        #
+        # This proof is the proof of the build of this run and of nothing
+        # else: it says nothing about the artifact the deployment runs.
         run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json cancellation-report.json
+      - name: The published digest of the deployment passes the proof
+        # The digest the deployment pins is proved on its own. The proof of
+        # the build of this run says nothing about the artifact the
+        # deployment runs, and the proof of the pinned digest says nothing
+        # about the build of this run: the two are separate facts and the
+        # workflow proves them apart.
+        run: |
+          set -eu
+          image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
+          test -n "$image"
+          bash deploy/bifrost-spike/check-image.sh "$image" pinned-e2e-report.json pinned-cancellation-report.json
       - name: The reports of this run match the committed evidence
         # The committed fixture must describe the results this run produced.
         # A stale fixture is a failure, not a proof, and CI never rewrites
-        # it. Only the summary of a report is compared: it holds the checks
-        # and their verdict, and not the ports and the moments of the run.
+        # it. The comparison is strict: every check of the fixture must be
+        # in the report, a check of the report that the fixture does not
+        # know is an error too, and a report that failed never passes the
+        # comparison.
         run: |
           set -eu
-          jq -S '.summary' e2e-report.json > /tmp/e2e-summary.json
-          diff -u docs/fixtures/bifrost/e2e-image-summary.json /tmp/e2e-summary.json
-          jq -S '.summary' cancellation-report.json > /tmp/cancellation-summary.json
-          diff -u docs/fixtures/bifrost/cancellation-summary.json /tmp/cancellation-summary.json
+          python3 deploy/bifrost-spike/compare-report.py e2e-report.json docs/fixtures/bifrost/e2e-image-summary.json
+          python3 deploy/bifrost-spike/compare-report.py cancellation-report.json docs/fixtures/bifrost/cancellation-summary.json
+          python3 deploy/bifrost-spike/compare-report.py pinned-e2e-report.json docs/fixtures/bifrost/e2e-image-summary.json
+          python3 deploy/bifrost-spike/compare-report.py pinned-cancellation-report.json docs/fixtures/bifrost/cancellation-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-e2e-report
@@ -173,6 +189,16 @@ jobs:
         with:
           name: bifrost-cancellation-report
           path: cancellation-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-pinned-e2e-report
+          path: pinned-e2e-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-pinned-cancellation-report
+          path: pinned-cancellation-report.json
           if-no-files-found: error
       - name: The overlay of the deployment passes the proof
         # The overlay is proved against the pinned digest of the deployment
@@ -185,10 +211,11 @@ jobs:
           test -n "$image"
           python3 deploy/bifrost-rollout/overlay-check.py "$image" --report overlay-report.json
       - name: The report of the overlay matches the committed evidence
+        # The comparison is strict, and the fixture is never written by the
+        # run: a change of the fixture is a change of the repository.
         run: |
           set -eu
-          jq -S '.summary' overlay-report.json > /tmp/overlay-summary.json
-          diff -u docs/fixtures/bifrost/overlay-summary.json /tmp/overlay-summary.json
+          python3 deploy/bifrost-spike/compare-report.py overlay-report.json docs/fixtures/bifrost/overlay-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-overlay-report
@@ -309,12 +336,14 @@ jobs:
         # written only after this proof passed for this digest.
         run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json cancellation-report.json
       - name: The reports of the published digest match the committed evidence
+        # The comparison is strict: every check of the fixture must be in
+        # the report, a check that the fixture does not know is an error and
+        # a report that failed never passes the comparison. The fixture is
+        # never written by the run.
         run: |
           set -eu
-          jq -S '.summary' e2e-report.json > /tmp/e2e-summary.json
-          diff -u docs/fixtures/bifrost/e2e-image-summary.json /tmp/e2e-summary.json
-          jq -S '.summary' cancellation-report.json > /tmp/cancellation-summary.json
-          diff -u docs/fixtures/bifrost/cancellation-summary.json /tmp/cancellation-summary.json
+          python3 deploy/bifrost-spike/compare-report.py e2e-report.json docs/fixtures/bifrost/e2e-image-summary.json
+          python3 deploy/bifrost-spike/compare-report.py cancellation-report.json docs/fixtures/bifrost/cancellation-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report
@@ -333,10 +362,13 @@ jobs:
           set -eu
           python3 deploy/bifrost-rollout/overlay-check.py "${{ steps.digest.outputs.image }}" --report overlay-report.json
       - name: The report of the overlay matches the committed evidence
+        # The comparison is strict: every check of the fixture must be in
+        # the report, a check that the fixture does not know is an error and
+        # a report that failed never passes the comparison. The fixture is
+        # never written by the run.
         run: |
           set -eu
-          jq -S '.summary' overlay-report.json > /tmp/overlay-summary.json
-          diff -u docs/fixtures/bifrost/overlay-summary.json /tmp/overlay-summary.json
+          python3 deploy/bifrost-spike/compare-report.py overlay-report.json docs/fixtures/bifrost/overlay-summary.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-overlay-report

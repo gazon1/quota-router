@@ -46,14 +46,29 @@ fi
 # The UI is served by the gateway: the root of the gateway answers with the
 # built dashboard and the health check answers.
 container="bifrost-image-check-$$"
-docker run -d --name "$container" --network host -e APP_PORT=18099 "$image" >/dev/null
+# The port of the host is a port that is free right now: two proofs of the
+# image can run at the same time without fighting for a port.
+port=$(python3 -c 'import socket
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+print(sock.getsockname()[1])
+sock.close()')
+docker run -d --name "$container" --network host -e APP_PORT="$port" "$image" >/dev/null
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+ready=0
 for _ in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:18099/health >/dev/null 2>&1; then break; fi
+  if curl -fsS --max-time 5 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
   sleep 2
 done
-curl -fsS http://127.0.0.1:18099/health
-curl -fsS http://127.0.0.1:18099/ | grep -qi '<html\|<!doctype html'
+if [ "$ready" -ne 1 ]; then
+  echo "the gateway of the image did not become healthy" >&2
+  exit 1
+fi
+curl -fsS "http://127.0.0.1:$port/health"
+curl -fsS "http://127.0.0.1:$port/" | grep -qi '<html\|<!doctype html'
 docker rm -f "$container" >/dev/null
 trap - EXIT
 

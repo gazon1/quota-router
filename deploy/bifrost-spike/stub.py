@@ -4,6 +4,12 @@
 Each upstream instance has its own path (/a, /b), credential and recorded call
 list. The controller returns instance-qualified deployment identities. Only
 routing metadata and call counts are recorded; prompts are never stored.
+
+The double is also the barrier of the proofs that need a stream to be in
+flight at a known moment: an instance in the mode "hold" keeps its streams
+open at a barrier after the first event, until the proof releases them. The
+proof of the shutdown uses it to stop the gateway while a stream is really
+open, instead of hoping that it is.
 """
 import json
 import os
@@ -13,6 +19,14 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
+# The barrier of the held streams. A stream of a held instance waits on it
+# after its first event, and the state of the double says how many streams
+# wait there, so the proof can wait for the barrier instead of sleeping.
+HOLD_CONDITION = threading.Condition()
+HOLDS = {"a": False, "b": False}
+# The longest a stream waits at the barrier. A proof that dies leaves no
+# stream of the double waiting forever.
+HOLD_TIMEOUT = 300
 STATE = {
     "calls": [],
     "controller": [],
@@ -21,6 +35,8 @@ STATE = {
     "consumed": {},
     "disconnects": 0,
     "complete": 0,
+    "open_streams": 0,
+    "held": 0,
     "usage": [],
     "usage_status": 0,
     "behavior": {
@@ -28,6 +44,39 @@ STATE = {
         "b": {"status": 0, "mode": "ok"},
     },
 }
+
+# The headers that carry the identity of the request at the provider. The
+# proof of the concurrency needs to tell which dispatch belongs to which
+# request of the burst, and the identity of the request is the only thing
+# the provider sees of it.
+IDENTITY_HEADERS = ("x-request-id", "request-id", "x-bf-request-id", "x-requestid")
+
+
+def hold_streams(instance, hold):
+    """Hold the streams of an instance at the barrier, or let them go."""
+    with HOLD_CONDITION:
+        HOLDS[instance] = hold
+        HOLD_CONDITION.notify_all()
+
+
+def release_streams():
+    """Release every stream that waits at the barrier."""
+    with HOLD_CONDITION:
+        for instance in HOLDS:
+            HOLDS[instance] = False
+        HOLD_CONDITION.notify_all()
+
+
+def wait_for_release(instance, timeout):
+    """Wait at the barrier. False when the wait ran out of time."""
+    deadline = time.time() + timeout
+    with HOLD_CONDITION:
+        while HOLDS.get(instance):
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            HOLD_CONDITION.wait(remaining)
+    return True
 
 
 def decision_for(decision_id, session_id):
@@ -127,6 +176,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == "/health":
+            # The readiness of the double. A proof waits for this endpoint
+            # instead of sleeping for a moment and hoping that the double
+            # is up.
+            self._json(200, {"ok": True})
+            return
         if self.path == "/state":
             with LOCK:
                 data = json.dumps(STATE).encode()
@@ -159,9 +214,18 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["consumed"].clear()
                 STATE["disconnects"] = 0
                 STATE["complete"] = 0
+                STATE["open_streams"] = 0
+                STATE["held"] = 0
                 STATE["usage"].clear()
                 STATE["usage_status"] = 0
                 STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
+            release_streams()
+            self._json(200, {"ok": True})
+            return
+        if self.path == "/release":
+            # The proof releases the streams that wait at the barrier.
+            self._body()
+            release_streams()
             self._json(200, {"ok": True})
             return
         if self.path == "/control":
@@ -182,7 +246,12 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["behavior"][instance] = {
                     "status": int(control.get("status", 0)),
                     "mode": control.get("mode", "ok"),
+                    "after": int(control.get("after", 1) or 1),
                 }
+            # A held instance keeps its streams at the barrier after the
+            # first event, so a proof can stop the gateway while a stream is
+            # really in flight.
+            hold_streams(instance, control.get("mode") == "hold")
             self._json(200, {"ok": True, "behavior": STATE["behavior"]})
             return
 
@@ -232,6 +301,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
         auth = self.headers.get("Authorization", "")
+        identity = ""
+        for name in IDENTITY_HEADERS:
+            value = self.headers.get(name)
+            if value:
+                identity = value[:64]
+                break
         with LOCK:
             STATE["calls"].append({
                 "instance": instance,
@@ -239,6 +314,8 @@ class Handler(BaseHTTPRequestHandler):
                 "model": request.get("model"),
                 "stream": bool(request.get("stream")),
                 "auth": auth[:32],
+                "request_id": identity,
+                "header_names": sorted(name.lower() for name in self.headers.keys()),
                 "fallbacks": request.get("fallbacks"),
             })
             behavior = dict(STATE["behavior"].get(instance, {"status": 0, "mode": "ok"}))
@@ -256,6 +333,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             limit = 3 if behavior["mode"] in ("stream_error", "partial") else 40
+            held = behavior["mode"] == "hold"
+            # The barrier of a held instance waits after the event the
+            # proof names: a proof that stops the gateway in the middle of
+            # a stream holds it at the moment it needs.
+            hold_after = max(1, int(behavior.get("after", 1) or 1))
+            with LOCK:
+                STATE["open_streams"] += 1
             try:
                 for index in range(limit):
                     payload = json.dumps({
@@ -268,6 +352,17 @@ class Handler(BaseHTTPRequestHandler):
                     chunk = ("data: " + payload + "\n\n").encode()
                     self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
                     self.wfile.flush()
+                    if held and index == hold_after - 1:
+                        # The barrier: the stream is open and cannot finish
+                        # until the proof releases it, so the proof can stop
+                        # the gateway while the stream is really in flight.
+                        with LOCK:
+                            STATE["held"] += 1
+                        try:
+                            wait_for_release(instance, HOLD_TIMEOUT)
+                        finally:
+                            with LOCK:
+                                STATE["held"] -= 1
                     time.sleep(0.05)
                 if behavior["mode"] in ("stream_error", "partial"):
                     self.close_connection = True
@@ -284,6 +379,9 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 with LOCK:
                     STATE["disconnects"] += 1
+            finally:
+                with LOCK:
+                    STATE["open_streams"] -= 1
             return
 
         self._json(200, {

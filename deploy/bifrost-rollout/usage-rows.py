@@ -25,6 +25,11 @@ def main():
         "rows": len(rows),
         "attempts": sorted({str(row.get("attempt")) for row in rows}),
         "outcomes": sorted({str(row.get("outcome")) for row in rows}),
+        # The identity of the request of every row: a delivery that is
+        # made twice has two rows with the same request, and a delivery
+        # that belongs to another request has a request that is not the
+        # one of the attempt.
+        "requests": sorted({str(row.get("request_id")) for row in rows}),
     }))
 
 
