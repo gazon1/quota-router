@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -797,12 +798,25 @@ func TestRepeatedHookUsesOneAdmission(t *testing.T) {
 	if err := plugin.PreRequestHook(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if admissions.Load() != 1 {
-		t.Fatalf("admissions = %d, want 1", admissions.Load())
+	// The admission of the attempt happens right before the dispatch, so the
+	// repeated hook of the request did not charge the budget yet.
+	if admissions.Load() != 0 {
+		t.Fatalf("admissions = %d, want 0 before the dispatch", admissions.Load())
 	}
 	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
 	if err != nil || shortCircuit != nil {
 		t.Fatalf("request was not admitted: %v", shortCircuit)
+	}
+	if admissions.Load() != 1 {
+		t.Fatalf("admissions = %d, want 1", admissions.Load())
+	}
+	// A second attempt of the same request is refused: one decision never
+	// spends two admissions.
+	if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit == nil {
+		t.Fatalf("the second attempt was not refused: %v (%v)", err, shortCircuit)
+	}
+	if admissions.Load() != 1 {
+		t.Fatalf("admissions = %d, want 1: the second attempt must not be admitted", admissions.Load())
 	}
 	// The hook itself does not dispatch; the count proves only that the
 	// repeated hook did not create a second admission.
@@ -813,71 +827,74 @@ func TestRepeatedHookUsesOneAdmission(t *testing.T) {
 
 // The admission attempt identity is the same identity that reaches the usage
 // event, so a charged slot can be reconciled with its observation.
+//
+// The proof is the production path: a real request through the real gateway,
+// the durable spool of the events and the background flusher that delivers
+// them. A plugin without a spool would send the event straight to the
+// Controller and would prove nothing about the reservation, the arming and
+// the commit of an attempt.
 func TestAdmissionAttemptIDMatchesUsageEvent(t *testing.T) {
+	spool := t.TempDir()
+
 	var upstreamCalls atomic.Int32
-	var admissionIDs []string
-	var usageIDs []string
-	var mu sync.Mutex
+	// The provider is called after the reservation and the arming of the
+	// attempt, so the spool holds an armed reservation while the request is
+	// in flight.
+	var dispatchState string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstreamCalls.Add(1)
+		dispatchState = reservationStateOf(t, spool)
 		w.Header().Set("content-type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}`))
 	}))
 	defer upstream.Close()
 
-	usage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		mu.Lock()
-		if v, ok := payload["attempt_id"].(string); ok {
-			usageIDs = append(usageIDs, v)
-		}
-		mu.Unlock()
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer usage.Close()
-
+	var mu sync.Mutex
+	var admissionIDs []string
+	// The Controller is asked to charge the attempt after the reservation of
+	// the attempt is on the disk: the attempt is recorded before it is
+	// charged.
+	var admissionState string
+	delivered := make(chan map[string]any, 8)
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume") {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
 			answerConsumption(w, r, "openai/gpt-4o")
-			return
-		}
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit") {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
 			var body struct {
 				AttemptID string `json:"attempt_id"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			admissionState = reservationStateOf(t, spool)
 			mu.Lock()
 			admissionIDs = append(admissionIDs, body.AttemptID)
 			mu.Unlock()
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": "2026-12-12T00:00:00Z"})
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/") {
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
 			w.Header().Set("content-type", "application/json")
 			_ = json.NewEncoder(w).Encode(decisionDoc{
 				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
 				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
 			})
-			return
+		case r.URL.Path == "/v1/usage":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			delivered <- payload
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer controller.Close()
 
-	plugin := &Plugin{
-		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
-			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
-			UsageURL: usage.URL, AllowUnauthenticatedUsage: true,
-		},
-		client: controller.Client(),
-	}
-
+	// The plugin is built the production way: the durable spool is opened and
+	// the background flusher is started, so the event of the attempt is
+	// spooled by the callback of the request and delivered by the flusher.
+	gateway := newGatewayWithSpool(t, spool, controller.URL, controller.URL+"/v1/usage")
 	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account:    &gatewayAccount{baseURL: upstream.URL},
-		LLMPlugins: []schemas.LLMPlugin{plugin},
+		LLMPlugins: []schemas.LLMPlugin{gateway},
 	})
 	if err != nil {
 		t.Fatalf("the gateway did not start: %v", err)
@@ -891,20 +908,334 @@ func TestAdmissionAttemptIDMatchesUsageEvent(t *testing.T) {
 	if _, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest()); bifrostErr != nil {
 		t.Fatalf("request failed: %v", bifrostErr)
 	}
-	// allow usage delivery
-	time.Sleep(100 * time.Millisecond)
+
+	// The delivery is waited for, not slept for: the event arrives, or the
+	// test fails with the reason.
+	event := waitForDelivery(t, delivered)
 
 	if upstreamCalls.Load() != 1 {
 		t.Fatalf("upstream calls = %d, want 1", upstreamCalls.Load())
 	}
+	if admissionState != reservationStateReserved {
+		t.Fatalf("the reservation was %q at the admission, want %q: the attempt is not recorded before it is charged",
+			admissionState, reservationStateReserved)
+	}
+	if dispatchState != reservationStateArmed {
+		t.Fatalf("the reservation was %q at the dispatch, want %q: the attempt is not armed before the provider is called",
+			dispatchState, reservationStateArmed)
+	}
 	mu.Lock()
-	defer mu.Unlock()
-	if len(admissionIDs) != 1 || len(usageIDs) != 1 {
-		t.Fatalf("admissions=%d usage=%d", len(admissionIDs), len(usageIDs))
+	admissions := append([]string(nil), admissionIDs...)
+	mu.Unlock()
+	if len(admissions) != 1 || admissions[0] == "" {
+		t.Fatalf("admissions = %v, want one attempt id", admissions)
 	}
-	if admissionIDs[0] == "" || admissionIDs[0] != usageIDs[0] {
-		t.Fatalf("admission=%q usage=%q", admissionIDs[0], usageIDs[0])
+	if event["attempt_id"] != admissions[0] {
+		t.Fatalf("the event carries the attempt id %v, the admission charged %q", event["attempt_id"], admissions[0])
 	}
+	// The wire form of the event is the form the Controller reads.
+	if event["request_id"] == nil || event["request_id"] == "" {
+		t.Fatalf("the event has no request id: %v", event)
+	}
+	if attempt, ok := event["attempt"].(float64); !ok || attempt != 1 {
+		t.Fatalf("the attempt of the event is %v, want 1: %v", event["attempt"], event)
+	}
+	if event["decision_id"] != "dec-a" {
+		t.Fatalf("the event names the decision %v, want dec-a: %v", event["decision_id"], event)
+	}
+	if event["outcome"] != outcomeSuccess {
+		t.Fatalf("the outcome of the event is %v, want %s: %v", event["outcome"], outcomeSuccess, event)
+	}
+	if event["source"] != "bifrost.quota_decision" || event["provider"] != "openai" || event["model"] != "gpt-4o" {
+		t.Fatalf("the event does not name the gateway that produced it: %v", event)
+	}
+	if event["input_tokens"] != float64(11) || event["output_tokens"] != float64(7) {
+		t.Fatalf("the event does not carry the tokens of the attempt: %v", event)
+	}
+	// The event the gateway wrote carries the fields the contract of the
+	// repository names, so the Controller reads the form both sides agreed
+	// on. The fixture is not compared with itself: the event is the one the
+	// gateway wrote.
+	want := contractFieldNames(t)
+	got := []string{}
+	for name := range event {
+		got = append(got, name)
+	}
+	sort.Strings(got)
+	if !sameFields(got, want) {
+		t.Fatalf("the fields of the event are %v, the contract names %v", got, want)
+	}
+
+	// The delivery emptied the spool: the event is not kept twice.
+	waitForCondition(t, "the spool to be empty", func() bool {
+		pending, _ := gateway.outbox.counts()
+		return pending == 0 && spoolRecords(spool) == 0
+	})
+}
+
+// The event of an attempt the Controller did not accept stays in the durable
+// spool. A gateway that restarts and opens the same spool recovers the event
+// and delivers it again, with the identity of the attempt it was committed
+// with: the redelivery is not a new attempt and it does not reach a provider
+// again.
+func TestTheUndeliveredEventIsDeliveredAfterTheRestartWithTheSameIdentity(t *testing.T) {
+	spool := t.TempDir()
+
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	var mu sync.Mutex
+	var admissionIDs []string
+	// The Controller refuses the usage at first: the event stays in the spool
+	// of the gateway.
+	var accepting atomic.Bool
+	var refused atomic.Int32
+	delivered := make(chan map[string]any, 8)
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			answerConsumption(w, r, "openai/gpt-4o")
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
+			var body struct {
+				AttemptID string `json:"attempt_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			admissionIDs = append(admissionIDs, body.AttemptID)
+			mu.Unlock()
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": "2026-12-12T00:00:00Z"})
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		case r.URL.Path == "/v1/usage":
+			if !accepting.Load() {
+				refused.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			delivered <- payload
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	// The first gateway: the request is served, and the event of the attempt
+	// stays in the spool because the Controller refuses it.
+	gateway := newGatewayWithSpool(t, spool, controller.URL, controller.URL+"/v1/usage")
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{gateway},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	if _, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest()); bifrostErr != nil {
+		t.Fatalf("request failed: %v", bifrostErr)
+	}
+	waitForCondition(t, "the Controller to refuse the event", func() bool { return refused.Load() > 0 })
+	waitForCondition(t, "the event to stay in the spool", func() bool {
+		pending, _ := gateway.outbox.counts()
+		return pending == 1
+	})
+
+	// The gateway stops with the event on the disk.
+	instance.Shutdown()
+	if err := gateway.Cleanup(); err != nil {
+		t.Fatalf("the gateway did not stop: %v", err)
+	}
+
+	// The Controller accepts the usage now, and the gateway starts again with
+	// the same spool.
+	accepting.Store(true)
+	restarted := newGatewayWithSpool(t, spool, controller.URL, controller.URL+"/v1/usage")
+	restartedInstance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{restarted},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start again: %v", err)
+	}
+	defer restartedInstance.Shutdown()
+
+	event := waitForDelivery(t, delivered)
+	mu.Lock()
+	admissions := append([]string(nil), admissionIDs...)
+	mu.Unlock()
+	if len(admissions) != 1 || admissions[0] == "" {
+		t.Fatalf("admissions = %v, want one attempt id", admissions)
+	}
+	if event["attempt_id"] != admissions[0] {
+		t.Fatalf("the redelivered event carries the attempt id %v, the admission charged %q", event["attempt_id"], admissions[0])
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1: the restart of the gateway must not reach a provider again", upstreamCalls.Load())
+	}
+	waitForCondition(t, "the spool to be empty", func() bool {
+		pending, _ := restarted.outbox.counts()
+		return pending == 0 && spoolRecords(spool) == 0
+	})
+}
+
+// newGatewayWithSpool builds the embedded hook the production way: the
+// durable spool is opened, the status of the spool is written and the
+// background flusher is started. The event of an attempt is spooled by the
+// callback of the request and delivered by the flusher.
+func newGatewayWithSpool(t *testing.T, spool string, controllerURL string, usageURL string) *Plugin {
+	t.Helper()
+	plugin, err := Init(map[string]any{
+		"controller_url":              controllerURL,
+		"controller_token":            "token",
+		"provider_prefix":             "openai",
+		"usage_url":                   usageURL,
+		"allow_unauthenticated_usage": true,
+		"usage_outbox_path":           spool,
+		"usage_outbox_max_events":     100,
+		"usage_outbox_max_bytes":      1 << 20,
+		"usage_outbox_flush_seconds":  0.2,
+	})
+	if err != nil {
+		t.Fatalf("the plugin did not start: %v", err)
+	}
+	gateway, ok := plugin.(*Plugin)
+	if !ok {
+		t.Fatal("the plugin is not the embedded hook")
+	}
+	return gateway
+}
+
+// reservationStateOf reads the state of the reservation of the spool, if the
+// spool holds one. It observes the transitions of an attempt from the
+// outside, while the request is in flight.
+func reservationStateOf(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Errorf("read the spool: %v", err)
+		return ""
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), resvPrefix) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Errorf("read the reservation: %v", err)
+			return ""
+		}
+		var reservation usageReservation
+		if err := json.Unmarshal(raw, &reservation); err != nil {
+			t.Errorf("parse the reservation: %v", err)
+			return ""
+		}
+		return reservation.State
+	}
+	return ""
+}
+
+// spoolRecords counts the records of the spool: the events, the reservations
+// and the dead letters. The status of the spool is not a record of an
+// attempt.
+func spoolRecords(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		for _, prefix := range []string{eventPrefix, resvPrefix, deadPrefix} {
+			if strings.HasPrefix(entry.Name(), prefix) {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+// waitForDelivery waits for the delivery of a usage event. The wait is
+// bounded and it ends when the event arrives.
+func waitForDelivery(t *testing.T, delivered chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case event := <-delivered:
+		return event
+	case <-time.After(30 * time.Second):
+		t.Fatal("the usage event was not delivered")
+		return nil
+	}
+}
+
+// waitForCondition waits for a condition to hold. The wait is bounded and it
+// ends when the condition holds, so the test does not sleep for a fixed time
+// and hope.
+func waitForCondition(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if condition() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the %s did not happen in time", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// contractFieldNames reads the names of the fields of the wire form of the
+// usage event. The file is the contract between the gateway and the
+// Controller, and both sides are proved against it.
+func contractFieldNames(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile(usageEventContractFile(t))
+	if err != nil {
+		t.Fatalf("read the contract: %v", err)
+	}
+	var document struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("parse the contract: %v", err)
+	}
+	if len(document.Events) == 0 {
+		t.Fatal("the contract names no event")
+	}
+	names := []string{}
+	for name := range document.Events[0] {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// sameFields says whether two lists of field names are the same list.
+func sameFields(got []string, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // A lost admission response after the slot is fixed must not be retried with
@@ -1022,6 +1353,122 @@ func TestLostAdmissionResponseStaysCharged(t *testing.T) {
 		t.Fatalf("admission ids = %v, want one unchanged %s", admissionIDs, lostID)
 	}
 	mu.Unlock()
+}
+
+// The daily budget counts admitted attempts, not provider calls. If the
+// durable arming fails after a successful admission, the gateway refuses the
+// dispatch and releases the reservation, but the admission remains charged by
+// policy. The test records the attempt identity so the semantics cannot change
+// silently.
+func TestAnArmingFailureAfterAdmissionLeavesTheAdmittedAttemptCharged(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+	}))
+	defer upstream.Close()
+
+	var admissionIDs []string
+	var refundCalls atomic.Int32
+	var mu sync.Mutex
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/consume"):
+			answerConsumption(w, r, "openai/gpt-4o")
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/admit"):
+			var body struct {
+				AttemptID string `json:"attempt_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			admissionIDs = append(admissionIDs, body.AttemptID)
+			mu.Unlock()
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"admitted": true, "reason": "", "reset_at": "2026-12-12T00:00:00Z"})
+		case strings.Contains(r.URL.Path, "refund") || strings.Contains(r.URL.Path, "release-admission"):
+			refundCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/v1/alias/decisions/"):
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionDoc{
+				DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,
+				ChosenDeployment: "openai/gpt-4o", DecisionID: "dec-a", SessionID: "sess-a",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer controller.Close()
+
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{
+		// Intent write and armed write flush. The intent unlink is visible,
+		// then its directory flush fails.
+		{op: "syncDir", err: os.ErrPermission, skip: 2},
+		{op: "write", targetPrefix: armFailedPrefix, err: os.ErrPermission, sticky: true},
+		{op: "write", targetPrefix: resvPrefix, err: os.ErrPermission, skip: 1, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+		outbox: outbox,
+	}
+	instance, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    &gatewayAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("the gateway did not start: %v", err)
+	}
+	defer instance.Shutdown()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		defaultDecisionHeader: "dec-a", defaultSessionHeader: "sess-a",
+	})
+	fs.armed = true
+	_, bifrostErr := instance.ChatCompletionRequest(ctx, chatRequest())
+	if bifrostErr == nil {
+		t.Fatal("the gateway dispatched a request whose arming failed")
+	}
+	if message := bifrostErr.Error.Message; !strings.Contains(message, "admission policy may count") {
+		t.Fatalf("error = %q, want the documented admission policy", message)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", upstreamCalls.Load())
+	}
+	mu.Lock()
+	if len(admissionIDs) != 1 || admissionIDs[0] == "" {
+		mu.Unlock()
+		t.Fatalf("admission ids = %v, want one charged attempt", admissionIDs)
+	}
+	admitted := admissionIDs[0]
+	mu.Unlock()
+	if refundCalls.Load() != 0 {
+		t.Fatalf("refund calls = %d, want 0: the policy counts admitted attempts", refundCalls.Load())
+	}
+	if state := outbox.status(); state.Pending != 0 {
+		t.Fatalf("pending = %d, want 0: no provider was called", state.Pending)
+	}
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want 0: the admitted attempt was not dispatched", len(events))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(admissionIDs) != 1 || admissionIDs[0] != admitted {
+		t.Fatalf("admission ids = %v, want the same charged identity %s", admissionIDs, admitted)
+	}
 }
 
 // Concurrent Bifrost requests share one atomic admission gate.

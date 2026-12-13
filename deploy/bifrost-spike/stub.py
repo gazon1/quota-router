@@ -17,10 +17,12 @@ STATE = {
     "calls": [],
     "controller": [],
     "consumes": [],
+    "admits": [],
     "consumed": {},
     "disconnects": 0,
     "complete": 0,
     "usage": [],
+    "usage_status": 0,
     "behavior": {
         "a": {"status": 0, "mode": "ok"},
         "b": {"status": 0, "mode": "ok"},
@@ -58,6 +60,12 @@ def decision_for(decision_id, session_id):
     # without sharing one decision between them.
     if decision_id.startswith("dec-u") and session_id == "sess-" + decision_id[len("dec-"):]:
         doc["chosen_deployment"] = "stub-account-b/anything" if decision_id.startswith("dec-ub") else "stub-account-a/anything"
+        return 200, doc
+    # A family of fresh decisions that choose the managed provider of the
+    # deployment: the proof of the recovery needs a request of the real
+    # managed path, and every decision of the family is consumed once.
+    if decision_id.startswith("dec-m") and session_id == "sess-" + decision_id[len("dec-"):]:
+        doc["chosen_deployment"] = "commandcode-account-a/stealth/glyph-cluster:free"
         return 200, doc
     # The decision of an ambiguous consumption: the read of the decision
     # succeeds, the consumption fails in a way the gateway cannot interpret.
@@ -147,10 +155,12 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["calls"].clear()
                 STATE["controller"].clear()
                 STATE["consumes"].clear()
+                STATE["admits"].clear()
                 STATE["consumed"].clear()
                 STATE["disconnects"] = 0
                 STATE["complete"] = 0
                 STATE["usage"].clear()
+                STATE["usage_status"] = 0
                 STATE["behavior"] = {"a": {"status": 0, "mode": "ok"}, "b": {"status": 0, "mode": "ok"}}
             self._json(200, {"ok": True})
             return
@@ -160,6 +170,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 control = {}
             instance = control.get("instance")
+            if "usage_status" in control:
+                with LOCK:
+                    STATE["usage_status"] = int(control.get("usage_status") or 0)
+                self._json(200, {"ok": True, "usage_status": STATE["usage_status"]})
+                return
             if instance not in ("a", "b"):
                 self._json(400, {"error": "instance must be a or b"})
                 return
@@ -181,14 +196,39 @@ class Handler(BaseHTTPRequestHandler):
                 request = {}
             self._json(*consume(decision_id, request.get("session_id", "")))
             return
+        if parsed.path.startswith("/v1/alias/decisions/") and parsed.path.endswith("/admit"):
+            # The daily request budget of the account is charged before the
+            # dispatch. The double admits every attempt of a decision it
+            # knows and refuses the attempts of an unknown decision.
+            decision_id = parsed.path[len("/v1/alias/decisions/"):-len("/admit")]
+            try:
+                request = json.loads(body or b"{}")
+            except Exception:
+                request = {}
+            status, _doc = decision_for(decision_id, request.get("session_id", ""))
+            if status != 200:
+                self._json(status, {"error": "not found"})
+                return
+            with LOCK:
+                STATE["admits"].append({
+                    "id": decision_id,
+                    "session": request.get("session_id", ""),
+                    "attempt": request.get("attempt_id", ""),
+                })
+            self._json(200, {"admitted": True, "reason": "", "scope": "day", "reset_at": ""})
+            return
         try:
             request = json.loads(body)
         except Exception:
             request = {}
         if self.path == "/v1/usage":
             with LOCK:
-                STATE["usage"].append(request)
-            self._json(202, {"ok": True})
+                usage_status = STATE["usage_status"]
+                if not usage_status:
+                    STATE["usage"].append(request)
+            # A refusal of the Controller does not record the event: the
+            # gateway has to keep it and deliver it again later.
+            self._json(usage_status or 202, {"ok": True})
             return
         instance = parsed.path.split("/")[1] if parsed.path.startswith(("/a/", "/b/")) else ""
         auth = self.headers.get("Authorization", "")

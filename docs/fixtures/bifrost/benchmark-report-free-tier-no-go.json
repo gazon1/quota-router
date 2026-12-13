@@ -1,0 +1,595 @@
+{
+  "blocker": "the provider refused every request of: bifrost-cancel, bifrost-nonstream-1, bifrost-nonstream-10, bifrost-nonstream-50, bifrost-partial, bifrost-stream-1, bifrost-stream-10, bifrost-stream-50, litellm-nonstream-1, litellm-nonstream-10, litellm-nonstream-50, litellm-stream-1, litellm-stream-10, litellm-stream-50; the free tier of the provider refused requests with 429 in: bifrost-cancel, bifrost-nonstream-1, bifrost-nonstream-10, bifrost-nonstream-50, bifrost-partial, bifrost-stream-1, bifrost-stream-10, bifrost-stream-50, litellm-nonstream-1, litellm-nonstream-10, litellm-nonstream-50, litellm-stream-1, litellm-stream-10, litellm-stream-50 (a rate limit of the provider, not a fault of a gateway); the stream in flight was not drained without a truncation",
+  "cases": [
+    {
+      "complete": true,
+      "completed": 1,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 1,
+        "p50_ms": 6.63,
+        "p95_ms": 6.63
+      },
+      "elapsed_s": 1.01,
+      "error_samples": [
+        "http 429"
+      ],
+      "errors": 1,
+      "expected": 1,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-cancel",
+      "max_ms": 1002.48,
+      "mean_ms": 1002.48,
+      "mode": "cancel",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1002.48,
+      "p95_ms": 1002.48,
+      "p99_ms": 1002.48,
+      "provider_available": false,
+      "requests": 1,
+      "statuses": {
+        "429": 1
+      },
+      "stream": true,
+      "throughput_rps": 0.99,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 3,
+        "p50_ms": 1.72,
+        "p95_ms": 6.34
+      },
+      "elapsed_s": 2.899,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 3,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-1",
+      "max_ms": 972.07,
+      "mean_ms": 962.93,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 969.57,
+      "p95_ms": 972.07,
+      "p99_ms": 972.07,
+      "provider_available": false,
+      "requests": 3,
+      "statuses": {
+        "429": 3
+      },
+      "stream": false,
+      "throughput_rps": 1.03,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 10,
+        "p50_ms": 10.9,
+        "p95_ms": 15.34
+      },
+      "elapsed_s": 1.288,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 10,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-10",
+      "max_ms": 1273.04,
+      "mean_ms": 1142.27,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1167.75,
+      "p95_ms": 1273.04,
+      "p99_ms": 1273.04,
+      "provider_available": false,
+      "requests": 10,
+      "statuses": {
+        "429": 10
+      },
+      "stream": false,
+      "throughput_rps": 7.76,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 50,
+        "p50_ms": 28.86,
+        "p95_ms": 46.24
+      },
+      "elapsed_s": 8.329,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 50,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-nonstream-50",
+      "max_ms": 8276.12,
+      "mean_ms": 5242.98,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 6171.37,
+      "p95_ms": 7103.6,
+      "p99_ms": 8276.12,
+      "provider_available": false,
+      "requests": 50,
+      "statuses": {
+        "429": 50
+      },
+      "stream": false,
+      "throughput_rps": 6.0,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 1,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 1,
+        "p50_ms": 10.87,
+        "p95_ms": 10.87
+      },
+      "elapsed_s": 1.3,
+      "error_samples": [
+        "http 429"
+      ],
+      "errors": 1,
+      "expected": 1,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-partial",
+      "max_ms": 1286.18,
+      "mean_ms": 1286.18,
+      "mode": "partial",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1286.18,
+      "p95_ms": 1286.18,
+      "p99_ms": 1286.18,
+      "provider_available": false,
+      "requests": 1,
+      "statuses": {
+        "429": 1
+      },
+      "stream": true,
+      "throughput_rps": 0.77,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 3,
+        "p50_ms": 2.28,
+        "p95_ms": 4.61
+      },
+      "elapsed_s": 2.914,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 3,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-stream-1",
+      "max_ms": 996.75,
+      "mean_ms": 968.39,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 956.49,
+      "p95_ms": 996.75,
+      "p99_ms": 996.75,
+      "provider_available": false,
+      "requests": 3,
+      "statuses": {
+        "429": 3
+      },
+      "stream": true,
+      "throughput_rps": 1.03,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 10,
+        "p50_ms": 10.96,
+        "p95_ms": 15.11
+      },
+      "elapsed_s": 6.249,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 10,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-stream-10",
+      "max_ms": 6232.92,
+      "mean_ms": 4205.66,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 6151.76,
+      "p95_ms": 6232.92,
+      "p99_ms": 6232.92,
+      "provider_available": false,
+      "requests": 10,
+      "statuses": {
+        "429": 10
+      },
+      "stream": true,
+      "throughput_rps": 1.6,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 50,
+        "p50_ms": 32.41,
+        "p95_ms": 80.65
+      },
+      "elapsed_s": 7.387,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 50,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "bifrost-stream-50",
+      "max_ms": 7275.08,
+      "mean_ms": 4511.81,
+      "mode": "full",
+      "model": "stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 6175.42,
+      "p95_ms": 6301.89,
+      "p99_ms": 7275.08,
+      "provider_available": false,
+      "requests": 50,
+      "statuses": {
+        "429": 50
+      },
+      "stream": true,
+      "throughput_rps": 6.77,
+      "url": "http://127.0.0.1:18481/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 3.814,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 3,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-1",
+      "max_ms": 1861.04,
+      "mean_ms": 1271.27,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1003.52,
+      "p95_ms": 1861.04,
+      "p99_ms": 1861.04,
+      "provider_available": false,
+      "requests": 3,
+      "statuses": {
+        "429": 3
+      },
+      "stream": false,
+      "throughput_rps": 0.79,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 2.361,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 10,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-10",
+      "max_ms": 2358.7,
+      "mean_ms": 1474.87,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1452.44,
+      "p95_ms": 2358.7,
+      "p99_ms": 2358.7,
+      "provider_available": false,
+      "requests": 10,
+      "statuses": {
+        "429": 10
+      },
+      "stream": false,
+      "throughput_rps": 4.24,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 2.33,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 50,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-nonstream-50",
+      "max_ms": 2311.92,
+      "mean_ms": 2026.9,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 2265.0,
+      "p95_ms": 2310.76,
+      "p99_ms": 2311.92,
+      "provider_available": false,
+      "requests": 50,
+      "statuses": {
+        "429": 50
+      },
+      "stream": false,
+      "throughput_rps": 21.46,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 3,
+      "concurrency": 1,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 2.962,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 3,
+      "expected": 3,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-stream-1",
+      "max_ms": 988.78,
+      "mean_ms": 987.21,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 986.88,
+      "p95_ms": 988.78,
+      "p99_ms": 988.78,
+      "provider_available": false,
+      "requests": 3,
+      "statuses": {
+        "429": 3
+      },
+      "stream": true,
+      "throughput_rps": 1.01,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 10,
+      "concurrency": 10,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 1.236,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 10,
+      "expected": 10,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-stream-10",
+      "max_ms": 1231.54,
+      "mean_ms": 1204.14,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 1224.24,
+      "p95_ms": 1231.54,
+      "p99_ms": 1231.54,
+      "provider_available": false,
+      "requests": 10,
+      "statuses": {
+        "429": 10
+      },
+      "stream": true,
+      "throughput_rps": 8.09,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    },
+    {
+      "complete": true,
+      "completed": 50,
+      "concurrency": 50,
+      "content_policy": "No prompt, answer or credential is stored.",
+      "decision_lookup": {
+        "calls": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "elapsed_s": 2.466,
+      "error_samples": [
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429",
+        "http 429"
+      ],
+      "errors": 50,
+      "expected": 50,
+      "first_chunk_p95_ms": null,
+      "label": "litellm-stream-50",
+      "max_ms": 2385.92,
+      "mean_ms": 2221.99,
+      "mode": "full",
+      "model": "commandcode/stealth/glyph-cluster:free",
+      "ok": 0,
+      "p50_ms": 2329.23,
+      "p95_ms": 2367.26,
+      "p99_ms": 2385.92,
+      "provider_available": false,
+      "requests": 50,
+      "statuses": {
+        "429": 50
+      },
+      "stream": true,
+      "throughput_rps": 20.27,
+      "url": "http://127.0.0.1:18482/v1/chat/completions"
+    }
+  ],
+  "comparison": [
+    {
+      "errors": 128,
+      "gateway": "bifrost",
+      "ok": 0,
+      "p95_ms_max": 7103.6,
+      "requests": 128,
+      "statuses": {
+        "429": 128
+      }
+    },
+    {
+      "errors": 126,
+      "gateway": "litellm",
+      "ok": 0,
+      "p95_ms_max": 2367.26,
+      "requests": 126,
+      "statuses": {
+        "429": 126
+      }
+    }
+  ],
+  "components": {
+    "bifrost": "bifrost-local:review",
+    "controller": "the controller of this repository, built from the source",
+    "litellm": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3",
+    "model": "commandcode/stealth/glyph-cluster:free",
+    "provider": "CommandCode"
+  },
+  "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+  "date": "2026-12-12",
+  "gate": "the Bifrost gateway is compared with the LiteLLM baseline on the same workload",
+  "graceful_shutdown": {
+    "attempts": 3,
+    "client_received_the_stream": false,
+    "container_exit_code": "0",
+    "container_oom_killed": false,
+    "stream_in_flight": true
+  },
+  "issue": 181,
+  "resources": {
+    "bench-bifrost": {
+      "max_cpu_percent": 9.91,
+      "max_memory": "265.3MiB"
+    },
+    "bench-litellm": {
+      "max_cpu_percent": 55.9,
+      "max_memory": "686.6MiB"
+    }
+  },
+  "status": "measured",
+  "usage_outcomes": {
+    "AMBIGUOUS": 100
+  },
+  "verdict": "NO-GO",
+  "verdict_reasons": [
+    "the provider refused every request of: bifrost-cancel, bifrost-nonstream-1, bifrost-nonstream-10, bifrost-nonstream-50, bifrost-partial, bifrost-stream-1, bifrost-stream-10, bifrost-stream-50, litellm-nonstream-1, litellm-nonstream-10, litellm-nonstream-50, litellm-stream-1, litellm-stream-10, litellm-stream-50",
+    "the free tier of the provider refused requests with 429 in: bifrost-cancel, bifrost-nonstream-1, bifrost-nonstream-10, bifrost-nonstream-50, bifrost-partial, bifrost-stream-1, bifrost-stream-10, bifrost-stream-50, litellm-nonstream-1, litellm-nonstream-10, litellm-nonstream-50, litellm-stream-1, litellm-stream-10, litellm-stream-50 (a rate limit of the provider, not a fault of a gateway)",
+    "the stream in flight was not drained without a truncation"
+  ]
+}

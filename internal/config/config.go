@@ -123,9 +123,34 @@ type Provider struct {
 	// records that fact needs neither a URL nor a credential.
 	BaseURL string `koanf:"base_url" validate:"omitempty,http_url"`
 	APIKey  Secret `koanf:"api_key"`
+	// InferenceBaseURL is the base URL of the provider's inference API. It is
+	// not the quota surface: BaseURL is where the quota is read, this is where
+	// the requests of the clients go. A gateway projection (the Bifrost
+	// configuration) reads it from here, so the gateway does not carry a
+	// second, editable copy of the provider.
+	InferenceBaseURL string `koanf:"inference_base_url" validate:"omitempty,http_url"`
+	// Gateway describes how a gateway reaches the provider. It is the shape
+	// of the provider for the Bifrost projection: the base provider type and
+	// the requests the provider is allowed to serve.
+	Gateway Gateway `koanf:"gateway"`
 	// Enabled reports whether the provider is polled and exposed. Absent
 	// means enabled, for backward compatibility.
 	Enabled *bool `koanf:"enabled"`
+}
+
+// Gateway is the shape of one provider for a gateway that fronts it.
+//
+// It lives in the provider entry of the canonical configuration, so the
+// generated gateway configuration is a projection of the catalogue and not a
+// second registry that an operator can edit next to it.
+type Gateway struct {
+	// BaseProviderType is the provider family the gateway speaks. Empty means
+	// openai, the only family the measured providers use.
+	BaseProviderType string `koanf:"base_provider_type" validate:"omitempty,oneof=openai anthropic"`
+	// AllowedRequests names the requests the provider may serve. A request
+	// that is not named is refused, so a provider that cannot carry a request
+	// never receives it.
+	AllowedRequests map[string]bool `koanf:"allowed_requests"`
 }
 
 // IsEnabled reports whether the provider is enabled. Absent means enabled.

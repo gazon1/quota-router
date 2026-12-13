@@ -1,0 +1,148 @@
+{
+  "canary": {
+    "decision_id": "1b9c19a00d304ec2b6646783",
+    "health_of_the_gateway": "healthy",
+    "inference_with_the_virtual_key": 429,
+    "inference_without_the_virtual_key": 401,
+    "marker_of_a_failed_write_of_the_state": 0,
+    "outcome_of_the_managed_request": "refused_by_the_provider",
+    "spool": {
+      "bytes": 374,
+      "corrupt": 0,
+      "dead_letter": 0,
+      "dead_letter_reasons": [],
+      "delivered": 1,
+      "healthy": true,
+      "last_delivery_at": "2026-12-12T23:08:27Z",
+      "last_error": "",
+      "pending": 0,
+      "recovery_errors": 0,
+      "reservations": 0,
+      "storage_errors": 0,
+      "uncertain": 0,
+      "updated_at": "2026-12-12T23:08:27Z",
+      "updated_at_unix": 1797116907
+    },
+    "usage_rows_of_the_canary": {
+      "attempts": [
+        "1"
+      ],
+      "outcomes": [
+        "AMBIGUOUS"
+      ],
+      "rows": 1
+    },
+    "usage_rows_of_the_controller": 1
+  },
+  "conditions": {
+    "the attempt of the canary carries its attempt": true,
+    "the attempt of the canary is on record once": true,
+    "the content of the rollback record survives the rollback": true,
+    "the controller answers after the stop": true,
+    "the file system of the spool works": true,
+    "the gateway is gone after the stop": true,
+    "the gateway is healthy": true,
+    "the inference endpoint refuses a caller without the virtual key": true,
+    "the litellm baseline answers after the stop": true,
+    "the litellm baseline answers the alias request after the stop": true,
+    "the managed request was dispatched": true,
+    "the records of the spool survive the rollback": true,
+    "the recovered outbox record reaches the controller once": true,
+    "the recovery of the spool finished": true,
+    "the reopened gateway recovers the outbox record": true,
+    "the rollback record has a valid outbox identity": true,
+    "the rollback record was created by the production outbox writer": true,
+    "the spool holds no dead letter": true,
+    "the spool holds no file it could not read": true,
+    "the spool holds no reservation": true,
+    "the spool is healthy after the recovered record is delivered": true,
+    "the spool of the usage events is empty": true,
+    "the spool of the usage events is healthy": true,
+    "the state of the spool could be written": true,
+    "the state of the spool is fresh": true,
+    "the state of the spool survives the rollback": true,
+    "the volume of the gateway keeps its content after the rollback": true
+  },
+  "content_policy": "No prompt, provider response, tool payload or credential is stored.",
+  "date": "2026-12-12",
+  "digest": "",
+  "failed_conditions": [],
+  "gate": "the overlay starts, the managed path works, and the rollback to LiteLLM costs one stop",
+  "image": "quota-router-bifrost:fix-187",
+  "issue": 182,
+  "rollback": {
+    "controller_after_the_stop": 200,
+    "files_of_the_spool_on_the_volume": 4,
+    "files_of_the_volume_after_the_stop": [
+      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+      "canary-probe.json",
+      "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+      "status.json"
+    ],
+    "files_of_the_volume_before_the_stop": [
+      "arm-confirmed-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+      "canary-probe.json",
+      "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+      "status.json"
+    ],
+    "gateway_after_the_stop": 0,
+    "litellm_after_the_stop": 200,
+    "litellm_request_after_the_stop": 500,
+    "outbox_record": {
+      "after_the_stop": {
+        "attempt": 1,
+        "name": "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-2427214-1797116853",
+        "sha256": "ae9af75032f1c68193b0792e3be2b5fb86c8af0a6bacd4f4ce5247f59d1f2b1c",
+        "state": "armed"
+      },
+      "before_the_stop": {
+        "attempt": 1,
+        "name": "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+        "request_id": "canary-outbox-recovery-quota-router-canary-2427214-1797116853",
+        "sha256": "ae9af75032f1c68193b0792e3be2b5fb86c8af0a6bacd4f4ce5247f59d1f2b1c",
+        "state": "armed"
+      },
+      "created_by_production_writer": 1,
+      "name": "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json",
+      "recovered": 1,
+      "recovered_usage": {
+        "attempts": [
+          "1"
+        ],
+        "outcomes": [
+          "AMBIGUOUS"
+        ],
+        "rows": 1
+      },
+      "spool_after_recovery": {
+        "bytes": 287,
+        "corrupt": 0,
+        "dead_letter": 0,
+        "dead_letter_reasons": [],
+        "delivered": 1,
+        "healthy": true,
+        "last_delivery_at": "2026-12-12T23:08:50Z",
+        "last_error": "",
+        "pending": 0,
+        "recovery_errors": 0,
+        "reservations": 0,
+        "storage_errors": 0,
+        "uncertain": 0,
+        "updated_at": "2026-12-12T23:08:50Z",
+        "updated_at_unix": 1797116930
+      }
+    },
+    "outcome_of_the_litellm_request": "refused_by_the_routing_contract",
+    "probe_of_the_rollback": 1,
+    "probe_of_the_rollback_after_the_stop": 1,
+    "records_of_the_spool_after_the_stop": [
+      "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json"
+    ],
+    "records_of_the_spool_before_the_stop": [
+      "resv-canary-outbox-recovery-quota-router-canary-2427214-1797116853-1-bfa1d576.json"
+    ]
+  },
+  "status": "passed",
+  "verdict": "GO"
+}

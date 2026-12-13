@@ -63,8 +63,6 @@ func (c *fakeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/alias/decisions/"), "/consume")
 	if r.Method == http.MethodGet {
-		c.mu.Lock()
-		c.mu.Unlock()
 		w.Header().Set("content-type", "application/json")
 		_ = json.NewEncoder(w).Encode(decisionDoc{
 			DocumentVersion: 1, Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 60,

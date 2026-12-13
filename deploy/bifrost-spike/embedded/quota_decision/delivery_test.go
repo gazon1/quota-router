@@ -3,9 +3,11 @@ package quota_decision
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,15 +25,22 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 		status        int
 		wantCalls     int32
 		wantDelivered bool
+		wantTerminal  bool
 	}{
-		{"ok", http.StatusOK, 1, true},
-		{"accepted", http.StatusAccepted, 1, true},
-		{"no content", http.StatusNoContent, 1, true},
-		{"redirect", http.StatusMovedPermanently, 1, false},
-		{"conflict", http.StatusConflict, 1, false},
-		{"unauthorized", http.StatusUnauthorized, 1, false},
-		{"too many requests", http.StatusTooManyRequests, 3, false},
-		{"server error", http.StatusInternalServerError, 3, false},
+		{"ok", http.StatusOK, 1, true, false},
+		{"accepted", http.StatusAccepted, 1, true, false},
+		{"no content", http.StatusNoContent, 1, true, false},
+		{"redirect", http.StatusMovedPermanently, 1, false, true},
+		// A conflict means the Controller already holds the event: the
+		// attempt is on record, so the delivery is a success for the
+		// accounting even though it is not a fresh acknowledgement.
+		{"conflict", http.StatusConflict, 1, true, false},
+		{"unauthorized", http.StatusUnauthorized, 1, false, true},
+		// A rate limit and a server error may succeed later: the event
+		// stays in the spool and is delivered again, so the failure is not
+		// terminal and not a loss.
+		{"too many requests", http.StatusTooManyRequests, 3, false, false},
+		{"server error", http.StatusInternalServerError, 3, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,15 +58,194 @@ func TestUsageDeliveryStatusMatrix(t *testing.T) {
 			if delivery.Delivered != tc.wantDelivered {
 				t.Fatalf("usage delivery = %+v, want delivered=%v", delivery, tc.wantDelivered)
 			}
-			if !tc.wantDelivered && !delivery.Terminal {
-				t.Fatalf("usage delivery = %+v, want a terminal failure", delivery)
+			if delivery.Terminal != tc.wantTerminal {
+				t.Fatalf("usage delivery = %+v, want terminal=%v", delivery, tc.wantTerminal)
 			}
 		})
 	}
 }
 
+// The request callback only commits to the durable spool. A Controller outage
+// with a multi-second maximum timeout cannot delay the completed inference;
+// the background flusher delivers the retained event later.
+func TestUsageDeliveryDoesNotBlockTheCallback(t *testing.T) {
+	var calls atomic.Int32
+	var available atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !available.Load() {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	plugin := &Plugin{
+		cfg: Config{
+			UsageURL: server.URL, TimeoutSeconds: 5, UsageDeliveryTimeoutSeconds: 25,
+			AllowUnauthenticatedUsage: true,
+		},
+		client: server.Client(),
+		outbox: mustOutbox(t, dir),
+	}
+	started := time.Now()
+	_, _, _ = plugin.PostLLMHook(usageContext(), chatUsageResponse(), nil)
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("PostLLMHook took %v, want the durable spool path only", elapsed)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("usage requests = %d, want no Controller request from the callback", calls.Load())
+	}
+	if pending, _ := plugin.outbox.counts(); pending != 1 {
+		t.Fatalf("pending = %d, want the durable event", pending)
+	}
+
+	available.Store(true)
+	plugin.flushOutbox()
+	if pending, _ := plugin.outbox.counts(); pending != 0 {
+		t.Fatalf("pending = %d, want the flusher to deliver the event", pending)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("usage requests = %d, want one background delivery", calls.Load())
+	}
+}
+
+// A terminal commit failure never falls through to HTTP delivery. The
+// reservation remains explicitly uncertain for recovery.
+func TestAFailedCommitDoesNotReachTheController(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	fs := &faultFS{rules: []*faultRule{{op: "rename", targetPrefix: eventPrefix, err: os.ErrPermission, sticky: true}}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1, AttemptID: "attempt-1"})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := outbox.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	fs.armed = true
+	plugin := &Plugin{
+		cfg:    Config{UsageURL: server.URL, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
+		client: server.Client(), outbox: outbox,
+	}
+	ctx := usageContext()
+	v, _ := ctx.Value(resolvedKey{}).(*resolved)
+	v.attemptID = "attempt-1"
+	v.reservation = reservation
+	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	if calls.Load() != 0 {
+		t.Fatalf("usage requests = %d, want no request after a failed commit", calls.Load())
+	}
+	state := outbox.status()
+	if state.Pending != 0 || state.Reservations != 1 || state.Uncertain != 1 || state.Healthy {
+		t.Fatalf("state = %+v, want one visible uncertain reservation", state)
+	}
+}
+
+// Two attempts of one request travel through PostLLMHook, the durable spool
+// and the background flusher as two independent Controller rows.
+func TestTwoAttemptsReachTheControllerAsDistinctRows(t *testing.T) {
+	var mu sync.Mutex
+	rows := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event usageEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		rows[fmt.Sprintf("%s/%d", event.RequestID, event.Attempt)] = event.AttemptID
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	plugin := &Plugin{
+		cfg:    Config{UsageURL: server.URL, TimeoutSeconds: 1, AllowUnauthenticatedUsage: true},
+		client: server.Client(), outbox: mustOutbox(t, t.TempDir()),
+	}
+	for attemptNo, attemptID := range []string{"attempt-1", "attempt-2"} {
+		ctx := usageContext()
+		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attemptNo)
+		v, _ := ctx.Value(resolvedKey{}).(*resolved)
+		v.attemptID = attemptID
+		_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
+	}
+	if pending, _ := plugin.outbox.counts(); pending != 2 {
+		t.Fatalf("pending = %d, want two attempts", pending)
+	}
+	plugin.flushOutbox()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rows) != 2 || rows["req-1/1"] != "attempt-1" || rows["req-1/2"] != "attempt-2" {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+func TestCleanupBoundsAnInflightUsageDelivery(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	outbox := mustOutbox(t, t.TempDir())
+	if _, err := outbox.store(usageEvent{RequestID: "req-stop", Attempt: 1, Outcome: outcomeSuccess}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	plugin := &Plugin{
+		cfg: Config{
+			UsageURL: server.URL, TimeoutSeconds: 5, UsageDeliveryTimeoutSeconds: 25,
+			UsageOutboxFlushSeconds: 3600, AllowUnauthenticatedUsage: true,
+		},
+		client: server.Client(),
+		outbox: outbox,
+	}
+	plugin.startOutboxFlusher()
+	plugin.kickFlusher()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("usage delivery did not start")
+	}
+	startedAt := time.Now()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("first Cleanup: %v", err)
+	}
+	close(release)
+	if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+		t.Fatalf("Cleanup took %v, want a bounded cancellation", elapsed)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("second Cleanup: %v", err)
+	}
+	if pending, _ := outbox.counts(); pending != 1 {
+		t.Fatalf("pending = %d, want the unfinished event retained", pending)
+	}
+}
+
 // A network error is a delivery failure, not a delivery. It is retried a
-// bounded number of times and never counted as delivered.
+// bounded number of times and never counted as delivered. It is not terminal
+// either: the event stays in the spool and the background retry delivers it
+// when the Controller answers again.
 func TestUsageDeliveryFailsOnANetworkError(t *testing.T) {
 	var calls atomic.Int32
 	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -67,8 +255,8 @@ func TestUsageDeliveryFailsOnANetworkError(t *testing.T) {
 	ctx := usageContext()
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
-	if delivery.Delivered || !delivery.Terminal {
-		t.Fatalf("usage delivery = %+v, want failed terminal", delivery)
+	if delivery.Delivered || delivery.Terminal {
+		t.Fatalf("usage delivery = %+v, want a failed and retryable delivery", delivery)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("usage requests = %d, want the three bounded attempts", calls.Load())
@@ -109,7 +297,7 @@ func TestUsageDeliverySurvivesACancelledInferenceContext(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()
 	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)
 	delivery, _ := ctx.Value(usageDeliveryKey{}).(usageDelivery)
@@ -262,7 +450,7 @@ func TestUsageExtractionMatrix(t *testing.T) {
 				w.WriteHeader(http.StatusAccepted)
 			})
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+			ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, tc.request)
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, tc.streamEnd)
@@ -339,7 +527,7 @@ func TestAnInterruptedStreamIsReportedWithoutInventedTokens(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	_, _, _ = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}, nil)
@@ -378,7 +566,7 @@ func TestAStreamWithoutAFinalUsageIsReportedWithoutTokens(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", started: time.Now()})
+	ctx.SetValue(resolvedKey{}, &resolved{provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a", admitted: true, started: time.Now()})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-1")
 	ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesStreamRequest)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -517,7 +705,7 @@ func TestAGeneratedRequestIDIsStableAcrossAttempts(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(resolvedKey{}, &resolved{
 		provider: "stub-account-a", model: "anything", decisionID: "dec-a", sessionID: "sess-a",
-		requestID: requestIdentity(ctx, "dec-a"), started: time.Now(),
+		requestID: requestIdentity(ctx, "dec-a"), admitted: true, started: time.Now(),
 	})
 	ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, 0)
 	_, _, _ = plugin.PostLLMHook(ctx, chatUsageResponse(), nil)

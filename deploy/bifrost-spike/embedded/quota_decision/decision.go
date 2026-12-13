@@ -60,16 +60,6 @@ type consumeDoc struct {
 	SelectedDeployment string `json:"selected_deployment"`
 }
 
-// ambiguousConsumption reports a consumption whose outcome the gateway
-// cannot know: the Controller may have written the consumption before the
-// answer was lost. The decision is then treated as consumed, the request is
-// refused before any provider is called, and the decision is not consumed
-// again: a second call with the same decision id would not prove what
-// happened to the first one.
-type ambiguousConsumption struct{ err error }
-
-func (e ambiguousConsumption) Error() string { return e.err.Error() }
-
 // consume consumes the decision of one request.
 //
 // The Controller owns the consumption record, so exactly one caller of many

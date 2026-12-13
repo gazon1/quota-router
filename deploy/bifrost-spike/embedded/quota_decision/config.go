@@ -23,6 +23,18 @@ const (
 	// retries included. It is a constant, so the wait of the callback does not
 	// grow with the number of the attempts or with the configured timeout.
 	maxUsageDelivery = 30 * time.Second
+	// outboxShutdownTimeout bounds how long Cleanup waits for an in-flight
+	// usage delivery. The compose stop grace period is larger.
+	outboxShutdownTimeout = 20 * time.Second
+	// defaultOutboxMaxEvents and defaultOutboxMaxBytes bound the durable
+	// spool of the usage events. The spool holds the events of a gateway that
+	// cannot reach the Controller, so it is bounded: a gateway that stays
+	// disconnected for a long time must not fill the disk of its host.
+	defaultOutboxMaxEvents = 1000
+	defaultOutboxMaxBytes  = 8 << 20
+	// defaultOutboxFlushInterval is the interval of the background retry of
+	// the spooled events.
+	defaultOutboxFlushInterval = 15 * time.Second
 )
 
 // Config is the configuration of the plugin. It is the same document the
@@ -42,6 +54,24 @@ type Config struct {
 	UsageToken                     string  `json:"usage_token"`
 	AllowUnauthenticatedController bool    `json:"allow_unauthenticated_controller"`
 	AllowUnauthenticatedUsage      bool    `json:"allow_unauthenticated_usage"`
+	// UsageOutboxPath is the directory of the durable spool of the usage
+	// events. Empty keeps the delivery in the memory of the gateway: an event
+	// that the Controller does not accept is lost, and the loss is visible in
+	// the log. A path makes the delivery durable: the event is written to the
+	// spool before it is delivered and is retried until the Controller
+	// accepts it, so the event survives a restart of the gateway and of the
+	// Controller.
+	UsageOutboxPath string `json:"usage_outbox_path"`
+	// UsageOutboxMaxEvents bounds the number of the events the spool may
+	// hold. An event that does not fit is refused and the refusal is
+	// reported, so a full spool is an alert and not a silent loss.
+	UsageOutboxMaxEvents int `json:"usage_outbox_max_events"`
+	// UsageOutboxMaxBytes bounds the total size of the spool, for the same
+	// reason.
+	UsageOutboxMaxBytes int64 `json:"usage_outbox_max_bytes"`
+	// UsageOutboxFlushSeconds is the interval of the background retry of the
+	// spooled events.
+	UsageOutboxFlushSeconds float64 `json:"usage_outbox_flush_seconds"`
 }
 
 // Init builds the plugin from the configuration of the gateway. A
@@ -49,11 +79,14 @@ type Config struct {
 // a half-read configuration is worse than a gateway that does not start.
 func Init(raw any) (schemas.BasePlugin, error) {
 	cfg := Config{
-		ControllerURL:  "http://127.0.0.1:8080",
-		ProviderPrefix: "commandcode-account-",
-		DecisionHeader: defaultDecisionHeader,
-		SessionHeader:  defaultSessionHeader,
-		TimeoutSeconds: defaultTimeout.Seconds(),
+		ControllerURL:           "http://127.0.0.1:8080",
+		ProviderPrefix:          "commandcode-account-",
+		DecisionHeader:          defaultDecisionHeader,
+		SessionHeader:           defaultSessionHeader,
+		TimeoutSeconds:          defaultTimeout.Seconds(),
+		UsageOutboxMaxEvents:    defaultOutboxMaxEvents,
+		UsageOutboxMaxBytes:     defaultOutboxMaxBytes,
+		UsageOutboxFlushSeconds: defaultOutboxFlushInterval.Seconds(),
 	}
 	if raw != nil {
 		b, err := json.Marshal(raw)
@@ -66,6 +99,7 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	}
 	cfg.ControllerURL = strings.TrimRight(strings.TrimSpace(cfg.ControllerURL), "/")
 	cfg.ProviderPrefix = strings.TrimSpace(cfg.ProviderPrefix)
+	cfg.UsageOutboxPath = strings.TrimSpace(cfg.UsageOutboxPath)
 	cfg.DecisionHeader = strings.ToLower(strings.TrimSpace(cfg.DecisionHeader))
 	cfg.SessionHeader = strings.ToLower(strings.TrimSpace(cfg.SessionHeader))
 	if cfg.ControllerURL == "" {
@@ -101,8 +135,29 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.UsageDeliveryTimeoutSeconds <= 0 {
 		cfg.UsageDeliveryTimeoutSeconds = maxUsageDelivery.Seconds()
 	}
-	if cfg.UsageDeliveryTimeoutSeconds > maxTimeout.Seconds() {
-		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxTimeout)
+	if cfg.UsageDeliveryTimeoutSeconds > maxUsageDelivery.Seconds() {
+		return nil, fmt.Errorf("usage_delivery_timeout_seconds must not exceed %v", maxUsageDelivery)
+	}
+	// The bounds of the spool are mandatory. An omitted field keeps the
+	// documented default; an explicit zero or a negative value is refused
+	// because zero would otherwise mean an unbounded durable spool.
+	if cfg.UsageOutboxMaxEvents <= 0 {
+		return nil, fmt.Errorf("usage_outbox_max_events must be positive")
+	}
+	if cfg.UsageOutboxMaxBytes <= 0 {
+		return nil, fmt.Errorf("usage_outbox_max_bytes must be positive")
+	}
+	if math.IsNaN(cfg.UsageOutboxFlushSeconds) || math.IsInf(cfg.UsageOutboxFlushSeconds, 0) {
+		return nil, fmt.Errorf("usage_outbox_flush_seconds is not a finite number")
+	}
+	if cfg.UsageOutboxFlushSeconds <= 0 {
+		cfg.UsageOutboxFlushSeconds = defaultOutboxFlushInterval.Seconds()
+	}
+	if cfg.UsageOutboxPath == "" {
+		return nil, fmt.Errorf("usage_outbox_path is required: usage events cannot use memory-only delivery")
+	}
+	if strings.TrimSpace(cfg.UsageURL) == "" {
+		return nil, fmt.Errorf("usage_url is required: usage events need a delivery endpoint")
 	}
 	// The timeout becomes a duration, and a duration of zero is no timeout at
 	// all: a client without a timeout waits for the peer forever. A value that
@@ -124,7 +179,7 @@ func Init(raw any) (schemas.BasePlugin, error) {
 	if cfg.UsageURL != "" && strings.TrimSpace(cfg.UsageToken) == "" && !cfg.AllowUnauthenticatedUsage {
 		return nil, fmt.Errorf("usage_token is required unless allow_unauthenticated_usage is true")
 	}
-	return &Plugin{
+	p := &Plugin{
 		cfg: cfg,
 		client: &http.Client{
 			Timeout: timeout,
@@ -132,7 +187,22 @@ func Init(raw any) (schemas.BasePlugin, error) {
 			// configured host instead of following a Location header.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}, nil
+	}
+	// The durable spool is opened before the gateway serves anything: a
+	// gateway that cannot open its spool must not start and then lose the
+	// events of the requests it serves.
+	outbox, err := openUsageOutbox(cfg.UsageOutboxPath, cfg.UsageOutboxMaxEvents, cfg.UsageOutboxMaxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("usage outbox: %w", err)
+	}
+	// The state of the spool is written before the gateway serves anything.
+	// Without a confirmed initial status there is no readiness contract.
+	if err := outbox.writeStatus(); err != nil {
+		return nil, fmt.Errorf("usage outbox initial status: %w", err)
+	}
+	p.outbox = outbox
+	p.startOutboxFlusher()
+	return p, nil
 }
 
 // resolveSecret reads a secret that the configuration points at. A secret of

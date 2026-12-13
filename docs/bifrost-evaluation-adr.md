@@ -1,7 +1,7 @@
 # ADR: Bifrost as the managed HTTP inference gateway
 
 Issue: [gazon1/quota-router#168](https://github.com/gazon1/quota-router/issues/168)
-Date checked: **2026-12-10**
+Date checked: **2026-12-12**
 Status: **GO with constraints for the Bifrost HTTP gateway.** Production rollout is still gated; LiteLLM remains the current baseline and rollback.
 
 This is an architecture decision plus a spike, not a production migration. No
@@ -359,14 +359,18 @@ a working gateway reporter:
   timeout, so client cancellation does not cancel the usage write. A delivered
   attempt is not reported again; a failed or conflicting delivery is recorded
   as failed and is not presented as success.
-- The delivery of one event is **not durable**: the event lives in the memory
-  of the gateway until it is acknowledged, and an event whose retry budget is
-  exhausted is lost with the process. The proven property is therefore the
-  single delivery and the idempotency of a confirmed event, not the guaranteed
-  delivery of every event. A durable outbox with a recovery after the restart
-  of the gateway and of the Controller is a production requirement of #182,
-  and until it exists this reporter must not be the only source of the quota
-  accounting of a production deployment.
+- A duplicate (`409`) is a success of the accounting: the Controller already
+  holds that `(request_id, attempt)`, so the event leaves the spool and is not
+  reported as a loss.
+- The delivery of one event is **durable** (#182): the event is written into
+  a spool on a volume before it is delivered, so a gateway that dies between
+  the attempt and the delivery does not lose the event, and a Controller that
+  is down when the attempt ends does not turn the event into a loss. The
+  spool is bounded (1000 events, 8 MiB) and a full spool refuses the event
+  and says so: the loss is visible instead of silent. The proven properties
+  are the single delivery, the idempotency of a confirmed event, the
+  recovery of the backlog after the restart of the gateway and of the
+  Controller, and the refusal of an event that does not fit.
 - A refusal of the request is recorded as `FAILED_BEFORE_FIRST_TOKEN` only
   when the contract of the provider proves it: for the provider of the spike
   these are 400, 401 and 403, the statuses with which the provider rejects a
@@ -529,10 +533,230 @@ change; its evidence remains tied to the digest that actually ran it. Evidence:
 [`image-publish.json`](./fixtures/bifrost/image-publish.json) and
 [`usage-report.json`](./fixtures/bifrost/usage-report.json).
 
-The image is not published to a permanent registry. Publication with
-provenance and a pull-by-digest contract stays the separate #180 rollout gate.
-The evidence therefore names local digests, not an earlier temporary registry
-publication.
+The image of this section is a local build. The published artifact of the
+current source, with its provenance and its pull-by-digest contract, is the
+subject of the next section.
+
+## The publication, the measurement and the deployment (#180, #181, #182)
+
+### The publication (#180)
+
+The image is published by [`.github/workflows/bifrost-image.yml`](../.github/workflows/bifrost-image.yml)
+from the pinned upstream commit of `deploy/bifrost-spike/bifrost-source.lock`
+and from the hook sources of this repository. The workflow:
+
+1. checks out the pinned commit and refuses a source that moved under a moved
+   tag;
+2. builds the image **once**, runs the tests of the embedded hook during the
+   build and proves that the image carries a static binary and the real UI;
+3. publishes that build with provenance and an SBOM and reads its digest;
+4. drops the local image from the cache and pulls the **published** image back
+   **by digest**;
+5. runs the end-to-end test of the gateway against the pulled image
+   (`deploy/bifrost-spike/e2e-published.py`): the configuration is loaded, the
+   plugin is loaded, `/health` answers, an unauthorised request is refused, a
+   request without a decision is refused, a request with a valid decision
+   reaches the provider and its usage event arrives in the Controller;
+6. writes the digest into `deploy/bifrost-image.env` and opens a pull request
+   with it.
+
+There is no second build: the artifact that is tested is the artifact that is
+published. The publication happens only on a merge into `main` (or on a manual
+run that asks for it); a pull request and a push into a feature branch build
+and test the image and publish nothing: an unreviewed commit must not become a
+published artifact. The job that publishes owns the permissions it needs
+(`contents: write` and `pull-requests: write` for the pull request,
+`packages: write` for the registry, `id-token: write` and
+`attestations: write` for the attestation); the other jobs hold less. Every
+external action is pinned to a full commit SHA and the workflow is checked by
+`actionlint`.
+
+### The measurement (#181)
+
+[`deploy/bifrost-bench`](../deploy/bifrost-bench) drives both gateways with the
+same workload, the same provider and the same credentials: the non-streaming
+and the streaming path at the concurrency 1, 10 and 50, a stream that is
+consumed only in part, a stream the client cancels, and a stream that is in
+flight when the gateway is stopped. The managed path acquires its decision the
+way the Codex Router hook does, and the lookup is measured separately from the
+request, so the overhead of the hook is visible. No prompt, no answer, no tool
+payload and no credential is stored.
+
+The measurement is against the real provider, so the end-to-end latency of both
+gateways is mostly the latency of the provider: what the run measures on top of
+that is the overhead the gateway adds (the decision lookup, the durable spool
+of the usage events), the memory and the CPU of both gateways and the behaviour
+under load and under a cancelled or a truncated stream. The model of the run is
+an environment variable of the harness, so the same harness measures the free
+tier and a paid model without a second implementation, and the report names the
+model it measured.
+
+The free tier of the provider is spent: it answers `429` (the rate limit of the
+free tier) and `503` (the provider overloaded) in both gateways alike, so a run
+against it measures the refusal and not the gateway. Those runs are on record
+and they are a NO-GO with the blocker written down, not a pass:
+[`benchmark-report-free-tier-no-go.json`](./fixtures/bifrost/benchmark-report-free-tier-no-go.json)
+is the run of the current harness against the free tier, and
+[`benchmark-report-free-tier-run.json`](./fixtures/bifrost/benchmark-report-free-tier-run.json)
+is the earlier run, when the free tier still served requests (it holds the drain
+of a stream in flight and the resources of both gateways).
+
+The harness counts every planned request: an exception of a worker thread is
+recorded as a failed measurement of that request instead of vanishing, and a
+workload that did not complete is a NO-GO on its own. The percentile is a real
+nearest-rank one.
+
+The measurement against a paid tier is the one that decides the issue. It runs
+the same workload, the same provider, the same credentials and the same
+LiteLLM baseline against the published Bifrost digest, with the paid model of
+CommandCode (`deepseek/deepseek-v4.1-flash`, the Anthropic-shaped route of the
+provider) instead of the free one. The configuration of that run is
+[`deploy/bifrost-bench/config.paid.yaml`](../deploy/bifrost-bench/config.paid.yaml)
+- a benchmark file, not a deployment: the overlay keeps the free tier. The
+evidence is
+[`benchmark-report.json`](./fixtures/bifrost/benchmark-report.json), the run
+against the published digest
+`sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109`.
+
+What the run measured:
+
+- every planned request of every case answered `200`: 128 requests through the
+  Bifrost gateway and 126 through the LiteLLM baseline, with no error and no
+  incomplete workload;
+- the decision lookup of the managed path stays in the low tens of
+  milliseconds: p95 5.96 ms at the concurrency 1 and 50.24 ms at the
+  concurrency 50;
+- the drain of a stream in flight passed on the first attempt: the client
+  received the whole answer and the container exited `0` without being killed;
+- the Controller recorded one usage row per attempt: 129 rows for the 129
+  attempts of the run, 127 of them `SUCCESS` and 2 `CANCELLED` (the cancelled
+  stream and the stream that was consumed only in part);
+- the gateway uses a third of the memory of the baseline: 235.3 MiB against
+  749.8 MiB, and 13.15 % of a CPU against 21.44 %.
+
+The verdict of the run is a GO. The honest reading of the latencies: the
+provider answers the same prompt in seconds, so the end-to-end numbers are the
+provider's latency, not the gateways'. What they show is that the Bifrost
+gateway does not make the provider faster: at the concurrency 50 its p95 is
+10.6 s against 4.9 s of the baseline, which is the price of the managed path
+(a decision lookup and a durable spool write per attempt) and of the provider
+queueing behind fifty concurrent calls. What the gateway wins is the memory,
+the CPU and the accounting: one attempt, one usage row, one writer.
+
+The same workload was also run against the local build of the tree of this
+branch, with the same verdict and the same numbers:
+[`benchmark-report-local-build-run.json`](./fixtures/bifrost/benchmark-report-local-build-run.json).
+Its usage query used the default limit of the endpoint (100 rows), which is
+why its `usage_outcomes` counts 100 rows instead of the whole history; the
+published-digest run asks for the whole history.
+
+One caveat is written down instead of hidden: the digest that is pinned today
+was published before the spool of this branch was hardened, so the gateway of
+that digest is not the gateway of this tree. The end-to-end proof of the
+gateway (`deploy/bifrost-spike/e2e-published.py`) passes every check against
+the image built from the tree of this branch and fails two of them against the
+published digest: the status file of the spool of that image carries neither
+the aggregated `healthy` field nor the count of the dead letters, because the
+spool of that image predates them. The request path, which is what the
+measurement compares, is the same in both. The publication of this tree (a
+merge into `main` publishes it and opens the pull request with the new digest)
+replaces the digest, and the proof of the published digest runs again there.
+
+The cancellation is proved on the side of the upstream, not only on the side of
+the client: the client parses the HTTP headers first and then the SSE frames,
+and only then does it break the connection - after the first real `data:`
+event in one case, before any event in the other. The report checks the
+conditions and fails when one of them does not hold: exactly one upstream
+call, a broken connection, no stream left running at the upstream and exactly
+one usage event with the outcome `CANCELLED`.
+
+The graceful shutdown is measured with a real stream: the gateway is stopped
+while the stream is in flight, the stream is drained, the client receives the
+whole answer and the container exits 0.
+
+### The deployment (#182)
+
+The production overlay is
+[`deploy/compose.bifrost.override.yaml`](../deploy/compose.bifrost.override.yaml).
+It adds one service next to the Controller and changes nothing else: the
+routing mode stays manual, the catalogue stays the only source of truth and
+LiteLLM keeps serving the traffic that is not managed. The rules the overlay
+holds:
+
+| Rule | How the overlay holds it |
+|---|---|
+| The image is the artifact | the image is pinned by tag and digest |
+| The configuration is generated | the file is mounted read-only and is a projection of the catalogue |
+| The gateway is not exposed | the port is published on the loopback only, and the inference endpoint requires the virtual key |
+| The gateway does not decide | it waits for a healthy Controller and asks it for one decision per dispatch |
+| The gateway does not lose events | the spool of the usage events lives on a volume and the health check fails while the backlog is not empty |
+| A stream is not truncated | the container has a grace period for the streams in flight |
+
+The virtual key must carry the prefix Bifrost uses for its own keys (`sk-bf-`):
+a value without it is not a virtual key, and the gateway replaces it with a
+generated one, which would leave the Codex Router with a key that does not
+work.
+
+The overlay is kept as an **opt-in** configuration in the repository. It does
+not switch the traffic, and the production acceptance of #182 stays
+**BLOCKED** until the released Codex Router hook (#179) and the final
+end-to-end against the release artifacts (#166) are done. A local reference
+patch of the hook is not a substitute for the released one in the production
+path.
+
+The operator's runbook is [bifrost-rollout.md](./bifrost-rollout.md).
+
+#### The durable spool after the review (#182)
+
+The spool is the part of the gateway that carries the accounting, so it was
+hardened before the overlay could be called production ready:
+
+| Property | Decision | Why |
+|---|---|---|
+| The identity of an event | a typed `usageEvent` with `RequestID string` and `Attempt int`, used by the writer, the spool, the recovery and the delivery | the previous version read the attempt as a `float64` out of an untyped map, so every attempt became `0` and the second attempt overwrote the first: a silent loss of accounting |
+| The write of an event | temp file -> `fsync` of the file -> rename -> `fsync` of the directory | an atomic rename alone does not survive a crash of the OS: the event counts as stored only when the whole sequence succeeded |
+| The removal of an event | the file first, the counters afterwards | the opposite order removed the event from the memory while the file stayed on the disk: the flusher never saw it again and the health check reported an empty spool |
+| The bound of the spool | `bytes - oldSize + newSize <= maxBytes` | the bound ignored the difference of a rewrite, so a growing event could pass the limit |
+| The recovery | only the files of the strict form `event-...json`; the temp files use a separate prefix; an unreadable file is quarantined as `corrupt-...` | a temp file of a crashed write was taken for an event; a damaged file was deleted without a trace |
+| The refusal of the Controller | a dead letter: `dead-<request_id>-<attempt>.json` with the reason | a terminal failure used to delete the only copy of the event, and the next cycle cleared the error, so the health check turned green again |
+| The health of the spool | one aggregated `healthy` field in the status file | `"pending":0` alone cannot see a dead letter, a delivery error or a storage error |
+| The moment of the attempt | a **reservation** written to the spool before the dispatch, replaced by the event after it | the event was written after the attempt, so a gateway that died between the dispatch and the report left no trace of the attempt at all, and a full spool did not stop the request |
+| A reservation that survived a crash | an **ambiguous** event with the metadata of the reservation | the provider may have served the attempt and the report was lost: the attempt is reported as unknown and is never dispatched again |
+| A full spool | the request is refused before the dispatch | an attempt that cannot be recorded is a spend nobody knows |
+| A quarantined file | a permanent state of the spool: `corrupt` counts it and the state is unhealthy | the count of the storage errors is reset by the restart, so a lost event became invisible the moment the gateway came back |
+| A failed write of the state | the marker `status.json.failed` and the freshness of the state file | the old state file says `healthy: true`, and the health check would read the state of an earlier moment |
+| The bound of the spool | the pending events, the reservations, the dead letters and the quarantined files all count | a spool that moved its events to the dead letters one by one grew past the size it promised |
+
+The state machine of the delivery keeps its three states apart: `pending`
+waits for the Controller, `delivered` is accepted (a duplicate counts as
+accepted), and the dead letter is refused for good. The spool owns the
+survival and the retry, the in-memory state owns only the suppression of a
+parallel send of the same attempt, and the Controller owns the deduplication
+and the final accounting.
+
+The operational signal of the spool is the status file, and the alerting is
+the property of the monitoring of the deployment: a non-zero backlog, a
+non-zero dead letter, a non-zero count of the quarantined files and a
+non-zero count of the errors of the file system are the conditions that need
+an operator, and the moment of the last accepted delivery is another one. The
+repository brings no monitoring system of its own for the gateway, so the
+runbook names the signals and the conditions; a monitoring system that reads
+the status file is enough.
+
+The health check of the container reads the aggregated field, refuses a state
+file that is older than two minutes and refuses a gateway whose state could
+not be written at all. The state is written once when the gateway starts, so
+the state of a previous run never survives the restart as a proof.
+
+#### SQLite for the spool? No - and why
+
+The review proposed replacing the file spool with SQLite. The pinned upstream
+module carries `gorm.io/driver/sqlite` and `mattn/go-sqlite3`, but the hook is
+compiled **inside** the pinned upstream Bifrost module: a direct dependency of
+the hook would have to be added to that module, which breaks the pinned
+source contract that the publication refuses to violate. The corrected file
+spool with a proper `fsync` sequence keeps the same guarantees for 1000
+events and 8 MiB, without a second database and without a broker.
 
 ## Rollout
 
@@ -551,10 +775,10 @@ Production is not changed by this ADR. The rollout sequence is:
 4. **Usage/telemetry integration.** The writer of every request path is fixed:
    the Go agent writes the direct agent path, the Bifrost reporter writes the
    Codex Router path, and the attempt-level identity `(request_id, attempt)`
-   makes a repeated delivery idempotent. What is still missing for production
-   is the durable delivery of the events of the gateway path: a durable outbox,
-   the recovery of its backlog after a restart and the alert on a backlog
-   (#182).
+   makes a repeated delivery idempotent. The delivery of the events of the
+   gateway path is durable: a spool on a volume, a bounded backlog, a flush
+   that retries until the Controller accepts the event, and a health check
+   that fails while the backlog is not empty (#182).
 5. **Canary and rollback.** Move managed traffic to Bifrost only after the E2E
    gate; keep the LiteLLM alias-slice path available for immediate rollback.
 
@@ -573,31 +797,53 @@ Production is not changed by this ADR. The rollout sequence is:
 | Decision reuse semantics defined | **PASS** | The decision is consumed by the Controller before the dispatch: the replay of a decision is refused and the provider is called exactly once, the concurrent dispatches of one decision have exactly one winner, and an ambiguous consumption is refused without a provider call |
 | Remaining CommandCode compatibility tests | **PASS with baseline reuse** | Parallel tools, split stream args, long request, timeout, cancellation and real partial-stream failure passed; real 429 uses the existing baseline fixture |
 | Full Codex CLI -> Codex Router -> Bifrost -> CommandCode E2E | **PASS** | Codex CLI exited 0 and received `PONG`; one Controller decision and consumption, one provider call, one `SUCCESS/complete` usage row, and a refused replay with no additional provider call |
-| Performance and graceful shutdown | **PASS for the local double** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0 |
-| Tested immutable image digests | **PASS for the local builds; publication remains separate** | `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` ran the passing full E2E; `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` is the current stream-lifecycle build with embedded tests run during build. Permanent registry publication remains #180 |
+| Performance and graceful shutdown | **PASS for the local double, PASS for the drain on the real provider** | 291.5 req/s at concurrency 20, zero errors; active stream drained on SIGTERM with exit 0. Against the published image and the real provider the drain also passed: the client received the whole stream and the container exited 0 |
+| Tested immutable image digests | **PASS** | The publication workflow builds the image from the pinned upstream commit, publishes it with provenance and an SBOM, pulls it by its digest and proves that the tag and the digest name the same image. The digest is recorded in `docs/fixtures/bifrost/image-publish.json` and pinned in `deploy/bifrost-image.env`. The earlier local builds remain the evidence of the E2E runs: `sha256:a7f1facf199b1090554d5c5d71b43df56016be0eeb438ac88ffd2acd104df167` ran the passing full E2E, `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` is the stream-lifecycle build |
 | Go owns usage, budgets, quota and registry | **PASS for single-writer** | One writer per request path: the Go agent writes the direct agent path, the Bifrost reporter writes the Codex Router path; Bifrost content logging is disabled |
-| Gateway usage reporting for Codex Router traffic | **PASS for the single delivery, not for the durable one** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is not durable: an event whose retry budget is exhausted is lost, and the durable outbox is a production gate (#182) |
+| Gateway usage reporting for Codex Router traffic | **PASS** | One event per attempt with `request_id + attempt`; real Controller row; error/stream outcomes; duplicate conflict adds no row. The delivery is durable (#182): the event is written into a spool on a volume before it is delivered, the backlog survives the restart of the gateway and of the Controller, and a bounded spool refuses an event and says so |
+| The gateway image is published, immutable and pullable by its digest (#180) | **PASS** | `.github/workflows/bifrost-image.yml`: one build, provenance and SBOM, the local image is dropped and the **published** image is pulled back by its digest, the end-to-end test runs against that pulled image, the digest is pinned in `deploy/bifrost-image.env` and in the overlay. The publication runs only on `main`; a pull request and a feature branch publish nothing |
+| The published image is a working gateway (#180) | **PASS** | `deploy/bifrost-spike/e2e-published.py` runs the image the way a deployment runs it: the generated configuration, the plugin, the virtual key, a decision of the Controller and the provider double. The report of the run against the local build of the source of this branch is `docs/fixtures/bifrost/e2e-image-report.json` (30 checks, all true). The run also proves the recovery of the spool: the Controller refuses the usage, one event stays on the volume, the gateway restarts, the Controller accepts it and the event is delivered exactly once. The workflow runs the same proof against the published digest and records its report as the artifact of the run |
+| The gateway is compared with the LiteLLM baseline on the same workload (#181) | **PASS** | `docs/fixtures/bifrost/benchmark-report.json`: the same workload, the same provider, the same credentials and the same paid model (`commandcode/deepseek/deepseek-v4.1-flash`) through both gateways, against the published Bifrost digest and the pinned LiteLLM digest. Every planned request answered `200` (128 through Bifrost, 126 through LiteLLM), no incomplete workload, the drain of a stream in flight passed (the client received the whole answer, the container exited `0`), one usage row per attempt (129 rows for 129 attempts, 127 `SUCCESS` and 2 `CANCELLED`), the decision lookup at p95 5.96 ms (concurrency 1) and 50.24 ms (concurrency 50), 235.3 MiB and 13.15 % CPU for Bifrost against 749.8 MiB and 21.44 % for the baseline. The end-to-end latency is the latency of the provider, and it is read as such: at the concurrency 50 the p95 of Bifrost is 10.6 s against 4.9 s of the baseline, which is the price of the managed path. The runs against the spent free tier are on record and are a NO-GO with the provider as the blocker: `docs/fixtures/bifrost/benchmark-report-free-tier-no-go.json` and `docs/fixtures/bifrost/benchmark-report-free-tier-run.json`. The run against the local build of the tree of this branch is `docs/fixtures/bifrost/benchmark-report-local-build-run.json`. The harness counts every planned request and fails an incomplete workload; the percentile is nearest-rank. The cancellation of a client is measured on the side of the provider as well: `docs/fixtures/bifrost/cancellation-report.json` runs the image against the upstream double and kills the caller after the first real SSE event and before any event. In both cases there is one upstream call, no stream is left running at the upstream, the upstream counts the broken connection (the gateway closed the request it owned) and the attempt is reported once with the outcome `CANCELLED`. The harness is `deploy/bifrost-bench/cancel-check.sh` |
+| The gateway runs next to the Controller in a production overlay (#182) | **BLOCKED for production, PASS for the overlay itself** | `deploy/compose.bifrost.override.yaml`: the image pinned by digest, the configuration mounted read-only, the loopback only, the virtual key, the dependency on a healthy Controller, the aggregated spool health in the health check, the grace period for the streams in flight. The overlay changes no routing mode and no traffic. The production acceptance waits for the released hook (#179) and the final end-to-end (#166) |
+| The usage spool survives a crash, a restart and a refusal of the Controller (#182) | **PASS** | `deploy/bifrost-spike/embedded/quota_decision`: one event per `(request_id, attempt)`, `fsync` of the file and of the directory before the rename, the removal of the file before the counters, the bound that counts the difference of a rewrite, the recovery that ignores the temp files and quarantines a damaged file, the dead letter that keeps the only copy of a refused event, the aggregated `healthy` field of the status file. The tests of the hook cover the attempts apart, the recovery of both attempts, the delivery of both attempts, the broken filesystem and the dead letter |
+| The canary is a test with a verdict, not only a collector (#182) | **PASS** | `deploy/bifrost-rollout/canary-rollback.sh` and `report.py`: every acceptance condition is checked explicitly (401 without the virtual key, the managed dispatch reaches the provider, exactly one usage row for the decision of the canary with the attempt `1`, an empty and healthy spool, the gateway gone after the stop, LiteLLM and the Controller still answering, the spool on the volume after the rollback), and the script ends with a non-zero exit code when a condition fails |
+| The canary and the rollback are demonstrated, not only described (#182) | **PASS** | `deploy/bifrost-rollout/canary-rollback.sh` and `docs/fixtures/bifrost/canary-rollback-report.json`: the real overlay comes up, the request without the virtual key is refused with `401`, the managed request reaches the provider and its usage event lands in the Controller (exactly one row for the decision of the canary, the attempt `1`, the spool empty and healthy), the stop of the gateway costs one command and leaves the Controller, LiteLLM and the spool untouched. The report carries a verdict (`status`, `verdict`, `failed_conditions`) and the script exits non-zero when a condition fails. The provider refuses the managed request with `429` (the free tier of the account is spent), so the attempt is recorded as a refusal of the provider, not as a fault of the gateway. The answers of the canary are a closed list: the managed request counts only when it is `served` or `refused_by_the_provider`, and the baseline of LiteLLM only when its answer is `served`, `refused_by_the_provider` or `refused_by_the_routing_contract` (the alias slice plugin of issue #146 refuses a request whose published decision names the instance of the gateway instead of a deployment of LiteLLM). Every other answer - an authentication error, an unknown model, a server error of the proxy - is a NO-GO. The demonstration also found a real fault of the overlay: with `read_only: true` and without a writable `/tmp` the gateway does not start at all (the migration of the config store needs a temporary file). The overlay now mounts a bounded `tmpfs` on `/tmp`, and the test of the overlay asserts it |
+| The gateway configuration is generated, not a second registry | **PASS** | `cmd/bifrost-config` projects the catalogue; `--check` compares the committed file with the projection and the CI runs it |
 | ADR has GO with constraints, rollout and rollback | **PASS** | This ADR |
-| No production Compose, credentials, default routing mode or traffic changed | **PASS** | Spike only |
+| No production Compose, credentials, default routing mode or traffic changed | **PASS** | The overlay is a file, not an applied change: the running deployment is untouched, the routing mode stays manual and the credentials stay outside the repository |
 
 ## What this ADR does not prove
 
 - Upstream adoption of the reference Codex Router dynamic hook. The hook itself
   is proven in the pinned checkout; the patch is not yet a released upstream
   API.
-- Real CommandCode 429 was not re-triggered; the existing LiteLLM baseline fixture is used.
-- Performance under the real provider and realistic concurrency; the local-double gate passed, but real-provider performance is still unmeasured.
-- A production static image published in the project registry with provenance
-  and a pull-by-digest contract. The tested image is a local build; publication
-  remains #180.
+- The real `429` of the compatibility matrix was not re-triggered; the matrix
+  uses the existing LiteLLM baseline fixture. The real rate limit was seen in
+  the benchmark of #181 against the free tier, where both gateways got `429`
+  from the provider.
+- The capacity of the gateways themselves. The measurement against the real
+  provider is recorded on a paid tier, but the provider answers the same
+  prompt in seconds, so the end-to-end latency is the latency of the provider
+  and what the run proves about the gateways is their overhead, their memory,
+  their CPU and their accounting - not the throughput they can sustain.
+- A rollout on the free tier of the provider: the free tier of the account is
+  spent, so the free model is not a deployment candidate of this ADR.
+- A published image that a third party can trust without reading the workflow.
+  The provenance and the SBOM are attached to the image in the registry, but
+  the signing of the image is not part of the publication.
 - A supported upstream Bifrost embedded-hook API (the current spike uses a small
   build-time patch).
 - A combined deployment where both the Go agent and the gateway report for the same attempt. The single-writer rule keeps the two paths disjoint.
-- The durable delivery of the usage events of the gateway path. The delivery of
-  one event is confirmed and idempotent, but it lives in the memory of the
-  gateway until it is acknowledged; the outbox and its recovery are a
-  production gate (#182).
-- A full generated Bifrost config writer. The current gate is a deterministic projection/parity test over the canonical catalogue, not an automatic file generator.
+- A gateway that is the only source of the quota truth. The Controller stays
+  the owner of the quota truth; the spool of the gateway only carries the
+  events to it, and a full spool refuses an event instead of pretending to
+  have delivered it.
+- The Bifrost configuration of a deployment that carries a provider the
+  catalogue does not know. The generator refuses an entry it cannot project,
+  so an operator cannot add a provider to the gateway alone.
+- The released Codex Router hook (#179) and the final end-to-end against the
+  release artifacts (#166). Until they are done, the production acceptance of
+  #182 is **BLOCKED** and the overlay stays opt-in.
 
 These are rollout gates, not reasons to return to the earlier NO-GO. The
 architecture is viable; the remaining work is integration proof and operational

@@ -1,6 +1,7 @@
 package quota_decision
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -37,36 +38,18 @@ const (
 	classCancelled = "cancelled"
 )
 
-// reportUsage sends the usage event of one provider attempt to the Controller.
+// reportUsage records the usage event of one provider attempt in the durable
+// spool. It never sends the event to the Controller: the background flusher is
+// the only sender, so a Controller outage cannot delay the completed inference
+// response.
 //
-// The delivery contract of an event is explicit:
-//   - an acknowledged delivery is a 2xx answer of the usage endpoint;
-//   - a retryable failure (a network error, 429 or 5xx) is retried a bounded
-//     number of times with the same request id, the same attempt and the same
-//     payload, so the Controller can deduplicate it;
-//   - a terminal failure (a 409 conflict, any other non-2xx status, or a
-//     delivery that ran out of attempts) is never reported as delivered. The
-//     attempt stays unrecorded on the Controller side and the loss is written
-//     to the gateway log.
-//
-// Every provider attempt produces an event. Missing provider usage leaves the
-// token counts and their provenance out of the event; it does not suppress the
-// attempt and does not become a zero. A stream attempt and a failed attempt
-// carry the same kind of information: their outcome and stream state describe
-// what happened even when the provider reported no counts.
-//
-// The delivery runs on its own bounded timeout and not on the context of the
-// inference, so a cancelled request still reports the usage that the provider
-// already produced. The retries share one deadline, so the wait of the
-// callback does not grow with the number of the attempts. The plugin does not
-// keep a durable queue: the Controller stays the only owner of the quota
-// truth and a lost event is a visible loss, not a silent one.
+// The callback is complete only when the event is a durable pending record. A
+// commit failure leaves the reservation uncertain and never falls through to a
+// network delivery. If the durable spool is disabled, the event is not sent:
+// production startup requires the spool instead of silently using memory.
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
-	if p.cfg.UsageURL == "" {
-		return
-	}
 	v, _ := ctx.Value(resolvedKey{}).(*resolved)
-	if v == nil || v.provider == "" {
+	if v == nil || v.provider == "" || !v.admitted {
 		return
 	}
 
@@ -81,48 +64,65 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	}
 	prompt, completion := extractUsage(resp)
 
-	// The attempt is reserved before the delivery starts: two concurrent
-	// callbacks for the same attempt must not both post the event. The state
-	// of the delivery belongs to the request, so the reservation needs no
-	// global lock.
 	if !v.usage.claim(attemptNo) {
 		return
 	}
 
-	report := map[string]any{
-		"request_id":   requestID(ctx, v),
-		"attempt":      attemptNo,
-		"attempt_id":   v.attemptID,
-		"provider":     string(v.provider),
-		"model":        v.model,
-		"route_source": "controller",
-		"source":       "bifrost.quota_decision",
-		"decision_id":  v.decisionID,
-		"latency_ms":   time.Since(v.started).Milliseconds(),
+	report := usageEvent{
+		RequestID:   requestID(ctx, v),
+		Attempt:     attemptNo,
+		AttemptID:   v.attemptID,
+		Provider:    string(v.provider),
+		Model:       v.model,
+		RouteSource: "controller",
+		Source:      "bifrost.quota_decision",
+		DecisionID:  v.decisionID,
+		LatencyMS:   time.Since(v.started).Milliseconds(),
 	}
 	if prompt != nil {
-		report["input_tokens"] = *prompt
-		report["input_provenance"] = "provider_reported"
-		report["output_tokens"] = *completion
-		report["output_provenance"] = "provider_reported"
+		report.InputTokens = prompt
+		report.InputProvenance = "provider_reported"
+		report.OutputTokens = completion
+		report.OutputProvenance = "provider_reported"
 	}
 	outcome, streamState, class := classify(bifrostErr, streamEnd, v.stream.startedFor(attemptNo))
-	report["outcome"] = outcome
-	report["stream_state"] = streamState
-	if class != "" {
-		report["error_class"] = class
+	report.Outcome = outcome
+	report.StreamState = streamState
+	report.ErrorClass = class
+
+	if p.outbox == nil {
+		// Directly constructed plugins are used by tests. Production Init
+		// always creates the durable spool and rejects memory-only delivery.
+		outcome := p.deliverUsage(context.Background(), report)
+		delivered := outcome == usageDelivered || outcome == usageDuplicate
+		terminal := outcome == usageTerminal
+		v.usage.record(attemptNo, delivered, terminal)
+		ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
+		return
 	}
 
-	delivered, terminal := p.postUsage(report)
-	v.usage.record(attemptNo, delivered, terminal)
-	if !delivered {
-		// A lost report must not look like a delivered one: the attempt stays
-		// unrecorded on the Controller side and the loss is visible in the
-		// gateway log instead of being silently dropped.
-		fmt.Fprintf(os.Stderr, "quota-decision: usage report for request_id=%s attempt=%d was not delivered (terminal=%v)\n",
-			report["request_id"], attemptNo, terminal)
+	var name string
+	var err error
+	if v.reservation != "" {
+		name, err = p.outbox.commit(v.reservation, report)
+	} else {
+		name, err = p.outbox.store(report)
 	}
-	ctx.SetValue(usageDeliveryKey{}, usageDelivery{Delivered: delivered, Terminal: terminal})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage event request_id=%s attempt=%d was not durably spooled: %v\n", report.RequestID, attemptNo, err)
+		if name == "" && v.reservation != "" {
+			if markErr := p.outbox.markCommitFailed(v.reservation, err); markErr != nil {
+				fmt.Fprintf(os.Stderr, "quota-decision: reservation %s could not be marked uncertain: %v\n", v.reservation, markErr)
+			}
+		}
+		v.usage.record(attemptNo, false, false)
+		ctx.SetValue(usageDeliveryKey{}, usageDelivery{})
+		return
+	}
+	v.reservation = ""
+	v.usage.record(attemptNo, false, false)
+	ctx.SetValue(usageDeliveryKey{}, usageDelivery{})
+	p.kickFlusher()
 }
 
 // classify says how an attempt ended.
