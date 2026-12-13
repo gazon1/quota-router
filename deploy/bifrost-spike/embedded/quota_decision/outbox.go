@@ -1606,6 +1606,11 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 // A reservation without an attempt id belongs to a gateway that did not know
 // about it, and the identity of the admission cannot be compared then. The
 // identity of the attempt is always compared.
+//
+// A reservation with an attempt id was charged by the Controller under that
+// id, so the event that replaces it must carry the same id. An event
+// without an id is refused as well: the Controller would count an
+// observation it cannot attribute to the charge it holds.
 func checkReservationIdentity(reservation *outboxEntry, event usageEvent) error {
 	if reservation.requestID == "" && reservation.attempt == 0 {
 		// The identity of the reservation is unknown, so there is nothing to
@@ -1616,8 +1621,13 @@ func checkReservationIdentity(reservation *outboxEntry, event usageEvent) error 
 	if reservation.requestID != event.RequestID || reservation.attempt != event.Attempt {
 		return fmt.Errorf("usage outbox reservation %s belongs to another attempt", reservation.name)
 	}
-	if reservation.attemptID != "" && event.AttemptID != "" && reservation.attemptID != event.AttemptID {
-		return fmt.Errorf("usage outbox reservation %s belongs to another admission", reservation.name)
+	if reservation.attemptID != "" {
+		if event.AttemptID == "" {
+			return fmt.Errorf("usage outbox reservation %s was admitted as %q, the event carries no admission", reservation.name, reservation.attemptID)
+		}
+		if reservation.attemptID != event.AttemptID {
+			return fmt.Errorf("usage outbox reservation %s belongs to another admission", reservation.name)
+		}
 	}
 	return nil
 }

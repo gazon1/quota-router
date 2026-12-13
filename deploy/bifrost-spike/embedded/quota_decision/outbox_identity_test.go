@@ -236,6 +236,105 @@ func TestAnEventWithAForeignIdentityIsNotCommitted(t *testing.T) {
 	}
 }
 
+// The event that replaces a reservation carries the admission the Controller
+// charged the attempt with. An event without that admission is refused: the
+// Controller would count an observation it cannot attribute to the charge it
+// holds, and the reservation of the attempt stays where it is.
+func TestAnEventWithoutTheAdmissionOfItsReservationIsNotCommitted(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	delivered := []map[string]any{}
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		delivered = append(delivered, payload)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer controller.Close()
+
+	outbox := mustOutbox(t, dir)
+	reservation, err := outbox.reserve(usageEvent{
+		RequestID: "req-identity-2", Attempt: 1, AttemptID: "attempt-identity-2",
+		DecisionID: "dec-identity-2", Provider: "commandcode-account-a", Model: "gpt-4o",
+	})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	// The event carries no admission at all.
+	if _, err := outbox.commit(reservation, usageEvent{
+		RequestID: "req-identity-2", Attempt: 1,
+		DecisionID: "dec-identity-2", Provider: "commandcode-account-a", Model: "gpt-4o",
+		Outcome: outcomeSuccess, StreamState: "not_streamed",
+	}); err == nil {
+		t.Fatal("the spool committed an event without the admission of its reservation")
+	}
+	if pending, _ := outbox.counts(); pending != 0 {
+		t.Fatalf("pending = %d, want 0: the event is not deliverable", pending)
+	}
+	state := outbox.status()
+	if state.Reservations != 1 {
+		t.Fatalf("reservations = %d, want 1: the refusal lost nothing", state.Reservations)
+	}
+	if records := spoolRecords(dir); records != 1 {
+		t.Fatalf("records = %d, want 1: the reservation of the attempt stays on the disk", records)
+	}
+
+	plugin := &Plugin{
+		cfg: Config{
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "commandcode-",
+			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
+			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
+		},
+		client: controller.Client(),
+		outbox: outbox,
+	}
+	plugin.flushOutbox()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 0 {
+		t.Fatalf("delivered = %d, want 0: the refused event was delivered", len(delivered))
+	}
+}
+
+// The event that replaces a reservation keeps the admission of that
+// reservation. The commit of such an event succeeds and the reservation
+// leaves the spool, so the attempt is reported once.
+func TestTheEventKeepsTheAdmissionOfItsReservation(t *testing.T) {
+	dir := t.TempDir()
+	outbox := mustOutbox(t, dir)
+	reservation, err := outbox.reserve(usageEvent{
+		RequestID: "req-identity-3", Attempt: 1, AttemptID: "attempt-identity-3",
+		DecisionID: "dec-identity-3", Provider: "commandcode-account-a", Model: "gpt-4o",
+	})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	name, err := outbox.commit(reservation, usageEvent{
+		RequestID: "req-identity-3", Attempt: 1, AttemptID: "attempt-identity-3",
+		DecisionID: "dec-identity-3", Provider: "commandcode-account-a", Model: "gpt-4o",
+		Outcome: outcomeSuccess, StreamState: "not_streamed",
+	})
+	if err != nil {
+		t.Fatalf("commit the attempt: %v", err)
+	}
+	if pending, _ := outbox.counts(); pending != 1 {
+		t.Fatalf("pending = %d, want 1: the event waits for the delivery", pending)
+	}
+	if state := outbox.status(); state.Reservations != 0 {
+		t.Fatalf("reservations = %d, want 0: the reservation left the spool", state.Reservations)
+	}
+	if records := spoolRecords(dir); records != 1 {
+		t.Fatalf("records = %d, want 1: the event replaced the reservation", records)
+	}
+	events := outbox.events()
+	if len(events) != 1 || events[0].Name != name {
+		t.Fatalf("events = %+v, want the event %q", events, name)
+	}
+}
+
 // The answer of the Controller belongs to the attempt it was asked about: a
 // conflict for one attempt is the success of that attempt and says nothing
 // about the other attempts of the spool.
