@@ -327,6 +327,22 @@ jobs:
             --jq '.[] | select(.headRefName | startswith("bifrost-image/")) | "\(.number) \(.headRefName)"' \
             > open-pin-prs.txt
           bash deploy/bifrost-spike/pin-pr.sh open-pin-prs.txt
+      - name: Close the pull requests of the older publications
+        # A leftover pull request of an older publication is closed before the
+        # pull request of the newest publication is written, and the run
+        # proves that no leftover is open any more. A leftover that stayed
+        # open can still be merged, and merging it would roll the deployment
+        # back to an older image.
+        #
+        # The pull request of the pin itself is never closed: it holds the
+        # newest digest, because every publication updates it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSE: ${{ steps.pin.outputs.close }}
+        run: |
+          set -eu
+          printf '%s\n' "$CLOSE" > close-pin-prs.txt
+          bash deploy/bifrost-spike/close-pin-prs.sh close-pin-prs.txt
       - name: Record the digest in a pull request
         # The digest reaches the repository through a reviewable change
         # instead of a write to a branch nobody reads.
@@ -352,17 +368,3 @@ jobs:
             deploy/bifrost-image.env
             deploy/compose.bifrost.override.yaml
           delete-branch: true
-      - name: Close the pull requests of the older publications
-        # A leftover pull request of an older publication is closed, so it
-        # cannot be merged over the pin of the newest publication. The pull
-        # request of the pin itself is never closed: it holds the newest
-        # digest, because every publication updates it.
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLOSE: ${{ steps.pin.outputs.close }}
-        run: |
-          set -eu
-          for number in $CLOSE; do
-            [ -n "$number" ] || continue
-            gh pr close "$number" --comment "the deployment pin is kept in one pull request"
-          done

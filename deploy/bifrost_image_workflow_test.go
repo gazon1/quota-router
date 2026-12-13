@@ -456,7 +456,7 @@ func TestThePublicationDoesNotRaceTheDeploymentPin(t *testing.T) {
 		if strings.Contains(step.Run, "pin-pr.sh") {
 			plan = true
 		}
-		if strings.Contains(step.Run, "gh pr close") {
+		if strings.Contains(step.Run, "close-pin-prs.sh") {
 			closes = true
 		}
 	}
@@ -467,6 +467,115 @@ func TestThePublicationDoesNotRaceTheDeploymentPin(t *testing.T) {
 		"the branch of the pin is the branch of one commit, so two publications open two pull requests")
 	assert.Contains(t, pin, "steps.pin.outputs.branch",
 		"the branch of the pin is not the decision of the repository")
+}
+
+// The leftovers of the older publications are closed before the pull request
+// of the newest publication is written, and the run proves that no leftover is
+// open any more. The order and the proof are the script of the repository, so
+// the test runs the script against a repository of its own.
+func TestThePublicationClosesTheOlderPinPullRequestsBeforeTheNewOne(t *testing.T) {
+	t.Run("the leftovers are closed and the pin is the only pull request left", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeGitHub(t, dir)
+		open := filepath.Join(dir, "open-prs.txt")
+		require.NoError(t, os.WriteFile(open, []byte("9 bifrost-image/old\n10 bifrost-image/pin\n"), 0o600))
+		list := filepath.Join(dir, "close.txt")
+		require.NoError(t, os.WriteFile(list, []byte("9\n"), 0o600))
+		calls := filepath.Join(dir, "calls.txt")
+
+		command := exec.Command("bash", filepath.Join("bifrost-spike", "close-pin-prs.sh"), list)
+		command.Env = append(os.Environ(),
+			"GH_COMMAND="+filepath.Join(dir, "gh"),
+			"GH_OPEN="+open,
+			"GH_CALLS="+calls,
+		)
+		result, err := command.CombinedOutput()
+		require.NoError(t, err, "the leftovers were not closed: %s", result)
+
+		recorded, err := os.ReadFile(calls)
+		require.NoError(t, err, "read the calls of the repository")
+		assert.Contains(t, string(recorded), "pr close 9",
+			"the leftover of the older publication was not closed")
+		left, err := os.ReadFile(open)
+		require.NoError(t, err, "read the open pull requests")
+		assert.NotContains(t, string(left), "bifrost-image/old",
+			"the leftover of the older publication is still open")
+		assert.Contains(t, string(left), "bifrost-image/pin",
+			"the pull request of the pin was closed")
+	})
+
+	t.Run("a leftover that stayed open stops the publication", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeGitHub(t, dir)
+		open := filepath.Join(dir, "open-prs.txt")
+		require.NoError(t, os.WriteFile(open, []byte("9 bifrost-image/old\n"), 0o600))
+		list := filepath.Join(dir, "close.txt")
+		require.NoError(t, os.WriteFile(list, []byte("9\n"), 0o600))
+		calls := filepath.Join(dir, "calls.txt")
+
+		command := exec.Command("bash", filepath.Join("bifrost-spike", "close-pin-prs.sh"), list)
+		command.Env = append(os.Environ(),
+			"GH_COMMAND="+filepath.Join(dir, "gh"),
+			"GH_OPEN="+open,
+			"GH_CALLS="+calls,
+			// The repository does not close the leftover, so it is still open
+			// after the closing.
+			"GH_KEEPS=9",
+		)
+		result, err := command.CombinedOutput()
+		assert.Error(t, err, "the publication continued with a leftover that is still open")
+		assert.Contains(t, string(result), "is still open",
+			"the run did not say that a leftover is still open")
+	})
+}
+
+// fakeGitHub writes a repository of its own for the script of the pin: it
+// answers the calls of the script and keeps the pull requests that are open.
+// The pull request named by GH_KEEPS stays open, so the proof of the script
+// can be seen to fail.
+func fakeGitHub(t *testing.T, dir string) {
+	t.Helper()
+	script := `#!/usr/bin/env bash
+set -eu
+echo "$1 $2 ${3:-}" >> "$GH_CALLS"
+if [ "$1" = "pr" ] && [ "$2" = "close" ]; then
+  number=$3
+  if [ "${GH_KEEPS:-}" = "$number" ]; then
+    exit 0
+  fi
+  grep -v "^$number " "$GH_OPEN" > "$GH_OPEN.new" || true
+  mv "$GH_OPEN.new" "$GH_OPEN"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat "$GH_OPEN"
+  exit 0
+fi
+exit 1
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700))
+}
+
+// The pull request of the newest publication is written after the leftovers
+// of the older ones are closed: while a leftover is open, it can be merged
+// over the pin of the newest publication.
+func TestThePublicationClosesTheLeftoversBeforeItWritesThePin(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	close := -1
+	pin := -1
+	for position, step := range publish.Steps {
+		if strings.Contains(step.Run, "close-pin-prs.sh") {
+			close = position
+		}
+		if strings.Contains(step.Uses, "create-pull-request") {
+			pin = position
+		}
+	}
+	require.NotEqual(t, -1, close, "the publication does not close the leftovers of the older publications")
+	require.NotEqual(t, -1, pin, "the publication does not write the pull request of the pin")
+	assert.Less(t, close, pin,
+		"the leftovers are closed after the pin is written, so one of them can still be merged over it")
 }
 
 // The deployment pin lives in one pull request. Two publications update that
