@@ -159,6 +159,10 @@ const archiveNameAttempts = 100
 // spool only after the archive holds it and the archive directory is
 // flushed, so a failure of the move leaves the only copy of the record in
 // place.
+//
+// Only the record itself is moved. The markers of the attempt stay in the
+// spool: they carry what happened to the attempt, and an operator reads them
+// to judge what the archive means.
 func ArchiveOutboxRecord(dir, name string) (string, error) {
 	return archiveOutboxRecord(dir, name, hostArchiveOps())
 }

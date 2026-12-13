@@ -220,6 +220,134 @@ func TestArchiveOutboxRecordFailureKeepsTheRecord(t *testing.T) {
 	}
 }
 
+// TestArchiveOutboxRecordKeepsEveryEarlierArchive proves that a record that
+// is archived when the archive already holds its name and its suffixed name
+// lands on the next free name and changes none of the archives that are
+// already there.
+func TestArchiveOutboxRecordKeepsEveryEarlierArchive(t *testing.T) {
+	dir := t.TempDir()
+	archive := dir + "-archive"
+	if err := os.MkdirAll(archive, 0o700); err != nil {
+		t.Fatalf("create the archive: %v", err)
+	}
+	first := `{"reason":"the first refusal","event":{"request_id":"req-1","attempt":1}}`
+	second := `{"reason":"the second refusal","event":{"request_id":"req-1","attempt":1}}`
+	third := `{"reason":"the third refusal","event":{"request_id":"req-1","attempt":1}}`
+	name := archiveTestRecord(t, dir, third)
+	if err := os.WriteFile(filepath.Join(archive, name), []byte(first), 0o600); err != nil {
+		t.Fatalf("write the first archive: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archive, name+".archived"), []byte(second), 0o600); err != nil {
+		t.Fatalf("write the second archive: %v", err)
+	}
+
+	target, err := ArchiveOutboxRecord(dir, name)
+	if err != nil {
+		t.Fatalf("archive the record: %v", err)
+	}
+	if want := filepath.Join(archive, name+".archived.2"); target != want {
+		t.Fatalf("the archive target = %q, want %q", target, want)
+	}
+	if got := archiveTestPayload(filepath.Join(archive, name)); got != first {
+		t.Fatalf("the first archive holds %q, want %q", got, first)
+	}
+	if got := archiveTestPayload(filepath.Join(archive, name+".archived")); got != second {
+		t.Fatalf("the second archive holds %q, want %q", got, second)
+	}
+	if got := archiveTestPayload(target); got != third {
+		t.Fatalf("the archive holds %q, want %q", got, third)
+	}
+}
+
+// TestArchiveOutboxRecordKeepsTheMarkers proves that the archiving of a
+// reservation leaves the markers of the attempt in the spool: the markers
+// carry what happened to the attempt, and an operator reads them to decide
+// what the archive means.
+func TestArchiveOutboxRecordKeepsTheMarkers(t *testing.T) {
+	dir := t.TempDir()
+	event := usageEvent{RequestID: "req-1", Attempt: 1}
+	name := reservationFileName(event)
+	payload := `{"request_id":"req-1","attempt":1,"state":"uncertain"}`
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(payload), 0o600); err != nil {
+		t.Fatalf("write the reservation: %v", err)
+	}
+	markers := []string{
+		releasedNameOfReservation(name),
+		armFailedNameOfReservation(name),
+		armIntentNameOfReservation(name),
+		armConfirmedNameOfReservation(name),
+		commitFailedNameOfReservation(name),
+	}
+	for _, marker := range markers {
+		if err := os.WriteFile(filepath.Join(dir, marker), []byte("marker of "+marker), 0o600); err != nil {
+			t.Fatalf("write the marker %s: %v", marker, err)
+		}
+	}
+
+	if _, err := ArchiveOutboxRecord(dir, name); err != nil {
+		t.Fatalf("archive the reservation: %v", err)
+	}
+	for _, marker := range markers {
+		if got := archiveTestPayload(filepath.Join(dir, marker)); got != "marker of "+marker {
+			t.Fatalf("the marker %s holds %q, want it unchanged", marker, got)
+		}
+	}
+	// The archive holds the reservation and nothing else: the markers are
+	// not evidence of the reservation, they are evidence of the attempt.
+	entries, err := os.ReadDir(dir + "-archive")
+	if err != nil {
+		t.Fatalf("read the archive: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		t.Fatalf("the archive holds %v, want only %s", entries, name)
+	}
+}
+
+// TestArchiveOutboxRecordAfterAPartialFailure proves that an operator that
+// runs the archiving again after a failure recovers the state: the earlier
+// archive survives, the record leaves the spool and no copy of the content is
+// lost.
+func TestArchiveOutboxRecordAfterAPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	payload := `{"reason":"terminal refusal","event":{"request_id":"req-1","attempt":1}}`
+	name := archiveTestRecord(t, dir, payload)
+
+	// The record cannot leave the spool: the archive holds a copy and the
+	// spool holds the record.
+	ops := hostArchiveOps()
+	ops.remove = func(string) error { return errors.New("the spool is read only") }
+	_, err := archiveOutboxRecord(dir, name, ops)
+	if err == nil {
+		t.Fatal("the archiving reported success")
+	}
+	first := filepath.Join(dir+"-archive", name)
+	if got := archiveTestPayload(filepath.Join(dir, name)); got != payload {
+		t.Fatalf("the spool holds %q, want %q", got, payload)
+	}
+	if got := archiveTestPayload(first); got != payload {
+		t.Fatalf("the archive holds %q, want %q", got, payload)
+	}
+
+	// The operator runs the archiving again: the record leaves the spool and
+	// the earlier archive is still there.
+	second, err := ArchiveOutboxRecord(dir, name)
+	if err != nil {
+		t.Fatalf("archive the record again: %v", err)
+	}
+	if second == first {
+		t.Fatalf("the second archive reused the name of the first: %q", second)
+	}
+	if got := archiveTestPayload(first); got != payload {
+		t.Fatalf("the first archive holds %q, want %q", got, payload)
+	}
+	if got := archiveTestPayload(second); got != payload {
+		t.Fatalf("the second archive holds %q, want %q", got, payload)
+	}
+	if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+		t.Fatalf("the record is still in the spool: %v", err)
+	}
+}
+
 // archiveHoldsPayload reports whether the archive holds a file with the
 // given content.
 func archiveHoldsPayload(t *testing.T, archive string, payload string) bool {
