@@ -759,6 +759,13 @@ func (o *usageOutbox) dropReservation(name string, entry *outboxEntry) error {
 	if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("usage outbox reservation %s could not be removed: %w", name, err)
 	}
+	// The markers of the reservation are garbage once the reservation is
+	// gone: they protect the reservation, and there is no reservation left
+	// to protect. A marker that survives the cleanup is ignored by the
+	// recovery, but it must not stay in the spool forever either: the spool
+	// holds the records of the attempts, not the bookkeeping of attempts
+	// that ended.
+	o.removeReservationMarkers(name)
 	if err := o.fs.syncDir(o.dir); err != nil {
 		// The file is gone from the directory: the reservation leaves the
 		// state of the spool even though the flush failed. The error stays
@@ -771,6 +778,32 @@ func (o *usageOutbox) dropReservation(name string, entry *outboxEntry) error {
 	o.bytes -= entry.size
 	delete(o.reservations, name)
 	return nil
+}
+
+// removeReservationMarkers removes the markers of a reservation.
+//
+// The markers are the durable facts about the reservation: the release of
+// an attempt that never reached a provider, the failed, the begun and the
+// confirmed arming and the failed terminal commit. They mean something
+// while the reservation exists and nothing after it. The result says
+// whether a marker could not be removed: a failed cleanup stays visible
+// without making a completed transition look like a failure.
+func (o *usageOutbox) removeReservationMarkers(reservation string) bool {
+	cleanupFailed := false
+	for _, marker := range []string{
+		releasedNameOfReservation(reservation),
+		armFailedNameOfReservation(reservation),
+		armIntentNameOfReservation(reservation),
+		armConfirmedNameOfReservation(reservation),
+		commitFailedNameOfReservation(reservation),
+	} {
+		if err := o.fs.remove(filepath.Join(o.dir, marker)); err != nil && !os.IsNotExist(err) {
+			o.storageErrors++
+			o.lastError = fmt.Sprintf("usage outbox marker %s could not be removed: %v", marker, err)
+			cleanupFailed = true
+		}
+	}
+	return cleanupFailed
 }
 
 // wasReleased reports whether the attempt of a reservation was released
@@ -1647,14 +1680,7 @@ func (o *usageOutbox) releaseLocked(reservation string, entry *outboxEntry) erro
 	// flushed too, but a marker that survives is ignored by recovery. A failed
 	// cleanup stays visible without making a completed release look like an
 	// attempt that reached a provider.
-	cleanupFailed := false
-	for _, name := range []string{marker, armFailedNameOfReservation(reservation), armIntentNameOfReservation(reservation), armConfirmedNameOfReservation(reservation), commitFailedNameOfReservation(reservation)} {
-		if err := o.fs.remove(filepath.Join(o.dir, name)); err != nil && !os.IsNotExist(err) {
-			o.storageErrors++
-			o.lastError = fmt.Sprintf("usage outbox marker %s could not be removed: %v", name, err)
-			cleanupFailed = true
-		}
-	}
+	cleanupFailed := o.removeReservationMarkers(reservation)
 	if err := o.fs.syncDir(o.dir); err != nil {
 		o.storageErrors++
 		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed: %v", o.dir, err)
