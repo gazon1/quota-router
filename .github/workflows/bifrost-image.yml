@@ -313,12 +313,31 @@ jobs:
           sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.digest.outputs.image }}|" \
             deploy/compose.bifrost.override.yaml
           grep -q "${{ steps.digest.outputs.digest }}" deploy/compose.bifrost.override.yaml
+      - name: The plan of the deployment pin
+        # The decision of the repository: one branch for the pin, and the
+        # pull requests of the older publications are closed. The script of
+        # the repository makes that decision, so it is proved there and not
+        # here.
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("bifrost-image/")) | "\(.number) \(.headRefName)"' \
+            > open-pin-prs.txt
+          bash deploy/bifrost-spike/pin-pr.sh open-pin-prs.txt
       - name: Record the digest in a pull request
         # The digest reaches the repository through a reviewable change
         # instead of a write to a branch nobody reads.
+        #
+        # The branch of the pin is one, so every publication updates the same
+        # pull request. A branch per publication would leave several pull
+        # requests open, and merging an older one would roll the deployment
+        # back to an older image.
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
-          branch: bifrost-image/${{ github.sha }}
+          branch: ${{ steps.pin.outputs.branch }}
           title: "Bifrost image ${{ steps.digest.outputs.digest }}"
           body: |
             The published digest of the Bifrost gateway image.
@@ -333,3 +352,17 @@ jobs:
             deploy/bifrost-image.env
             deploy/compose.bifrost.override.yaml
           delete-branch: true
+      - name: Close the pull requests of the older publications
+        # A leftover pull request of an older publication is closed, so it
+        # cannot be merged over the pin of the newest publication. The pull
+        # request of the pin itself is never closed: it holds the newest
+        # digest, because every publication updates it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSE: ${{ steps.pin.outputs.close }}
+        run: |
+          set -eu
+          for number in $CLOSE; do
+            [ -n "$number" ] || continue
+            gh pr close "$number" --comment "the deployment pin is kept in one pull request"
+          done

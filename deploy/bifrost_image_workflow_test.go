@@ -161,6 +161,7 @@ type workflowStep struct {
 	Run  string            `yaml:"run"`
 	Uses string            `yaml:"uses"`
 	Env  map[string]string `yaml:"env"`
+	With map[string]string `yaml:"with"`
 }
 
 // workflowDocument is the workflow of the image.
@@ -440,6 +441,120 @@ func TestThePublicationDoesNotRaceTheDeploymentPin(t *testing.T) {
 		assert.False(t, *publish.Concurrency.CancelInProgress,
 			"a publication that started would be cancelled")
 	}
+
+	// The concurrency serializes the publications, but the pull request of
+	// the pin is the other half of the race: two publications must not leave
+	// two pull requests open, and merging the older one must not roll the
+	// deployment back to an older image.
+	pin := ""
+	plan := false
+	closes := false
+	for _, step := range publish.Steps {
+		if strings.Contains(step.Uses, "create-pull-request") {
+			pin = step.With["branch"]
+		}
+		if strings.Contains(step.Run, "pin-pr.sh") {
+			plan = true
+		}
+		if strings.Contains(step.Run, "gh pr close") {
+			closes = true
+		}
+	}
+	assert.True(t, plan, "the publication does not decide the plan of the deployment pin")
+	assert.True(t, closes, "the publication does not close the pull requests of the older publications")
+	assert.NotEmpty(t, pin, "the pull request of the pin has no branch")
+	assert.NotContains(t, pin, "github.sha",
+		"the branch of the pin is the branch of one commit, so two publications open two pull requests")
+	assert.Contains(t, pin, "steps.pin.outputs.branch",
+		"the branch of the pin is not the decision of the repository")
+}
+
+// The deployment pin lives in one pull request. Two publications update that
+// one pull request, and the pull request of an older publication is closed,
+// so a stale digest cannot be merged over the pin of the newest publication.
+// The decision is the script of the repository, so the test runs it.
+func TestThePublicationKeepsOneDeploymentPinPullRequest(t *testing.T) {
+	cases := []struct {
+		name string
+		// the open pull requests of the publications, as the workflow reads
+		// them from the repository
+		open string
+		// the pull requests the publication closes
+		wantClose []string
+	}{
+		{
+			name:      "the second publication updates the pull request of the first one",
+			open:      "10 bifrost-image/pin\n",
+			wantClose: []string{},
+		},
+		{
+			name:      "the pull request of an older publication is closed",
+			open:      "9 bifrost-image/48e9e6b7b17e63652d7ed1548bfe278c3e382299\n10 bifrost-image/pin\n",
+			wantClose: []string{"9"},
+		},
+		{
+			name:      "a publication that only left a leftover closes it",
+			open:      "9 bifrost-image/48e9e6b7b17e63652d7ed1548bfe278c3e382299\n",
+			wantClose: []string{"9"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			list := filepath.Join(dir, "open-pin-prs.txt")
+			output := filepath.Join(dir, "pin-output.txt")
+			require.NoError(t, os.WriteFile(list, []byte(testCase.open), 0o600))
+			command := exec.Command("bash", filepath.Join("bifrost-spike", "pin-pr.sh"), list)
+			command.Env = append(os.Environ(), "GITHUB_OUTPUT="+output)
+			result, err := command.CombinedOutput()
+			require.NoError(t, err, "the plan of the pin was refused: %s", result)
+			answer := readGateOutput(t, output)
+			assert.Contains(t, answer, "branch=bifrost-image/pin",
+				"the publication does not pin the deployment in one branch")
+			closed := closedPullRequests(answer)
+			assert.Equal(t, testCase.wantClose, closed,
+				"the publication closed the wrong pull requests")
+		})
+	}
+}
+
+// closedPullRequests reads the pull requests the plan of the pin closes. The
+// answer of a script of the repository is written in the format of the
+// outputs of a workflow: a value is a line, and a list is a block.
+func closedPullRequests(answer string) []string {
+	closed := []string{}
+	lines := strings.Split(answer, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "close=") {
+			closed = append(closed, strings.TrimPrefix(line, "close="))
+			continue
+		}
+		if line != "close<<EOF" {
+			continue
+		}
+		for i++; i < len(lines) && lines[i] != "EOF"; i++ {
+			closed = append(closed, lines[i])
+		}
+	}
+	return closed
+}
+
+// The list of the pull requests the publication closes is written as a block,
+// so a number cannot be read as the end of the list and the rest of the
+// numbers are lost.
+func TestThePlanOfThePinNamesEveryPullRequestItCloses(t *testing.T) {
+	dir := t.TempDir()
+	list := filepath.Join(dir, "open-pin-prs.txt")
+	output := filepath.Join(dir, "pin-output.txt")
+	require.NoError(t, os.WriteFile(list, []byte("9 bifrost-image/first\n11 bifrost-image/second\n12 bifrost-image/pin\n"), 0o600))
+	command := exec.Command("bash", filepath.Join("bifrost-spike", "pin-pr.sh"), list)
+	command.Env = append(os.Environ(), "GITHUB_OUTPUT="+output)
+	result, err := command.CombinedOutput()
+	require.NoError(t, err, "the plan of the pin was refused: %s", result)
+	answer := readGateOutput(t, output)
+	assert.Contains(t, answer, "close<<EOF", "the plan does not write a block of pull requests")
+	assert.Contains(t, answer, "\n9\n11\n", "the plan lost a pull request to close: %q", answer)
 }
 
 // The configuration of the gateway is generated. A change of the generator
