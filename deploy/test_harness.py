@@ -9,6 +9,13 @@ its own and is waited for - and a signal takes it with it.
 These tests drive the harness library the way the matrix drives it: a script
 that starts a child, is interrupted, and has to restore the controller and end
 every process it started - the child and the child's own children.
+
+What the harness owns: every child it starts, until the child is gone. What
+it ends: the whole process group the child leads, so a tool call the child
+started goes with it. What a cancel of the harness does: the child does not
+get the signal for free - it leads a group of its own, so a signal that
+reaches the harness does not reach the child - and the harness ends the group
+itself before it restores the controller.
 """
 import os
 import signal
@@ -249,14 +256,32 @@ class HarnessChildTest(unittest.TestCase):
             time.sleep(0.1)
         return None
 
+    def wait_for_own_group(self, pid, seconds=15):
+        """The group of a child, once it leads one of its own.
+
+        The child sets the group when it starts, so a child that is still on
+        its way is still on the group of the harness.
+        """
+        deadline = time.monotonic() + seconds
+        while True:
+            group = group_of(pid)
+            if group == pid or time.monotonic() >= deadline:
+                return group
+            time.sleep(0.05)
+
     def test_the_child_leads_a_process_group_of_its_own(self):
         # The group of a child that shares the group of the harness would take
         # the harness with it when it is killed.
         process = self.start()
         child = self.wait_for(self.child_file)
         self.assertIsNotNone(child, "the script never named its child")
-        self.assertNotEqual(group_of(int(child)), group_of(process.pid))
-        self.assertEqual(group_of(int(child)), int(child))
+        pid = int(child)
+        # The child sets its own group when it starts, so a child that is
+        # still on its way is on the group of the harness. The test waits for
+        # the group instead of reading it in that race.
+        group = self.wait_for_own_group(pid)
+        self.assertEqual(group, pid, "the child does not lead a group of its own")
+        self.assertNotEqual(group, group_of(process.pid))
 
     def test_an_interrupt_reaches_the_child(self):
         # A background command ignores SIGINT while job control is off, so the
@@ -264,6 +289,13 @@ class HarnessChildTest(unittest.TestCase):
         process = self.start()
         child = self.wait_for(self.child_file)
         self.assertIsNotNone(child, "the script never named its child")
+        # The interrupt is sent to a child that runs. A child of a background
+        # job ignores the interrupt until it has taken the default signal
+        # itself, and the child takes it when it starts - so an interrupt
+        # that arrives before that is discarded and the test would measure
+        # the race instead of the child.
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the child never named its own child")
         os.kill(int(child), signal.SIGINT)
         try:
             process.wait(timeout=30)

@@ -15,6 +15,12 @@
 # The child also takes the default SIGINT: a shell ignores SIGINT in a
 # background command when job control is off, and an ignored signal cannot be
 # forwarded to the command that has to stop.
+#
+# What the harness owns: every child it starts, until the child is gone. What
+# it ends: the whole group the child leads, so a tool call the child started
+# goes with it. A signal that reaches the harness does not reach the child -
+# the child leads a group of its own - and the cleanup of the harness ends
+# that group itself, before the controller is restored.
 HARNESS_CHILD_WRAPPER='import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 os.setpgid(0, 0)
