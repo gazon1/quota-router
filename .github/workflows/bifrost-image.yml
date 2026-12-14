@@ -224,6 +224,36 @@ jobs:
           name: bifrost-spool-report
           path: spool-report.json
           if-no-files-found: error
+      - name: The deployment overlay of the image passes the proof
+        # The overlay of the deployment is what a deployment runs: the
+        # compose project of the deployment, the published ports on the
+        # loopback of the host, the rollback on the same volume. The proof
+        # of the overlay is a gate of the run and not a script that somebody
+        # runs by hand.
+        #
+        # The image of the proof is the image of this run: the artifact of
+        # the tree under test is the artifact the deployment will run. The
+        # digest that the deployment pins is proved by the publish job,
+        # before a pin is written, so that a digest that does not serve the
+        # overlay of the deployment never reaches the pin.
+        #
+        # The pin of the deployment must name an artifact: a pin without an
+        # image is a deployment without a gateway, and the run says so
+        # before it spends the time of the proof.
+        id: overlay
+        run: |
+          set -eu
+          pinned=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
+          test -n "$pinned"
+          python deploy/bifrost-rollout/overlay-check.py bifrost-image:ci \
+            --report overlay-report.json
+          python deploy/bifrost-spike/compare-report.py overlay-report.json \
+            docs/fixtures/bifrost/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-overlay-report
+          path: overlay-report.json
+          if-no-files-found: error
       - name: The reports of this run match the committed evidence
         id: build-reports
         # The committed fixture must describe the results this run produced.
@@ -481,6 +511,24 @@ jobs:
         with:
           name: bifrost-published-spool-report
           path: spool-report.json
+          if-no-files-found: error
+      - name: The deployment overlay of the published digest passes the proof
+        # The overlay of the deployment is proved against the digest that
+        # this run published: the pin of the deployment is written from
+        # this digest, and a digest that does not serve the overlay of the
+        # deployment must not reach the pin. The proof runs before the pin
+        # is written and before the pull request of the pin is opened.
+        id: overlay
+        run: |
+          set -eu
+          python deploy/bifrost-rollout/overlay-check.py "${{ steps.digest.outputs.image }}" \
+            --report overlay-report.json
+          python deploy/bifrost-spike/compare-report.py overlay-report.json \
+            docs/fixtures/bifrost/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-overlay-report
+          path: overlay-report.json
           if-no-files-found: error
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry

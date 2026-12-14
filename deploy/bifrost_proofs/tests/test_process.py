@@ -66,6 +66,19 @@ async def test_the_arguments_of_a_command_are_not_a_string_of_a_shell():
     assert result.stdout.strip() == "a b; rm -rf /"
 
 
+async def test_a_command_does_not_read_the_terminal_of_the_run():
+    """A command of a proof never waits for the input of the operator.
+
+    A child that reads the terminal of a run that did not put it in the
+    foreground stops itself with SIGTTIN, and the proof waits for a
+    command that will never answer. The input of a command is data, and a
+    command that was given no data ends at the end of its input.
+    """
+    result = await process.run([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"])
+    assert result.ok is True
+    assert result.stdout == ""
+
+
 async def test_a_command_that_runs_too_long_is_killed(tmp_path):
     """The command of the run that timed out does not walk away."""
     pid_file = tmp_path / "pid"

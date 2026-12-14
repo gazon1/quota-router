@@ -349,6 +349,87 @@ func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) 
 	}
 }
 
+// TestImageWorkflowProvesTheDeploymentOverlay proves that the overlay of
+// the deployment is a gate of the run and not a script that somebody runs
+// by hand: both jobs call the proof of the overlay, compare its report
+// with the committed fixture and upload the report, and the publish job
+// proves the overlay before the pin of the deployment is written.
+func TestImageWorkflowProvesTheDeploymentOverlay(t *testing.T) {
+	document := readImageWorkflow(t)
+	for _, name := range []string{"build", "publish"} {
+		job, ok := document.Jobs[name]
+		require.True(t, ok, "the workflow has no %s job", name)
+
+		step, at := stepOf(t, job, "overlay")
+		assert.Contains(t, step.Run, "deploy/bifrost-rollout/overlay-check.py",
+			"the %s job does not prove the overlay of the deployment", name)
+		assert.Contains(t, step.Run, "docs/fixtures/bifrost/overlay-summary.json",
+			"the %s job does not compare the report of the overlay with the committed evidence", name)
+		assert.Contains(t, step.Run, "set -eu",
+			"the proof of the overlay of the %s job does not stop at the first failure", name)
+
+		// A failed proof is a failed run: the step is not allowed to forgive
+		// a failure and to go on.
+		assert.Empty(t, step.If,
+			"the proof of the overlay of the %s job may be skipped", name)
+		assert.NotContains(t, step.Run, "continue-on-error",
+			"the proof of the overlay of the %s job forgives a failure", name)
+		assert.NotContains(t, step.Run, "|| true",
+			"the proof of the overlay of the %s job forgives a failure", name)
+
+		// The image of the proof is an argument of the proof and never a
+		// part of a command line that is built out of a file.
+		assert.NotContains(t, step.Run, "eval ",
+			"the proof of the overlay of the %s job builds its command line", name)
+
+		// The report of the proof is uploaded, so that the state the run
+		// stopped in can be looked at.
+		uploaded := false
+		for position, upload := range job.Steps {
+			if position <= at || !strings.Contains(upload.Uses, "actions/upload-artifact") {
+				continue
+			}
+			if upload.With["path"] == "overlay-report.json" &&
+				strings.Contains(upload.With["name"], "overlay-report") {
+				uploaded = true
+			}
+		}
+		assert.True(t, uploaded,
+			"the %s job uploads no report of the proof of the overlay", name)
+	}
+
+	// The build job proves the overlay with the image of the run and reads
+	// the pin of the deployment: a pin without an image is a deployment
+	// without a gateway, and the run says so before the proof.
+	build, ok := document.Jobs["build"]
+	require.True(t, ok, "the workflow has no build job")
+	buildOverlay, _ := stepOf(t, build, "overlay")
+	assert.Contains(t, buildOverlay.Run, "bifrost-image:ci",
+		"the build job does not prove the overlay with the image of the run")
+	assert.Contains(t, buildOverlay.Run, "deploy/bifrost-image.env",
+		"the build job does not read the pin of the deployment")
+	assert.Contains(t, buildOverlay.Run, `test -n "$pinned"`,
+		"the build job proves the overlay with an empty pin")
+
+	// The publish job proves the overlay with the digest it published, and
+	// the proof runs before the pin of the deployment is written and before
+	// the pull request of the pin is opened.
+	publish, ok := document.Jobs["publish"]
+	require.True(t, ok, "the workflow has no publish job")
+	publishOverlay, overlayAt := stepOf(t, publish, "overlay")
+	assert.Contains(t, publishOverlay.Run, "steps.digest.outputs.image",
+		"the publish job does not prove the overlay with the digest it published")
+	pinnedAt, written := -1, false
+	for position, step := range publish.Steps {
+		if step.Name == "Write the pinned digest" {
+			pinnedAt, written = position, true
+		}
+	}
+	require.True(t, written, "the publish job writes no pinned digest")
+	assert.Less(t, overlayAt, pinnedAt,
+		"the publish job writes the pin of the deployment before it proves the overlay")
+}
+
 // TestImageWorkflowComparesTheReportsWithTheCommittedEvidence proves that
 // the reports of the run are compared with the committed fixtures: a proof
 // that lost a check is not the proof the fixture describes, and the CI

@@ -61,7 +61,12 @@ async def run(argv: Sequence[str], timeout: float = 120.0,
         *[str(part) for part in argv],
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+        # A command of a proof never reads the input of the terminal of the
+        # operator: a child that reads the terminal of a run that did not
+        # put it in the foreground stops itself with SIGTTIN, and the proof
+        # waits for a command that will never answer. The input of a command
+        # is data, and the data is passed as data.
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         env=environment,
         cwd=cwd,
     )
