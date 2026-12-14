@@ -1580,6 +1580,12 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	if !hasReservation {
 		return name, nil
 	}
+	// The crash point of the proof of the crash matrix: the event of the
+	// attempt is a durable pending record and the reservation of the attempt
+	// is still on the disk. A crash here leaves both files behind, and the
+	// recovery keeps the event and drops the reservation: the attempt is
+	// reported once and never twice.
+	crashPoint(crashAfterEventWrite)
 	// The reservation leaves the spool. The removal is durable: the
 	// directory is flushed after it, so a crash cannot bring the reservation
 	// back and turn a reported attempt into an ambiguous one.

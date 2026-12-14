@@ -273,7 +273,7 @@ case "$gateway_arch" in
   arm64|aarch64) probe_arch=arm64 ;;
   *) echo "unsupported gateway architecture for the outbox probe: $gateway_arch" >&2; exit 1 ;;
 esac
-(cd deploy/bifrost-spike/embedded && GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0 GOOS=linux GOARCH="$probe_arch" go build -trimpath -o "$probe_bin" ./cmd/outbox-probe) >/dev/null
+(cd deploy/bifrost-spike/embedded && GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 GOOS=linux GOARCH="$probe_arch" go build -trimpath -o "$probe_bin" ./cmd/outbox-probe) >/dev/null
 record_name=""
 record_before='{}'
 record_created=0

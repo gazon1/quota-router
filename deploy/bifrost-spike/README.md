@@ -13,14 +13,101 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/quota_decision/` | Embedded Go hook and its validation tests |
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
-| `stub.py` | Controller + two-instance upstream double; records routing metadata only |
+| `stub.py` | Controller + two-instance upstream double (Litestar); records routing metadata only, never a credential or a prompt, and refuses a usage event it cannot identify |
+| `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
+| `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
+| `harness.py` | The observations, the deadlines and the cleanup of the two proofs |
+| `test_harness.py` | The tests of the harness: every request is bounded in time, every port of a run is a port of that run |
+| `permission-answer.py` | Reads the answer of the permission probe, and nothing else |
+| `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
+| `check-reproducible.sh` | Two builds of one commit produce the same digest |
+| `checkout-upstream.sh` | The checkout of the pinned upstream source of the image |
+| `publish-gate.sh` | May this run publish? Only a merge into `main` publishes |
+| `image-inputs.txt` | The inputs of the image: the files a change of which republishes |
+| `publish-decision.sh` | Can the artifact of this run differ from the published one? |
+| `publish-digest.sh` | The identity of the artifact: the digest of the manifest of the image |
+| `manifest-digest.py` | Reads the digest of the image out of the index of a publication |
+| `pin-permission.sh` | May the token of this run open the deployment pin? |
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
+| `requirements.txt` | The dependencies of the proofs: Litestar, uvicorn and httpx |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
 | `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
 | `codex-router-dynamic-hook.patch` | Patches the pinned Codex Router revision with the hook |
+
+## The inputs of the image
+
+The publication publishes nothing when the artifact of the run cannot differ
+from the published one. The inputs of the image are the files that
+`image-inputs.txt` names, and the list is a file of the repository, so it can
+be read and proven instead of being described. The files fall into three
+groups, and the difference matters:
+
+- **The bytes of the image.** `bifrost-source.lock` pins the upstream
+  commit the gateway and the UI are built from, `checkout-upstream.sh` is
+  the way that source is taken out of its repository and checked against
+  the lock file, `Dockerfile.embedded` is the build, and `embedded/` holds
+  the hook sources the build copies into the image. A change of one of them
+  can change the bytes of the artifact.
+- **The proof of the image.** `deploy/bifrost-config.json` is the
+  configuration the gateway runs, and the proof of the published digest ran
+  with it. A change of it does not change the bytes of the image, and it
+  republishes because the proof of the published digest was made with the
+  other one.
+- **The parameters of the build.** `.github/workflows/bifrost-image.yml`
+  names the context, the build arguments, the platforms, the settings of
+  BuildKit, the provenance and the SBOM. A change of it can change the bytes
+  of the artifact even when no file of the build changes.
+
+The scripts of the publication (`publish-decision.sh`, `publish-digest.sh`,
+`manifest-digest.py`, `pin-permission.sh`, `check-reproducible.sh`) are
+none of the three: a change of them changes how the publication decides and
+proves, and not what the image is. The workflow is an input of the image and
+not a decoration of the publication, because it decides how the image is
+built.
+
+The decision compares the trees of Git: the inputs of the commit that the
+pin names and the inputs of the commit of the run. Every unknown publishes:
+an unknown published commit, a failed comparison and a missing list. Only a
+proven identity of the inputs publishes nothing.
+
+## The image is a function of its source
+
+`check-reproducible.sh` builds the image twice and compares the digests of
+the two manifests. The property it proves is a property of the environment
+of the runner: two builds of one commit there produce the same manifest. It
+is not a promise that the same commit yields the same bytes on another
+machine in another year, because the packages of the base image come from a
+network index that moves.
+
+What the build keeps out of the bytes of the image is the part this
+repository controls:
+
+- The exporter of the layers rewrites the timestamps of the layers to the
+  epoch of the build, so a layer carries no moment of the build.
+- The binary is built without a stamp of the checkout, so a dirty tree
+  cannot make two builds of one commit differ.
+- The entry of the shadow of the user of the image carries no date of the
+  build: `adduser` writes the day of the build into it, and the build sets
+  the date of the entry to the epoch. Without that, an image built on
+  another day is another image, and the proof fails at midnight.
+
+The proof names the cause when it fails: the layer that differs, the file of
+that layer and the byte of that file where the two builds differ.
+
+## The delivery of the usage events
+
+The spool of the gateway is a durable queue and the Controller deduplicates
+what it receives. The guarantee is therefore two guarantees and not one:
+the delivery is at-least-once, and the handling of the Controller is
+idempotent on the identity of the attempt (`request_id` + `attempt`, with
+`attempt_id` checked). A repeated delivery of one event is one observation
+of the Controller, and a repeated identity with another content is refused as
+a conflict instead of overwriting the stored one. The proof of the crash
+matrix redelivers the events of the spool on purpose, so the double of the
+Controller holds the same contract and can prove it.
 
 The decision identity travels in two HTTP headers: `x-qr-did` and
 `x-qr-sid`. They are the embedded plugin defaults, the reference hook emits
@@ -150,6 +237,19 @@ that the router forwards the decision headers cannot be skipped.
 The embedded hook tests run during the image build with:
 
 Run:
+
+The proofs need the dependencies of `requirements.txt`:
+
+```sh
+python3 -m pip install -r deploy/bifrost-spike/requirements.txt
+```
+
+The double of the Controller and of the upstream (`stub.py`) is a Litestar
+application served by uvicorn, the same framework the provider double of the
+end-to-end deployment uses (`deploy/e2e/stub_provider.py`). The proofs talk
+to it and to the gateway with httpx, so the proofs carry no hand written
+HTTP client and no hand written HTTP server. The versions are pinned: a
+proof that changes with the day is not a proof.
 
 ```sh
 git clone --depth 1 --branch transports/v2.9.0 \

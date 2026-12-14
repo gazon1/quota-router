@@ -57,6 +57,14 @@ with open(target, "w") as handle:
     handle.write(re.sub(r"127\.0\.0\.1:19090", "127.0.0.1:" + port, config))
 PYEOF
 
+# The double of the Controller is a Litestar application: the proof needs
+# the dependencies of the spike.
+python3 -c 'import litestar, uvicorn' 2>/dev/null || {
+  echo "the proof needs the dependencies of the spike:" >&2
+  echo "python3 -m pip install -r deploy/bifrost-spike/requirements.txt" >&2
+  exit 1
+}
+
 STUB_PORT=$stub_port python3 "$spike/stub.py" &
 stub_pid=$!
 sleep 1

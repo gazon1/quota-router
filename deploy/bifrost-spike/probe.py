@@ -4,9 +4,9 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+import httpx
 
 GATEWAY = os.environ.get("GATEWAY_URL", "http://127.0.0.1:18081")
 STUB = os.environ.get("STUB_URL", "http://127.0.0.1:19090")
@@ -14,20 +14,25 @@ REPORT = os.environ.get("REPORT", "docs/fixtures/bifrost/spike-report.json")
 STATIC_CHECK = os.environ.get("STATIC_CHECK", "")
 
 
+CLIENT = httpx.Client(timeout=10, trust_env=False)
+
+
 def http(method, url, body=None, headers=None, timeout=10):
+    """Answer the status, the body and the duration of a request.
+
+    The client is httpx: the proof does not carry a hand written HTTP client
+    of its own, and a request that fails is a request with the status zero
+    and not an exception that hides the rest of the proof.
+    """
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    started = time.time()
+    request_headers = {"Content-Type": "application/json"}
+    request_headers.update(headers or {})
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(), int((time.time() - started) * 1000)
-    except urllib.error.HTTPError as err:
-        return err.code, err.read(), int((time.time() - started) * 1000)
-    except Exception as err:  # noqa: BLE001 - the report records the failure
-        return 0, str(err).encode(), int((time.time() - started) * 1000)
+        response = CLIENT.request(method, url, content=data, headers=request_headers, timeout=timeout)
+        return response.status_code, response.content, int((time.monotonic() - started) * 1000)
+    except httpx.HTTPError as err:
+        return 0, str(err).encode(), int((time.monotonic() - started) * 1000)
 
 
 def reset():
@@ -87,7 +92,7 @@ def main():
         "issue": 168,
         "bifrost_transports": "transports/v2.9.0 (0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e)",
         "bifrost_core": "core/v1.19.0 (9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1)",
-        "go": "1.27.4",
+        "go": "1.27.5",
         "static_binary_check": STATIC_CHECK,
         "embedded_plugin": True,
         "real_ui": False,
