@@ -13,7 +13,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/quota_decision/` | Embedded Go hook and its validation tests |
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
-| `stub.py` | Controller + two-instance upstream double (Litestar); records routing metadata only |
+| `stub.py` | Controller + two-instance upstream double (Litestar); records routing metadata only, never a credential or a prompt, and refuses a usage event it cannot identify |
 | `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
 | `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
 | `harness.py` | The observations, the deadlines and the cleanup of the two proofs |

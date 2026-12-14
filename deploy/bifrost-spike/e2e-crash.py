@@ -69,6 +69,10 @@ CONFIG = os.path.join(REPO, "deploy", "bifrost-config.json")
 STUB = os.path.join(REPO, "deploy", "bifrost-spike", "stub.py")
 VIRTUAL_KEY = "sk-bf-e2e-test-key"
 CONTROLLER_TOKEN = "e2e-controller-token"
+# The credential of the upstream provider of the run. The gateway calls the
+# provider with it, and the double of the provider compares the credential of
+# a call with it and keeps the answer of the comparison, not the credential.
+UPSTREAM_KEY = "stub-key"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 # The gateway says in its log that it reached the seam of the crash. The
 # proof waits for that line: the crash happens at a named point of the state
@@ -163,10 +167,17 @@ class Proof:
         command = [
             "docker", "run", "-d", "--name", self.container,
             "--network", "host",
+            # The run of the proof leaves nothing behind that the proof cannot
+            # take back: the container writes into the directory of the run as
+            # the user of the proof, so the proof can remove the directory
+            # with the files of the run in it. A container that writes as
+            # another user leaves a directory the proof cannot remove, and a
+            # cleanup that fails is a failure of the proof.
+            "--user", "%d:%d" % (os.getuid(), os.getgid()),
             "-e", "APP_PORT=%d" % self.gateway_port,
             "-e", "BIFROST_VIRTUAL_KEY=%s" % VIRTUAL_KEY,
             "-e", "QUOTA_ROUTER_TOKEN=%s" % CONTROLLER_TOKEN,
-            "-e", "COMMANDCODE_API_KEY_A=stub-key",
+            "-e", "COMMANDCODE_API_KEY_A=%s" % UPSTREAM_KEY,
             "-v", "%s:/app/data" % work,
         ]
         if crash_point:
@@ -357,6 +368,10 @@ class Proof:
             problem = describe_provider_call(call)
             if problem:
                 return Observation(error="the Controller holds a provider call that is not one: %s" % problem)
+        if UPSTREAM_KEY in json.dumps(document):
+            # The state of the double is read by the proof and copied into the
+            # report, so it holds no credential of the run.
+            return Observation(error="the state of the Controller holds the credential of the run")
         return Observation(value=document)
 
     def usage_events(self, decision):
@@ -633,7 +648,8 @@ class Proof:
             self.stub_port = port
             process = subprocess.Popen(
                 [sys.executable, STUB],
-                env=dict(os.environ, STUB_PORT=str(port)),
+                env=dict(os.environ, STUB_PORT=str(port),
+                         STUB_UPSTREAM_KEY=UPSTREAM_KEY),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -764,6 +780,13 @@ class Proof:
         self.check("crash after the write of the event: the provider was called once",
                    len(state.value.get("calls", [])) == 1,
                    "%d provider calls" % len(state.value.get("calls", [])))
+        # The provider was called with the credential of the run. The double
+        # answers the question of the call and keeps the credential itself
+        # nowhere, so the proof checks the answer and not a secret.
+        calls = state.value.get("calls", [])
+        self.check("crash after the write of the event: the provider was called with the credential of the run",
+                   bool(calls) and calls[0].get("authorized") is True,
+                   "authorized %r" % (calls[0].get("authorized") if calls else None))
         self.check("crash after the write of the event: the event was delivered exactly once",
                    len(events.value) == 1, "%d usage events" % len(events.value))
         if events.value:
@@ -856,6 +879,10 @@ class Proof:
         self.check("crash with the controller away: the provider was called once",
                    len(final_state.value.get("calls", [])) == 1,
                    "%d provider calls" % len(final_state.value.get("calls", [])))
+        calls = final_state.value.get("calls", [])
+        self.check("crash with the controller away: the provider was called with the credential of the run",
+                   bool(calls) and calls[0].get("authorized") is True,
+                   "authorized %r" % (calls[0].get("authorized") if calls else None))
         self.check("crash with the controller away: the spool holds no record",
                    not final["records"].value, ", ".join(final["records"].value))
 

@@ -266,6 +266,10 @@ def describe_provider_call(call):
         return "the call is not an object"
     if not isinstance(call.get("instance"), str):
         return "the call has no instance"
+    if not isinstance(call.get("authorized"), bool):
+        # The double answers whether the call carried the credential of the
+        # run and keeps the credential itself nowhere.
+        return "the call has no answer about the credential"
     return ""
 
 

@@ -46,6 +46,29 @@ async def state_of_async(client):
     return answer.json()
 
 
+def usage_event(**overrides):
+    """A usage event of the shape the gateway sends."""
+    event = {
+        "request_id": "req-1",
+        "attempt": 1,
+        "attempt_id": "attempt-1",
+        "provider": "commandcode-account-a",
+        "model": "stealth/glyph-cluster:free",
+        "route_source": "controller",
+        "source": "bifrost.quota_decision",
+        "decision_id": "dec-a",
+        "latency_ms": 12,
+        "input_tokens": 11,
+        "input_provenance": "provider_reported",
+        "output_tokens": 7,
+        "output_provenance": "provider_reported",
+        "outcome": "SUCCESS",
+        "stream_state": "complete",
+    }
+    event.update(overrides)
+    return event
+
+
 @unittest.skipUnless(HAS_LITESTAR, "litestar is not installed: the double needs it")
 class RoutesTest(unittest.TestCase):
     """Every route of the double and the status it answers."""
@@ -118,20 +141,19 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(404, answer.status_code)
 
     def test_a_usage_event_is_recorded(self):
-        answer = self.client.post("/v1/usage", json={"request_id": "r1", "attempt": 1,
-                                                    "decision_id": "dec-a", "outcome": "DELIVERED"})
+        answer = self.client.post("/v1/usage", json=usage_event())
         self.assertEqual(202, answer.status_code)
         self.assertTrue(answer.json()["ok"])
         self.assertEqual(1, len(state_of(self.client)["usage"]))
 
     def test_the_refusal_of_the_controller_keeps_the_event_out(self):
         self.client.post("/control", json={"usage_status": 503})
-        answer = self.client.post("/v1/usage", json={"request_id": "r1", "attempt": 1})
+        answer = self.client.post("/v1/usage", json=usage_event())
         self.assertEqual(503, answer.status_code)
         self.assertEqual([], state_of(self.client)["usage"])
 
     def test_the_reset_empties_the_double(self):
-        self.client.post("/v1/usage", json={"request_id": "r1", "attempt": 1})
+        self.client.post("/v1/usage", json=usage_event())
         answer = self.client.post("/reset")
         self.assertEqual(200, answer.status_code)
         document = state_of(self.client)
@@ -222,6 +244,24 @@ class MalformedRequestTest(unittest.TestCase):
                                   headers={"Content-Type": "application/json"})
         self.assertEqual(400, answer.status_code)
 
+    def test_a_usage_event_without_a_body_is_refused(self):
+        # A report without a body is not a report: the production ingestion
+        # refuses it, and the double does not turn it into an empty event.
+        answer = self.client.post("/v1/usage")
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_a_usage_event_that_is_null_is_refused(self):
+        answer = self.client.post("/v1/usage", content=b"null",
+                                  headers={"Content-Type": "application/json"})
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_empty_usage_event_is_refused(self):
+        answer = self.client.post("/v1/usage", json={})
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
     def test_an_empty_body_is_an_empty_request(self):
         # The body is not read by the double: a request without a body is a
         # request without a session, and the decision is not found.
@@ -251,6 +291,177 @@ class MalformedRequestTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_LITESTAR, "litestar is not installed: the double needs it")
+class UsageContractTest(unittest.TestCase):
+    """The usage events the double accepts and the ones it refuses.
+
+    The double stands for the Controller of the deployment, and the
+    Controller refuses an event it cannot identify: an event without a
+    request or without an attempt is not an observation of an attempt, and
+    two such events are not a repeated delivery of one attempt.
+
+    The rules are the rules of the production ingestion: the report of an
+    attempt is validated before it is stored, and the identity of the
+    attempt is the request and the number of the attempt.
+    """
+
+    def setUp(self):
+        self.client = TestClient(app=stub.create_app())
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def post(self, body):
+        return self.client.post("/v1/usage", json=body)
+
+    def test_a_valid_event_is_recorded(self):
+        answer = self.post(usage_event())
+        self.assertEqual(202, answer.status_code)
+        self.assertEqual(1, len(state_of(self.client)["usage"]))
+
+    def test_an_event_without_a_request_id_is_refused(self):
+        event = usage_event()
+        del event["request_id"]
+        answer = self.post(event)
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_event_with_an_empty_request_id_is_refused(self):
+        answer = self.post(usage_event(request_id="  "))
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_event_without_an_attempt_is_refused(self):
+        event = usage_event()
+        del event["attempt"]
+        answer = self.post(event)
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_event_with_an_attempt_that_is_not_a_number_is_refused(self):
+        answer = self.post(usage_event(attempt="1"))
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_event_with_an_attempt_that_is_not_allowed_is_refused(self):
+        for attempt in (0, -1):
+            with self.subTest(attempt=attempt):
+                answer = self.post(usage_event(attempt=attempt))
+                self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_two_events_without_an_identity_are_not_a_repeated_delivery(self):
+        first = usage_event()
+        del first["request_id"]
+        second = usage_event(output_tokens=9999)
+        del second["request_id"]
+        self.assertEqual(400, self.post(first).status_code)
+        self.assertEqual(400, self.post(second).status_code)
+        document = state_of(self.client)
+        self.assertEqual([], document["usage"])
+        self.assertEqual(0, document["usage_duplicates"],
+                         "two events without an identity were counted as one attempt")
+        self.assertEqual(0, document["usage_conflicts"])
+
+    def test_a_refused_event_is_not_a_duplicate(self):
+        event = usage_event()
+        del event["attempt"]
+        self.assertEqual(400, self.post(event).status_code)
+        self.assertEqual(400, self.post(event).status_code)
+        self.assertEqual(0, state_of(self.client)["usage_duplicates"])
+
+    def test_a_valid_event_without_a_provider_is_refused(self):
+        answer = self.post(usage_event(provider=""))
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_a_valid_event_without_a_source_is_refused(self):
+        answer = self.post(usage_event(source=""))
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_an_event_with_an_unknown_field_is_refused(self):
+        answer = self.post(usage_event(messages=[{"role": "user", "content": "a secret"}]))
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+        self.assertNotIn("a secret", json.dumps(state_of(self.client)))
+
+    def test_a_count_without_a_provenance_is_refused(self):
+        event = usage_event()
+        del event["output_provenance"]
+        answer = self.post(event)
+        self.assertEqual(400, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_the_duplicate_of_a_valid_event_is_one_observation(self):
+        event = usage_event()
+        self.assertEqual(202, self.post(event).status_code)
+        answer = self.post(event)
+        self.assertEqual(202, answer.status_code)
+        self.assertTrue(answer.json()["duplicate"])
+        document = state_of(self.client)
+        self.assertEqual(1, len(document["usage"]))
+        self.assertEqual(1, document["usage_duplicates"])
+
+    def test_the_same_identity_with_another_content_is_a_conflict(self):
+        self.assertEqual(202, self.post(usage_event()).status_code)
+        answer = self.post(usage_event(output_tokens=9999))
+        self.assertEqual(409, answer.status_code)
+        document = state_of(self.client)
+        self.assertEqual(1, len(document["usage"]))
+        self.assertEqual(7, document["usage"][0]["output_tokens"])
+        self.assertEqual(1, document["usage_conflicts"])
+
+    def test_the_refusal_of_the_controller_keeps_the_event_out(self):
+        self.client.post("/control", json={"usage_status": 503})
+        answer = self.post(usage_event())
+        self.assertEqual(503, answer.status_code)
+        self.assertEqual([], state_of(self.client)["usage"])
+
+    def test_a_refused_event_is_refused_before_the_controller(self):
+        # The production ingestion validates the report before it looks at the
+        # store, so a malformed report is refused even when the Controller is
+        # down: the event is not an event either way.
+        self.client.post("/control", json={"usage_status": 503})
+        event = usage_event()
+        del event["request_id"]
+        self.assertEqual(400, self.post(event).status_code)
+
+
+@unittest.skipUnless(HAS_LITESTAR, "litestar is not installed: the double needs it")
+class CredentialTest(unittest.TestCase):
+    """The credential of a call is checked, not kept."""
+
+    def setUp(self):
+        self.client = TestClient(app=stub.create_app())
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def call(self, credential):
+        headers = {"Authorization": "Bearer %s" % credential} if credential else {}
+        answer = self.client.post("/a/v1/chat/completions", json={"model": "m"},
+                                  headers=headers)
+        self.assertEqual(200, answer.status_code)
+        return state_of(self.client)["calls"][0]
+
+    def test_the_state_holds_no_credential(self):
+        self.call("stub-key")
+        document = json.dumps(state_of(self.client))
+        self.assertNotIn("stub-key", document, "the credential of the call is in the state")
+        self.assertNotIn("Bearer", document, "the header of the call is in the state")
+
+    def test_the_state_tells_that_the_call_was_authorized(self):
+        call = self.call("stub-key")
+        self.assertTrue(call["authorized"], "the call with the right credential was not authorized")
+
+    def test_a_call_with_another_credential_is_not_authorized(self):
+        call = self.call("another-key")
+        self.assertFalse(call["authorized"], "a call with another credential was authorized")
+
+    def test_a_call_without_a_credential_is_not_authorized(self):
+        call = self.call("")
+        self.assertFalse(call["authorized"], "a call without a credential was authorized")
+
+
+@unittest.skipUnless(HAS_LITESTAR, "litestar is not installed: the double needs it")
 class ConcurrencyTest(unittest.TestCase):
     """The decisions and the events that arrive at the same time."""
 
@@ -271,7 +482,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertEqual(1, len(document["consumed"]))
 
     def test_the_same_event_delivered_twice_is_one_observation(self):
-        event = {"request_id": "r1", "attempt": 1, "decision_id": "dec-a", "outcome": "DELIVERED"}
+        event = usage_event()
 
         async def run():
             app = stub.create_app()
@@ -288,7 +499,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertEqual(0, document["usage_conflicts"])
 
     def test_the_same_identity_with_another_content_is_a_conflict(self):
-        first = {"request_id": "r1", "attempt": 1, "output_tokens": 10}
+        first = usage_event(output_tokens=10)
         second = dict(first, output_tokens=9999)
 
         async def run():
@@ -426,7 +637,7 @@ class IsolationTest(unittest.TestCase):
 
     def test_two_applications_have_two_states(self):
         with TestClient(app=stub.create_app()) as first:
-            first.post("/v1/usage", json={"request_id": "r1", "attempt": 1})
+            first.post("/v1/usage", json=usage_event())
             self.assertEqual(1, len(state_of(first)["usage"]))
             with TestClient(app=stub.create_app()) as second:
                 self.assertEqual([], state_of(second)["usage"])
@@ -434,7 +645,7 @@ class IsolationTest(unittest.TestCase):
     def test_the_reset_of_a_double_leaves_the_other_alone(self):
         with TestClient(app=stub.create_app()) as first:
             with TestClient(app=stub.create_app()) as second:
-                second.post("/v1/usage", json={"request_id": "r1", "attempt": 1})
+                second.post("/v1/usage", json=usage_event())
                 first.post("/reset")
                 self.assertEqual([], state_of(first)["usage"])
                 self.assertEqual(1, len(state_of(second)["usage"]))

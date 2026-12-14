@@ -61,6 +61,10 @@ STUB = os.path.join(REPO, "deploy", "bifrost-spike", "stub.py")
 # proof authenticates the way a client of the deployment authenticates.
 VIRTUAL_KEY = "sk-bf-e2e-test-key"
 CONTROLLER_TOKEN = "e2e-controller-token"
+# The credential of the upstream provider of the run. The gateway calls the
+# provider with it, and the double of the provider compares the credential of
+# a call with it and keeps the answer of the comparison, not the credential.
+UPSTREAM_KEY = "stub-key"
 DECISION = "dec-real"
 SESSION = "sess-real"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
@@ -169,6 +173,10 @@ class Proof:
             problem = describe_usage_event(event)
             if problem:
                 return Observation(error="the Controller holds a usage event that is not one: %s" % problem)
+        if UPSTREAM_KEY in json.dumps(document):
+            # The state of the double is read by the proof and copied into the
+            # report, so it holds no credential of the run.
+            return Observation(error="the state of the Controller holds the credential of the run")
         return Observation(value=document)
 
     def usage_events(self, decision):
@@ -359,10 +367,17 @@ class Proof:
             # the host and the addresses of the configuration are the ones of
             # the run.
             "--network", "host",
+            # The run of the proof leaves nothing behind that the proof cannot
+            # take back: the container writes into the directory of the run as
+            # the user of the proof, so the proof can remove the directory
+            # with the files of the run in it. A container that writes as
+            # another user leaves a directory the proof cannot remove, and a
+            # cleanup that fails is a failure of the proof.
+            "--user", "%d:%d" % (os.getuid(), os.getgid()),
             "-e", "APP_PORT=%d" % port,
             "-e", "BIFROST_VIRTUAL_KEY=%s" % VIRTUAL_KEY,
             "-e", "QUOTA_ROUTER_TOKEN=%s" % CONTROLLER_TOKEN,
-            "-e", "COMMANDCODE_API_KEY_A=stub-key",
+            "-e", "COMMANDCODE_API_KEY_A=%s" % UPSTREAM_KEY,
             "-v", "%s:/app/data" % self.work,
             self.image,
         ]
@@ -394,7 +409,8 @@ class Proof:
         def attempt(port):
             self.stub_port = port
             process = subprocess.Popen([sys.executable, STUB],
-                                       env=dict(os.environ, STUB_PORT=str(port)),
+                                       env=dict(os.environ, STUB_PORT=str(port),
+                                                STUB_UPSTREAM_KEY=UPSTREAM_KEY),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.stub = process
             if not self.wait_for_stub():
@@ -533,6 +549,13 @@ class Proof:
         self.check("gateway: a request with a decision is served", status == 200, "status %d" % status)
         self.check("gateway: the request reached the provider", len(state.value["calls"]) == 1,
                    "%d provider calls" % len(state.value["calls"]))
+        # The provider was called with the credential of the run. The double
+        # answers the question of the call and keeps the credential itself
+        # nowhere, so the proof checks the answer and not a secret.
+        calls = state.value["calls"]
+        self.check("gateway: the provider was called with the credential of the run",
+                   bool(calls) and calls[0].get("authorized") is True,
+                   "authorized %r" % (calls[0].get("authorized") if calls else None))
 
         arrived, events = self.wait_for_usage(DECISION)
         self.check("controller: the usage event arrives", arrived,
