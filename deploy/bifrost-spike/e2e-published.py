@@ -444,6 +444,14 @@ class Proof:
             "docker", "run", "-d", "--name", self.container,
             "--network", self.network,
             "-p", "127.0.0.1::%d" % GATEWAY_SERVICE_PORT,
+            # The container writes into the directory of the run as the user
+            # of the proof, so the proof can read the spool of the volume and
+            # can remove the directory of the run with the files of the run
+            # in it. A container that writes as another user leaves files the
+            # runner cannot read and a directory the runner cannot remove:
+            # the proof of a runner that is not the user of the image fails
+            # on the permissions of the host and not on the gateway.
+            "--user", "%d:%d" % (os.getuid(), os.getgid()),
             "-e", "APP_PORT=%d" % GATEWAY_SERVICE_PORT,
             "-e", "BIFROST_VIRTUAL_KEY=%s" % VIRTUAL_KEY,
             "-e", "QUOTA_ROUTER_TOKEN=%s" % CONTROLLER_TOKEN,

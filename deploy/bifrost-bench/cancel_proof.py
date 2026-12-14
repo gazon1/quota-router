@@ -367,6 +367,12 @@ class Proof:
             "docker", "run", "-d", "--name", self.container,
             "--network", self.network,
             "-p", "127.0.0.1::%d" % GATEWAY_SERVICE_PORT,
+            # The container writes into the directory of the run as the user
+            # of the proof, so the proof can read what the gateway wrote and
+            # can remove the directory of the run afterwards. A container
+            # that writes as another user leaves a directory the runner
+            # cannot remove.
+            "--user", "%d:%d" % (os.getuid(), os.getgid()),
             "-e", "APP_PORT=%d" % GATEWAY_SERVICE_PORT,
             "-e", "APP_DIR=/app/data",
             "-e", "BIFROST_VIRTUAL_KEY=%s" % self.virtual_key,
