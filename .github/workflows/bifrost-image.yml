@@ -352,40 +352,16 @@ jobs:
           # the manifest that was pulled and whose config digest was read
           # above.
           test "$config" = "$pulled" || test "$digest" = "$pulled"
-      - name: Verify the provenance of the published digest
-        # The attestation of the published digest is verified with the
-        # standard verifier: a registry that dropped it fails the run.
+      - name: Verify the provenance and SBOM of the published digest
+        # BuildKit publishes the provenance and the SBOM as OCI attestations
+        # bound to the image manifest. Read them from the registry and fail
+        # unless the pinned digest is their subject and both predicates exist.
+        id: attestation
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          image="${{ steps.digest.outputs.image }}"
-          gh attestation verify "oci://${image}" --repo "${{ github.repository }}" --format json > provenance.json
-      - name: Verify the SBOM of the published digest
-        # The SBOM of the same digest is verified and its digest is recorded.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          image="${{ steps.digest.outputs.image }}"
-          gh attestation verify "oci://${image}" --repo "${{ github.repository }}" --predicate-type https://spdx.dev/Document --format json > sbom.json
-          published=$(cat image-digest.txt)
-          prov_subject=$(jq -r '.[0].verificationResult.statement.subject[0].digest.sha256 // empty' provenance.json)
-          sbom_subject=$(jq -r '.[0].verificationResult.statement.subject[0].digest.sha256 // empty' sbom.json)
-          prov_digest="sha256:${prov_subject}"
-          sbom_digest="sha256:${sbom_subject}"
-          test "${prov_digest}" = "${published}"
-          test "${sbom_digest}" = "${published}"
-          attestation_id=$(jq -er '.[0].verificationResult.certificate.id' sbom.json)
-          predicate_digest=$(jq -c '.[0].verificationResult.statement.predicate' sbom.json | sha256sum | cut -d" " -f1)
-          {
-            echo "published_image_digest=${published}"
-            echo "provenance_subject_digest=${prov_digest}"
-            echo "sbom_subject_digest=${sbom_digest}"
-            echo "sbom_attestation_id=${attestation_id}"
-            echo "sbom_predicate_digest=sha256:${predicate_digest}"
-          } > attestation-report.txt
-          cat attestation-report.txt
+          INDEX_IMAGE: ${{ steps.digest.outputs.index_image }}
+          IMAGE_REFERENCE: ${{ steps.digest.outputs.image }}
+          REPORT: attestation-report.txt
+        run: bash deploy/bifrost-spike/verify-attestations.sh
       - name: Upload the attestation report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
