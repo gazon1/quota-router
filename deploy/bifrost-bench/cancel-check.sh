@@ -35,7 +35,7 @@ stub_pid=
 
 cleanup() {
   status=$?
-  [ -n "$stub_pid" ] && kill "$stub_pid" 2>/dev/null || true
+  if [ -n "$stub_pid" ]; then kill "$stub_pid" 2>/dev/null || true; fi
   docker rm -f "$container" >/dev/null 2>&1 || true
   exit $status
 }
@@ -69,7 +69,7 @@ STUB_PORT=$stub_port python3 "$spike/stub.py" &
 stub_pid=$!
 sleep 1
 
-docker run -d --name "$container" --network host   -e APP_PORT=$gateway_port -e APP_DIR=/app/data   -v "$work:/app/data" "$image" >/dev/null
+docker run -d --name "$container" --network host   -e APP_PORT="$gateway_port" -e APP_DIR=/app/data   -v "$work:/app/data" "$image" >/dev/null
 
 i=0
 while [ "$i" -lt 90 ]; do

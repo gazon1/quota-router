@@ -390,7 +390,7 @@ compose stop bifrost >/dev/null 2>&1 || true
 digest=$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)
 if [ -n "${CANARY_BIFROST_IMAGE:-}" ]; then digest=""; fi
 
-export BENCH_DATE=${BENCH_DATE:-$(date -u +%F)}
+export BENCH_DATE="${BENCH_DATE:-$(date -u +%F)}"
 export CANARY_REPORT="$report"
 export CANARY_IMAGE="$bifrost_image"
 export CANARY_DIGEST="$digest"

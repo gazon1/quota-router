@@ -56,7 +56,24 @@ SPOOL_INT_FIELDS = (
     "uncertain",
     "storage_errors",
     "recovery_errors",
+    "refused",
 )
+
+# The stable codes of the state of the spool. The reason is always one of
+# them, and the reason of a refusal is empty when nothing was refused: the
+# codes are the contract of the status, and a status that carries another one
+# is not the status of this spool.
+SPOOL_REASON_CODES = (
+    "ok",
+    "backlog",
+    "dead_letter",
+    "corrupt",
+    "uncertain",
+    "storage_error",
+    "recovery_error",
+    "delivery_error",
+)
+SPOOL_REFUSAL_CODES = ("", "max_events", "max_bytes")
 
 
 class ReadError(Exception):
@@ -215,7 +232,8 @@ def docker(args, timeout=DOCKER_TIMEOUT, together=False):
 def validate_spool_status(document):
     """Check the status of the spool and answer it, or refuse it.
 
-    The status is a structure: a healthy flag and eight counters. A status
+    The status is a structure: a healthy flag, nine counters and the codes of
+    the state. A status
     that does not carry them is not a status of a spool, and a spool whose
     status cannot be read is not a healthy spool.
     """
@@ -228,6 +246,10 @@ def validate_spool_status(document):
         value = document.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
             raise ReadError("the status of the spool has no integer %s field" % field)
+    if document.get("reason") not in SPOOL_REASON_CODES:
+        raise ReadError("the status of the spool has no known reason code")
+    if document.get("refused_reason") not in SPOOL_REFUSAL_CODES:
+        raise ReadError("the status of the spool has no known refusal code")
     return document
 
 

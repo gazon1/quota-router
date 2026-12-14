@@ -187,8 +187,15 @@ type usageOutbox struct {
 	delivered      int
 	storageErrors  int
 	recoveryErrors int
-	lastError      string
-	lastDelivery   time.Time
+	// refused is the number of the records the spool refused to write
+	// because a bound was reached. The count is never reset by a later
+	// success: a spool that was full once is a fact the operator has to see.
+	refused int
+	// refusedReason is the stable code of the bound that refused the last
+	// record: "max_events" or "max_bytes".
+	refusedReason string
+	lastError     string
+	lastDelivery  time.Time
 }
 
 // outboxStatus is the aggregated state of the spool. It is the evidence the
@@ -247,7 +254,57 @@ type outboxStatus struct {
 	// DeadReasons are the reasons of the refusals of the Controller. They
 	// survive the restart of the gateway: they are stored with the event.
 	DeadReasons []string `json:"dead_letter_reasons"`
+	// Refused is the number of the records the spool refused to write
+	// because a bound was reached. A record that was refused is a usage event
+	// that was not recorded, so the count is never reset by a later success:
+	// the operator has to look at it.
+	Refused int `json:"refused"`
+	// RefusedReason is the stable code of the bound that refused the last
+	// record: "max_events" or "max_bytes". The code is a code and not a
+	// message, so a monitoring can alert on it without parsing a text.
+	RefusedReason string `json:"refused_reason"`
+	// Reason is the stable code of the state of the spool: "ok",
+	// "backlog", "dead_letter", "corrupt", "uncertain", "storage_error",
+	// "recovery_error" or "delivery_error". It is the code of the state the
+	// spool is in, and not the message of the last error: a monitoring
+	// alerts on the code.
+	Reason string `json:"reason"`
 }
+
+// The stable codes of the state of the spool and of the bounds that refused
+// a record.
+//
+// The codes are the contract of the status file: an alert names them and
+// does not parse a message. A message changes with the wording of the code
+// that produced it, a code does not.
+const (
+	// reasonOK is the code of a spool that holds nothing that needs an
+	// operator.
+	reasonOK = "ok"
+	// reasonBacklog is the code of a spool that holds events that wait for
+	// the delivery.
+	reasonBacklog = "backlog"
+	// reasonDeadLetter is the code of a spool that holds events the
+	// Controller refused for good.
+	reasonDeadLetter = "dead_letter"
+	// reasonCorrupt is the code of a spool that holds files it could not
+	// read.
+	reasonCorrupt = "corrupt"
+	// reasonUncertain is the code of a spool that holds reservations whose
+	// outcome could not be established.
+	reasonUncertain = "uncertain"
+	// reasonStorageError is the code of a spool whose file system failed.
+	reasonStorageError = "storage_error"
+	// reasonRecoveryError is the code of a spool whose recovery did not
+	// finish.
+	reasonRecoveryError = "recovery_error"
+	// reasonDeliveryError is the code of a spool whose last cycle failed.
+	reasonDeliveryError = "delivery_error"
+	// reasonMaxEvents is the code of the bound on the number of the records.
+	reasonMaxEvents = "max_events"
+	// reasonMaxBytes is the code of the bound on the size of the records.
+	reasonMaxBytes = "max_bytes"
+)
 
 // outboxEntry is one record of the spool.
 type outboxEntry struct {
@@ -1112,6 +1169,17 @@ func (o *usageOutbox) recoveryError(message string) {
 	o.lastError = message
 }
 
+// noteRefusal records a record the spool refused to write because a bound
+// was reached. The count and the code of the bound are part of the state of
+// the spool: a record that was refused is a usage event that was not
+// recorded, and the operator has to see it.
+//
+// The caller holds the lock of the spool.
+func (o *usageOutbox) noteRefusal(reason string) {
+	o.refused++
+	o.refusedReason = reason
+}
+
 // eventCount is the number of the records the spool holds: the pending
 // events, the dead letters, the reservations and the quarantined files.
 //
@@ -1189,6 +1257,7 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	}
 	if !known {
 		if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+			o.noteRefusal(reasonMaxEvents)
 			return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
 		}
 	}
@@ -1197,6 +1266,7 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	// old size, so the difference counts, not the whole payload.
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used-oldSize+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 
@@ -1258,10 +1328,12 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 	}
 	name := reservationFileName(event)
 	if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+		o.noteRefusal(reasonMaxEvents)
 		return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
 	}
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	if err := o.writeEvent(name, payload); err != nil {
@@ -1552,9 +1624,13 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	// no free slot.
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used-reservedSize-oldSize+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
-	result, err := o.writeEventResult(name, payload)
+	// The write of the terminal event is the point of the crash matrix that
+	// kills the gateway inside the write: the content of the event is
+	// durable and the file does not carry the name of the record yet.
+	result, err := o.writeEventResultAt(crashDuringEventWrite, name, payload)
 	if err != nil {
 		o.storageErrors++
 		o.lastError = err.Error()
@@ -1788,6 +1864,16 @@ func (o *usageOutbox) writeEvent(name string, payload []byte) error {
 // the caller. The result matters for a rewrite: after a failed directory
 // flush the old content may already be replaced.
 func (o *usageOutbox) writeEventResult(name string, payload []byte) (writeResult, error) {
+	return o.writeEventResultAt("", name, payload)
+}
+
+// writeEventResultAt is writeEventResult with a seam of the proof of the
+// crash matrix. The seam is the point after the content of the record is
+// durable in its temporary file and before the file carries the name of the
+// record: a crash there leaves a record that was written and never named.
+// The seam is empty for every write but the one of the proof, and it waits
+// for nothing when it is empty.
+func (o *usageOutbox) writeEventResultAt(seam string, name string, payload []byte) (writeResult, error) {
 	var result writeResult
 	// The name of the record is part of the name of the temporary file: a
 	// temporary file that survives a crash says which record it carried, and
@@ -1817,6 +1903,9 @@ func (o *usageOutbox) writeEventResult(name string, payload []byte) (writeResult
 	if err := tmp.close(); err != nil {
 		removeTemp()
 		return result, fmt.Errorf("close usage event %s: %w", name, err)
+	}
+	if seam != "" {
+		crashPoint(seam)
 	}
 	if err := o.fs.rename(tmpName, filepath.Join(o.dir, name)); err != nil {
 		removeTemp()
@@ -2050,6 +2139,8 @@ func (o *usageOutbox) status() outboxStatus {
 		Bytes:          o.bytes,
 		StorageErrors:  o.storageErrors,
 		RecoveryErrors: o.recoveryErrors,
+		Refused:        o.refused,
+		RefusedReason:  o.refusedReason,
 		LastError:      o.lastError,
 		DeadReasons:    reasons,
 		UpdatedAt:      now.Format(time.RFC3339),
@@ -2058,11 +2149,28 @@ func (o *usageOutbox) status() outboxStatus {
 	if !o.lastDelivery.IsZero() {
 		state.LastDelivery = o.lastDelivery.UTC().Format(time.RFC3339)
 	}
-	// The spool is healthy when it holds nothing that needs an operator: no
-	// event waits for the delivery, no event was refused for good, nothing
-	// was lost and the file system of the spool works.
-	state.Healthy = state.Pending == 0 && state.DeadLetter == 0 && state.Corrupt == 0 && state.Uncertain == 0 &&
-		state.StorageErrors == 0 && state.RecoveryErrors == 0 && state.LastError == ""
+	// The code of the state is the code of the first thing that needs an
+	// operator, in the order of what an operator has to look at first. The
+	// spool is healthy when it holds nothing that needs an operator, and the
+	// code says which one it is not.
+	state.Reason = reasonOK
+	switch {
+	case state.DeadLetter > 0:
+		state.Reason = reasonDeadLetter
+	case state.Corrupt > 0:
+		state.Reason = reasonCorrupt
+	case state.Uncertain > 0:
+		state.Reason = reasonUncertain
+	case state.StorageErrors > 0:
+		state.Reason = reasonStorageError
+	case state.RecoveryErrors > 0:
+		state.Reason = reasonRecoveryError
+	case state.Pending > 0:
+		state.Reason = reasonBacklog
+	case state.LastError != "":
+		state.Reason = reasonDeliveryError
+	}
+	state.Healthy = state.Reason == reasonOK
 	return state
 }
 

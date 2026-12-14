@@ -36,6 +36,10 @@ type faultFS struct {
 	// sticky keeps the fault alive: the operation fails every time. A file
 	// system that is broken for good is a different case than a moment.
 	sticky bool
+	// partial breaks the write in the middle: the file on the disk holds
+	// half of the record and the rest of it is lost. A half record is not a
+	// record, and the case proves that it is never delivered as one.
+	partial bool
 	// skip is the number of the matching operations that pass before the
 	// fault starts to fire. The arming of a reservation writes the same file
 	// as the reservation, so the fault of the arming skips the write of the
@@ -113,6 +117,10 @@ func (f *faultRule) matches(target string) bool {
 }
 
 func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
+	target := strings.TrimSuffix(strings.TrimPrefix(pattern, tempPrefix), "-*")
+	if err, fail := f.failure("create", target); fail {
+		return nil, err
+	}
 	file, err := f.osOutboxFS.createTemp(dir, pattern)
 	if err != nil {
 		return nil, err
@@ -120,7 +128,6 @@ func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
 	// The name of the temporary file carries the name of the record, so the
 	// fault can break the write of one record and not the writes of the
 	// others.
-	target := strings.TrimSuffix(strings.TrimPrefix(pattern, tempPrefix), "-*")
 	return &faultFile{outboxFile: file, owner: f, target: target}, nil
 }
 
@@ -189,6 +196,15 @@ func (f *commitSyncFailFS) syncDir(dir string) error {
 
 func (f *faultFile) Write(payload []byte) (int, error) {
 	if err, fail := f.owner.failure("write", f.target); fail {
+		if f.owner.partial {
+			// The write breaks in the middle: the file on the disk holds half
+			// of the record and the rest of it never arrives.
+			half := len(payload) / 2
+			if _, writeErr := f.outboxFile.Write(payload[:half]); writeErr != nil {
+				return 0, writeErr
+			}
+			return half, err
+		}
 		return 0, err
 	}
 	return f.outboxFile.Write(payload)
@@ -243,7 +259,7 @@ func recordNames(names []string) []string {
 // write of the reservation that fails must leave nothing behind: the
 // recovery would otherwise report an attempt that never reached a provider.
 func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
-	for _, op := range []string{"write", "sync", "close", "rename"} {
+	for _, op := range []string{"create", "write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -285,7 +301,7 @@ func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
 // uncertain and produces no pending record. The callback never falls through
 // to HTTP delivery after such an error.
 func TestTheCommitThatCouldNotBeWrittenLeavesTheReservationUncertain(t *testing.T) {
-	for _, op := range []string{"write", "sync", "close", "rename"} {
+	for _, op := range []string{"create", "write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -1130,6 +1146,79 @@ func TestAFailedQuarantineKeepsTheSourceRecordAccounted(t *testing.T) {
 				t.Fatalf("events = %d, want none: the corrupt record is not delivered", len(events))
 			}
 		})
+	}
+}
+
+// A write that breaks in the middle leaves half of the record in the
+// temporary file. Half of a record is not a record: it is never delivered,
+// and the spool does not hold it as an event.
+func TestAPartialWriteIsNeverDelivered(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{op: "write", err: os.ErrPermission, partial: true}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	fs.armed = true
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1}); err == nil {
+		t.Fatal("the reservation reported success, want the failure of the write")
+	}
+	if records := recordNames(spoolFiles(t, dir)); len(records) != 0 {
+		t.Fatalf("the disk holds %v, want no record: half of a record is not a record", records)
+	}
+	if events := outbox.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none: half of a record is never delivered", len(events))
+	}
+	if state := outbox.status(); state.Healthy {
+		t.Fatal("the spool is healthy after a partial write")
+	}
+	// The gateway restarts: half of a record is still not a record.
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d after the restart, want none", len(events))
+	}
+}
+
+// The half of a record that could not be removed stays on the disk. It is
+// counted as an unfinished operation and it keeps the spool unhealthy, and
+// the recovery of the next run removes it. It is never delivered.
+func TestTheHalfRecordThatCouldNotBeRemovedIsNotDelivered(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{partial: true, rules: []*faultRule{
+		{op: "write", err: os.ErrPermission, sticky: true},
+		{op: "remove", targetPrefix: tempPrefix, err: os.ErrPermission, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	fs.armed = true
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1}); err == nil {
+		t.Fatal("the reservation reported success, want the failure of the write")
+	}
+	state := outbox.status()
+	if state.Bytes == 0 || state.Healthy {
+		t.Fatalf("state = %+v files=%v, want the half record counted and an unhealthy spool", state, spoolFiles(t, dir))
+	}
+	if events := outbox.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none: half of a record is never delivered", len(events))
+	}
+	// The gateway restarts with a file system that works: the half record is
+	// removed by the recovery and it was never an event.
+	fs.rules = nil
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state = reopened.status()
+	if state.Bytes != 0 {
+		t.Fatalf("bytes = %d after the recovery, want 0", state.Bytes)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d after the recovery, want none", len(events))
 	}
 }
 

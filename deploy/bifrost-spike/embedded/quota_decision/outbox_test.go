@@ -370,6 +370,57 @@ func TestUsageOutboxChecksTheBoundOnARewrite(t *testing.T) {
 	}
 }
 
+// A spool that is full refuses the record and says so with a stable code and
+// a counter. The counter is never reset by a later success: a record that
+// was refused is a usage event that was not recorded, and the operator has
+// to see it.
+func TestUsageOutboxRefusesWithACodeAndACounter(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	state := outbox.status()
+	if state.Refused != 1 || state.RefusedReason != reasonMaxEvents {
+		t.Fatalf("state = %+v, want one refusal with the code %q", state, reasonMaxEvents)
+	}
+	// A later success does not erase the trace of the refusal.
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	if state := outbox.status(); state.Refused != 1 || state.RefusedReason != reasonMaxEvents {
+		t.Fatalf("state = %+v, want the refusal to survive a later success", state)
+	}
+}
+
+// The bound on the size refuses the record with its own code: an operator
+// has to know which bound of the spool was reached.
+func TestUsageOutboxRefusesWithTheCodeOfTheByteBound(t *testing.T) {
+	dir := t.TempDir()
+	small := usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}
+	outbox, err := openUsageOutbox(dir, 10, int64(len(mustMarshal(t, small)))+8)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(small); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	big := small
+	big.Model = "a-very-long-model-name-for-the-bound"
+	if _, err := outbox.store(big); err == nil {
+		t.Fatal("the spool accepted an event past its byte bound")
+	}
+	if state := outbox.status(); state.Refused != 1 || state.RefusedReason != reasonMaxBytes {
+		t.Fatalf("state = %+v, want one refusal with the code %q", state, reasonMaxBytes)
+	}
+}
+
 // The write of an event is durable when it returns without an error: the
 // content of the file is flushed, the file is renamed and the directory is
 // flushed as well, so the rename itself survives a crash of the system.
