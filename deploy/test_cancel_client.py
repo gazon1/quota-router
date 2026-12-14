@@ -41,9 +41,10 @@ def chunk(piece):
 class FakeGateway:
     """A gateway that answers with a scripted answer, piece by piece.
 
-    The steps of the script are ("send", bytes) and ("watch", seconds): the
-    watch step waits and looks at the connection, so the test can see that
-    the client went away before the answer of the gateway was complete.
+    The steps of the script are ("send", bytes), ("wait", event) and
+    ("watch", seconds). The watch step reports that it is observing the
+    connection and blocks on it, so the test does not infer the order from a
+    fixed interval.
     """
 
     def __init__(self, steps):
@@ -51,6 +52,8 @@ class FakeGateway:
         self.closed_early = False
         self.request = b""
         self.request_received = threading.Event()
+        self.watching = threading.Event()
+        self.closed = threading.Event()
         self.finished = threading.Event()
         self._listener = socket.socket()
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -108,9 +111,10 @@ class FakeGateway:
 
     def join(self, timeout=10):
         """Wait for the server to finish and fail if it is still running."""
-        if not self.finished.wait(timeout):
+        deadline = time.monotonic() + timeout
+        if not self.finished.wait(max(0.0, deadline - time.monotonic())):
             raise AssertionError("the fake gateway did not finish within %ss" % timeout)
-        self._thread.join(timeout)
+        self._thread.join(max(0.0, deadline - time.monotonic()))
         if self._thread.is_alive():
             raise AssertionError("the fake gateway thread is still running")
         if not self.request_received.is_set():
@@ -119,28 +123,29 @@ class FakeGateway:
     def stop(self, timeout=10):
         """Stop a gateway that the client never connected to."""
         self._stopped.set()
+        deadline = time.monotonic() + timeout
         try:
             self._listener.close()
         finally:
-            self._thread.join(timeout)
+            self._thread.join(max(0.0, deadline - time.monotonic()))
         if self._thread.is_alive():
             raise AssertionError("the fake gateway thread is still running")
 
     def _watch(self, connection, seconds):
-        """Wait and see whether the caller went away in the meantime."""
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            connection.settimeout(0.05)
-            try:
-                piece = connection.recv(1)
-            except socket.timeout:
-                continue
-            except OSError:
-                self.closed_early = True
-                return
-            if not piece:
-                self.closed_early = True
-                return
+        """Wait on the connection and report whether the caller closed it."""
+        self.watching.set()
+        connection.settimeout(seconds)
+        try:
+            piece = connection.recv(1)
+        except socket.timeout:
+            return
+        except OSError:
+            self.closed_early = True
+            self.closed.set()
+            return
+        if not piece:
+            self.closed_early = True
+            self.closed.set()
 
 
 class CancelClientTest(unittest.TestCase):
@@ -173,6 +178,7 @@ class CancelClientTest(unittest.TestCase):
                 error.append(exc)
 
         client = threading.Thread(target=run_client)
+        client.daemon = True
         client.start()
         try:
             self.assertTrue(gateway.request_received.wait(5), "the gateway received no request")
@@ -293,9 +299,11 @@ class CancelClientTest(unittest.TestCase):
 
     def test_the_early_client_leaves_before_the_first_event(self):
         """The early client does not read the answer and goes away."""
-        gateway = FakeGateway([("send", HEAD + chunk(b'data: {"n": 1}\n\n'))])
+        gateway = FakeGateway([("send", HEAD + chunk(b'data: {"n": 1}\n\n')), ("watch", 10)])
         try:
             result = self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+            self.assertTrue(gateway.watching.wait(5), "the gateway did not observe the connection")
+            self.assertTrue(gateway.closed.wait(5), "the gateway did not observe the close")
         finally:
             gateway.join()
         self.assertEqual(0, result["sse_events"])
@@ -303,6 +311,7 @@ class CancelClientTest(unittest.TestCase):
         self.assertTrue(result["closed_before_the_first_event"])
         self.assertFalse(result["closed_after_the_first_event"])
         self.assertEqual(0, result["bytes_received"])
+        self.assertTrue(gateway.closed_early)
 
     def test_the_early_client_waits_for_the_answer_of_the_gateway(self):
         """The early client does not go away before the gateway answered.
@@ -320,6 +329,7 @@ class CancelClientTest(unittest.TestCase):
             result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "early"))
 
         client = threading.Thread(target=run_client)
+        client.daemon = True
         client.start()
         try:
             self.assertTrue(gateway.request_received.wait(5))
@@ -353,11 +363,16 @@ class CancelClientTest(unittest.TestCase):
         release = threading.Event()
         gateway = FakeGateway([("wait", release)])
         result = {}
+        errors = []
 
         def run_client():
-            result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "early"))
+            try:
+                result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "early"))
+            except Exception as error:  # noqa: BLE001 - the test reports the public error
+                errors.append(error)
 
         client = threading.Thread(target=run_client)
+        client.daemon = True
         client.start()
         try:
             self.assertTrue(gateway.request_received.wait(5))
@@ -367,8 +382,42 @@ class CancelClientTest(unittest.TestCase):
             release.set()
             client.join(5)
             gateway.join()
-        self.assertEqual(0, result["status"])
-        self.assertEqual(0, result["bytes_received"])
+        self.assertTrue(errors and isinstance(errors[0], self.client.ProtocolError), errors)
+        self.assertEqual({}, result, "a silent gateway was reported as a cancellation")
+
+    def test_a_successful_non_stream_answer_is_not_a_cancellation(self):
+        """An HTTP 200 is not enough: the answer must be the SSE stream."""
+        gateway = FakeGateway([("send", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")])
+        try:
+            with self.assertRaises(self.client.ProtocolError):
+                self.client.run(gateway.url(), "dec-u1", "sess-u1", "early")
+        finally:
+            gateway.join()
+
+    def test_mid_requires_a_complete_first_event(self):
+        """The connection is not closed by the client before a full event."""
+        release = threading.Event()
+        gateway = FakeGateway([("send", HEAD + chunk(b'data: {"n": 1}\n\n')), ("watch", 10), ("wait", release)])
+        result = {}
+
+        def run_client():
+            result.update(self.client.run(gateway.url(), "dec-u1", "sess-u1", "mid"))
+
+        client = threading.Thread(target=run_client)
+        client.daemon = True
+        client.start()
+        try:
+            self.assertTrue(gateway.request_received.wait(5))
+            self.assertTrue(gateway.watching.wait(5), "the gateway did not start watching")
+            self.assertTrue(gateway.closed.wait(5), "the client did not close after the event")
+            client.join(5)
+            self.assertFalse(client.is_alive(), "the client did not finish")
+        finally:
+            release.set()
+            client.join(5)
+            gateway.join()
+        self.assertEqual(1, result["sse_events"])
+        self.assertTrue(result["closed_after_the_first_event"])
 
     def test_a_protocol_error_gives_a_failed_exit_code(self):
         """A broken answer is a failed run, not a successful cancellation."""

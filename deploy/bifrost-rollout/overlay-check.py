@@ -152,6 +152,7 @@ class Proof:
         self.token = "overlay-token-%s" % secrets.token_hex(12)
         self.master_key = "sk-litellm-overlay-%s" % secrets.token_hex(12)
         self.override = os.path.join(self.work, "overlay-proof.yaml")
+        self.config_override = os.path.join(self.work, "config-env-proof.yaml")
         # The ports of the host the run publishes on. They are read from
         # Docker after the project is up, so a proof that runs next to
         # another one never fights for a port.
@@ -190,6 +191,11 @@ class Proof:
         return ["docker", "compose", "-p", self.project,
                 "-f", COMPOSE_FILE, "-f", OVERLAY_FILE, "-f", self.override] + list(args)
 
+    def deployment_compose(self, *args):
+        """Compose of the committed deployment, without the proof override."""
+        return ["docker", "compose", "-p", self.project,
+                "-f", COMPOSE_FILE, "-f", OVERLAY_FILE, "-f", self.config_override] + list(args)
+
     def compose_run(self, *args, check=True, timeout=600):
         result = subprocess.run(self.compose(*args), capture_output=True, text=True,
                                 env=self.environment(), timeout=timeout)
@@ -197,6 +203,21 @@ class Proof:
             raise RuntimeError("docker compose %s failed: %s" % (
                 " ".join(args), (result.stderr or result.stdout).strip()[:400]))
         return result
+
+    def resolved_ports(self, include_proof=False):
+        """Read the merged Compose configuration from Docker Compose."""
+        command = self.compose("config", "--format", "json") if include_proof else self.deployment_compose(
+            "config", "--format", "json")
+        result = subprocess.run(command, capture_output=True, text=True,
+                                env=self.environment(), timeout=120)
+        if result.returncode != 0:
+            raise RuntimeError("docker compose config failed: %s" % (
+                (result.stderr or result.stdout).strip()[:300]))
+        try:
+            document = json.loads(result.stdout)
+        except ValueError as error:
+            raise RuntimeError("docker compose config did not return complete JSON: %s" % error)
+        return parse_published_ports(document, allow_dynamic=True)
 
     def container_id(self, service):
         result = subprocess.run(self.compose("ps", "-q", service), capture_output=True,
@@ -238,10 +259,18 @@ class Proof:
         except ValueError:
             return {}
 
-    def wait_for_spool(self, healthy=True, timeout=120):
-        ready, spool = wait_for(
-            lambda: (lambda value: value if value and (value.get("healthy") is True) == healthy else {})(
-                self.spool_state()), timeout=timeout, interval=2)
+    def wait_for_spool(self, healthy=True, timeout=120, after=None):
+        def fresh_status():
+            value = self.spool_state()
+            if not value or (value.get("healthy") is True) != healthy:
+                return {}
+            if after is not None:
+                updated = value.get("updated_at_unix")
+                if not isinstance(updated, int) or updated <= after:
+                    return {}
+            return value
+
+        ready, spool = wait_for(fresh_status, timeout=timeout, interval=2)
         if ready:
             return spool
         return self.spool_state()
@@ -257,6 +286,9 @@ class Proof:
             ["docker", "run", "--rm", "-v", "%s:/data" % self.volume, "alpine:3", "sh", "-c",
              "ls /data/usage-outbox 2>/dev/null | grep -E '^(event|dead|resv|corrupt)-' | sort"],
             capture_output=True, text=True, timeout=60)
+        if result.returncode not in (0, 1):
+            raise RuntimeError("the volume of the gateway cannot be read: %s" % (
+                (result.stderr or result.stdout).strip()[:300]))
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
     def volume_events(self):
@@ -267,8 +299,8 @@ for path in sorted(glob.glob('/data/usage-outbox/event-*')):
     try:
         with open(path) as handle:
             event=json.load(handle)
-    except (OSError, ValueError):
-        continue
+    except (OSError, ValueError) as error:
+        raise RuntimeError('the spool event %s cannot be read: %s' % (path, error))
     events.append({'file': os.path.basename(path),
                    'decision_id': event.get('decision_id'),
                    'request_id': event.get('request_id'),
@@ -282,11 +314,12 @@ print(json.dumps(events))
              STUB_IMAGE, "python3", "-c", script],
             capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return []
+            raise RuntimeError("the usage events of the volume cannot be read: %s" % (
+                (result.stderr or result.stdout).strip()[:300]))
         try:
             return json.loads(result.stdout)
-        except ValueError:
-            return []
+        except ValueError as error:
+            raise RuntimeError("the usage events of the volume are not JSON: %s" % error)
 
     def stub_state(self):
         status, body = http("GET", self.service_url("upstream", "/state"), timeout=10)
@@ -354,6 +387,16 @@ print(json.dumps(events))
             handle.write("LITELLM_MASTER_KEY=%s\n" % self.master_key)
             handle.write("COMMAND_CODE_API_KEY=overlay-proof-key\n")
             handle.write("MINIMAX_TOKEN_PLAN_KEY=overlay-proof-key\n")
+
+        # The committed Compose file names deploy/.env. The proof supplies an
+        # environment of its own so Compose can resolve the committed overlay
+        # without reading a deploy/.env from the machine.
+        with open(self.config_override, "w") as handle:
+            handle.write("""services:
+  litellm:
+    env_file: !override
+      - %s
+""" % env_file)
 
         plugin = os.path.join(DEPLOY, "litellm-alias-slice", "plugin")
         with open(self.override, "w") as handle:
@@ -434,13 +477,18 @@ services:
         status, body = http("GET", self.service_url("quota-controller", "/v1/usage"),
                             None, {"authorization": "Bearer " + self.token}, timeout=30)
         if status != 200:
-            return {"rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
+            return {"error": "the Controller answered %d" % status,
+                    "rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
         result = subprocess.run([sys.executable, USAGE_ROWS, decision], input=body.decode("utf-8", "replace"),
                                 capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            return {"error": "the usage rows cannot be parsed: %s" % result.stderr.strip()[:200],
+                    "rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
         try:
             return json.loads(result.stdout)
-        except ValueError:
-            return {"rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
+        except ValueError as error:
+            return {"error": "the usage rows are not JSON: %s" % error,
+                    "rows": 0, "attempts": [], "outcomes": [], "requests": [], "attempt_ids": []}
 
     def managed_request(self, decision, session, timeout=60):
         payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
@@ -488,23 +536,62 @@ services:
         except (ValueError, IndexError):
             return 0
 
-    def port_bindings(self):
-        container = self.container_id("bifrost")
-        if not container:
-            return []
-        result = subprocess.run(
-            ["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", container],
-            capture_output=True, text=True, timeout=30)
-        try:
-            ports = json.loads(result.stdout)
-        except ValueError:
-            return []
+    def runtime_bindings(self, expected):
+        """The actual published ports of every service Compose publishes."""
         bindings = []
-        for entries in (ports or {}).values():
-            for entry in entries or []:
-                bindings.append({"host_ip": entry.get("HostIp", ""),
-                                 "host_port": entry.get("HostPort", "")})
-        return bindings
+        errors = []
+        targets = sorted({(entry["service"], entry["target"]) for entry in expected})
+        for service, target in targets:
+            container = self.container_id(service)
+            if not container:
+                errors.append("%s has no container" % service)
+                continue
+            result = subprocess.run(
+                ["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", container],
+                capture_output=True, text=True, timeout=30)
+            if result.returncode != 0:
+                errors.append("%s cannot be inspected: %s" % (
+                    service, (result.stderr or result.stdout).strip()[:120]))
+                continue
+            try:
+                ports = json.loads(result.stdout)
+            except ValueError as error:
+                errors.append("%s has malformed runtime ports: %s" % (service, error))
+                continue
+            entries = ports.get("%d/tcp" % target) if isinstance(ports, dict) else None
+            if not entries:
+                errors.append("%s does not publish %d/tcp" % (service, target))
+                continue
+            for entry in entries:
+                bindings.append({
+                    "service": service,
+                    "target": target,
+                    "host_ip": str(entry.get("HostIp") or "").strip("[]"),
+                    "host_port": str(entry.get("HostPort") or ""),
+                })
+        return bindings, errors
+
+    @staticmethod
+    def bindings_match(expected, runtime):
+        """Whether every resolved publication has exactly one runtime binding."""
+        problems = []
+        for entry in expected:
+            matches = [binding for binding in runtime
+                       if binding["service"] == entry["service"]
+                       and binding["target"] == entry["target"]
+                       and binding["host_ip"] == entry["host_ip"]
+                       and binding["host_port"].isdigit()]
+            if len(matches) != 1:
+                problems.append("expected %s/%d on %s has %d runtime bindings" % (
+                    entry["service"], entry["target"], entry["host_ip"], len(matches)))
+            elif entry["published"] not in ("", "dynamic") and matches[0]["host_port"] != entry["published"]:
+                problems.append("expected %s/%d on port %s, Docker bound %s" % (
+                    entry["service"], entry["target"], entry["published"], matches[0]["host_port"]))
+        expected_keys = {(entry["service"], entry["target"]) for entry in expected}
+        extra = sorted({(binding["service"], binding["target"]) for binding in runtime} - expected_keys)
+        if extra:
+            problems.append("runtime published ports without a resolved publication: %s" % extra)
+        return not problems, problems
 
     def cleanup(self):
         """Remove the resources of the run, and nothing else.
@@ -524,25 +611,50 @@ services:
         # The containers of the project go away first: a container that is
         # still running keeps its volume and its ports.
         errors = []
-        result = subprocess.run(self.compose("down", "-v", "--remove-orphans"),
-                                capture_output=True, text=True,
-                                env=self.environment(), timeout=180)
-        if result.returncode != 0:
-            errors.append("compose down: " + (result.stderr or result.stdout).strip()[:200])
-        # A container that survived the stop of the project is removed by its
-        # name, and only by its name: the resources of another run are not
-        # touched.
-        leftovers = subprocess.run(
-            ["docker", "ps", "-aq", "--filter",
-             "label=com.docker.compose.project=%s" % self.project],
-            capture_output=True, text=True, timeout=60)
-        names = [line.strip() for line in leftovers.stdout.splitlines() if line.strip()]
-        if names:
-            result = subprocess.run(["docker", "rm", "-f"] + names,
-                                    capture_output=True, text=True, timeout=120)
+        try:
+            result = subprocess.run(self.compose("down", "-v", "--remove-orphans"),
+                                    capture_output=True, text=True,
+                                    env=self.environment(), timeout=180)
             if result.returncode != 0:
-                errors.append("leftover containers: " + (result.stderr or result.stdout).strip()[:200])
+                errors.append("compose down: " + (result.stderr or result.stdout).strip()[:200])
+        except subprocess.TimeoutExpired as error:
+            errors.append("compose down timed out: %s" % error)
+
+        label = "label=com.docker.compose.project=%s" % self.project
+        inventory = {
+            "container": ["docker", "ps", "-aq", "--filter", label],
+            "network": ["docker", "network", "ls", "-q", "--filter", label],
+            "volume": ["docker", "volume", "ls", "-q", "--filter", label],
+        }
+        leftovers = {}
+        for kind, command in inventory.items():
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            if result.returncode != 0:
+                errors.append("%s inventory failed: %s" % (
+                    kind, (result.stderr or result.stdout).strip()[:160]))
+                continue
+            leftovers[kind] = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        for kind in ("container", "network", "volume"):
+            names = leftovers.get(kind) or []
+            if not names:
+                continue
+            remove = {
+                "container": ["docker", "rm", "-f"],
+                "network": ["docker", "network", "rm"],
+                "volume": ["docker", "volume", "rm"],
+            }[kind] + names
+            result = subprocess.run(remove, capture_output=True, text=True, timeout=120)
+            if result.returncode != 0:
+                errors.append("leftover %ss: %s" % (
+                    kind, (result.stderr or result.stdout).strip()[:200]))
+        for kind, command in inventory.items():
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            if result.returncode != 0 or result.stdout.strip():
+                errors.append("%s cleanup did not remove every project resource" % kind)
+
         shutil.rmtree(self.work, ignore_errors=True)
+        if os.path.exists(self.work):
+            errors.append("the work directory is still present")
         if errors:
             self.check("overlay: cleanup removed the resources of the run", False,
                        "; ".join(errors))
@@ -553,26 +665,18 @@ services:
         The ports are the ones Docker assigned: the proof does not guess a
         port and does not fight for one with another run of the proof.
         """
-        services = {
-            "bifrost": GATEWAY_SERVICE_PORT,
-            "quota-controller": CONTROLLER_SERVICE_PORT,
-            "litellm": LITELLM_SERVICE_PORT,
-            "upstream": STUB_SERVICE_PORT,
+        self.expected_ports = self.resolved_ports(include_proof=True)
+        self.bindings = {
+            entry["service"]: self.published_binding(entry["service"], entry["target"])
+            for entry in self.expected_ports
         }
-        self.bindings = {service: self.published_binding(service, port)
-                         for service, port in services.items()}
         self.ports = {service: binding.get("host_port", 0)
                       for service, binding in self.bindings.items()}
         return self.ports
 
     def published_ports(self):
-        """The published ports of the normalized Compose deployment."""
-        result = self.compose_run("config", "--format", "json", timeout=120)
-        try:
-            document = json.loads(result.stdout)
-        except ValueError as error:
-            raise RuntimeError("docker compose config did not return JSON: %s" % error)
-        return parse_published_ports(document, allow_dynamic=True)
+        """The published ports of the merged committed deployment."""
+        return self.resolved_ports(include_proof=False)
 
     def running_on_loopback(self, services=None):
         """The selected service ports are published on host loopback."""
@@ -581,6 +685,21 @@ services:
         return bool(selected) and all(
             binding.get("host_ip") in ("127.0.0.1", "::1") and binding.get("host_port")
             for binding in selected)
+
+    def check_runtime_ports(self, label, services=None):
+        expected = [entry for entry in self.expected_ports
+                    if services is None or entry["service"] in services]
+        runtime, errors = self.runtime_bindings(expected)
+        matches, problems = self.bindings_match(expected, runtime)
+        loopback = bool(runtime) and all(
+            binding["host_ip"] in ("127.0.0.1", "::1") for binding in runtime)
+        self.check("%s: every published service port was inspected" % label,
+                   not errors, "; ".join(errors) or "%d bindings" % len(runtime))
+        self.check("%s: every runtime published port is on loopback" % label,
+                   loopback, "%s" % runtime)
+        self.check("%s: runtime bindings match the resolved Compose configuration" % label,
+                   matches, "; ".join(problems) or "%d bindings" % len(runtime))
+        return not errors and loopback and matches
 
     def run(self):
         self.write_files()
@@ -594,6 +713,8 @@ services:
         self.check("overlay: Docker bound every published port to the loopback",
                    self.running_on_loopback(), "%s" % self.bindings)
         if not self.running_on_loopback():
+            return False
+        if not self.check_runtime_ports("overlay"):
             return False
 
         controller = self.service_url("quota-controller")
@@ -690,15 +811,6 @@ services:
                                            for entry in published),
                    "%s" % published)
 
-        # The port of the gateway is published on the loopback of the host.
-        # The network of the deployment is not an isolation boundary: the
-        # key is the authentication boundary.
-        bindings = self.port_bindings()
-        self.check("overlay: the gateway publishes a port", bool(bindings), "%s" % bindings)
-        self.check("overlay: the published port is bound to the loopback of the host",
-                   bool(bindings) and all(entry["host_ip"] in ("127.0.0.1", "::1") for entry in bindings),
-                   "%s" % bindings)
-
         self.rollback()
         return all(entry["ok"] for entry in self.checks)
 
@@ -724,6 +836,7 @@ services:
             outcome["status"] = self.managed_request(decision, "overlay-undelivered", timeout=90)[0]
 
         thread = threading.Thread(target=send, name="overlay-rollback-request")
+        thread.daemon = True
         expected = None
         hung = []
         thread.start()
@@ -749,6 +862,10 @@ services:
                 return
             self.check("rollback: the dispatched request was served",
                        outcome.get("status") == 200, "status %r" % outcome.get("status"))
+            accepted_before_stop = [event for event in (self.stub_state().get("usage") or [])
+                                    if event.get("decision_id") == decision]
+            self.check("rollback: the stopped Controller accepted no usage event",
+                       not accepted_before_stop, "%s" % accepted_before_stop)
 
             events_seen, events = wait_for(
                 lambda: [event for event in self.volume_events()
@@ -762,9 +879,18 @@ services:
             self.check("rollback: the volume event carries the provider identity",
                        (expected_event.get("request_id"), str(expected_event.get("attempt")))
                        == (expected[1], expected[2]), "%s" % expected_event)
+            expected_event_identity = (
+                expected_event.get("file"), expected_event.get("decision_id"),
+                expected_event.get("request_id"), str(expected_event.get("attempt")),
+                expected_event.get("attempt_id"), expected_event.get("outcome"))
 
             # The rollback: the gateway goes away. The Controller comes back
             # and stays healthy, and the baseline answers again.
+            previous_spool_update = self.spool_state().get("updated_at_unix")
+            if not isinstance(previous_spool_update, int):
+                self.check("rollback: the spool status before the stop has a timestamp", False,
+                           "%r" % previous_spool_update)
+                return
             self.compose_run("stop", "bifrost", timeout=120)
             status, _ = http("GET", self.gateway_url() + "/health", timeout=10)
             self.check("rollback: the gateway is gone after the stop", status == 0,
@@ -773,6 +899,7 @@ services:
             self.read_ports()
             self.check("rollback: Docker republished the controller on loopback",
                        self.running_on_loopback(["quota-controller"]), "%s" % self.bindings)
+            self.check_runtime_ports("rollback controller", ["quota-controller", "litellm", "upstream"])
             self.check("rollback: the controller answers after the stop",
                        wait_for_url(self.service_url("quota-controller", "/health")),
                        "the health of the controller")
@@ -797,6 +924,13 @@ services:
                              str(event.get("attempt"))) == expected], timeout=30)
             self.check("rollback: exactly the expected event survives the stop",
                        bool(survived) and len(after_stop) == 1, "%s" % after_stop)
+            survived_identity = ((after_stop[0].get("file"), after_stop[0].get("decision_id"),
+                                  after_stop[0].get("request_id"), str(after_stop[0].get("attempt")),
+                                  after_stop[0].get("attempt_id"), after_stop[0].get("outcome"))
+                                 if len(after_stop) == 1 else ())
+            self.check("rollback: the surviving event keeps its full identity",
+                       survived_identity == expected_event_identity,
+                       "%s of %s" % (survived_identity, expected_event_identity))
 
             # The gateway comes back on the same volume and delivers exactly
             # the event whose identity was observed on the volume.
@@ -805,6 +939,7 @@ services:
             self.check("rollback: Docker republished the gateway on loopback",
                        self.running_on_loopback(["bifrost", "quota-controller", "litellm"]),
                        "%s" % self.bindings)
+            self.check_runtime_ports("rollback gateway")
             self.check("rollback: the gateway starts again",
                        wait_for_url(self.gateway_url() + "/health"), "the health of the gateway")
             rows = {"rows": 0, "attempts": [], "requests": [], "attempt_ids": []}
@@ -815,10 +950,10 @@ services:
                          else {}) (self.usage_rows(decision)), timeout=120, interval=1)
             self.check("rollback: the recovered event is delivered exactly once",
                        bool(matched) and rows.get("rows") == 1, "%s" % rows)
-            records = self.volume_records()
-            self.check("rollback: the recovered spool event is removed", not records,
-                       "%s" % records)
-            spool = self.wait_for_spool()
+            removed, _ = wait_for(lambda: not self.volume_records(), timeout=60, interval=1)
+            self.check("rollback: the recovered spool event is removed", bool(removed),
+                       "%s" % self.volume_records())
+            spool = self.wait_for_spool(after=previous_spool_update)
             self.check("rollback: the spool drains after the recovery",
                        spool.get("healthy") is True and spool.get("pending") == 0,
                        "pending %r healthy %r" % (spool.get("pending"), spool.get("healthy")))
@@ -827,7 +962,10 @@ services:
             # rollback does not leave the double slow for the next check.
             self.stub_behavior("ok")
             if thread.is_alive():
-                join_threads([thread], 30)
+                remaining = join_threads([thread], 30)
+                if remaining:
+                    self.check("rollback: the request worker stopped during cleanup", False,
+                               "%d worker(s) still running" % len(remaining))
 
 
 def write_report(path, image, checks):

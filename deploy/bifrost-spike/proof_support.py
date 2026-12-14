@@ -40,13 +40,13 @@ def wait_for(predicate, timeout=60, interval=0.5):
     waited too long says so, and never takes a moment that is too early for
     the answer of the run.
     """
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     value = None
     while True:
         value = predicate()
         if value:
             return True, value
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False, value
         time.sleep(interval)
 
@@ -67,9 +67,9 @@ def join_threads(threads, timeout):
     its request, and the state of the provider cannot be read as the result
     of that request: the caller of this helper has to fail the scenario.
     """
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     for thread in threads:
-        remaining = max(0.0, deadline - time.time())
+        remaining = max(0.0, deadline - time.monotonic())
         thread.join(remaining)
     return [thread for thread in threads if thread.is_alive()]
 

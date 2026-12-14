@@ -47,6 +47,21 @@ class PublishedPortsTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.overlay.parse_published_ports(document)
 
+    def test_runtime_bindings_must_match_every_resolved_publication(self):
+        expected = [
+            {"service": "one", "host_ip": "127.0.0.1", "published": "dynamic", "target": 8080},
+            {"service": "two", "host_ip": "::1", "published": "9000", "target": 4000},
+        ]
+        runtime = [
+            {"service": "one", "target": 8080, "host_ip": "127.0.0.1", "host_port": "49100"},
+            {"service": "two", "target": 4000, "host_ip": "::1", "host_port": "9000"},
+        ]
+        self.assertEqual((True, []), self.overlay.Proof.bindings_match(expected, runtime))
+        missing = runtime[:1]
+        self.assertFalse(self.overlay.Proof.bindings_match(expected, missing)[0])
+        extra = runtime + [{"service": "three", "target": 5000, "host_ip": "127.0.0.1", "host_port": "49101"}]
+        self.assertFalse(self.overlay.Proof.bindings_match(expected, extra)[0])
+
 
 class ThreadLifecycleTest(unittest.TestCase):
     def test_a_hung_worker_is_reported(self):
@@ -79,6 +94,15 @@ class ThreadLifecycleTest(unittest.TestCase):
         finally:
             release.set()
             worker.join(5)
+
+    def test_a_provider_call_detail_does_not_carry_credentials(self):
+        published = load_module("e2e_published", os.path.join(SPIKE, "e2e-published.py"))
+        summary = published.provider_call_summary({
+            "call_id": 7, "instance": "a", "auth": "Bearer secret",
+            "request_id": "request-1", "quota_attempt": "1", "lifecycle": "open",
+        })
+        self.assertEqual("request-1", summary["request_id"])
+        self.assertNotIn("auth", summary)
 
 
 class StubIdentityTest(unittest.TestCase):
@@ -125,6 +149,42 @@ class StubIdentityTest(unittest.TestCase):
                          (call["quota_request_id"], call["quota_attempt"]))
         self.assertEqual("request-1", call["request_id"])
 
+    def test_each_stream_records_its_own_open_and_completed_lifecycle(self):
+        self.post("/reset", {})
+        self.post("/control", {"instance": "a", "mode": "hold", "after": 1})
+        errors = []
+
+        def stream():
+            try:
+                self.post("/a/v1/chat/completions", {
+                    "model": "m", "messages": [], "stream": True,
+                })
+            except Exception as error:  # noqa: BLE001 - the test reports the public error
+                errors.append(error)
+
+        worker = threading.Thread(target=stream)
+        worker.daemon = True
+        worker.start()
+        deadline = time.monotonic() + 5
+        opened = {}
+        while time.monotonic() < deadline:
+            with self.stub.LOCK:
+                opened = self.stub.STATE["calls"][0] if self.stub.STATE["calls"] else {}
+            if opened.get("stream_open"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(opened.get("stream_open"), opened)
+        self.assertEqual("open", opened.get("lifecycle"))
+        self.post("/release", {})
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the stream worker did not finish")
+        self.assertFalse(errors, errors)
+        with self.stub.LOCK:
+            completed = self.stub.STATE["calls"][0]
+        self.assertEqual("completed", completed.get("lifecycle"))
+        self.assertTrue(completed.get("stream_finished"))
+        self.assertFalse(completed.get("stream_open"))
+
 
 class CancelProofContractTest(unittest.TestCase):
     def setUp(self):
@@ -132,52 +192,85 @@ class CancelProofContractTest(unittest.TestCase):
 
     def test_load_must_reach_the_provider_with_its_own_identity(self):
         work = tempfile.mkdtemp(prefix="cancel-report-test-")
-        client = {"cancelled": True, "closed_before_the_first_event": True,
+        client = {"status": 200, "cancelled": True, "closed_before_the_first_event": True,
                   "closed_after_the_first_event": False, "sse_events": 0, "bytes_received": 0}
-        state = {
-            "calls": [
-                {"instance": "a", "request_id": "request-1", "quota_request_id": "request-1",
-                 "quota_attempt": "1"},
-                {"instance": "b", "request_id": "load-1", "quota_request_id": "load-1",
-                 "quota_attempt": "1"},
-            ],
-            "admits": [{"id": "dec-u1", "attempt": "attempt-1", "request_id": "request-1",
-                        "attempt_number": "1"}],
-            "consumes": [{"id": "dec-u1", "status": 200}],
-            "usage": [{"decision_id": "dec-u1", "request_id": "request-1", "attempt": 1,
-                       "attempt_id": "attempt-1", "outcome": "CANCELLED"}],
-            "complete": 0, "open_streams": 0, "disconnects": 1,
+        cancelled_call = {
+            "call_id": 1, "instance": "a", "request_id": "request-1",
+            "quota_request_id": "request-1", "quota_attempt": "1", "stream": True,
+            "lifecycle": "disconnected", "stream_opened": True, "stream_open": False,
+            "stream_finished": False, "stream_disconnected": True,
         }
-        with open(os.path.join(work, "client-early.json"), "w") as handle:
-            json.dump(client, handle)
-        with open(os.path.join(work, "state-early.json"), "w") as handle:
-            json.dump(state, handle)
+        load_call = {
+            "call_id": 2, "instance": "b", "request_id": "load-1",
+            "quota_request_id": "load-1", "quota_attempt": "1", "stream": True,
+            "lifecycle": "completed", "stream_opened": True, "stream_open": False,
+            "stream_finished": True, "stream_disconnected": False,
+        }
+        state = {
+            "calls": [cancelled_call, load_call],
+            "admits": [
+                {"id": "dec-u1", "attempt": "attempt-1", "request_id": "request-1",
+                 "attempt_number": "1"},
+                {"id": "dec-ubload1", "attempt": "attempt-load-1", "request_id": "load-1",
+                 "attempt_number": "1"},
+            ],
+            "consumes": [
+                {"id": "dec-u1", "status": 200},
+                {"id": "dec-ubload1", "status": 200},
+            ],
+            "usage": [
+                {"decision_id": "dec-u1", "request_id": "request-1", "attempt": 1,
+                 "attempt_id": "attempt-1", "outcome": "CANCELLED"},
+                {"decision_id": "dec-ubload1", "request_id": "load-1", "attempt": 1,
+                 "attempt_id": "attempt-load-1", "outcome": "SUCCESS"},
+            ],
+            # The global counters deliberately say nothing: the proof must use
+            # the lifecycle of the calls themselves.
+            "complete": 0, "open_streams": 0, "disconnects": 0,
+        }
+        barrier = {
+            "calls": [dict(load_call, lifecycle="open", stream_open=True, stream_finished=False)],
+            "held": 1,
+        }
+        cancellation = {
+            "calls": [cancelled_call, dict(load_call, lifecycle="open", stream_open=True, stream_finished=False)],
+        }
+        for name, document in (
+            ("client-early.json", client),
+            ("state-early.json", state),
+            ("barrier-early.json", barrier),
+            ("cancel-early.json", cancellation),
+            ("load-early.json", [{"index": 1, "exit_code": 0, "terminated": True}]),
+        ):
+            with open(os.path.join(work, name), "w") as handle:
+                json.dump(document, handle)
         try:
             with mock.patch.dict(os.environ, {"CANCEL_LOAD": "1"}):
                 entry = self.report.case(work, "early")
             checks = self.report.conditions(entry, "early")
             self.assertTrue(all(checks.values()), checks)
-            state["calls"][1]["quota_request_id"] = "request-1"
+            state["consumes"].append({"id": "dec-u1", "status": 409})
             with open(os.path.join(work, "state-early.json"), "w") as handle:
                 json.dump(state, handle)
             with mock.patch.dict(os.environ, {"CANCEL_LOAD": "1"}):
                 entry = self.report.case(work, "early")
             checks = self.report.conditions(entry, "early")
-            self.assertFalse(checks["every load request had its own identity"], checks)
+            self.assertFalse(checks["the decision has exactly one successful consumption"], checks)
         finally:
             import shutil
             shutil.rmtree(work, ignore_errors=True)
 
-    def test_the_load_carries_the_virtual_key_and_waits_for_the_provider(self):
-        path = os.path.join(DEPLOY, "bifrost-bench", "cancel-check.sh")
-        with open(path) as handle:
-            script = handle.read()
-        start = script.index("start_load()")
-        cancel = script.index("cancel-client.py", start)
-        load = script[start:cancel]
-        self.assertIn('x-bf-vk: $virtual_key', load)
-        self.assertIn("wait_for_load_provider", load)
-        self.assertNotIn("2>&1 || true", load)
+    def test_missing_state_is_a_failed_proof_not_an_empty_pass(self):
+        work = tempfile.mkdtemp(prefix="cancel-report-test-")
+        try:
+            with mock.patch.dict(os.environ, {"CANCEL_LOAD": "1"}):
+                entry = self.report.case(work, "early")
+            checks = self.report.conditions(entry, "early")
+            self.assertFalse(checks["the proof state was read"], checks)
+            self.assertFalse(all(checks.values()), checks)
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

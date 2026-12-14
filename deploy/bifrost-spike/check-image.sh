@@ -23,11 +23,13 @@ report=${2:-}
 # report of the gateway, so it is written next to it when the caller names
 # one, and outside the tree of the repository when it does not.
 cancel_report=${3:-}
+temp_report_dir=
 if [ -z "$cancel_report" ]; then
   if [ -n "$report" ]; then
     cancel_report="$(dirname "$report")/cancellation-report.json"
   else
-    cancel_report="$(mktemp -d)/cancellation-report.json"
+    temp_report_dir=$(mktemp -d)
+    cancel_report="$temp_report_dir/cancellation-report.json"
   fi
 fi
 
@@ -46,10 +48,38 @@ fi
 # The UI is served by the gateway: the root of the gateway answers with the
 # built dashboard and the health check answers.
 container="bifrost-image-check-$$"
+container_started=0
+cleaned=0
+
+cleanup() {
+  status=$?
+  if [ "$cleaned" -eq 1 ]; then exit "$status"; fi
+  cleaned=1
+  cleanup_failed=0
+  if [ "$container_started" -eq 1 ]; then
+    if ! docker rm -f "$container" >/dev/null 2>&1; then cleanup_failed=1; fi
+    if docker container inspect "$container" >/dev/null 2>&1; then cleanup_failed=1; fi
+    container=
+  fi
+  if [ -n "$temp_report_dir" ]; then
+    rm -rf "$temp_report_dir"
+    if [ -e "$temp_report_dir" ]; then cleanup_failed=1; fi
+    temp_report_dir=
+  fi
+  if [ "$cleanup_failed" -ne 0 ]; then
+    echo "the cleanup of the image proof failed" >&2
+    if [ "$status" -eq 0 ]; then status=1; fi
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # Docker owns the published port. The image listens on its normal port and
 # Docker assigns a loopback port to this run, so parallel proofs cannot pick
 # the same number and one cannot take the number the other selected.
 docker run -d --name "$container" -p 127.0.0.1::8080 -e APP_PORT=8080 "$image" >/dev/null
+container_started=1
 port=
 for _ in $(seq 1 60); do
   port=$(docker port "$container" 8080/tcp 2>/dev/null | sed -n 's/^.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
@@ -57,7 +87,6 @@ for _ in $(seq 1 60); do
   sleep 0.2
 done
 [ -n "$port" ] || { echo "Docker did not publish the gateway of $image" >&2; exit 1; }
-trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 ready=0
 for _ in $(seq 1 60); do
   if curl -fsS --max-time 5 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
@@ -73,7 +102,12 @@ fi
 curl -fsS "http://127.0.0.1:$port/health"
 curl -fsS "http://127.0.0.1:$port/" | grep -qi '<html\|<!doctype html'
 docker rm -f "$container" >/dev/null
-trap - EXIT
+if docker container inspect "$container" >/dev/null 2>&1; then
+  echo "the gateway container of the image proof was not removed" >&2
+  exit 1
+fi
+container=
+container_started=0
 
 # The gateway proves its contract end to end: the authentication, the
 # refusal of a request without a decision and without a provider call, the

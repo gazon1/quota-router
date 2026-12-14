@@ -29,6 +29,7 @@ HOLDS = {"a": False, "b": False}
 HOLD_TIMEOUT = 300
 STATE = {
     "calls": [],
+    "next_call_id": 0,
     "controller": [],
     "consumes": [],
     "admits": [],
@@ -69,10 +70,10 @@ def release_streams():
 
 def wait_for_release(instance, timeout):
     """Wait at the barrier. False when the wait ran out of time."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     with HOLD_CONDITION:
         while HOLDS.get(instance):
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             HOLD_CONDITION.wait(remaining)
@@ -208,6 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/reset":
             with LOCK:
                 STATE["calls"].clear()
+                STATE["next_call_id"] = 0
                 STATE["controller"].clear()
                 STATE["consumes"].clear()
                 STATE["admits"].clear()
@@ -312,7 +314,9 @@ class Handler(BaseHTTPRequestHandler):
                 identity = value[:64]
                 break
         with LOCK:
-            STATE["calls"].append({
+            STATE["next_call_id"] += 1
+            call = {
+                "call_id": STATE["next_call_id"],
                 "instance": instance,
                 "path": self.path,
                 "model": request.get("model"),
@@ -323,12 +327,23 @@ class Handler(BaseHTTPRequestHandler):
                 "quota_attempt": attempt_number[:16],
                 "header_names": sorted(name.lower() for name in self.headers.keys()),
                 "fallbacks": request.get("fallbacks"),
-            })
+                # The lifecycle of this provider call is the identity of the
+                # proof: a global counter cannot say which request broke or
+                # finished, but the call itself can.
+                "lifecycle": "registered",
+                "stream_opened": False,
+                "stream_open": False,
+                "stream_finished": False,
+                "stream_disconnected": False,
+            }
+            STATE["calls"].append(call)
             behavior = dict(STATE["behavior"].get(instance, {"status": 0, "mode": "ok"}))
 
         if behavior["mode"] == "timeout":
             time.sleep(10)
         if behavior["status"]:
+            with LOCK:
+                call["lifecycle"] = "completed"
             self._json(behavior["status"], {"error": {"type": "stub_error", "message": "stub returned an error"}})
             return
 
@@ -346,6 +361,9 @@ class Handler(BaseHTTPRequestHandler):
             hold_after = max(1, int(behavior.get("after", 1) or 1))
             with LOCK:
                 STATE["open_streams"] += 1
+                call["lifecycle"] = "open"
+                call["stream_opened"] = True
+                call["stream_open"] = True
             try:
                 for index in range(limit):
                     payload = json.dumps({
@@ -382,12 +400,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 with LOCK:
                     STATE["complete"] += 1
+                    call["lifecycle"] = "completed"
+                    call["stream_finished"] = True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 with LOCK:
                     STATE["disconnects"] += 1
+                    call["lifecycle"] = "disconnected"
+                    call["stream_disconnected"] = True
             finally:
                 with LOCK:
                     STATE["open_streams"] -= 1
+                    call["stream_open"] = False
             return
 
         self._json(200, {
@@ -398,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })
+        with LOCK:
+            call["lifecycle"] = "completed"
 
 
 if __name__ == "__main__":

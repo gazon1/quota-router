@@ -235,45 +235,70 @@ def read_events(response, started):
     return events, first_event_ms
 
 
-def peek_status(sock):
-    """The status of the answer of the gateway, without taking a byte of it.
+def peek_head(sock):
+    """The HTTP head of the answer, without taking a byte of it.
 
-    The early client does not read the answer at all: the status is only
-    looked at, so a broken answer is seen without the caller taking a single
-    byte of the stream it is about to leave.
+    The early client has to know that the gateway started the streaming
+    answer, including its content type. MSG_PEEK lets it inspect the head
+    while every byte remains in the socket: the caller leaves without
+    consuming the answer.
     """
     try:
         ready, _, _ = select.select([sock], [], [], 0)
     except OSError:
-        return None
+        raise ProtocolError("the gateway connection cannot be inspected")
     if not ready:
         return None
     try:
-        head = sock.recv(256, socket.MSG_PEEK)
-    except OSError:
-        return None
-    first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        head = sock.recv(16384, socket.MSG_PEEK)
+    except OSError as error:
+        raise ProtocolError("the answer of the gateway cannot be inspected: %s" % error)
+    if not head:
+        raise ProtocolError("the gateway closed the connection before its status line")
+    return head if b"\r\n\r\n" in head else None
+
+
+def parse_head(head):
+    """The status and headers of a complete HTTP head."""
+    lines = head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")
+    first = lines[0].decode("latin-1")
     parts = first.split()
-    if len(parts) > 1 and parts[1].isdigit():
-        return int(parts[1])
-    return None
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise ProtocolError("the gateway did not send a valid status line")
+    headers = {}
+    for line in lines[1:]:
+        name, separator, value = line.partition(b":")
+        if not separator:
+            raise ProtocolError("the gateway sent a malformed header")
+        headers[name.decode("latin-1").strip().lower()] = value.decode("latin-1").strip()
+    return int(parts[1]), headers
+
+
+def require_streaming_answer(status, headers):
+    """A successful answer must be the streaming answer the client asked for."""
+    if not 200 <= status < 300:
+        raise ProtocolError("the gateway answered %s" % status)
+    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "text/event-stream":
+        raise ProtocolError("the gateway answered with %r instead of an SSE stream" % content_type)
 
 
 def wait_for_status(sock, deadline):
-    """The status of the answer of the gateway, waited for and not read.
+    """The validated status of the answer, waited for and not read.
 
-    The status line is looked at, never taken: the caller of the early mode
-    goes away without reading a single byte of the answer. The wait is
-    bounded: a gateway that says nothing is a gateway that has no stream to
-    cancel, and the proof of the cancellation says so on the side of the
-    provider.
+    The status line and headers are looked at, never taken: the caller of
+    the early mode goes away without reading a single byte of the answer. A
+    silent gateway, a refusal or a successful non-stream answer is not a
+    cancellation and raises ProtocolError.
     """
     while True:
-        status = peek_status(sock)
-        if status is not None:
+        head = peek_head(sock)
+        if head is not None:
+            status, headers = parse_head(head)
+            require_streaming_answer(status, headers)
             return status
         if time.monotonic() >= deadline:
-            return None
+            raise ProtocolError("the gateway did not start a streaming answer before the deadline")
         time.sleep(0.005)
 
 
@@ -316,6 +341,8 @@ def run(url, decision, session, mode, model=MODEL):
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
     path = parsed.path or "/"
+    if path.rstrip("/") != "/v1/chat/completions":
+        raise ProtocolError("the request is not a streaming chat completion endpoint")
 
     payload = {
         "model": model,
@@ -343,9 +370,7 @@ def run(url, decision, session, mode, model=MODEL):
             # without reading a byte of it. A fixed sleep would close the
             # connection before the gateway has dispatched the request, and
             # the cancellation would then measure nothing.
-            status = wait_for_status(sock, started + HEAD_DEADLINE) or 0
-            if status and not 200 <= status < 300:
-                raise ProtocolError("the gateway answered %s" % status)
+            status = wait_for_status(sock, started + HEAD_DEADLINE)
             cancelled = True
         else:
             reader = SocketReader(sock, deadline=started + STREAM_DEADLINE)
@@ -357,8 +382,9 @@ def run(url, decision, session, mode, model=MODEL):
             except (socket.timeout, OSError) as error:
                 raise ProtocolError("the answer of the gateway stopped: %s" % error)
             status = response.status
-            if not 200 <= status < 300:
-                raise ProtocolError("the gateway answered %s" % status)
+            require_streaming_answer(status, {
+                "content-type": response.getheader("Content-Type", ""),
+            })
             events, first_event_ms = read_events(response, started)
             received = reader.received
             cancelled = bool(events)

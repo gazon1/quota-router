@@ -3,10 +3,10 @@
 # (issue #181), against the published image of the gateway.
 #
 # The proof runs the real image by its digest with the upstream double of the
-# spike (deploy/bifrost-spike/stub.py). The double counts the calls it got,
-# the streams it finished and the connections that broke in the middle of a
-# stream, so the cancellation is measured on the side of the provider and not
-# only on the side of the client.
+# spike (deploy/bifrost-spike/stub.py). The double records the lifecycle of
+# every provider call: registered, stream opened, completed or disconnected.
+# The cancellation is measured on the call of the cancelled request itself,
+# not on a global counter and not on the calls of the load.
 #
 # Two cancellations are measured:
 #   early: the caller goes away before the first chunk of the answer;
@@ -59,25 +59,41 @@ load_pids=
 network_started=0
 stub_started=0
 gateway_started=0
-export BIFROST_VIRTUAL_KEY=$virtual_key
+cleaned=0
+export BIFROST_VIRTUAL_KEY="$virtual_key"
 
 cleanup() {
   status=$?
+  if [ "$cleaned" -eq 1 ]; then exit "$status"; fi
+  cleaned=1
   for pid in $load_pids; do kill "$pid" 2>/dev/null || true; done
+  for pid in $load_pids; do wait "$pid" 2>/dev/null || true; done
+  load_pids=
   # The container of the run goes away with the proof: a proof that leaves
   # a container behind leaves a port and a volume behind too. The
   # environment variable CANCEL_KEEP keeps it for the inspection of the run.
   if [ -z "${CANCEL_KEEP:-}" ]; then
     cleanup_failed=0
-    if [ "$gateway_started" -eq 1 ] || [ "$stub_started" -eq 1 ]; then
-      if ! docker rm -f "$container" "$stub_container" >/dev/null 2>&1; then
+    if [ "$gateway_started" -eq 1 ]; then
+      if ! docker rm -f "$container" >/dev/null 2>&1; then
         cleanup_failed=1
       fi
+      if docker container inspect "$container" >/dev/null 2>&1; then cleanup_failed=1; fi
+    fi
+    if [ "$stub_started" -eq 1 ]; then
+      if ! docker rm -f "$stub_container" >/dev/null 2>&1; then
+        cleanup_failed=1
+      fi
+      if docker container inspect "$stub_container" >/dev/null 2>&1; then cleanup_failed=1; fi
     fi
     if [ "$network_started" -eq 1 ] && ! docker network rm "$network" >/dev/null 2>&1; then
       cleanup_failed=1
     fi
+    if [ "$network_started" -eq 1 ] && docker network inspect "$network" >/dev/null 2>&1; then
+      cleanup_failed=1
+    fi
     rm -rf "$work"
+    if [ -e "$work" ]; then cleanup_failed=1; fi
     if [ "$cleanup_failed" -ne 0 ] && [ "$status" -eq 0 ]; then
       echo "the cleanup of the cancellation proof failed" >&2
       status=1
@@ -85,10 +101,17 @@ cleanup() {
   fi
   exit $status
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [ -n "$image" ] || { echo "deploy/bifrost-image.env names no image" >&2; exit 1; }
 [ -n "$virtual_key" ] || { echo "the cancellation proof needs a virtual key" >&2; exit 1; }
+rm -f "$report"
+case $load in
+  ''|*[!0-9]*) echo "CANCEL_LOAD must be a positive integer" >&2; exit 1 ;;
+esac
+[ "$load" -ge 1 ] || { echo "CANCEL_LOAD must be a positive integer" >&2; exit 1; }
 
 # The config of the gateway for this proof: the upstream double of the spike
 # and the decision identity of the gateway. The port of the double is the port
@@ -113,14 +136,14 @@ document["governance"] = {
 }
 document["plugins"][0]["config"]["controller_url"] = "http://upstream:8099"
 document["plugins"][0]["config"]["usage_url"] = "http://upstream:8099/v1/usage"
-for provider in document["providers"].values():
+for name, provider in document["providers"].items():
     parsed = urllib.parse.urlsplit(provider["network_config"]["base_url"])
     provider["network_config"]["base_url"] = urllib.parse.urlunsplit(
         (parsed.scheme, "upstream:8099", parsed.path, parsed.query, parsed.fragment))
-    # The load is deliberately slow (the double sleeps) but it still has to
-    # finish successfully: a timeout is not evidence that the gateway served
-    # the concurrent requests.
-    provider["network_config"]["default_request_timeout_in_seconds"] = 30
+    # The held load outlives the bounded cancellation proof. A timeout is not
+    # evidence that the gateway served the concurrent requests, so only the
+    # harness timeout of instance B is extended, not the production one.
+    provider["network_config"]["default_request_timeout_in_seconds"] = 120 if name == "stub-account-b" else 30
 with open(target, "w") as handle:
     json.dump(document, handle, indent=2)
 PYEOF
@@ -193,6 +216,7 @@ fi
 # goes away. They run on the second instance of the double, so the calls of
 # the cancelled attempt are counted exactly.
 start_load() {
+  mode=$1
   load_pids=
   index=1
   while [ "$index" -le "$load" ]; do
@@ -202,16 +226,17 @@ start_load() {
     # has nothing to do with the cancellation.
     load_decision="dec-ubload$index"
     load_session="sess-ubload$index"
-    status_file="$work/load-$index.status"
-    error_file="$work/load-$index.err"
+    status_file="$work/load-$mode-$index.status"
+    error_file="$work/load-$mode-$index.err"
+    body_file="$work/load-$mode-$index.sse"
     : > "$status_file"
     (
-      if curl -fsS --max-time 30 -X POST "http://127.0.0.1:$gateway_port/v1/chat/completions" \
+      if curl -fsS --max-time 180 -X POST "http://127.0.0.1:$gateway_port/v1/chat/completions" \
         -H "content-type: application/json" \
         -H "x-bf-vk: $virtual_key" \
         -H "x-qr-did: $load_decision" -H "x-qr-sid: $load_session" \
-        -d '{"model":"stub-account-b/alias-name","messages":[{"role":"user","content":"ping"}]}' \
-        >/dev/null 2>"$error_file"; then
+        -d '{"model":"stub-account-b/alias-name","messages":[{"role":"user","content":"ping"}],"stream":true}' \
+        >"$body_file" 2>"$error_file"; then
         printf '0\n' > "$status_file"
       else
         printf '%s\n' "$?" > "$status_file"
@@ -223,6 +248,7 @@ start_load() {
 }
 
 stop_load() {
+  mode=$1
   failed=0
   for pid in $load_pids; do
     if ! wait "$pid"; then
@@ -231,30 +257,88 @@ stop_load() {
   done
   index=1
   while [ "$index" -le "$load" ]; do
-    if [ "$(cat "$work/load-$index.status" 2>/dev/null || echo missing)" != 0 ]; then
+    if [ "$(cat "$work/load-$mode-$index.status" 2>/dev/null || echo missing)" != 0 ]; then
       echo "the load request $index did not succeed" >&2
-      cat "$work/load-$index.err" >&2 2>/dev/null || true
+      cat "$work/load-$mode-$index.err" >&2 2>/dev/null || true
       failed=1
     fi
     index=$((index + 1))
   done
   load_pids=
+  python3 - "$work" "$mode" "$load" <<'PYEOF'
+import json
+import os
+import sys
+
+work, mode, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+results = []
+for index in range(1, count + 1):
+    try:
+        with open(os.path.join(work, "load-%s-%d.status" % (mode, index))) as handle:
+            status = int(handle.read().strip())
+    except (OSError, ValueError):
+        status = None
+    try:
+        with open(os.path.join(work, "load-%s-%d.sse" % (mode, index)), "rb") as handle:
+            terminated = b"[DONE]" in handle.read()
+    except OSError:
+        terminated = False
+    results.append({"index": index, "exit_code": status, "terminated": terminated})
+with open(os.path.join(work, "load-%s.json" % mode), "w") as handle:
+    json.dump(results, handle)
+PYEOF
   return "$failed"
 }
 
-wait_for_load_provider() {
+wait_for_load_barrier() {
+  mode=$1
   i=0
   while [ "$i" -lt 60 ]; do
-    if curl -fsS --max-time 10 "http://127.0.0.1:$stub_port/state" > "$work/load-state.json" 2>/dev/null; then
+    if curl -fsS --max-time 10 "http://127.0.0.1:$stub_port/state" > "$work/barrier-$mode.json" 2>/dev/null; then
       if python3 -c 'import json,sys
 document = json.load(open(sys.argv[1]))
+load = int(sys.argv[2])
 calls = [call for call in document.get("calls") or [] if call.get("instance") == "b"]
-sys.exit(0 if len(calls) >= int(sys.argv[2]) else 1)' "$work/load-state.json" "$load"; then
+open_calls = [call for call in calls if call.get("stream_open")]
+identities = {(call.get("quota_request_id"), call.get("quota_attempt")) for call in calls}
+ok = (len(calls) == load and len(open_calls) == load
+      and int(document.get("held") or 0) >= load
+      and len(identities) == load
+      and all(call.get("lifecycle") == "open" for call in open_calls))
+sys.exit(0 if ok else 1)' "$work/barrier-$mode.json" "$load"; then
         return 0
       fi
     fi
     i=$((i + 1))
     sleep 1
+  done
+  return 1
+}
+
+wait_for_cancellation() {
+  mode=$1
+  decision=$2
+  i=0
+  while [ "$i" -lt 120 ]; do
+    if curl -fsS --max-time 10 "http://127.0.0.1:$stub_port/state" > "$work/cancel-$mode.json" 2>/dev/null; then
+      if python3 -c 'import json,sys
+document = json.load(open(sys.argv[1]))
+decision = sys.argv[2]
+calls = [call for call in document.get("calls") or [] if call.get("instance") == "a"]
+usage = [event for event in document.get("usage") or [] if event.get("decision_id") == decision]
+admits = [entry for entry in document.get("admits") or [] if entry.get("id") == decision]
+consumes = [entry for entry in document.get("consumes") or [] if entry.get("id") == decision]
+ok = (len(calls) == 1 and calls[0].get("stream_opened") is True
+      and calls[0].get("stream_open") is False
+      and calls[0].get("stream_disconnected") is True
+      and len(usage) == 1 and usage[0].get("outcome") == "CANCELLED"
+      and len(admits) == 1 and len(consumes) == 1)
+sys.exit(0 if ok else 1)' "$work/cancel-$mode.json" "$decision"; then
+        return 0
+      fi
+    fi
+    i=$((i + 1))
+    sleep 0.5
   done
   return 1
 }
@@ -265,54 +349,30 @@ for mode in early mid; do
     early) decision=dec-u1; session=sess-u1 ;;
     mid)   decision=dec-u2; session=sess-u2 ;;
   esac
-  # The load of the case: the second instance of the double is slow, so the
-  # requests are really in flight while the caller goes away.
+  # The load of the case streams to instance B and is held after its first
+  # event. The cancellation cannot start until every load stream is open at
+  # the provider barrier.
   curl -fsS --max-time 10 -X POST "http://127.0.0.1:$stub_port/control" \
-    -d '{"instance":"b","mode":"timeout"}' >/dev/null
-  start_load
-  # A started curl is not load: the proof continues only after the double
-  # has observed every authenticated load request at the provider boundary.
-  if ! wait_for_load_provider; then
-    stop_load || true
-    echo "the authenticated load did not reach the provider" >&2
+    -d '{"instance":"b","mode":"hold","after":1}' >/dev/null
+  start_load "$mode"
+  if ! wait_for_load_barrier "$mode"; then
+    echo "the load did not open every provider stream at the barrier" >&2
     exit 1
   fi
   python3 deploy/bifrost-bench/cancel-client.py   "http://127.0.0.1:$gateway_port/v1/chat/completions" "$decision" "$session" "$mode"   > "$work/client-$mode.json"
-  # The gateway needs a moment to notice the caller and to report the
-  # attempt. The proof waits for the report instead of sleeping: a report
-  # that arrives late is a report, and a sleep that is too short is a proof
-  # that fails without a reason. A double that is not reachable for a
-  # moment is a moment, and a double that never reports the attempt is a
-  # failure of the proof.
-  i=0
-  confirmed=0
-  while [ "$i" -lt 60 ]; do
-    if curl -fsS --max-time 10 "http://127.0.0.1:$stub_port/state" > "$work/state-$mode.json" 2>/dev/null; then
-      if python3 -c 'import json,sys
-document = json.load(open(sys.argv[1]))
-events = [event for event in document.get("usage") or [] if event.get("decision_id") == sys.argv[2]]
-sys.exit(0 if events else 1)' "$work/state-$mode.json" "$decision"; then
-        confirmed=1
-        break
-      fi
-    fi
-    i=$((i + 1))
-    sleep 1
-  done
-  # The load ends before the state is read: the state of the double is the
-  # state after the load, and the measurement of the cancelled attempt is
-  # not the measurement of the load.
-  if ! stop_load; then
+  # The cancelled request is confirmed by its own provider lifecycle and its
+  # own usage event before the load barrier is released.
+  if ! wait_for_cancellation "$mode" "$decision"; then
+    echo "the $mode cancellation was not confirmed while the load was held" >&2
+    exit 1
+  fi
+  curl -fsS --max-time 10 -X POST "http://127.0.0.1:$stub_port/release" -d '{}' >/dev/null
+  if ! stop_load "$mode"; then
     echo "the load of the $mode cancellation failed" >&2
     exit 1
   fi
   curl -fsS --max-time 10 -X POST "http://127.0.0.1:$stub_port/control" \
     -d '{"instance":"b","mode":"ok"}' >/dev/null
-  if [ "$confirmed" -ne 1 ]; then
-    echo "the attempt of the $mode cancellation was not reported by the gateway" >&2
-    exit 1
-  fi
-  # The state of the double is read once more, after the load ended.
   curl -fsS --max-time 10 "http://127.0.0.1:$stub_port/state" > "$work/state-$mode.json"
 done
 

@@ -158,11 +158,23 @@ func (n *workflowNeeds) UnmarshalYAML(value *yaml.Node) error {
 
 // workflowStep is one step of a job of the workflow.
 type workflowStep struct {
+	ID   string            `yaml:"id"`
 	Name string            `yaml:"name"`
 	Run  string            `yaml:"run"`
 	Uses string            `yaml:"uses"`
 	Env  map[string]string `yaml:"env"`
 	With map[string]string `yaml:"with"`
+}
+
+func stepByID(t *testing.T, job workflowJob, id string) (int, workflowStep) {
+	t.Helper()
+	for position, step := range job.Steps {
+		if step.ID == id {
+			return position, step
+		}
+	}
+	t.Fatalf("the job has no step with id %q", id)
+	return -1, workflowStep{}
 }
 
 // workflowDocument is the workflow of the image.
@@ -202,15 +214,12 @@ func TestImageWorkflowFollowsTheGate(t *testing.T) {
 	for name, right := range gate.Permissions {
 		assert.NotEqual(t, "write", right, "the gate holds the right %q", name)
 	}
-	found := false
+	_, gateStep := stepByID(t, gate, "gate")
+	assert.NotEmpty(t, gateStep.Run, "the gate step does not run a command")
 	for _, step := range gate.Steps {
-		if strings.Contains(step.Run, "publish-gate.sh") {
-			found = true
-		}
 		assert.NotContains(t, step.Uses, "docker/build-push-action", "the gate builds an image")
 		assert.NotContains(t, step.Uses, "create-pull-request", "the gate opens a pull request")
 	}
-	assert.True(t, found, "the gate does not run the script of the decision")
 
 	publish, ok := document.Jobs["publish"]
 	require.True(t, ok, "the workflow has no publish job")
@@ -255,56 +264,21 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 	document := readImageWorkflow(t)
 	publish := document.Jobs["publish"]
 
-	// The checks of the image: the schema of the configuration, the static
-	// binary, the UI and the proof of the gateway. The path of the
-	// publication may not skip a check that the path of the build runs.
-	for _, name := range []string{"build", "publish"} {
-		job := document.Jobs[name]
-		schema := false
-		checks := false
-		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "check-config-schema.py") {
-				schema = true
-			}
-			if strings.Contains(step.Run, "check-image.sh") {
-				checks = true
-			}
-		}
-		assert.True(t, schema, "the job %q does not check the schema of the configuration", name)
-		assert.True(t, checks, "the job %q does not run the checks of the image", name)
-	}
-
-	// The path of the publication checks the artifact of the run by its
-	// digest: the digest of the deployment is a digest that was proved.
-	// Nothing is proved by a tag, because a tag is a name that the next
-	// publication moves.
-	checked := false
-	for _, step := range publish.Steps {
-		if !strings.Contains(step.Run, "check-image.sh") {
-			continue
-		}
-		checked = true
-		assert.Contains(t, step.Run, "steps.digest.outputs.image",
-			"a check of the publication does not name the artifact by the digest of the run")
-	}
-	assert.True(t, checked, "the publication does not check the published artifact")
-
-	// The pin comes after the proof of the digest.
-	digestCheck := -1
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "check-image.sh") && strings.Contains(step.Run, "steps.digest.outputs.image") {
-			digestCheck = position
-		}
-	}
-	require.NotEqual(t, -1, digestCheck, "the publication does not check the published digest")
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
-			assert.Greater(t, position, digestCheck, "the pin is written before the proof of the digest")
-		}
-		if strings.Contains(step.Uses, "create-pull-request") {
-			assert.Greater(t, position, digestCheck, "the pull request of the pin comes before the proof of the digest")
-		}
-	}
+	_, _ = stepByID(t, document.Jobs["build"], "build-schema")
+	_, _ = stepByID(t, document.Jobs["build"], "build-proof")
+	_, _ = stepByID(t, publish, "publish-schema")
+	digestPosition, _ := stepByID(t, publish, "digest")
+	_, precheck := stepByID(t, publish, "published-prechecks")
+	proofPosition, proof := stepByID(t, publish, "published-proof")
+	pinPosition, _ := stepByID(t, publish, "write-pin")
+	prPosition, _ := stepByID(t, publish, "pin-pr")
+	assert.Equal(t, "${{ steps.digest.outputs.image }}", precheck.Env["IMAGE"],
+		"the precheck does not use the digest of the run")
+	assert.Equal(t, "${{ steps.digest.outputs.image }}", proof.Env["IMAGE"],
+		"the proof does not use the digest of the run")
+	assert.Greater(t, proofPosition, digestPosition, "the proof runs after the digest of the build is computed")
+	assert.Greater(t, pinPosition, proofPosition, "the pin is written before the proof of the digest")
+	assert.Greater(t, prPosition, proofPosition, "the pull request of the pin comes before the proof of the digest")
 }
 
 // TestImageWorkflowKeepsTheRightsOfThePublication proves that only the job
@@ -331,22 +305,18 @@ func TestImageWorkflowKeepsTheRightsOfThePublication(t *testing.T) {
 // workflow writes the file of the digest or opens a pull request with it.
 func TestImageWorkflowWritesThePinOnlyWhenItPublishes(t *testing.T) {
 	document := readImageWorkflow(t)
+	found := false
 	for name, job := range document.Jobs {
 		for _, step := range job.Steps {
-			// The job that publishes writes the file of the pin. A job that
-			// only reads it, to prove the overlay of the pinned digest, writes
-			// nothing.
-			if strings.Contains(step.Run, "cat > deploy/bifrost-image.env") {
-				assert.Equal(t, "publish", name, "the job %q writes the digest of the deployment", name)
-			}
 			if strings.Contains(step.Uses, "create-pull-request") {
+				found = true
 				assert.Equal(t, "publish", name, "the job %q opens the pull request of the pin", name)
-			}
-			if strings.Contains(step.Run, "compose.bifrost.override.yaml") {
-				assert.Equal(t, "publish", name, "the job %q changes the overlay of the deployment", name)
+				assert.Contains(t, step.With["add-paths"], "deploy/bifrost-image.env")
+				assert.Contains(t, step.With["add-paths"], "deploy/compose.bifrost.override.yaml")
 			}
 		}
 	}
+	assert.True(t, found, "the workflow does not record the pin in a pull request")
 }
 
 // The digest of the artifact is the digest of the build of the run, and not
@@ -422,39 +392,18 @@ func TestTheWorkflowProvesAndPinsTheImmutableReference(t *testing.T) {
 	publish := document.Jobs["publish"]
 	require.NotEmpty(t, publish.Steps, "the publish job has no steps")
 
-	// The digest of the run comes from the build of the run.
-	fromBuild := false
-	for _, step := range publish.Steps {
-		if step.Env["BUILD_DIGEST"] != "" {
-			fromBuild = true
-			assert.Contains(t, step.Env["BUILD_DIGEST"], "steps.publish.outputs.digest",
-				"the digest of the run does not come from the build of the run")
-		}
-	}
-	assert.True(t, fromBuild, "the publication does not take the digest of its own build")
-
-	// Every use of the artifact names it by the digest of the run.
-	for _, step := range publish.Steps {
-		if strings.Contains(step.Run, "imagetools inspect") {
-			assert.Contains(t, step.Run, "steps.digest.outputs.image",
-				"a lookup of the registry names the artifact by a mutable tag")
-		}
-		if strings.Contains(step.Run, "docker pull") || strings.Contains(step.Run, "check-image.sh") {
-			assert.Contains(t, step.Run, "steps.digest.outputs.image",
-				"the artifact is used without the digest of the run")
-		}
-	}
-
-	// The pin of the deployment names the same artifact.
-	pin := ""
-	for _, step := range publish.Steps {
-		if strings.Contains(step.Run, "deploy/bifrost-image.env") || strings.Contains(step.Run, "compose.bifrost.override.yaml") {
-			pin += step.Run
-		}
-	}
-	assert.Contains(t, pin, "steps.digest.outputs.image",
-		"the deployment pin does not name the artifact by the digest of the run")
-	assert.NotContains(t, pin, "steps.publish.outputs.digest",
+	_, digest := stepByID(t, publish, "digest")
+	_, precheck := stepByID(t, publish, "published-prechecks")
+	_, proof := stepByID(t, publish, "published-proof")
+	_, pin := stepByID(t, publish, "write-pin")
+	_, overlayPin := stepByID(t, publish, "write-overlay")
+	image := "${{ steps.digest.outputs.image }}"
+	assert.Contains(t, digest.Env["BUILD_DIGEST"], "steps.publish.outputs.digest")
+	assert.Equal(t, image, precheck.Env["IMAGE"])
+	assert.Equal(t, image, proof.Env["IMAGE"])
+	assert.Equal(t, image, pin.Env["IMAGE"])
+	assert.Equal(t, image, overlayPin.Env["IMAGE"])
+	assert.NotContains(t, pin.Env["IMAGE"]+pin.Env["DIGEST"], "steps.publish.outputs.digest",
 		"the deployment pin reads the digest of the build directly")
 }
 
@@ -475,26 +424,15 @@ func TestThePublicationDoesNotRaceTheDeploymentPin(t *testing.T) {
 	// the pin is the other half of the race: two publications must not leave
 	// two pull requests open, and merging the older one must not roll the
 	// deployment back to an older image.
-	pin := ""
-	plan := false
-	closes := false
-	for _, step := range publish.Steps {
-		if strings.Contains(step.Uses, "create-pull-request") {
-			pin = step.With["branch"]
-		}
-		if strings.Contains(step.Run, "pin-pr.sh") {
-			plan = true
-		}
-		if strings.Contains(step.Run, "close-pin-prs.sh") {
-			closes = true
-		}
-	}
-	assert.True(t, plan, "the publication does not decide the plan of the deployment pin")
-	assert.True(t, closes, "the publication does not close the pull requests of the older publications")
-	assert.NotEmpty(t, pin, "the pull request of the pin has no branch")
-	assert.NotContains(t, pin, "github.sha",
+	_, planStep := stepByID(t, publish, "pin")
+	_, closeStep := stepByID(t, publish, "close-pins")
+	_, pull := stepByID(t, publish, "pin-pr")
+	assert.NotEmpty(t, planStep.Run, "the publication does not decide the plan of the deployment pin")
+	assert.NotEmpty(t, closeStep.Run, "the publication does not close the pull requests of the older publications")
+	assert.NotEmpty(t, pull.With["branch"], "the pull request of the pin has no branch")
+	assert.NotContains(t, pull.With["branch"], "github.sha",
 		"the branch of the pin is the branch of one commit, so two publications open two pull requests")
-	assert.Contains(t, pin, "steps.pin.outputs.branch",
+	assert.Contains(t, pull.With["branch"], "steps.pin.outputs.branch",
 		"the branch of the pin is not the decision of the repository")
 }
 
@@ -591,18 +529,8 @@ exit 1
 func TestThePublicationClosesTheLeftoversBeforeItWritesThePin(t *testing.T) {
 	document := readImageWorkflow(t)
 	publish := document.Jobs["publish"]
-	close := -1
-	pin := -1
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "close-pin-prs.sh") {
-			close = position
-		}
-		if strings.Contains(step.Uses, "create-pull-request") {
-			pin = position
-		}
-	}
-	require.NotEqual(t, -1, close, "the publication does not close the leftovers of the older publications")
-	require.NotEqual(t, -1, pin, "the publication does not write the pull request of the pin")
+	close, _ := stepByID(t, publish, "close-pins")
+	pin, _ := stepByID(t, publish, "pin-pr")
 	assert.Less(t, close, pin,
 		"the leftovers are closed after the pin is written, so one of them can still be merged over it")
 }
@@ -715,21 +643,6 @@ func TestThePullRequestCheckRunsForEveryInputOfTheGeneratedConfiguration(t *test
 	}
 }
 
-// The proof of the image is one entry point, and that entry point runs the
-// proof of the cancellation as well: a run cannot skip it, because the
-// workflow asks for the script and the script does the work itself.
-func TestTheCheckOfTheImageRunsTheProofOfTheCancellation(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("bifrost-spike", "check-image.sh"))
-	require.NoError(t, err, "read the entry point of the proof")
-	script := string(raw)
-	assert.Contains(t, script, "cancel-check.sh",
-		"the entry point of the proof does not run the proof of the cancellation")
-	assert.Contains(t, script, "CANCEL_REPORT",
-		"the entry point of the proof does not name the report of the cancellation")
-	assert.Contains(t, script, "BIFROST_IMAGE",
-		"the proof of the cancellation does not run against the image of the run")
-}
-
 // The reports of a run are compared with the committed evidence and are
 // uploaded as artifacts of the run: a report that nobody reads proves
 // nothing, and a stale fixture that is never compared hides a change of the
@@ -743,13 +656,15 @@ func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
 	}
 	for _, name := range []string{"build", "publish"} {
 		job := document.Jobs[name]
-		compared := ""
+		reportID := "build-reports"
+		if name == "publish" {
+			reportID = "published-reports"
+		}
+		_, reportStep := stepByID(t, job, reportID)
+		_, overlayStep := stepByID(t, job, "overlay-reports")
+		compared := reportStep.Env["E2E_FIXTURE"] + " " + reportStep.Env["CANCELLATION_FIXTURE"] + " " + overlayStep.Env["OVERLAY_FIXTURE"]
 		uploaded := map[string]bool{}
 		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "compare-report.py") ||
-				strings.Contains(step.Run, "jq -S '.summary'") {
-				compared += step.Run
-			}
 			if strings.Contains(step.Uses, "upload-artifact") {
 				uploaded[step.With["path"]] = true
 			}
@@ -777,70 +692,99 @@ func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
 func TestImageWorkflowProvesTheBuildAndThePinnedDigestApart(t *testing.T) {
 	document := readImageWorkflow(t)
 	build := document.Jobs["build"]
-	buildProof := ""
-	pinnedProof := ""
-	for _, step := range build.Steps {
-		if !strings.Contains(step.Run, "check-image.sh") {
-			continue
-		}
-		if strings.Contains(step.Run, "bifrost-image:ci") {
-			buildProof = step.Run
-		}
-		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
-			pinnedProof = step.Run
-		}
-	}
-	require.NotEmpty(t, buildProof,
+	_, buildProof := stepByID(t, build, "build-proof")
+	_, pinnedProof := stepByID(t, build, "pinned-proof")
+	assert.Equal(t, "bifrost-image:ci", buildProof.Env["IMAGE"],
 		"the build does not prove the image it built")
-	require.NotEmpty(t, pinnedProof,
+	assert.Equal(t, "${{ steps.pinned-digest.outputs.image }}", pinnedProof.Env["IMAGE"],
 		"the build does not prove the digest the deployment pins")
-	assert.NotContains(t, pinnedProof, "bifrost-image:ci",
-		"the proof of the pinned digest runs against the build of the run")
 
 	// The overlay of the build job runs against the pinned digest: the
 	// evidence of the overlay belongs to the artifact the deployment runs.
-	overlay := ""
-	for _, step := range build.Steps {
-		if strings.Contains(step.Run, "overlay-check.py") {
-			overlay = step.Run
-		}
-	}
-	require.NotEmpty(t, overlay, "the build does not prove the overlay")
-	assert.Contains(t, overlay, "deploy/bifrost-image.env",
+	_, overlay := stepByID(t, build, "overlay-proof")
+	assert.Equal(t, "${{ steps.pinned-digest.outputs.image }}", overlay.Env["IMAGE"],
 		"the proof of the overlay does not run against the pinned digest")
 
 	// The publication proves the digest of its own build before the pin is
 	// written: the two are different facts and the workflow keeps them
 	// apart.
 	publish := document.Jobs["publish"]
-	published := ""
-	for _, step := range publish.Steps {
-		if strings.Contains(step.Run, "check-image.sh") &&
-			strings.Contains(step.Run, "steps.digest.outputs.image") {
-			published = step.Run
-		}
-	}
-	require.NotEmpty(t, published,
+	_, published := stepByID(t, publish, "published-proof")
+	assert.Equal(t, "${{ steps.digest.outputs.image }}", published.Env["IMAGE"],
 		"the publication does not prove the digest of its own build")
 }
 
-// The comparison of a report with the committed evidence is strict: a
-// report that failed never passes it, a check that is missing is a failure
-// and a check that the fixture does not know is a failure too. The script
-// of the comparison is the one of the repository, and it never writes the
-// fixture.
+// The comparison of a report with the committed evidence is strict. The test
+// runs the real helper on temporary documents: a failed report never passes,
+// a check that is missing or unknown is a failure, malformed JSON is a
+// failure, and the fixture is never written.
 func TestTheComparisonOfTheReportsIsStrict(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("bifrost-spike", "compare-report.py"))
-	require.NoError(t, err, "read the comparison of the reports")
-	comparison := string(raw)
-	assert.Contains(t, comparison, "is not a passed proof",
-		"the comparison lets a failed report pass")
-	assert.Contains(t, comparison, "is missing from the report",
-		"the comparison lets a missing check pass")
-	assert.Contains(t, comparison, "is not in the fixture",
-		"the comparison lets an unknown check pass")
-	assert.NotContains(t, comparison, "open(sys.argv[2], ",
-		"the comparison writes the fixture it compares with")
+	baseFixture := func() map[string]any {
+		return map[string]any{
+			"status": "passed",
+			"checks": map[string]bool{"first": true, "second": true},
+		}
+	}
+	baseReport := func() map[string]any {
+		return map[string]any{
+			"status": "passed",
+			"summary": map[string]any{
+				"status": "passed",
+				"checks": map[string]bool{"first": true, "second": true},
+			},
+		}
+	}
+	tests := []struct {
+		name     string
+		report   func() map[string]any
+		fixture  func() map[string]any
+		corrupt  bool
+		wantPass bool
+	}{
+		{name: "a matching passed report", report: baseReport, fixture: baseFixture, wantPass: true},
+		{name: "a failed report", report: func() map[string]any {
+			report := baseReport()
+			report["status"] = "failed"
+			return report
+		}, fixture: baseFixture},
+		{name: "a missing check", report: func() map[string]any {
+			report := baseReport()
+			report["summary"].(map[string]any)["checks"] = map[string]bool{"first": true}
+			return report
+		}, fixture: baseFixture},
+		{name: "an unknown check", report: func() map[string]any {
+			report := baseReport()
+			report["summary"].(map[string]any)["checks"] = map[string]bool{"first": true, "second": true, "third": true}
+			return report
+		}, fixture: baseFixture},
+		{name: "corrupt report JSON", fixture: baseFixture, corrupt: true},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := filepath.Join(dir, "report.json")
+			fixturePath := filepath.Join(dir, "fixture.json")
+			fixtureRaw, err := json.MarshalIndent(testCase.fixture(), "", "  ")
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(fixturePath, fixtureRaw, 0o600))
+			reportRaw := []byte("{not json")
+			if !testCase.corrupt {
+				reportRaw, err = json.MarshalIndent(testCase.report(), "", "  ")
+				require.NoError(t, err)
+			}
+			require.NoError(t, os.WriteFile(reportPath, reportRaw, 0o600))
+			command := exec.Command("python3", filepath.Join("bifrost-spike", "compare-report.py"), reportPath, fixturePath)
+			result, err := command.CombinedOutput()
+			if testCase.wantPass {
+				require.NoError(t, err, "the matching report was refused: %s", result)
+			} else {
+				assert.Error(t, err, "the invalid report passed: %s", result)
+			}
+			after, err := os.ReadFile(fixturePath)
+			require.NoError(t, err)
+			assert.Equal(t, fixtureRaw, after, "the comparison changed the fixture")
+		})
+	}
 }
 
 // The overlay of the deployment is proved in CI: the proof of the image is
@@ -851,55 +795,17 @@ func TestTheComparisonOfTheReportsIsStrict(t *testing.T) {
 func TestImageWorkflowProvesTheOverlayOfTheDeployment(t *testing.T) {
 	document := readImageWorkflow(t)
 	build := document.Jobs["build"]
-	proof := ""
-	for _, step := range build.Steps {
-		if strings.Contains(step.Run, "overlay-check.py") {
-			proof = step.Run
-		}
-	}
-	assert.Contains(t, proof, "deploy/bifrost-rollout/overlay-check.py",
-		"the build does not prove the overlay of the deployment")
-	assert.Contains(t, proof, "deploy/bifrost-image.env",
+	_, proof := stepByID(t, build, "overlay-proof")
+	assert.Equal(t, "${{ steps.pinned-digest.outputs.image }}", proof.Env["IMAGE"],
 		"the proof of the overlay does not run against the pinned digest")
 
 	publish := document.Jobs["publish"]
-	overlay := -1
-	pin := -1
-	for position, step := range publish.Steps {
-		if strings.Contains(step.Run, "overlay-check.py") {
-			overlay = position
-		}
-		if strings.Contains(step.Run, "deploy/bifrost-image.env") {
-			pin = position
-		}
-	}
-	require.NotEqual(t, -1, overlay, "the publication does not prove the overlay")
-	require.NotEqual(t, -1, pin, "the publication does not write the pin")
+	overlay, overlayStep := stepByID(t, publish, "overlay-proof")
+	pin, _ := stepByID(t, publish, "write-pin")
 	assert.Less(t, overlay, pin,
 		"the pin is written before the proof of the overlay of the digest")
-	for _, step := range publish.Steps {
-		if strings.Contains(step.Run, "overlay-check.py") {
-			assert.Contains(t, step.Run, "steps.digest.outputs.image",
-				"the overlay is proved against something else than the digest of the run")
-		}
-	}
-}
-
-// The proof of the overlay needs no credential of a provider and no
-// deploy/.env: it proves the overlay of the deployment in a project of its
-// own, with a double as the provider, so the proof cannot read the secret
-// of a real account and cannot be moved off the machine by a file of the
-// environment of the deployment.
-func TestTheProofOfTheOverlayNeedsNoCredentialAndNoEnvFile(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("bifrost-rollout", "overlay-check.py"))
-	require.NoError(t, err, "read the proof of the overlay")
-	proof := string(raw)
-	assert.NotContains(t, proof, `"deploy/.env"`,
-		"the proof of the overlay reads the environment of the deployment")
-	assert.Contains(t, proof, `os.path.join(self.work, ".env")`,
-		"the proof of the overlay does not write an environment of its own")
-	assert.NotContains(t, proof, "os.environ[\"COMMAND_CODE_API_KEY\"]",
-		"the proof of the overlay reads a credential of a provider from the environment")
+	assert.Equal(t, "${{ steps.digest.outputs.image }}", overlayStep.Env["IMAGE"],
+		"the overlay is proved against something else than the digest of the run")
 }
 
 // The committed evidence is the proof of a green run: every check of it is

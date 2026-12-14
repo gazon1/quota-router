@@ -1,41 +1,189 @@
 {
   "cases": {
     "cancelled_after_the_first_event": {
+      "admission_identity": [
+        "ccca9a2c-b8d9-4c84-97c5-aac00678caa9",
+        "1"
+      ],
+      "admissions": 1,
+      "admissions_total": 3,
+      "attempt_number_of_the_admission": "1",
+      "attempt_number_of_the_usage": "1",
+      "attempt_of_the_admission": "91175f97-a035-44e4-964a-cb36a8bf23b1",
+      "attempt_of_the_usage": "91175f97-a035-44e4-964a-cb36a8bf23b1",
+      "barrier": {
+        "held": 2,
+        "load_calls": 2,
+        "load_streams_open": 2
+      },
+      "cancellation": {
+        "cancelled_call_id": 3,
+        "load_streams_open": 2
+      },
+      "cancelled_stream_disconnected": true,
+      "cancelled_stream_finished": false,
+      "cancelled_stream_open": false,
+      "cancelled_stream_opened": true,
       "client": {
         "bytes_received": 3251,
         "cancelled": true,
         "closed_after_the_first_event": true,
         "closed_before_the_first_event": false,
-        "elapsed_ms": 44.8,
-        "first_event_ms": 44.73,
+        "elapsed_ms": 85.08,
+        "first_event_ms": 85.02,
         "mode": "mid",
         "sse_events": 1,
         "status": 200
       },
-      "streams_finished_at_the_upstream": 0,
+      "consumptions": 1,
+      "consumptions_spent": 1,
+      "consumptions_successful_total": 3,
+      "consumptions_total": 3,
+      "decision": "dec-u2",
+      "load_admissions": 2,
+      "load_expected": 2,
+      "load_identities": [
+        [
+          "d24a994c-4985-407d-85aa-48cdd50782f7",
+          "1"
+        ],
+        [
+          "ec3b94af-9acf-480d-b83f-f8d012b35f98",
+          "1"
+        ]
+      ],
+      "load_identity_errors": [],
+      "load_requests_reached_provider": 2,
+      "load_results": [
+        {
+          "exit_code": 0,
+          "index": 1,
+          "terminated": true
+        },
+        {
+          "exit_code": 0,
+          "index": 2,
+          "terminated": true
+        }
+      ],
+      "load_streams_completed": 2,
+      "load_usage_events": 2,
+      "load_usage_outcomes": [
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "provider_identity": [
+        "ccca9a2c-b8d9-4c84-97c5-aac00678caa9",
+        "1"
+      ],
+      "source_errors": [],
       "upstream_calls": 1,
-      "upstream_connections_broken": 1,
+      "upstream_calls_in_the_run": 3,
+      "upstream_calls_of_the_instance": 1,
+      "usage_decisions": [
+        "dec-u2",
+        "dec-ubload1",
+        "dec-ubload2"
+      ],
       "usage_events": 1,
+      "usage_identity": [
+        "ccca9a2c-b8d9-4c84-97c5-aac00678caa9",
+        "1"
+      ],
       "usage_outcomes": {
         "CANCELLED": 1
       }
     },
     "cancelled_before_the_first_event": {
+      "admission_identity": [
+        "a3ff48ef-a016-42f3-b1f3-1ebd60f5a995",
+        "1"
+      ],
+      "admissions": 1,
+      "admissions_total": 3,
+      "attempt_number_of_the_admission": "1",
+      "attempt_number_of_the_usage": "1",
+      "attempt_of_the_admission": "8b305cc4-b817-4296-8f71-8f317afa0697",
+      "attempt_of_the_usage": "8b305cc4-b817-4296-8f71-8f317afa0697",
+      "barrier": {
+        "held": 2,
+        "load_calls": 2,
+        "load_streams_open": 2
+      },
+      "cancellation": {
+        "cancelled_call_id": 3,
+        "load_streams_open": 2
+      },
+      "cancelled_stream_disconnected": true,
+      "cancelled_stream_finished": false,
+      "cancelled_stream_open": false,
+      "cancelled_stream_opened": true,
       "client": {
         "bytes_received": 0,
         "cancelled": true,
         "closed_after_the_first_event": false,
         "closed_before_the_first_event": true,
-        "elapsed_ms": 50.2,
+        "elapsed_ms": 91.47,
         "first_event_ms": null,
         "mode": "early",
         "sse_events": 0,
-        "status": 0
+        "status": 200
       },
-      "streams_finished_at_the_upstream": 0,
+      "consumptions": 1,
+      "consumptions_spent": 1,
+      "consumptions_successful_total": 3,
+      "consumptions_total": 3,
+      "decision": "dec-u1",
+      "load_admissions": 2,
+      "load_expected": 2,
+      "load_identities": [
+        [
+          "2bf47b99-4b11-4173-8bfb-d1692da58301",
+          "1"
+        ],
+        [
+          "d3acd707-7615-40dc-8f52-167c9a5f0805",
+          "1"
+        ]
+      ],
+      "load_identity_errors": [],
+      "load_requests_reached_provider": 2,
+      "load_results": [
+        {
+          "exit_code": 0,
+          "index": 1,
+          "terminated": true
+        },
+        {
+          "exit_code": 0,
+          "index": 2,
+          "terminated": true
+        }
+      ],
+      "load_streams_completed": 2,
+      "load_usage_events": 2,
+      "load_usage_outcomes": [
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "provider_identity": [
+        "a3ff48ef-a016-42f3-b1f3-1ebd60f5a995",
+        "1"
+      ],
+      "source_errors": [],
       "upstream_calls": 1,
-      "upstream_connections_broken": 1,
+      "upstream_calls_in_the_run": 3,
+      "upstream_calls_of_the_instance": 1,
+      "usage_decisions": [
+        "dec-u1",
+        "dec-ubload1",
+        "dec-ubload2"
+      ],
       "usage_events": 1,
+      "usage_identity": [
+        "a3ff48ef-a016-42f3-b1f3-1ebd60f5a995",
+        "1"
+      ],
       "usage_outcomes": {
         "CANCELLED": 1
       }
@@ -43,33 +191,128 @@
   },
   "conditions": {
     "cancelled_after_the_first_event": {
-      "no stream was left running at the upstream": true,
+      "every attempt of the run was admitted exactly once": true,
+      "every decision of the run was consumed exactly once successfully": true,
+      "every load attempt was admitted once and matches its usage identity": true,
+      "every load client completed successfully": true,
+      "every load request had its own identity": true,
+      "every load request produced one successful usage event": true,
+      "every load stream completed at the provider": true,
+      "every load stream was open at the provider barrier": true,
+      "every load stream was still open when the cancellation was confirmed": true,
+      "exactly the configured load requests reached instance B": true,
+      "no usage event belongs to an unknown decision": true,
+      "the attempt was admitted once": true,
       "the attempt was reported as a cancellation": true,
       "the attempt was reported once": true,
       "the caller cancelled the request": true,
       "the caller left after the first event of the stream": true,
-      "the connection of the upstream broke": true,
-      "the upstream got exactly one request": true
+      "the cancelled request made exactly one provider call": true,
+      "the decision has exactly one successful consumption": true,
+      "the gateway started a successful streaming response": true,
+      "the proof state was read": true,
+      "the provider stream of the cancelled request is no longer open": true,
+      "the provider stream of the cancelled request was disconnected": true,
+      "the provider stream of the cancelled request was opened": true,
+      "the provider, the admission and the usage carry one request identity": true,
+      "the usage event carries the attempt of the admission": true
     },
     "cancelled_before_the_first_event": {
-      "no stream was left running at the upstream": true,
+      "every attempt of the run was admitted exactly once": true,
+      "every decision of the run was consumed exactly once successfully": true,
+      "every load attempt was admitted once and matches its usage identity": true,
+      "every load client completed successfully": true,
+      "every load request had its own identity": true,
+      "every load request produced one successful usage event": true,
+      "every load stream completed at the provider": true,
+      "every load stream was open at the provider barrier": true,
+      "every load stream was still open when the cancellation was confirmed": true,
+      "exactly the configured load requests reached instance B": true,
+      "no usage event belongs to an unknown decision": true,
+      "the attempt was admitted once": true,
       "the attempt was reported as a cancellation": true,
       "the attempt was reported once": true,
       "the caller cancelled the request": true,
       "the caller left before the first event of the stream": true,
-      "the connection of the upstream broke": true,
-      "the upstream got exactly one request": true
+      "the caller read nothing of the answer": true,
+      "the cancelled request made exactly one provider call": true,
+      "the decision has exactly one successful consumption": true,
+      "the gateway started a successful streaming response": true,
+      "the proof state was read": true,
+      "the provider stream of the cancelled request is no longer open": true,
+      "the provider stream of the cancelled request was disconnected": true,
+      "the provider stream of the cancelled request was opened": true,
+      "the provider, the admission and the usage carry one request identity": true,
+      "the usage event carries the attempt of the admission": true
     }
   },
   "content_policy": "No prompt, provider response, tool payload or credential is stored.",
-  "date": "2026-12-12",
+  "date": "2026-12-13",
   "digest": "",
   "failed_conditions": [],
   "gate": "a cancelled request leaves no open upstream request",
-  "image": "bifrost-local:review3",
+  "image": "bifrost-identity:pr213",
   "issue": 181,
-  "semantics": "the caller leaves in the middle of a stream: the gateway closes the upstream request it owns (the upstream counts the broken connection), no stream is left running at the upstream, and the attempt is reported once with the outcome CANCELLED",
+  "load": "2",
+  "semantics": "the caller leaves in the middle of a stream while named load streams are held at the provider: the provider call of the cancelled request is opened and disconnected, every load call is open at the barrier and then completes, and the attempt is reported once with the outcome CANCELLED",
   "status": "passed",
-  "upstream": "the upstream double of deploy/bifrost-spike/stub.py: one instance, one key, and a counter of the connections that broke in the middle of a stream",
+  "summary": {
+    "checks": {
+      "cancelled_after_the_first_event: every attempt of the run was admitted exactly once": true,
+      "cancelled_after_the_first_event: every decision of the run was consumed exactly once successfully": true,
+      "cancelled_after_the_first_event: every load attempt was admitted once and matches its usage identity": true,
+      "cancelled_after_the_first_event: every load client completed successfully": true,
+      "cancelled_after_the_first_event: every load request had its own identity": true,
+      "cancelled_after_the_first_event: every load request produced one successful usage event": true,
+      "cancelled_after_the_first_event: every load stream completed at the provider": true,
+      "cancelled_after_the_first_event: every load stream was open at the provider barrier": true,
+      "cancelled_after_the_first_event: every load stream was still open when the cancellation was confirmed": true,
+      "cancelled_after_the_first_event: exactly the configured load requests reached instance B": true,
+      "cancelled_after_the_first_event: no usage event belongs to an unknown decision": true,
+      "cancelled_after_the_first_event: the attempt was admitted once": true,
+      "cancelled_after_the_first_event: the attempt was reported as a cancellation": true,
+      "cancelled_after_the_first_event: the attempt was reported once": true,
+      "cancelled_after_the_first_event: the caller cancelled the request": true,
+      "cancelled_after_the_first_event: the caller left after the first event of the stream": true,
+      "cancelled_after_the_first_event: the cancelled request made exactly one provider call": true,
+      "cancelled_after_the_first_event: the decision has exactly one successful consumption": true,
+      "cancelled_after_the_first_event: the gateway started a successful streaming response": true,
+      "cancelled_after_the_first_event: the proof state was read": true,
+      "cancelled_after_the_first_event: the provider stream of the cancelled request is no longer open": true,
+      "cancelled_after_the_first_event: the provider stream of the cancelled request was disconnected": true,
+      "cancelled_after_the_first_event: the provider stream of the cancelled request was opened": true,
+      "cancelled_after_the_first_event: the provider, the admission and the usage carry one request identity": true,
+      "cancelled_after_the_first_event: the usage event carries the attempt of the admission": true,
+      "cancelled_before_the_first_event: every attempt of the run was admitted exactly once": true,
+      "cancelled_before_the_first_event: every decision of the run was consumed exactly once successfully": true,
+      "cancelled_before_the_first_event: every load attempt was admitted once and matches its usage identity": true,
+      "cancelled_before_the_first_event: every load client completed successfully": true,
+      "cancelled_before_the_first_event: every load request had its own identity": true,
+      "cancelled_before_the_first_event: every load request produced one successful usage event": true,
+      "cancelled_before_the_first_event: every load stream completed at the provider": true,
+      "cancelled_before_the_first_event: every load stream was open at the provider barrier": true,
+      "cancelled_before_the_first_event: every load stream was still open when the cancellation was confirmed": true,
+      "cancelled_before_the_first_event: exactly the configured load requests reached instance B": true,
+      "cancelled_before_the_first_event: no usage event belongs to an unknown decision": true,
+      "cancelled_before_the_first_event: the attempt was admitted once": true,
+      "cancelled_before_the_first_event: the attempt was reported as a cancellation": true,
+      "cancelled_before_the_first_event: the attempt was reported once": true,
+      "cancelled_before_the_first_event: the caller cancelled the request": true,
+      "cancelled_before_the_first_event: the caller left before the first event of the stream": true,
+      "cancelled_before_the_first_event: the caller read nothing of the answer": true,
+      "cancelled_before_the_first_event: the cancelled request made exactly one provider call": true,
+      "cancelled_before_the_first_event: the decision has exactly one successful consumption": true,
+      "cancelled_before_the_first_event: the gateway started a successful streaming response": true,
+      "cancelled_before_the_first_event: the proof state was read": true,
+      "cancelled_before_the_first_event: the provider stream of the cancelled request is no longer open": true,
+      "cancelled_before_the_first_event: the provider stream of the cancelled request was disconnected": true,
+      "cancelled_before_the_first_event: the provider stream of the cancelled request was opened": true,
+      "cancelled_before_the_first_event: the provider, the admission and the usage carry one request identity": true,
+      "cancelled_before_the_first_event: the usage event carries the attempt of the admission": true
+    },
+    "status": "passed",
+    "verdict": "GO"
+  },
+  "upstream": "the upstream double of deploy/bifrost-spike/stub.py with a per-call lifecycle: registered, stream opened, completed or disconnected",
   "verdict": "GO"
 }
