@@ -37,7 +37,6 @@ case cannot pass by not dispatching at all.
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +46,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from harness import (  # noqa: E402 - the module of the proof sits next to it
+    cleanup_steps,
     DOCKER_RUN_TIMEOUT,
     DOCKER_TIMEOUT,
     HTTP_TIMEOUT,
@@ -97,15 +97,34 @@ class Proof:
         self.recorder.problem(message)
 
     def cleanup(self):
-        """Remove what the proof left behind and report what it could not remove."""
+        """Remove what the proof left behind and report what it could not remove.
+
+        The cleanup runs on a proof that failed already: every resource
+        the proof took is given back even when one of them does not come
+        free, and a failure of the cleanup is a problem of the harness and
+        not the reason of the failure of the proof.
+        """
+        try:
+            cleanup_steps([
+                ("containers", self.remove_containers),
+                ("double of the Controller", lambda: stop_process(self.stub, self.problem)),
+                ("ports", self.ports.release_all),
+                ("directory of the run", lambda: remove_work(self.work, self.problem)),
+                ("client", self.client.close),
+            ], self.problem)
+        except Exception as err:  # noqa: BLE001 - the cleanup never raises
+            self.problem("the cleanup of the proof failed: %r" % (err,))
+
+    def remove_containers(self):
+        """Remove the containers of the run, one by one.
+
+        A container that cannot be removed does not stop the removal of
+        the other ones: every container of the run has to go.
+        """
         for container in self.containers:
             _stdout, error = docker(["rm", "-f", container])
             if error and "No such container" not in error:
                 self.problem("the container %s was not removed: %s" % (container, error))
-        stop_process(self.stub, self.problem)
-        self.ports.release_all()
-        remove_work(self.work)
-        self.client.close()
 
     # The gateway of the run and the double of the Controller talk over the
     # loopback of the host, so the container shares the network of the host.
@@ -274,14 +293,14 @@ class Proof:
         target = tempfile.mkdtemp(prefix="bifrost-crash-copy-")
         _stdout, error = docker(["cp", "%s:/app/data/usage-outbox" % self.container, target])
         if error:
-            shutil.rmtree(target, ignore_errors=True)
+            remove_work(target, self.problem)
             return Observation(error=error)
         try:
             names = os.listdir(os.path.join(target, "usage-outbox"))
         except OSError as err:
             return Observation(error="the records of the spool cannot be listed: %s" % err)
         finally:
-            shutil.rmtree(target, ignore_errors=True)
+            remove_work(target, self.problem)
         return Observation(value=sorted(name for name in names if name and not name.startswith("status.json")))
 
     def spool_status(self):
@@ -841,7 +860,18 @@ class Proof:
                    not final["records"].value, ", ".join(final["records"].value))
 
     def write_report(self):
-        return self.recorder.write_report(self.report_path, {"image": self.image})
+        """Write the report of the proof and answer it.
+
+        The report is written whatever the cleanup did: a proof that
+        failed and a cleanup that failed are two facts and the report
+        carries both of them.
+        """
+        try:
+            return self.recorder.write_report(self.report_path, {"image": self.image})
+        except OSError as err:
+            self.problem("the report was not written: %s" % err)
+            return {"checks": self.recorder.checks, "problems": self.recorder.problems,
+                    "status": "failed", "image": self.image}
 
 
 def main():
@@ -860,6 +890,9 @@ def main():
     finally:
         proof.cleanup()
         report = proof.write_report()
+    # The status of the report is the status of the run: a cleanup that
+    # failed is a failure of the proof, and the exit code says so.
+    ok = ok and report.get("status") == "passed"
     print(json.dumps(report, indent=2))
     sys.exit(0 if ok else 1)
 

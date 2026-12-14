@@ -17,8 +17,10 @@ live here and not twice:
   * the problems of the harness are reported and never hidden. A cleanup
     that failed makes the report failed.
 """
+import datetime
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -362,22 +364,91 @@ class Recorder:
 
 
 def stop_process(process, problem):
-    """Stop a process of the harness and report a process that would not stop."""
+    """Stop a process of the harness and report a process that would not stop.
+
+    A process can end between the moment the harness looks at it and the
+    moment it stops it: a process that ended is not a failure of the
+    proof, and the error of a process that is already gone says nothing
+    about the proof either. The report of a problem is for a process that
+    is really still there and does not stop.
+    """
     if process is None:
         return
-    if process.poll() is not None:
+    try:
+        if process.poll() is not None:
+            return
+        process.terminate()
+    except OSError as err:
+        # The process ended between the two calls.
+        if process.poll() is None:
+            problem("the process %s could not be stopped: %s" % (process.pid, err))
         return
-    process.terminate()
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        process.kill()
+        try:
+            process.kill()
+        except OSError:
+            pass
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             problem("the double of the Controller did not stop")
 
 
-def remove_work(path):
-    """Remove the directory of a run."""
-    shutil.rmtree(path, ignore_errors=True)
+def remove_work(path, problem=None):
+    """Remove the directory of a run and report what could not be removed.
+
+    The removal of a directory that cannot be removed is a problem of the
+    harness and not a detail that is swallowed: a run that leaves its
+    directory behind is a run that is not over.
+    """
+    if not path or not os.path.isdir(path):
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError as err:
+        message = "the directory of the run %s was not removed: %s" % (path, err)
+        if problem is not None:
+            problem(message)
+        else:
+            print("HARNESS PROBLEM: %s" % message, file=sys.stderr, flush=True)
+
+
+def cleanup_steps(steps, problem):
+    """Run the steps of a cleanup and report the ones that failed.
+
+    A cleanup runs on a proof that failed already, so a step that fails
+    must not stop the other steps: every resource the proof took has to
+    be given back. The failure of a step is a problem of the harness and
+    not the reason the proof failed, so it never hides it.
+    """
+    for name, step in steps:
+        try:
+            step()
+        except Exception as err:  # noqa: BLE001 - the cleanup goes on
+            problem("the cleanup of the %s failed: %r" % (name, err))
+
+
+def parse_docker_timestamp(text):
+    """The moment of a Docker timestamp, in seconds, or None.
+
+    Docker writes the moment the start of a container in RFC 3339 with
+    nanoseconds: 2026-12-14T05:27:33.123456789Z. A timestamp that cannot
+    be read is not a moment: the answer is None and not zero, because a
+    zero is a moment and would compare with every status of the spool.
+    """
+    if not text:
+        return None
+    moment = text.strip()
+    if moment.endswith("Z"):
+        moment = moment[:-1] + "+00:00"
+    # The nanoseconds of Docker are more than the microseconds of Python.
+    moment = re.sub(r"(\.\d{6})\d+", r"\1", moment)
+    try:
+        parsed = datetime.datetime.fromisoformat(moment)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()

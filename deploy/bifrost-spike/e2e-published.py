@@ -26,7 +26,6 @@ command is bounded in time: a Docker command that hangs does not hang the
 proof.
 """
 import argparse
-import datetime
 import json
 import os
 import subprocess
@@ -37,6 +36,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from harness import (  # noqa: E402 - the module of the proof sits next to it
+    cleanup_steps,
     DOCKER_RUN_TIMEOUT,
     DOCKER_TIMEOUT,
     Observation,
@@ -44,6 +44,7 @@ from harness import (  # noqa: E402 - the module of the proof sits next to it
     describe_usage_event,
     docker,
     HttpClient,
+    parse_docker_timestamp,
     Ports,
     remove_work,
     run_command,
@@ -71,7 +72,7 @@ WAIT_TIMEOUT = 120
 
 
 class Proof:
-    def __init__(self, image, report):
+    def __init__(self, image, report, clock=None, sleep=None):
         self.image = image
         self.report_path = report
         self.recorder = Recorder(width=44)
@@ -82,6 +83,11 @@ class Proof:
         self.stub_port = 0
         self.gateway_port = 0
         self.client = HttpClient()
+        # The clock and the sleep of the proof are seams: a test of the
+        # proof gives it a clock of its own and waits for a state with a
+        # deadline instead of waiting for a delay.
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or time.sleep
 
     def check(self, name, ok, detail):
         return self.recorder.check(name, ok, detail)
@@ -90,14 +96,29 @@ class Proof:
         self.recorder.problem(message)
 
     def cleanup(self):
-        """Remove what the proof left behind and report what it could not remove."""
+        """Remove what the proof left behind and report what it could not remove.
+
+        The cleanup runs on a proof that failed already: every resource
+        the proof took is given back even when one of them does not come
+        free, and a failure of the cleanup is a problem of the harness and
+        not the reason of the failure of the proof.
+        """
+        try:
+            cleanup_steps([
+                ("container", self.remove_container),
+                ("double of the Controller", lambda: stop_process(self.stub, self.problem)),
+                ("ports", self.ports.release_all),
+                ("directory of the run", lambda: remove_work(self.work, self.problem)),
+                ("client", self.client.close),
+            ], self.problem)
+        except Exception as err:  # noqa: BLE001 - the cleanup never raises
+            self.problem("the cleanup of the proof failed: %r" % (err,))
+
+    def remove_container(self):
+        """Remove the container of the gateway of the run."""
         _stdout, error = docker(["rm", "-f", self.container], timeout=DOCKER_TIMEOUT)
         if error and "No such container" not in error:
             self.problem("the container %s was not removed: %s" % (self.container, error))
-        stop_process(self.stub, self.problem)
-        self.ports.release_all()
-        remove_work(self.work)
-        self.client.close()
 
     # The gateway of the run and the double of the Controller talk over the
     # loopback of the host, so the container shares the network of the host.
@@ -109,12 +130,12 @@ class Proof:
 
     def wait_for(self, url, timeout=WAIT_TIMEOUT):
         """Wait until an endpoint of the run answers, or the deadline passes."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
             status, _body, _error = self.client.request("GET", url)
             if status == 200:
                 return True
-            time.sleep(1)
+            self.sleep(1)
         return False
 
     def control(self, path, body):
@@ -160,16 +181,16 @@ class Proof:
 
     def wait_for_usage(self, decision, timeout=60):
         """Wait until the Controller holds the event of a decision."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock() + timeout
         while True:
             events = self.usage_events(decision)
             if not events.ok:
                 return False, events
             if events.value:
                 return True, events
-            if time.monotonic() >= deadline:
+            if self.clock() >= deadline:
                 return False, events
-            time.sleep(1)
+            self.sleep(1)
 
     def spool_status(self):
         """Read the status of the spool from inside the container.
@@ -246,29 +267,48 @@ class Proof:
         """Wait for the state of the spool and answer it.
 
         The state is written by the background cycle of the spool, so the
-        proof waits for a state that is valid and, when the caller knows the
-        moment of the last start, for a state that was written after it. The
-        state of the previous process is not the state of the spool of the
-        new one.
+        proof waits for a state that is valid and, when the caller knows
+        the moment of the last start, for a state that was written after
+        it. The state of the previous process is not the state of the spool
+        of the new one.
+
+        A deadline that passes without a state that is fresh enough is an
+        error and not the state of the previous process: the proof stops
+        there instead of checking the state of the process before it.
         """
-        deadline = time.monotonic() + timeout
+        deadline = self.clock() + timeout
         observation = self.spool_status()
         while True:
             if observation.ok and (after is None or self.spool_is_newer(observation.value, after)):
                 return observation
-            if time.monotonic() >= deadline:
+            if self.clock() >= deadline:
+                if after is not None:
+                    return Observation(error="the state of the spool was not written after the "
+                                        "start of the container: %s" % observation.describe())
                 return observation
-            time.sleep(1)
+            self.sleep(1)
             observation = self.spool_status()
 
     def spool_is_newer(self, status, after):
-        """Tell whether the status of the spool was written after a moment."""
+        """Tell whether the status of the spool was written after a moment.
+
+        The status of the spool carries the second it was written in, and
+        the moment of the start of the container is a second too: a status
+        of the same second as the start does not prove that the process of
+        the new start wrote it, because the second it was written in is
+        the second the old process wrote it in as well. Only a status of
+        a later second proves that the new process wrote the state.
+        """
+        if after is None:
+            # The moment of the start is not known: nothing proves that the
+            # state belongs to the process of the new start.
+            return False
         updated = status.get("updated_at_unix")
         if not isinstance(updated, int) or isinstance(updated, bool):
             # A status without a moment cannot be compared with one: the
             # proof waits for a status that carries it.
             return False
-        return updated >= after
+        return updated > after
 
     def check_spool(self, name, spool):
         """Check the state of the spool against the contract of the spool."""
@@ -378,14 +418,14 @@ class Proof:
         A double that stopped will never answer: it could not bind its
         port, and the proof waits for the state and not for a delay.
         """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
             if self.stub is not None and self.stub.poll() is not None:
                 return False
             status, _body, _error = self.client.request("GET", self.stub_url("/state"))
             if status == 200:
                 return True
-            time.sleep(1)
+            self.sleep(1)
         return False
 
     def start_gateway_on_a_port_of_its_own(self):
@@ -519,7 +559,12 @@ class Proof:
             return False
         healthy = self.wait_for(gateway + "/health")
         self.check("gateway: the gateway answers after the restart", healthy, "health after the restart")
-        spool = self.wait_for_spool(after=self.started_after_restart())
+        after = self.started_after_restart()
+        if after is None:
+            self.check("spool: the moment of the start of the container is known", False,
+                       "the moment of the start of the container is not known")
+            return False
+        spool = self.wait_for_spool(after=after)
         self.check_spool(" after the restart", spool)
 
         # The durable part of the accounting: the Controller refuses the
@@ -557,7 +602,12 @@ class Proof:
             return False
         healthy = self.wait_for(gateway + "/health")
         self.check("gateway: the gateway restarts with an undelivered event", healthy, "health after the restart")
-        spool = self.wait_for_spool(after=self.started_after_restart())
+        after = self.started_after_restart()
+        if after is None:
+            self.check("spool: the moment of the start of the container is known", False,
+                       "the moment of the start of the container is not known")
+            return False
+        spool = self.wait_for_spool(after=after)
         if not spool.ok:
             self.check("spool: the state of the spool is readable after the restart", False, spool.describe())
             return False
@@ -611,29 +661,49 @@ class Proof:
                        kept.ok and len(kept.value) == 1
                        and kept.value[0].get("output_tokens") != 9999,
                        "%d usage events" % (len(kept.value) if kept.ok else -1))
-        spool = self.wait_for_spool(after=self.started_after_restart())
+        after = self.started_after_restart()
+        if after is None:
+            self.check("spool: the moment of the start of the container is known", False,
+                       "the moment of the start of the container is not known")
+            return False
+        spool = self.wait_for_spool(after=after)
         self.check_spool(" after the delivery", spool)
 
         return self.recorder.ok
 
     def started_after_restart(self):
-        """The moment of the last start of the container, as an integer.
+        """The second of the last start of the container, or None.
 
         The state of the spool is compared with the moment of the start of
         the process that owns it: a state that was written before the start
         belongs to the process before it.
+
+        The moment is a second, because the status of the spool is a
+        second too, and a moment that cannot be read is not a moment: the
+        answer is None and not zero. A zero would compare with every
+        status of the spool and would let the proof of the recovery pass
+        on the state of the process before the restart.
         """
         moment = self.container_started_at()
-        if not moment:
-            return 0
-        try:
-            stamp = datetime.datetime.strptime(moment.split(".")[0], "%Y-%m-%dT%H:%M:%S")
-        except ValueError:
-            return 0
-        return int(stamp.replace(tzinfo=datetime.timezone.utc).timestamp())
+        seconds = parse_docker_timestamp(moment)
+        if seconds is None:
+            self.problem("the moment of the start of the container is not known: %r" % (moment,))
+            return None
+        return int(seconds)
 
     def write_report(self):
-        return self.recorder.write_report(self.report_path, {"image": self.image})
+        """Write the report of the proof and answer it.
+
+        The report is written whatever the cleanup did: a proof that
+        failed and a cleanup that failed are two facts and the report
+        carries both of them.
+        """
+        try:
+            return self.recorder.write_report(self.report_path, {"image": self.image})
+        except OSError as err:
+            self.problem("the report was not written: %s" % err)
+            return {"checks": self.recorder.checks, "problems": self.recorder.problems,
+                    "status": "failed", "image": self.image}
 
 
 def main():
@@ -652,6 +722,9 @@ def main():
     finally:
         proof.cleanup()
         report = proof.write_report()
+    # The status of the report is the status of the run: a cleanup that
+    # failed is a failure of the proof, and the exit code says so.
+    ok = ok and report.get("status") == "passed"
     print(json.dumps(report, indent=2))
     sys.exit(0 if ok else 1)
 
