@@ -151,6 +151,29 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 		return nil, fmt.Errorf("the catalogue has no enabled entry for a provider instance of the prefix %q", opts.ProviderPrefix)
 	}
 
+	// The scope of the virtual key is derived from the catalogue: one
+	// provider_configs row per intended instance, with the instance name
+	// and the models the catalogue declares for it. A provider instance
+	// added to the catalogue later is not reachable by this key.
+	providerConfigs := make([]any, 0, len(instances))
+	instanceNames := make([]string, 0, len(instances))
+	for name := range instances {
+		instanceNames = append(instanceNames, name)
+	}
+	sort.Strings(instanceNames)
+	for _, name := range instanceNames {
+		inst := instances[name]
+		models := make([]string, 0, len(inst.models))
+		for model := range inst.models {
+			models = append(models, model)
+		}
+		sort.Strings(models)
+		providerConfigs = append(providerConfigs, map[string]any{
+			"provider":       name,
+			"allowed_models": models,
+		})
+	}
+
 	providers := map[string]any{}
 	for name, inst := range instances {
 		models := make([]string, 0, len(inst.models))
@@ -206,7 +229,8 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 				"name":                "Codex Router",
 				"value":               "env." + opts.VirtualKeyEnv,
 				"is_active":           true,
-				"allow_all_providers": true,
+				"allow_all_providers": false,
+				"provider_configs":    providerConfigs,
 			}},
 		},
 		"plugins": []any{map[string]any{

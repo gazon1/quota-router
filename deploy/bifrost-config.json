@@ -6,10 +6,18 @@
   "governance": {
     "virtual_keys": [
       {
-        "allow_all_providers": true,
+        "allow_all_providers": false,
         "id": "codex-router",
         "is_active": true,
         "name": "Codex Router",
+        "provider_configs": [
+          {
+            "allowed_models": [
+              "stealth/glyph-cluster:free"
+            ],
+            "provider": "commandcode-account-a"
+          }
+        ],
         "value": "env.BIFROST_VIRTUAL_KEY"
       }
     ]

@@ -237,7 +237,7 @@ class Proof:
         if error:
             return Observation(error=error)
         return Observation(value=sorted(name for name in stdout.split()
-                                        if name and not name.startswith("status.json")))
+                                        if name and name not in ("status.json", "status.json.failed", "status.prom")))
 
     def container_started_at(self):
         """Read the moment the container started, as Docker sees it.

@@ -348,6 +348,46 @@ jobs:
           config=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
           pulled=$(docker image inspect --format '{{.Id}}' "$image")
           test "$config" = "$pulled"
+      - name: Verify the provenance of the published digest
+        # The attestation of the published digest is verified with the
+        # standard verifier: a registry that dropped it fails the run.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          image="${{ steps.digest.outputs.image }}"
+          gh attestation verify "oci://${image}" --repo "${{ github.repository }}" --format json > provenance.json
+      - name: Verify the SBOM of the published digest
+        # The SBOM of the same digest is verified and its digest is recorded.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          image="${{ steps.digest.outputs.image }}"
+          gh attestation verify "oci://${image}" --repo "${{ github.repository }}" --predicate-type https://spdx.dev/Document --format json > sbom.json
+          published=$(cat image-digest.txt)
+          prov_subject=$(jq -r '.[0].verificationResult.statement.subject[0].digest.sha256 // empty' provenance.json)
+          sbom_subject=$(jq -r '.[0].verificationResult.statement.subject[0].digest.sha256 // empty' sbom.json)
+          prov_digest="sha256:${prov_subject}"
+          sbom_digest="sha256:${sbom_subject}"
+          test "${prov_digest}" = "${published}"
+          test "${sbom_digest}" = "${published}"
+          attestation_id=$(jq -er '.[0].verificationResult.certificate.id' sbom.json)
+          predicate_digest=$(jq -c '.[0].verificationResult.statement.predicate' sbom.json | sha256sum | cut -d" " -f1)
+          {
+            echo "published_image_digest=${published}"
+            echo "provenance_subject_digest=${prov_digest}"
+            echo "sbom_subject_digest=${sbom_digest}"
+            echo "sbom_attestation_id=${attestation_id}"
+            echo "sbom_predicate_digest=sha256:${predicate_digest}"
+          } > attestation-report.txt
+          cat attestation-report.txt
+      - name: Upload the attestation report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-attestation-report
+          path: attestation-report.txt
+          if-no-files-found: error
       - name: The published digest passes the checks
         # The same checks, on the image the registry serves by its digest:
         # the static binary, the UI, the health, the authentication, the

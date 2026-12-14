@@ -325,6 +325,7 @@ const (
 	// refreshed: the file on the disk is then the state of an earlier
 	// moment, not the state of the spool.
 	statusErrorName = "status.json.failed"
+	metricsName     = "status.prom"
 )
 
 // outboxFS is the file system the spool uses. The interface is small on
@@ -2066,6 +2067,67 @@ func (o *usageOutbox) status() outboxStatus {
 	return state
 }
 
+// metricsText renders the state of the spool as a Prometheus textfile
+// collector document. Every counter of the status file has a counterpart
+// with the same meaning and the same unit; the file carries no payload.
+func (o *usageOutbox) metricsText(state outboxStatus) string {
+	var b strings.Builder
+	b.WriteString("# HELP usage_outbox_pending Events waiting for delivery.\n")
+	b.WriteString("# TYPE usage_outbox_pending gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_pending %d\n", state.Pending)
+	b.WriteString("# HELP usage_outbox_delivered Events accepted by the Controller.\n")
+	b.WriteString("# TYPE usage_outbox_delivered counter\n")
+	fmt.Fprintf(&b, "usage_outbox_delivered %d\n", state.Delivered)
+	b.WriteString("# HELP usage_outbox_dead_letter Events refused by the Controller for good.\n")
+	b.WriteString("# TYPE usage_outbox_dead_letter gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_dead_letter %d\n", state.DeadLetter)
+	b.WriteString("# HELP usage_outbox_corrupt Files the spool could not read.\n")
+	b.WriteString("# TYPE usage_outbox_corrupt gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_corrupt %d\n", state.Corrupt)
+	b.WriteString("# HELP usage_outbox_reservations Attempts reserved and not ended.\n")
+	b.WriteString("# TYPE usage_outbox_reservations gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_reservations %d\n", state.Reservations)
+	b.WriteString("# HELP usage_outbox_uncertain Reservations whose arming could not be established.\n")
+	b.WriteString("# TYPE usage_outbox_uncertain gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_uncertain %d\n", state.Uncertain)
+	b.WriteString("# HELP usage_outbox_bytes Total size of the records the spool keeps.\n")
+	b.WriteString("# TYPE usage_outbox_bytes gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_bytes %d\n", state.Bytes)
+	b.WriteString("# HELP usage_outbox_storage_errors Errors of the file system of the spool.\n")
+	b.WriteString("# TYPE usage_outbox_storage_errors counter\n")
+	fmt.Fprintf(&b, "usage_outbox_storage_errors %d\n", state.StorageErrors)
+	b.WriteString("# HELP usage_outbox_recovery_errors Errors of the recovery operations.\n")
+	b.WriteString("# TYPE usage_outbox_recovery_errors counter\n")
+	fmt.Fprintf(&b, "usage_outbox_recovery_errors %d\n", state.RecoveryErrors)
+	b.WriteString("# HELP usage_outbox_healthy Whether the spool is healthy.\n")
+	b.WriteString("# TYPE usage_outbox_healthy gauge\n")
+	healthy := 0
+	if state.Healthy {
+		healthy = 1
+	}
+	fmt.Fprintf(&b, "usage_outbox_healthy %d\n", healthy)
+	lastDeliveryUnix := int64(0)
+	if state.LastDelivery != "" {
+		if parsed, err := time.Parse(time.RFC3339, state.LastDelivery); err == nil {
+			lastDeliveryUnix = parsed.Unix()
+		}
+	}
+	b.WriteString("# HELP usage_outbox_last_delivery_at Moment of the last successful delivery.\n")
+	b.WriteString("# TYPE usage_outbox_last_delivery_at gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_last_delivery_at %d\n", lastDeliveryUnix)
+	b.WriteString("# HELP usage_outbox_updated_at_unix Moment the state was written.\n")
+	b.WriteString("# TYPE usage_outbox_updated_at_unix gauge\n")
+	fmt.Fprintf(&b, "usage_outbox_updated_at_unix %d\n", state.UpdatedAtUnix)
+	if state.LastError != "" {
+		b.WriteString("# HELP usage_outbox_last_error Last error of the spool.\n")
+		b.WriteString("# TYPE usage_outbox_last_error gauge\n")
+		// LastError is free text for operators; the metric carries only a
+		// stable reason code, never the text or any path or payload.
+		fmt.Fprintf(&b, "usage_outbox_last_error{reason=%q} 1\n", "spool_error")
+	}
+	return b.String()
+}
+
 // writeStatus records the state of the spool in the status file of the
 // directory. The file is the evidence a health check reads: a backlog that
 // grows is a gateway that is losing its usage events, and a dead letter is a
@@ -2094,6 +2156,9 @@ func (o *usageOutbox) writeStatus() error {
 		if removeErr := o.fs.remove(filepath.Join(o.dir, statusName)); removeErr != nil && !os.IsNotExist(removeErr) {
 			o.noteStorageError(fmt.Sprintf("usage outbox stale status could not be removed: %v", removeErr))
 		}
+		if removeErr := o.fs.remove(filepath.Join(o.dir, metricsName)); removeErr != nil && !os.IsNotExist(removeErr) {
+			o.noteStorageError(fmt.Sprintf("usage outbox stale metrics could not be removed: %v", removeErr))
+		}
 		// The marker is written the same way, so the health check sees a
 		// half written marker as no marker at all, and the freshness of the
 		// status file carries the rest of the truth.
@@ -2107,6 +2172,22 @@ func (o *usageOutbox) writeStatus() error {
 		o.storageErrors++
 		o.lastError = fmt.Sprintf("usage outbox status marker could not be removed: %v", err)
 		o.mu.Unlock()
+		return err
+	}
+	if err := o.writeEvent(metricsName, []byte(o.metricsText(state))); err != nil {
+		o.mu.Lock()
+		o.storageErrors++
+		o.lastError = fmt.Sprintf("usage outbox metrics could not be written: %v", err)
+		o.mu.Unlock()
+		if removeErr := o.fs.remove(filepath.Join(o.dir, statusName)); removeErr != nil && !os.IsNotExist(removeErr) {
+			o.noteStorageError(fmt.Sprintf("usage outbox stale status could not be removed: %v", removeErr))
+		}
+		if removeErr := o.fs.remove(filepath.Join(o.dir, metricsName)); removeErr != nil && !os.IsNotExist(removeErr) {
+			o.noteStorageError(fmt.Sprintf("usage outbox stale metrics could not be removed: %v", removeErr))
+		}
+		if markerErr := o.writeEvent(statusErrorName, []byte(err.Error())); markerErr != nil {
+			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be written: %v\n", markerErr)
+		}
 		return err
 	}
 	if err := o.fs.syncDir(o.dir); err != nil {
