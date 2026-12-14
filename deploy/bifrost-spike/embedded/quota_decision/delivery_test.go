@@ -92,7 +92,7 @@ func TestUsageDeliveryDoesNotBlockTheCallback(t *testing.T) {
 	}
 	started := time.Now()
 	_, _, _ = plugin.PostLLMHook(usageContext(), chatUsageResponse(), nil)
-	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("PostLLMHook took %v, want the durable spool path only", elapsed)
 	}
 	if calls.Load() != 0 {

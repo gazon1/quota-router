@@ -312,7 +312,7 @@ class Proof:
             return Observation(error="the records of the spool cannot be listed: %s" % err)
         finally:
             remove_work(target, self.problem)
-        return Observation(value=sorted(name for name in names if name and not name.startswith("status.json")))
+        return Observation(value=sorted(name for name in names if name and name not in ("status.json", "status.json.failed", "status.prom")))
 
     def spool_status(self):
         """Read the status of the spool from inside the container."""
@@ -334,7 +334,7 @@ class Proof:
         stdout, error = docker(["exec", self.container, "ls", "/app/data/usage-outbox"])
         if error:
             return Observation(error=error)
-        names = [name for name in stdout.split() if name and not name.startswith("status.json")]
+        names = [name for name in stdout.split() if name and name not in ("status.json", "status.json.failed", "status.prom")]
         return Observation(value=sorted(names))
 
     def wait_for_spool(self, timeout=60):

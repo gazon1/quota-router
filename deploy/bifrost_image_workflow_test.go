@@ -426,6 +426,17 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 		"the record of the pin does not name the artifact by the digest of the run")
 }
 
+// The published image is identified by the manifest digest with the containerd
+// image store and by the config digest with the classic store. The pull check
+// accepts both identities of the same manifest.
+func TestPublishedImageAcceptsBothDockerImageStores(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	pull, _ := stepOf(t, publish, "pull")
+	assert.Contains(t, pull.Run, `test "$config" = "$pulled" || test "$digest" = "$pulled"`,
+		"the pull check assumes one Docker image store")
+}
+
 // TestImageWorkflowKeepsTheRightsOfThePublication proves that only the job
 // that publishes holds the rights to write the deployment pin: the build of
 // a pull request needs none of them.
@@ -516,6 +527,10 @@ func TestThePublicationNamesTheArtifactByTheDigestOfItsOwnBuild(t *testing.T) {
 				"the run did not record the digest of the image of its own build")
 			assert.Contains(t, answer, "image="+tag+"@"+manifest,
 				"the run did not name the artifact by the digest of its own build")
+			assert.Contains(t, answer, "index_image="+tag+"@"+run.digest,
+				"the run did not name the index that carries its attestations")
+			assert.Contains(t, answer, "index_digest="+run.digest,
+				"the run did not record the digest of its index")
 			// The file of the run names the same digest: the record of the run
 			// and the reference of the run cannot drift apart.
 			recorded, err := os.ReadFile(digestFile)
@@ -523,6 +538,17 @@ func TestThePublicationNamesTheArtifactByTheDigestOfItsOwnBuild(t *testing.T) {
 			assert.Equal(t, manifest, strings.TrimSpace(string(recorded)))
 		})
 	}
+}
+
+// The workflow verifies the registry-side attestations of the published
+// manifest, not the request that asked BuildKit to create them.
+func TestImageWorkflowVerifiesThePublishedAttestations(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	attestation, _ := stepOf(t, publish, "attestation")
+	assert.Contains(t, attestation.Run, "verify-attestations.sh")
+	assert.Equal(t, "${{ steps.digest.outputs.index_image }}", attestation.Env["INDEX_IMAGE"])
+	assert.Equal(t, "${{ steps.digest.outputs.image }}", attestation.Env["IMAGE_REFERENCE"])
 }
 
 // fakeDocker writes a Docker of its own for the script of the digest: it
@@ -533,6 +559,77 @@ func fakeDocker(t *testing.T, dir string, index string) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700))
 	t.Setenv("DOCKER_CALLS", filepath.Join(dir, "docker-calls.txt"))
 	t.Setenv("DOCKER_INDEX", index)
+}
+
+// The attestation verifier accepts the BuildKit layout only when the pinned
+// image is the subject and the attestation carries one provenance and one
+// SPDX predicate.
+func TestTheAttestationVerifierChecksThePublishedImage(t *testing.T) {
+	var (
+		tag          = "ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded"
+		indexDigest  = "sha256:" + strings.Repeat("a", 64)
+		imageDigest  = "sha256:" + strings.Repeat("c", 64)
+		attDigest    = "sha256:" + strings.Repeat("d", 64)
+		provDigest   = "sha256:" + strings.Repeat("e", 64)
+		sbomDigest   = "sha256:" + strings.Repeat("f", 64)
+		imageRef     = "ghcr.io/gazon1/quota-router-bifrost@" + imageDigest
+		indexRef     = tag + "@" + indexDigest
+		attestation  = attestationDocument(attDigest, imageDigest, provDigest, sbomDigest)
+		validIndex   = indexOf(attestationManifest(strings.TrimPrefix(attDigest, "sha256:"), strings.TrimPrefix(imageDigest, "sha256:")), imageManifest(strings.TrimPrefix(imageDigest, "sha256:")))
+		missingSBOM  = attestationDocument(attDigest, imageDigest, provDigest, "")
+		wrongSubject = attestationDocument(attDigest, "sha256:"+strings.Repeat("b", 64), provDigest, sbomDigest)
+	)
+	for _, testCase := range []struct {
+		name        string
+		index       string
+		attestation string
+		wantError   bool
+	}{
+		{"valid", validIndex, attestation, false},
+		{"missing SBOM", validIndex, missingSBOM, true},
+		{"wrong subject", validIndex, wrongSubject, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "index.json"), []byte(testCase.index), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "attestation.json"), []byte(testCase.attestation), 0o600))
+			script := "#!/usr/bin/env bash\nset -eu\nif [[ \"$*\" == *\"$INDEX_REF\"* ]]; then cat \"$ATTESTATION_INDEX\"; else cat \"$ATTESTATION_MANIFEST\"; fi\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700))
+			report := filepath.Join(dir, "report.txt")
+			command := exec.Command("bash", filepath.Join("bifrost-spike", "verify-attestations.sh"))
+			command.Env = append(os.Environ(),
+				"INDEX_IMAGE="+indexRef,
+				"IMAGE_REFERENCE="+imageRef,
+				"REPORT="+report,
+				"DOCKER_COMMAND="+filepath.Join(dir, "docker"),
+				"INDEX_REF="+indexRef,
+				"ATTESTATION_INDEX="+filepath.Join(dir, "index.json"),
+				"ATTESTATION_MANIFEST="+filepath.Join(dir, "attestation.json"),
+			)
+			result, err := command.CombinedOutput()
+			if testCase.wantError {
+				assert.Error(t, err, "the verifier accepted a damaged attestation: %s", result)
+				return
+			}
+			require.NoError(t, err, "the verifier refused a valid attestation: %s", result)
+			answer, err := os.ReadFile(report)
+			require.NoError(t, err)
+			assert.Contains(t, string(answer), "published_image_digest="+imageDigest)
+			assert.Contains(t, string(answer), "provenance_predicate_digest="+provDigest)
+			assert.Contains(t, string(answer), "sbom_predicate_digest="+sbomDigest)
+		})
+	}
+}
+
+func attestationDocument(digest, subject, provenance, sbom string) string {
+	layers := []string{
+		`{"mediaType":"application/vnd.in-toto+json","digest":"` + provenance + `","size":1,"annotations":{"in-toto.io/predicate-type":"https://slsa.dev/provenance/v1"}}`,
+	}
+	if sbom != "" {
+		layers = append(layers, `{"mediaType":"application/vnd.in-toto+json","digest":"`+sbom+`","size":1,"annotations":{"in-toto.io/predicate-type":"https://spdx.dev/Document"}}`)
+	}
+	return `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"application/vnd.docker.attestation.manifest.v1+json","config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[` +
+		strings.Join(layers, ",") + `],"subject":{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + subject + `","size":1}}`
 }
 
 // A build that reported no usable digest is a failed run: the proof and the

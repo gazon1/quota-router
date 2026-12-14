@@ -413,7 +413,27 @@ jobs:
           manifest=$(docker buildx imagetools inspect "$image" --raw)
           config=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
           pulled=$(docker image inspect --format '{{.Id}}' "$image")
-          test "$config" = "$pulled"
+          # The classic image store reports the config digest as the image ID;
+          # the containerd image store reports the manifest digest. Both name
+          # the manifest that was pulled and whose config digest was read
+          # above.
+          test "$config" = "$pulled" || test "$digest" = "$pulled"
+      - name: Verify the provenance and SBOM of the published digest
+        # BuildKit publishes the provenance and the SBOM as OCI attestations
+        # bound to the image manifest. Read them from the registry and fail
+        # unless the pinned digest is their subject and both predicates exist.
+        id: attestation
+        env:
+          INDEX_IMAGE: ${{ steps.digest.outputs.index_image }}
+          IMAGE_REFERENCE: ${{ steps.digest.outputs.image }}
+          REPORT: attestation-report.txt
+        run: bash deploy/bifrost-spike/verify-attestations.sh
+      - name: Upload the attestation report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-attestation-report
+          path: attestation-report.txt
+          if-no-files-found: error
       - name: The published digest passes the checks
         # The same checks, on the image the registry serves by its digest:
         # the static binary, the UI, the health, the authentication, the

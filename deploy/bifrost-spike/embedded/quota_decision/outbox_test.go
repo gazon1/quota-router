@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // testFS is the file system of the host with the failures and the calls the
@@ -643,6 +646,142 @@ func TestUsageOutboxWritesItsStatus(t *testing.T) {
 	if state.Healthy {
 		t.Fatal("the spool is healthy, want an unhealthy spool with a pending event")
 	}
+}
+
+// The status files are two views of one sampled state. The metric file carries
+// the counters of the JSON status, the last delivery in Prometheus time, and
+// no payload or free-text error from the spool.
+func TestUsageOutboxPublishesTheMetricContract(t *testing.T) {
+	dir := t.TempDir()
+	fs := &testFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	event := usageEvent{RequestID: "payload-request-secret", Attempt: 1, DecisionID: "payload-decision-secret"}
+	if _, err := outbox.store(event); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	outbox.noteDelivery()
+	outbox.mu.Lock()
+	outbox.lastError = "provider token secret-token"
+	outbox.mu.Unlock()
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	state, metrics := readPublishedStatus(t, dir)
+	if metrics != outbox.metricsText(state) {
+		t.Fatal("status.prom is not the metric rendering of status.json")
+	}
+	lastDelivery, err := time.Parse(time.RFC3339, state.LastDelivery)
+	if err != nil || state.LastDelivery == "" {
+		t.Fatalf("last delivery = %q: %v", state.LastDelivery, err)
+	}
+	for name, want := range map[string]int64{
+		"usage_outbox_pending":          int64(state.Pending),
+		"usage_outbox_delivered":        int64(state.Delivered),
+		"usage_outbox_dead_letter":      int64(state.DeadLetter),
+		"usage_outbox_corrupt":          int64(state.Corrupt),
+		"usage_outbox_reservations":     int64(state.Reservations),
+		"usage_outbox_uncertain":        int64(state.Uncertain),
+		"usage_outbox_bytes":            int64(state.Bytes),
+		"usage_outbox_storage_errors":   int64(state.StorageErrors),
+		"usage_outbox_recovery_errors":  int64(state.RecoveryErrors),
+		"usage_outbox_healthy":          boolMetric(state.Healthy),
+		"usage_outbox_last_delivery_at": lastDelivery.Unix(),
+		"usage_outbox_updated_at_unix":  state.UpdatedAtUnix,
+	} {
+		if got := metricValue(t, metrics, name); got != want {
+			t.Fatalf("%s = %d, want %d", name, got, want)
+		}
+	}
+	if !strings.Contains(metrics, `usage_outbox_last_error{reason="spool_error"} 1`) {
+		t.Fatal("status.prom does not carry the stable error reason")
+	}
+	for _, secret := range []string{"payload-request-secret", "payload-decision-secret", "secret-token", dir} {
+		if strings.Contains(metrics, secret) {
+			t.Fatalf("status.prom carries private data %q", secret)
+		}
+	}
+
+	// A failed metric write withdraws both published views and leaves the
+	// failure marker. A later successful write publishes a fresh pair again.
+	fs.renameErr = os.ErrPermission
+	fs.renameErrFor = metricsName
+	if err := outbox.writeStatus(); err == nil {
+		t.Fatal("the failed metric write reported success")
+	}
+	assertPublishedStatusAbsent(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
+		t.Fatalf("the failure marker is not on the disk: %v", err)
+	}
+	if outbox.status().Healthy {
+		t.Fatal("the spool is healthy after a failed metric write")
+	}
+
+	fs.renameErr = nil
+	fs.renameErrFor = ""
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("recovered status write: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); !os.IsNotExist(err) {
+		t.Fatalf("the failure marker survived recovery: %v", err)
+	}
+	state, metrics = readPublishedStatus(t, dir)
+	if metrics != outbox.metricsText(state) || metricValue(t, metrics, "usage_outbox_healthy") != 0 {
+		t.Fatal("the recovered files do not carry the actual unhealthy state")
+	}
+}
+
+func readPublishedStatus(t *testing.T, dir string) (outboxStatus, string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, statusName))
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	var state outboxStatus
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("parse status: %v", err)
+	}
+	metrics, err := os.ReadFile(filepath.Join(dir, metricsName))
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	return state, string(metrics)
+}
+
+func assertPublishedStatusAbsent(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range []string{statusName, metricsName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("the published %s survived a failed status write: %v", name, err)
+		}
+	}
+}
+
+func metricValue(t *testing.T, text string, name string) int64 {
+	t.Helper()
+	prefix := name + " "
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		value, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, prefix)), 10, 64)
+		if err != nil {
+			t.Fatalf("parse %s from %q: %v", name, line, err)
+		}
+		return value
+	}
+	t.Fatalf("status.prom has no %s metric", name)
+	return 0
+}
+
+func boolMetric(value bool) int64 {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 // contains reports whether the text carries the part.

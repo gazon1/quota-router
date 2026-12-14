@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gazon1/quota-router/internal/config"
@@ -76,6 +77,68 @@ func TestGenerateRefusesAnEntryItCannotProject(t *testing.T) {
 	}
 	if _, err := Generate(cfg, DefaultOptions()); err == nil {
 		t.Fatal("the projection was accepted, want a refusal of the missing allowed requests")
+	}
+}
+
+// The virtual key is scoped by the same catalogue that creates the provider
+// instances: the instance and the models outside that scope never enter the
+// key's provider configs.
+func TestGenerateScopesTheVirtualKeyToTheProjectedInstances(t *testing.T) {
+	on := true
+	cfg := catalogueWith(
+		map[string]config.Provider{"commandcode": providerOf("https://api.example.test/provider")},
+		map[string]config.Model{
+			"free-coding": {
+				Model:      "commandcode/stealth/glyph-cluster:free",
+				Deployment: "commandcode-account-a/stealth/glyph-cluster:free",
+				Enabled:    &on,
+			},
+			"fast": {
+				Model:      "commandcode/stealth/glyph-cluster:fast",
+				Deployment: "commandcode-account-a/stealth/glyph-cluster:fast",
+				Enabled:    &on,
+			},
+			"second-account": {
+				Model:      "commandcode/other-model:free",
+				Deployment: "commandcode-account-b/other-model:free",
+				Enabled:    &on,
+			},
+			"other-gateway": {
+				Model:      "minimax/not-projected",
+				Deployment: "minimax-account-a/not-projected",
+				Enabled:    &on,
+			},
+		},
+	)
+	document, err := Generate(cfg, DefaultOptions())
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	governance, _ := document["governance"].(map[string]any)
+	keys, _ := governance["virtual_keys"].([]any)
+	if len(keys) != 1 {
+		t.Fatalf("virtual keys = %v, want one key", keys)
+	}
+	key, _ := keys[0].(map[string]any)
+	configs, _ := key["provider_configs"].([]any)
+	got := map[string][]string{}
+	for _, raw := range configs {
+		providerConfig, _ := raw.(map[string]any)
+		provider, _ := providerConfig["provider"].(string)
+		models, _ := providerConfig["allowed_models"].([]string)
+		keyIDs, _ := providerConfig["key_ids"].([]string)
+		if len(keyIDs) != 1 || keyIDs[0] != "*" {
+			t.Fatalf("key_ids of %s = %v, want every key of the scoped instance", provider, keyIDs)
+		}
+		got[provider] = models
+	}
+	if len(got) != 2 ||
+		strings.Join(got["commandcode-account-a"], ",") != "stealth/glyph-cluster:fast,stealth/glyph-cluster:free" ||
+		strings.Join(got["commandcode-account-b"], ",") != "other-model:free" {
+		t.Fatalf("virtual key provider scope = %v, want only the models of each projected instance", got)
+	}
+	if key["allow_all_providers"] != false {
+		t.Fatalf("allow_all_providers = %v, want deny-by-default", key["allow_all_providers"])
 	}
 }
 

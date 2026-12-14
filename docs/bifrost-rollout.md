@@ -158,6 +158,13 @@ deployment. The steps are deliberately small:
    | The quarantined files | the same file | `corrupt > 0` means the spool holds a file it could not read; the loss needs an operator |
    | The storage | the same file | `storage_errors > 0` means the spool itself is broken; the events cannot be trusted |
 
+The same counters are written as a Prometheus textfile collector next to the
+status file, as `status.prom`: `usage_outbox_pending`,
+`usage_outbox_dead_letter`, `usage_outbox_corrupt`,
+`usage_outbox_storage_errors`, `usage_outbox_recovery_errors` and the rest.
+Alert when `usage_outbox_dead_letter > 0`, `usage_outbox_corrupt > 0`,
+`usage_outbox_storage_errors > 0` or `usage_outbox_healthy == 0`.
+
 5. **Grow the slice** only while the four rules above hold. A failure stops
    the growth, it does not change the shape of the deployment.
 
@@ -268,12 +275,24 @@ real path works with the real provider.
 The embedded module also builds `cmd/outbox-admin`:
 
 ```sh
-go run ./cmd/outbox-admin list --dir /app/data/usage-outbox
-go run ./cmd/outbox-admin export --dir /app/data/usage-outbox \
-  --name dead-req-1-1-0123abcd.json --out /tmp/record.json
-go run ./cmd/outbox-admin archive --dir /app/data/usage-outbox \
-  --name resv-req-1-1-0123abcd.json
+docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin list --dir /app/data/usage-outbox
+docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin export --dir /app/data/usage-outbox --name dead-req-1-1-0123abcd.json --out /tmp/record.json
+docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin archive --dir /app/data/usage-outbox --name resv-req-1-1-0123abcd.json
 ```
+
+Host-side operation without a shell in the container runs the shipped
+binary from the image against the Docker volume:
+
+```sh
+docker run --rm --entrypoint /app/outbox-admin \
+  -v quota-router_bifrost-data:/data \
+  ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded \
+  list --dir /data/usage-outbox
+```
+
+Replace the image reference and volume name with the values of the
+deployment. The same invocation works for `export` and `archive` by
+changing the subcommand and its flags.
 
 `list` reports names, kinds, sizes, request/attempt identities and dead-letter
 reasons without payloads. `export` is an explicit diagnostic copy. `archive`
