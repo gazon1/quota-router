@@ -50,6 +50,7 @@ sys.path.insert(0, DEPLOY)
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
 from bifrost_proofs import process  # noqa: E402
+from bifrost_proofs import stub as stub_proofs  # noqa: E402
 from bifrost_proofs.signals import stop_on_signals  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
@@ -366,11 +367,11 @@ print(json.dumps(events))
             return {}
 
     async def reset_stub(self) -> bool:
-        try:
-            response = await self.http.post(self.service_url("upstream", "/reset"), json={}, timeout=10)
-        except httpx.HTTPError:
-            return False
-        return response.status_code == 200
+        # The double refuses a reset while a provider call of the case
+        # before is not finished: the proof waits for the calls to end
+        # instead of resetting a state that is still in flight.
+        return await stub_proofs.reset(self.http, self.service_url("upstream"),
+                                       timeout=30.0)
 
     async def stub_behavior(self, mode: str) -> bool:
         try:

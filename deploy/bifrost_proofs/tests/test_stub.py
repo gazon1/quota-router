@@ -11,6 +11,8 @@ import json
 import anyio
 import pytest
 
+from conftest import read_stream, wait_for_state
+
 # The tests of this module are the tests of the event loop of AnyIO.
 pytestmark = pytest.mark.anyio
 
@@ -60,7 +62,21 @@ async def test_the_reset_clears_the_state_of_the_double(client, stub_server):
     assert (await client.get(stub_server.url + "/state")).json()["calls"]
     response = await client.post(stub_server.url + "/reset", json={})
     assert response.status_code == 200
-    assert (await client.get(stub_server.url + "/state")).json()["calls"] == []
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert state["calls"] == []
+    assert state["consumes"] == []
+    assert state["admits"] == []
+    assert state["usage"] == []
+    assert state["consumed"] == {}
+    assert state["open_streams"] == 0
+    assert state["held"] == 0
+    assert state["complete"] == 0
+    assert state["disconnects"] == 0
+    assert state["usage_conflicts"] == 0
+    assert state["usage_duplicates"] == 0
+    assert state["usage_status"] == 0
+    assert state["behavior"] == {"a": {"status": 0, "mode": "ok", "delay": 0},
+                                  "b": {"status": 0, "mode": "ok", "delay": 0}}
 
 
 async def test_the_decision_of_the_controller_is_looked_up(client, stub_server):
@@ -231,42 +247,127 @@ async def test_the_snapshot_does_not_change_with_the_state(stub):
     assert len(after["calls"]) == 1
 
 
-async def test_the_reset_fails_when_the_streams_do_not_end(stub):
-    """A reset that cannot end the streams of the case before fails.
+async def test_the_snapshot_of_an_open_stream_stays_open(stub):
+    """The snapshot of a stream is the state of the moment it was taken.
 
-    The state of the double is the state of a new case only when the streams
-    of the case before really ended: a state that is not clean is not
-    announced as a clean one.
+    A snapshot of a stream that is open says that the stream is open, even
+    after the stream ended: a proof that reads the state of the double
+    reads the state of the moment it asked for.
+    """
+    call = stub.register_call({"instance": "a", "model": "m", "lifecycle": "registered"})
+    token = stub.open_stream(call)
+    before = stub.snapshot()
+    assert before["calls"][0]["lifecycle"] == "open"
+    assert before["open_streams"] == 1
+
+    stub.finish_stream(token, call, "completed")
+
+    after = stub.snapshot()
+    assert after["calls"][0]["lifecycle"] == "completed"
+    assert after["open_streams"] == 0
+    assert before["calls"][0]["lifecycle"] == "open"
+    assert before["open_streams"] == 1
+
+
+async def test_the_snapshot_does_not_share_the_nested_state(stub):
+    """The nested records of the snapshot belong to the snapshot.
+
+    The usage events and the behavior of the instances are dictionaries
+    inside the state: a snapshot that shares them with the state changes
+    with the state, and a proof that keeps a snapshot measures the state
+    of the moment it looks at it.
+    """
+    stub.record_usage(usage_event())
+    stub.set_behavior("a", {"status": 500, "mode": "boom", "delay": 3})
+    before = stub.snapshot()
+    assert before["usage"][0]["outcome"] == "SUCCESS"
+    assert before["behavior"]["a"]["mode"] == "boom"
+
+    # The state of the double goes on after the snapshot was taken.
+    stub.usage[0]["outcome"] = "CANCELLED"
+    stub.usage.append({"request_id": "req-2"})
+    stub.behavior["a"]["mode"] = "hold"
+    stub.consumed["dec-a"] = "sess-a"
+
+    assert before["usage"][0]["outcome"] == "SUCCESS"
+    assert len(before["usage"]) == 1
+    assert before["behavior"]["a"]["mode"] == "boom"
+    assert before["consumed"] == {}
+
+
+async def test_the_reset_is_refused_while_a_call_is_not_open_yet(client, stub, stub_server):
+    """A reset refuses itself while a call of the case is not finished.
+
+    A call is registered before its stream is opened: the call of a
+    request that is on its way to the provider belongs to the case of the
+    proof that made it, and a reset that cleared the state under it would
+    count it in the counters of the next case.
     """
     stub.consume("dec-a", "sess-a")
-    call = stub.register_call({"instance": "a", "model": "m"})
-    # A stream that stays open: the reset cannot end it.
-    stub.open_stream(call)
+    stub.register_call({"instance": "a", "model": "m", "lifecycle": "registered"})
+    before = stub.snapshot()
 
-    assert await stub.reset(timeout=0.2) is False
-    # The state of the case before is still the state of the double.
-    assert stub.snapshot()["consumed"] == {"dec-a": "sess-a"}
-    assert stub.snapshot()["open_streams"] == 1
+    response = await client.post(stub_server.url + "/reset", json={})
+    assert response.status_code == 409
+    # The refused reset changed nothing: the state of the case before is
+    # still the state of the double.
+    assert stub.snapshot() == before
 
 
-async def test_the_reset_waits_for_the_streams_and_clears_the_state(stub):
-    """A reset ends the streams of the case before and starts a clean one."""
-    stub.consume("dec-a", "sess-a")
-    call = stub.register_call({"instance": "a", "model": "m"})
-    token = stub.open_stream(call)
+async def test_the_reset_is_refused_while_a_stream_is_open(client, stub_server):
+    """A reset refuses itself while the stream of the case is open.
 
-    async def end_the_stream():
-        await anyio.sleep(0.1)
-        stub.finish_stream(token, call, "completed")
+    The reset of a case of a proof is a reset of a real server: the stream
+    that waits at the barrier is in flight, and the reset answers 409
+    without touching the state of the double.
+    """
+    await client.post(stub_server.url + "/control",
+                      json={"instance": "a", "mode": "hold", "after": 1})
 
     async with anyio.create_task_group() as group:
-        group.start_soon(end_the_stream)
-        assert await stub.reset(timeout=5) is True
+        group.start_soon(read_stream, client, stub_server.url + "/a/v1/chat/completions",
+                         {"model": "m", "messages": [], "stream": True})
+        held, state = await wait_for_state(client, stub_server,
+                                           lambda value: value["held"] == 1)
+        assert held, state
+        before = (await client.get(stub_server.url + "/state")).json()
 
-    state = stub.snapshot()
-    assert state["consumed"] == {}
+        response = await client.post(stub_server.url + "/reset", json={})
+        assert response.status_code == 409
+
+        after = (await client.get(stub_server.url + "/state")).json()
+        assert after == before
+        assert after["open_streams"] == 1
+        assert after["calls"][0]["lifecycle"] == "open"
+
+        # The release of the barrier is a step of its own.
+        await client.post(stub_server.url + "/release", json={})
+
+
+async def test_the_reset_succeeds_after_the_stream_ended(client, stub_server):
+    """A reset starts a clean case when the calls of the case are over."""
+    await client.post(stub_server.url + "/control",
+                      json={"instance": "a", "mode": "hold", "after": 1})
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(read_stream, client, stub_server.url + "/a/v1/chat/completions",
+                         {"model": "m", "messages": [], "stream": True})
+        held, state = await wait_for_state(client, stub_server,
+                                           lambda value: value["held"] == 1)
+        assert held, state
+        await client.post(stub_server.url + "/release", json={})
+        ended, state = await wait_for_state(
+            client, stub_server,
+            lambda value: bool(value["calls"]) and value["calls"][0]["lifecycle"] != "open")
+        assert ended, state
+
+        response = await client.post(stub_server.url + "/reset", json={})
+        assert response.status_code == 200
+
+    state = (await client.get(stub_server.url + "/state")).json()
     assert state["calls"] == []
     assert state["open_streams"] == 0
+    assert state["held"] == 0
 
 
 async def test_a_body_that_is_not_json_is_refused(client, stub_server):

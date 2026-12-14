@@ -100,3 +100,22 @@ async def test_a_cancelled_run_keeps_its_failure(tmp_path):
             await process.run([sys.executable, "-c", SLEEPER, str(pid_file)])
     pid = await wait_for_the_pid_file(pid_file)
     assert not is_alive(pid)
+
+
+async def test_a_failure_of_the_run_leaves_no_child_behind(tmp_path):
+    """The child of the command dies with the run that failed.
+
+    The run of the proof fails while it waits for the answer of the
+    command: the command belongs to the run, so it is killed and reaped
+    before the failure travels on.
+    """
+    pid_file = tmp_path / "pid"
+    with pytest.raises(BaseExceptionGroup):
+        async with anyio.create_task_group() as group:
+            group.start_soon(process.run,
+                             [sys.executable, "-c", SLEEPER, str(pid_file)])
+            # The child is running before the run fails.
+            await wait_for_the_pid_file(pid_file)
+            raise RuntimeError("the run of the proof failed")
+    pid = int(pid_file.read_text())
+    assert not is_alive(pid)

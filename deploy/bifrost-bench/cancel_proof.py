@@ -41,6 +41,7 @@ sys.path.insert(0, BENCH)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import stub as stub_proofs  # noqa: E402
 from bifrost_proofs.signals import stop_on_signals  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
@@ -196,8 +197,11 @@ class Proof:
         return response.json()
 
     async def reset_stub(self) -> None:
-        response = await self.http.post(self.stub_url() + "/reset", json={})
-        response.raise_for_status()
+        # The double refuses a reset while a provider call of the case
+        # before is not finished: the proof waits for the calls to end
+        # instead of resetting a state that is still in flight.
+        if not await stub_proofs.reset(self.http, self.stub_url()):
+            raise RuntimeError("the double of the proofs did not end its calls")
 
     async def control(self, body: Dict[str, Any]) -> None:
         response = await self.http.post(self.stub_url() + "/control", json=body)

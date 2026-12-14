@@ -8,9 +8,8 @@ HTTPX client over TCP.
 """
 import anyio
 import pytest
-from httpx_sse import aconnect_sse
 
-from bifrost_proofs.waiting import wait_for
+from conftest import read_stream, wait_for_state
 
 pytestmark = pytest.mark.anyio
 
@@ -18,38 +17,6 @@ pytestmark = pytest.mark.anyio
 async def state_of(client, stub_server):
     """The state of the double."""
     return (await client.get(stub_server.url + "/state")).json()
-
-
-async def wait_for_state(client, stub_server, predicate, timeout=15.0):
-    """Wait for a state of the double that the predicate accepts.
-
-    The wait is bounded and it is never a success that the predicate did
-    not accept: a state that is read too late is not the state of the
-    proof.
-    """
-    async def current():
-        state = await state_of(client, stub_server)
-        return state if predicate(state) else {}
-
-    return await wait_for(current, timeout=timeout, interval=0.05)
-
-
-async def read_stream(client, url, body, release_after_first=False, base=""):
-    """Read a stream of the double until it is over.
-
-    The release of the barrier happens while the stream is open, so the
-    stream of the double is really in flight when the proof acts.
-    """
-    events = []
-    async with aconnect_sse(client, "POST", url, json=body) as source:
-        assert source.response.status_code == 200
-        async for event in source.aiter_sse():
-            data = str(event.data or "").strip()
-            if data and data != "[DONE]":
-                events.append(data)
-                if release_after_first:
-                    await client.post(base + "/release", json={})
-    return events
 
 
 async def test_the_stream_of_the_provider_is_opened_held_and_completed(client, stub_server):
@@ -193,13 +160,35 @@ async def test_the_fixture_cleans_up_after_a_cancelled_task(stub_server, client)
     assert response.status_code == 200
 
 
+async def test_the_server_of_the_test_owns_its_socket(stub_server, client):
+    """The port of the test belongs to the fixture from the bind on.
+
+    The socket is bound to the port of the test and handed to Uvicorn as
+    it is: a port that is looked for and closed before the server binds it
+    is a port that another process can take in between. The shutdown of
+    the server releases the socket, and a cleanup that runs again neither
+    hangs nor leaks.
+    """
+    assert stub_server.listens_on_the_socket_of_the_fixture() is True
+    response = await client.get(stub_server.url + "/health")
+    assert response.status_code == 200
+
+    await stub_server.stop(force=True)
+    assert stub_server.finished is True
+    assert stub_server.socket_closed is True
+    # A repeated cleanup is a cleanup and not a hang.
+    await stub_server.stop(force=True)
+    assert stub_server.finished is True
+
+
 async def test_the_reset_ends_the_stream_that_was_open(client, stub_server):
-    """A reset releases the held stream and leaves a clean state.
+    """A reset refuses itself while the stream of the case is open.
 
     The reset of a case of a proof is a reset of a real server: the stream
-    that waits at the barrier is released, it ends, and the counters of the
-    new case are the counters of a clean state - the stream of the case
-    before does not count itself into them.
+    that waits at the barrier belongs to the case before, and a reset that
+    cleared the state under it would count the stream of the old case into
+    the counters of the new one. The reset refuses itself, the state does
+    not change, and the release of the barrier is a step of its own.
     """
     await client.post(stub_server.url + "/control",
                       json={"instance": "a", "mode": "hold", "after": 1})
@@ -211,6 +200,22 @@ async def test_the_reset_ends_the_stream_that_was_open(client, stub_server):
                                            lambda value: value["held"] == 1)
         assert held, state
 
+        response = await client.post(stub_server.url + "/reset", json={})
+        assert response.status_code == 409
+
+        # The state of the case before is the state of the double: the
+        # refused reset changed nothing.
+        state = await state_of(client, stub_server)
+        assert state["open_streams"] == 1, state
+        assert state["calls"][0]["lifecycle"] == "open", state
+
+        # The release of the barrier ends the stream, and the reset of the
+        # next case succeeds.
+        await client.post(stub_server.url + "/release", json={})
+        ended, state = await wait_for_state(
+            client, stub_server,
+            lambda value: bool(value["calls"]) and value["calls"][0]["lifecycle"] != "open")
+        assert ended, state
         response = await client.post(stub_server.url + "/reset", json={})
         assert response.status_code == 200
 

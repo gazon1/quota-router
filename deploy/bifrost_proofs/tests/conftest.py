@@ -22,6 +22,9 @@ import anyio
 import httpx
 import pytest
 import uvicorn
+from httpx_sse import aconnect_sse
+
+from bifrost_proofs.waiting import wait_for
 
 DEPLOY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SPIKE = os.path.join(DEPLOY, "bifrost-spike")
@@ -39,6 +42,37 @@ def load_module(name: str, path: str):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+async def read_stream(client: httpx.AsyncClient, url: str, body: dict) -> list:
+    """Read the stream of the double until it is over.
+
+    The events of the answer are the ones of the stream of the provider,
+    and the end of the stream is the end of the answer.
+    """
+    events = []
+    async with aconnect_sse(client, "POST", url, json=body) as source:
+        assert source.response.status_code == 200
+        async for event in source.aiter_sse():
+            data = str(event.data or "").strip()
+            if data and data != "[DONE]":
+                events.append(data)
+    return events
+
+
+async def wait_for_state(client: httpx.AsyncClient, server, predicate, timeout: float = 15.0):
+    """Wait for a state of the double that the predicate accepts.
+
+    The wait is bounded and it is never a success that the predicate did
+    not accept: a state that is read too late is not the state of the
+    proof.
+    """
+    async def current():
+        response = await client.get(server.url + "/state")
+        state = response.json()
+        return state if predicate(state) else {}
+
+    return await wait_for(current, timeout=timeout, interval=0.05)
 
 
 class Server:
@@ -67,6 +101,27 @@ class Server:
     def finished(self) -> bool:
         """Whether the task of the server ended."""
         return self._finished.is_set()
+
+    @property
+    def socket_closed(self) -> bool:
+        """Whether the socket of the test is closed."""
+        return self._socket.fileno() == -1
+
+    def listens_on_the_socket_of_the_fixture(self) -> bool:
+        """Whether the server listens on the socket the fixture bound.
+
+        The socket of the fixture is bound to the port of the test and is
+        handed to Uvicorn as it is: a server that binds the port a second
+        time is a server that serves another port than the one the test
+        reads, and the race between the two is the race of the test.
+        """
+        if self._socket.fileno() < 0:
+            return False
+        for server in self.server.servers or []:
+            for sock in getattr(server, "sockets", ()):
+                if sock.fileno() == self._socket.fileno():
+                    return True
+        return False
 
     async def serve(self) -> None:
         """The server of the test, in the task group of the fixture."""

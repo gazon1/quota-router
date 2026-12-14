@@ -130,11 +130,14 @@ jobs:
         # double of the provider and AnyIO task groups. The versions are
         # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
         # every run of a proof measures the same libraries.
+        #
+        # The environment of the proofs is not on the PATH of the run yet:
+        # the check of the schema of the configuration needs a python with
+        # a pip of its own, and the venv of uv carries none.
         run: |
           set -eu
           python3 -m pip install --quiet "uv==0.13.0"
           uv sync --frozen --project deploy/bifrost_proofs
-          echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The pinned upstream source
         # The lock file names a tag and a commit. The checkout is the commit,
         # and the tag of the checkout must be the tag of the lock file: a
@@ -147,13 +150,19 @@ jobs:
         id: build-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is built: a document the gateway would refuse never
-        # reaches a deployment. The module of the check is a part of the
-        # locked environment of the proofs: the venv of uv carries no pip of
-        # its own.
+        # reaches a deployment. The check runs with the python of the
+        # system, which carries a pip of its own, and the module of the
+        # check is the version of the lock file of the proofs.
         run: |
           set -eu
-          python deploy/bifrost-spike/check-config-schema.py \
+          python3 -m pip install --quiet "jsonschema==4.26.0"
+          python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
+      - name: The proofs run in the locked environment
+        # The venv of the proofs is on the PATH of the run from here on: the
+        # check of the schema above ran with the python of the system, and
+        # the proofs below run with the python of the locked environment.
+        run: echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: Build the image
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -296,11 +305,14 @@ jobs:
         # double of the provider and AnyIO task groups. The versions are
         # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
         # every run of a proof measures the same libraries.
+        #
+        # The environment of the proofs is not on the PATH of the run yet:
+        # the check of the schema of the configuration needs a python with
+        # a pip of its own, and the venv of uv carries none.
         run: |
           set -eu
           python3 -m pip install --quiet "uv==0.13.0"
           uv sync --frozen --project deploy/bifrost_proofs
-          echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The token of this run may open the deployment pin
         # The pin is a pull request, and the token of a run may not open
         # one. The probe asks the repository before anything is published,
@@ -320,11 +332,19 @@ jobs:
         id: publish-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is published: a document the gateway would refuse
-        # never reaches a registry.
+        # never reaches a registry. The check runs with the python of the
+        # system, which carries a pip of its own, and the module of the
+        # check is the version of the lock file of the proofs.
         run: |
           set -eu
-          python deploy/bifrost-spike/check-config-schema.py \
+          python3 -m pip install --quiet "jsonschema==4.26.0"
+          python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
+      - name: The proofs run in the locked environment
+        # The venv of the proofs is on the PATH of the run from here on: the
+        # check of the schema above ran with the python of the system, and
+        # the proofs below run with the python of the locked environment.
+        run: echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The registry
         # The push needs a credential. Without it the push is anonymous and
         # the registry refuses it.

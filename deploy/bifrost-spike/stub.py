@@ -41,10 +41,6 @@ IDENTITY_HEADERS = ("x-quota-request-id", "x-request-id", "request-id",
 # The longest a stream waits at the barrier. A proof that dies leaves no
 # stream of the double waiting forever.
 HOLD_TIMEOUT = 300
-# The time a reset waits for the streams of the case before to end. A reset
-# that cannot end them fails: a state that is not clean is not the state of
-# a new case.
-RESET_TIMEOUT = 30.0
 # The credential the upstream double expects of a call. The gateway of the
 # run calls the upstream with this key, and the double compares the
 # credential of a call with it: the state of the double keeps the answer of
@@ -207,6 +203,11 @@ class StubState:
     A case of a proof is a generation of the state. A reset starts a new
     generation, and a stream of the generation before it does not touch
     the counters of the generation after it.
+
+    Every operation of the state is synchronous and happens between two
+    awaits, so the event loop cannot interleave two of them: a check and
+    the change that follows it are one piece of work, and the lock of the
+    state is the event loop itself.
     """
 
     def __init__(self) -> None:
@@ -217,7 +218,6 @@ class StubState:
         # generation it belongs to.
         self._streams: Dict[int, int] = {}
         self._next_token = 0
-        self._idle: Optional[anyio.Event] = None
         self._clear()
 
     # The state of the double, and its reset. The reset is the beginning of
@@ -242,45 +242,49 @@ class StubState:
             "a": {"status": 0, "mode": "ok", "delay": 0},
             "b": {"status": 0, "mode": "ok", "delay": 0},
         }
+        # The barrier of the case before is not the barrier of this one:
+        # a stream of the new case does not wait at a barrier that the
+        # case before held.
+        self._holds = {"a": False, "b": False}
+        self._hold_events = {}
 
-    async def reset(self, timeout: float = RESET_TIMEOUT) -> bool:
+    def unfinished_calls(self) -> List[Dict[str, Any]]:
+        """The provider calls of the case that are not finished yet.
+
+        A call is registered before its stream is opened, and it ends
+        when the stream of it ends: a call that is registered or open
+        belongs to the case of the proof that made it.
+        """
+        return [call for call in self.calls
+                if call.get("lifecycle") in ("registered", "open")]
+
+    def reset(self) -> bool:
         """Start a new case of a proof and report whether it started.
 
-        The streams of the case before are released first and the reset
-        waits for them to end: a stream that is still running would count
-        itself into the counters of the new case and would close itself
-        into a negative number of open streams.
+        The reset refuses itself while a provider call of the case before
+        is not finished: a call is registered before its stream is opened,
+        and a reset that cleared the state under such a call would count
+        the stream of the old case into the counters of the new one and
+        would close it into a negative number of open streams.
 
-        False means that the streams of the case before did not end in
-        time: the state of the case before is still the state of the
-        double, and the caller of the reset has to say so.
+        The check and the reset are one piece of work: there is no await
+        between them, so no other operation of the double can slip in
+        between the two.
+
+        A reset does not release the streams that wait at the barrier:
+        the release is a step of its own (/release), and a reset that
+        released them would end the case of the proof in the middle of
+        its stream.
+
+        False means that the reset was refused: the state of the case
+        before is still the state of the double, and the caller of the
+        reset has to say so.
         """
-        self.release_streams()
-        if not await self.wait_for_idle(timeout):
+        if self.unfinished_calls():
             return False
         self._generation += 1
         self._clear()
         return True
-
-    async def wait_for_idle(self, timeout: float) -> bool:
-        """Wait for the streams that are open now to end."""
-        deadline = time.monotonic() + timeout
-        while self._streams:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            event = self._idle_event()
-            with anyio.move_on_after(remaining):
-                await event.wait()
-        return True
-
-    def _idle_event(self) -> anyio.Event:
-        """The event that is set when the last stream ends."""
-        event = self._idle
-        if event is None:
-            event = anyio.Event()
-            self._idle = event
-        return event
 
     def snapshot(self) -> Dict[str, Any]:
         """The state of the double, as the proofs read it.
@@ -511,10 +515,6 @@ class StubState:
         token = self._next_token
         self._next_token += 1
         self._streams[token] = self._generation
-        if self._idle is None or self._idle.is_set():
-            # The event of the idle state belongs to the streams that ended:
-            # a stream that opens starts a new one.
-            self._idle = anyio.Event()
         self.open_streams += 1
         call["lifecycle"] = "open"
         call["stream_opened"] = True
@@ -549,8 +549,6 @@ class StubState:
                 call["lifecycle"] = "truncated"
             call["stream_open"] = False
             self.open_streams -= 1
-        if not self._streams and self._idle is not None:
-            self._idle.set()
 
     def complete_call(self, call: Dict[str, Any]) -> None:
         call["lifecycle"] = "completed"
@@ -574,15 +572,17 @@ async def read_state(state: State) -> Dict[str, Any]:
 
 @post("/reset", status_code=200)
 async def reset(state: State) -> Response:
-    """Reset the double and release the streams that wait at the barrier.
+    """Reset the double and start a new case of a proof.
 
-    The reset waits for the streams of the case before to end. A reset
-    that cannot end them fails and says so: the state of the double is not
-    the state of a new case and the caller of the reset has to know it.
+    The reset refuses itself while a provider call of the case before is
+    not finished: the answer is 409 and the state of the double is the
+    state of the case before, unchanged. A reset does not release the
+    streams that wait at the barrier: the release is a step of its own
+    (/release).
     """
-    if not await state.stub.reset():
-        return Response(content={"error": "the streams of the double did not end"},
-                        status_code=500)
+    if not state.stub.reset():
+        return Response(content={"error": "the calls of the double are not finished"},
+                        status_code=409)
     return Response(content={"ok": True})
 
 

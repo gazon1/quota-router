@@ -278,6 +278,77 @@ func TestImageWorkflowRunsTheProofsInTheLockedEnvironment(t *testing.T) {
 	}
 }
 
+// TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck proves that
+// the environment of the proofs is on the PATH of the run after the check
+// of the schema of the configuration.
+//
+// The check needs a python with a pip of its own: the venv of uv carries
+// none, and a run that puts the venv on the PATH before the check resolves
+// the python of the check inside the venv and fails with "No module named
+// pip". The proofs that follow the check run with the python of the
+// locked environment.
+func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) {
+	document := readImageWorkflow(t)
+	for _, name := range []string{"build", "publish"} {
+		job, ok := document.Jobs[name]
+		require.True(t, ok, "the workflow has no %s job", name)
+
+		// The schema of the configuration is checked with the python of the
+		// system, which carries a pip of its own.
+		schema, schemaAt := stepOf(t, job, name+"-schema")
+		assert.Contains(t, schema.Run, "python3 -m pip install",
+			"the %s job checks the schema with a python without a pip of its own", name)
+		assert.Contains(t, schema.Run, "check-config-schema.py",
+			"the %s job does not check the schema of the configuration", name)
+
+		// The venv of the proofs is on the PATH of the run after that check.
+		pathAt := -1
+		for position, step := range job.Steps {
+			if !strings.Contains(step.Run, "GITHUB_PATH") {
+				continue
+			}
+			pathAt = position
+			assert.Contains(t, step.Run, "deploy/bifrost_proofs/.venv/bin",
+				"the %s job puts another environment on the PATH of the run", name)
+		}
+		require.NotEqual(t, -1, pathAt,
+			"the %s job never puts the venv of the proofs on the PATH of the run", name)
+		assert.Greater(t, pathAt, schemaAt,
+			"the %s job puts the venv of the proofs on the PATH before the check of the schema", name)
+
+		// The environment of the proofs is prepared before the check of the
+		// schema, and the preparation does not put it on the PATH yet.
+		prepared := false
+		for _, step := range job.Steps {
+			if !strings.Contains(step.Run, "uv sync --frozen --project deploy/bifrost_proofs") {
+				continue
+			}
+			prepared = true
+			assert.NotContains(t, step.Run, "GITHUB_PATH",
+				"the %s job puts the venv of the proofs on the PATH before the check of the schema", name)
+		}
+		assert.True(t, prepared,
+			"the %s job does not install the locked environment of the proofs", name)
+
+		// The proofs that follow the check run with the python of the
+		// locked environment.
+		proofs := 0
+		for position, step := range job.Steps {
+			if position <= pathAt {
+				continue
+			}
+			assert.NotContains(t, step.Run, "python3 deploy/bifrost-spike/",
+				"the proof of the %s job runs with the python of the system", name)
+			if !strings.Contains(step.Run, "python deploy/bifrost-spike/") {
+				continue
+			}
+			proofs++
+		}
+		assert.Greater(t, proofs, 0,
+			"the %s job runs no proof after the check of the schema", name)
+	}
+}
+
 // TestImageWorkflowComparesTheReportsWithTheCommittedEvidence proves that
 // the reports of the run are compared with the committed fixtures: a proof
 // that lost a check is not the proof the fixture describes, and the CI

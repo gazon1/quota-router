@@ -15,6 +15,7 @@ is a container of the proof that nobody owns any more.
 """
 import asyncio
 import os
+import time
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
@@ -92,7 +93,9 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
 
     The wait is shielded: a cancellation that arrives while the child dies
     does not interrupt the kill and the wait, and the child of the run is
-    gone when this returns.
+    gone when this returns. A cancellation that arrives again does not
+    interrupt it either: the reap of the child carries on until the child
+    is gone or the time of the reap is over.
     """
     try:
         if process.returncode is None:
@@ -100,15 +103,32 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
     except (ProcessLookupError, OSError):
         pass
     waiter = asyncio.ensure_future(process.wait())
+    deadline = time.monotonic() + REAP_TIMEOUT
+    cancellations = 0
     try:
+        # The scope of the wait is shielded: the cancellation of the run
+        # does not interrupt the kill and the reap of the child.
         with anyio.CancelScope(shield=True):
             with anyio.move_on_after(REAP_TIMEOUT):
-                try:
-                    await asyncio.shield(waiter)
-                except asyncio.CancelledError:
-                    # The cancellation of the run does not leave the child
-                    # of the run behind: the reap of the child carries on.
-                    pass
+                while not waiter.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        break
+                    except asyncio.CancelledError:
+                        # A cancellation that reaches the wait of the reap
+                        # does not leave the child of the run behind: the
+                        # reap carries on. A run that is cancelled again
+                        # and again does not wait for the reap forever: the
+                        # child is killed, and the watcher of the event
+                        # loop reaps it even when the run walks away.
+                        cancellations += 1
+                        if cancellations >= 5:
+                            break
+                        continue
     finally:
         if not waiter.done():
             waiter.cancel()
