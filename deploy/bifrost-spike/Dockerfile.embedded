@@ -55,6 +55,8 @@ COPY transports/ ./
 COPY --from=quota embedded/quota_decision ./bifrost-http/quota_decision
 COPY --from=quota embedded/plugins.patch /tmp/plugins.patch
 RUN patch -p2 < /tmp/plugins.patch
+COPY --from=quota embedded /tmp/embedded
+RUN cd /tmp/embedded && CGO_ENABLED=0 go build -trimpath -o /app/outbox-admin ./cmd/outbox-admin && CGO_ENABLED=0 go build -trimpath -o /app/outbox-probe ./cmd/outbox-probe
 COPY --from=ui-builder /app/out ./bifrost-http/ui
 ENV GOWORK=off
 RUN go test ./bifrost-http/quota_decision/
@@ -80,6 +82,8 @@ RUN apk add --no-cache \
     zlib=1.3.2-r1 \
     && rm -f /var/log/apk.log
 COPY --from=builder /app/main .
+COPY --from=builder /app/outbox-admin .
+COPY --from=builder /app/outbox-probe .
 COPY --from=builder /app/docker-entrypoint.sh .
 ARG ARG_APP_PORT=8080
 ARG ARG_APP_HOST=0.0.0.0

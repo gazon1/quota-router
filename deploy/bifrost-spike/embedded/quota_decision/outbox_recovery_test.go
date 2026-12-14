@@ -113,11 +113,57 @@ func TestUsageOutboxMarksAFailedStatusWrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
 		t.Fatalf("the marker of the failed write is not on the disk: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, statusName)); !os.IsNotExist(err) {
-		t.Fatalf("a stale healthy status survived the failed write: %v", err)
-	}
+	assertPublishedStatusAbsent(t, dir)
 	if outbox.status().Healthy {
 		t.Fatal("the spool is healthy, want an unhealthy spool after a failed write of the state")
+	}
+}
+
+// A directory flush can fail after both published files were renamed into
+// place. At that point the files are current, but they are not durable, so
+// they must not remain the state a health check reads.
+func TestUsageOutboxWithdrawsThePublishedStateAfterAFailedDirectoryFlush(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("initial status: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, metricsName)); err != nil {
+		t.Fatalf("the initial metric file is missing: %v", err)
+	}
+
+	// The status write and the metric write each flush the directory once;
+	// the explicit flush after both is the third one and the one that fails.
+	fs.op = "syncDir"
+	fs.err = os.ErrPermission
+	fs.skip = 2
+	fs.armed = true
+	if err := outbox.writeStatus(); err == nil {
+		t.Fatal("the failed directory flush reported success")
+	}
+	assertPublishedStatusAbsent(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
+		t.Fatalf("the failure marker is not on the disk: %v", err)
+	}
+	state := outbox.status()
+	if state.Healthy || state.StorageErrors == 0 {
+		t.Fatalf("state = %+v, want the failed flush to keep the spool unhealthy", state)
+	}
+
+	fs.armed = false
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("recovered status write: %v", err)
+	}
+	recovered, metrics := readPublishedStatus(t, dir)
+	if recovered.Healthy || metricValue(t, metrics, "usage_outbox_healthy") != 0 {
+		t.Fatal("the recovered files present the spool as healthy after a storage error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); !os.IsNotExist(err) {
+		t.Fatalf("the failure marker survived recovery: %v", err)
 	}
 }
 

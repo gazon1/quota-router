@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/gazon1/quota-router/deploy/bifrost-spike/embedded/quota_decision"
 )
@@ -36,19 +38,44 @@ func main() {
 			fmt.Fprintln(os.Stderr, "--name is required")
 			os.Exit(2)
 		}
-		writer := os.Stdout
-		var file *os.File
-		var err error
 		if *out != "" {
-			file, err = os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			// Validate and read the record before touching the destination,
+			// so an invalid name never destroys an existing file.
+			var buf bytes.Buffer
+			if err := quota_decision.ExportOutboxRecord(*dir, *name, &buf); err != nil {
+				fail(err)
+			}
+			tmp, err := os.CreateTemp(filepath.Dir(*out), ".outbox-export-*")
 			if err != nil {
 				fail(err)
 			}
-			defer file.Close()
-			writer = file
-		}
-		if err := quota_decision.ExportOutboxRecord(*dir, *name, writer); err != nil {
-			fail(err)
+			tmpName := tmp.Name()
+			cleanup := func() { _ = os.Remove(tmpName) }
+			if _, err := tmp.Write(buf.Bytes()); err != nil {
+				tmp.Close()
+				cleanup()
+				fail(err)
+			}
+			if err := tmp.Chmod(0o600); err != nil {
+				tmp.Close()
+				cleanup()
+				fail(err)
+			}
+			if err := tmp.Close(); err != nil {
+				cleanup()
+				fail(err)
+			}
+			// Publish without replacing an existing destination: a hard
+			// link fails with os.ErrExist instead of silently overwriting.
+			if err := os.Link(tmpName, *out); err != nil {
+				cleanup()
+				fail(err)
+			}
+			cleanup()
+		} else {
+			if err := quota_decision.ExportOutboxRecord(*dir, *name, os.Stdout); err != nil {
+				fail(err)
+			}
 		}
 	case "archive":
 		if *name == "" {
