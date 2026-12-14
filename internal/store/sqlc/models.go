@@ -17,6 +17,21 @@ type ControllerState struct {
 	UpdatedAt string
 }
 
+type ModelDiscoveryEntry struct {
+	Provider    string
+	ModelID     string
+	FirstSeenAt string
+	LastSeenAt  string
+}
+
+type ModelDiscoveryState struct {
+	Provider      string
+	LastSuccessAt *string
+	LastAttemptAt string
+	State         string
+	Error         string
+}
+
 type PerformanceSession struct {
 	SessionID     string
 	Route         string

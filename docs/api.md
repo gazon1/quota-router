@@ -16,6 +16,7 @@ library `net/http` and `http.ServeMux` — no web framework.
 | POST | `/v1/alias/decisions/{decision_id}/consume` | bearer | Consume one request-scoped decision for one dispatch. Body `{"session_id":"..."}`. 200 with the authoritative selection, 404 when the id does not belong to the session, 409 when it was consumed already, is stale or names no deployment identity. |
 | GET | `/v1/alias/state` | bearer | Diagnostic latest published alias decision (`DecisionDoc`); not an enforcement source. 503 when none is published or it is stale. |
 | GET | `/v1/status` | bearer | Latest quota and provider health per provider. |
+| GET | `/v1/discovery` | bearer | State of the model discovery per provider: the last listing, the confirmed, candidate and missing models. |
 | POST | `/v1/route` | bearer | Route decision (the issue-named spelling of the decision endpoint). |
 | POST | `/v1/routing/select` | bearer | Route decision: versioned request → decision with explanation. |
 | GET | `/v1/routing/decisions` | bearer | Recent decision audit records. |
@@ -177,6 +178,38 @@ behind it and the model id the proxy serves under that name.
 A consumer that must know which model a route reaches reads it here instead of
 guessing from the alias: the decision names the alias and the provider, not the
 model id.
+
+### `GET /v1/discovery`
+
+Auth required. Reports the state of the model discovery of every provider that
+declares a model listing:
+
+```json
+{
+  "providers": [
+    {
+      "provider": "commandcode",
+      "state": "ok",
+      "last_attempt_at": "2026-01-02T03:04:05Z",
+      "last_success_at": "2026-01-02T03:04:05Z",
+      "next_attempt_at": "2026-01-02T09:04:05Z",
+      "models": ["stealth/glyph-cluster:free"],
+      "confirmed": ["stealth/glyph-cluster:free"],
+      "candidates": ["brand-new-model"],
+      "missing": []
+    }
+  ]
+}
+```
+
+`state` is `unknown`, `ok` or `degraded`; `error` carries a closed
+reason when the last refresh did not establish a listing. `models` is the
+listing of the last good refresh, `confirmed` the catalogue models the
+provider lists, `candidates` the discovered models the catalogue does not
+name (they are not routable) and `missing` the catalogue models the provider
+no longer lists (they stay in the catalogue). A deployment without a
+discovery answers an empty snapshot. See
+[model-discovery.md](./model-discovery.md).
 
 ### `POST /v1/route` / `POST /v1/routing/select`
 

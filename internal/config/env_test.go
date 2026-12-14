@@ -15,6 +15,22 @@ const (
 	envProviderRank    = "QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY=1"
 )
 
+// The name of the variable that carries the credential of a provider is the
+// name the loader reads: a hyphen inside the id of a provider is written
+// with the escape the loader decodes, so the name addresses the provider the
+// operator configured.
+func TestTheProviderCredentialNameIsReadByTheLoader(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY", EnvProviderAPIKeyName("commandcode"))
+	assert.Equal(t, "QUOTA_ROUTER_PROVIDERS__FOO_H_BAR__API_KEY", EnvProviderAPIKeyName("foo-bar"))
+
+	name := EnvProviderAPIKeyName("foo-bar")
+	cfg, err := loadEnvOnly(t, name+"=the-secret")
+	require.NoError(t, err)
+	assert.Equal(t, "the-secret", string(cfg.Providers["foo-bar"].APIKey))
+}
+
 // loadEnv loads the configuration from exactly the given environment
 // variables, in the given order, and no configuration file. The environment is
 // a parameter, so a test states which variables exist and in which order the

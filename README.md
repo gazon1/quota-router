@@ -34,6 +34,7 @@ The server listens on `:8080` by default and exposes:
 | `POST /v1/alias/decisions/{id}/consume` | `QUOTA_ROUTER_AUTH__TOKEN` | Consume one request-scoped decision for one dispatch; the decision is used once. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
 | `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` | Diagnostic latest alias decision; not used for plugin enforcement. |
 | `GET /v1/status` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest quota and provider health per provider. See [docs/api.md](./docs/api.md) |
+| `GET /v1/discovery` | `QUOTA_ROUTER_AUTH__TOKEN` | State of the model discovery per provider: the last listing, the models the catalogue confirms and the models that are missing. See [docs/model-discovery.md](./docs/model-discovery.md) |
 | `POST /v1/route` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision (the issue-named alias of `POST /v1/routing/select`). |
 | `POST /v1/routing/select` | `QUOTA_ROUTER_AUTH__TOKEN` | Route decision: versioned request → decision with explanation. See [docs/routing-request.md](./docs/routing-request.md) |
 | `GET /v1/routing/decisions` | `QUOTA_ROUTER_AUTH__TOKEN` | Recent decision audit records, with the evaluated candidate set. See [docs/routing-decision-history.md](./docs/routing-decision-history.md) |
@@ -133,6 +134,25 @@ Go catalogue, checked by a deterministic parity test.
 [docs/canonical-registry.md](./docs/canonical-registry.md) has the identity
 table, the disabled-state rules, what fails at startup and where the boundary
 to the other consumers (Codex Router, Bifrost) lies.
+
+The definitions of the built-in providers — Command Code and MiniMax Token
+Plan — are public metadata in the canonical source: the inference endpoint, the
+quota endpoint where one is documented, the protocol and the requests the
+provider may serve. Their credentials stay local. A provider of your own is
+added through a local configuration file or the environment, without editing
+a tracked file: [docs/provider-catalogue.md](./docs/provider-catalogue.md).
+
+## Model discovery
+
+A provider that documents a model listing can be asked for it: the controller
+refreshes the listing on a slow cadence, compares it with the catalogue and
+reports the difference. Discovery is metadata synchronization, never a routing
+decision — a discovered model is a candidate, not a routable model, and the
+Controller stays the only authority for quota and routing. A provider outage
+keeps the listing of the last good refresh.
+
+[docs/model-discovery.md](./docs/model-discovery.md) has the configuration, the
+status endpoint, the stale and grace policy and what the discovery never does.
 
 ## Local request budgets
 
@@ -629,10 +649,15 @@ controller keeps serving and the file needs no `-wal`/`-shm` sidecar to restore.
 
 ## Deploy
 
+`quota-controller setup` prepares a deployment in one command: it provisions
+the internal credentials into the ignored secrets file, reports the missing
+provider credentials by name without echoing them, and generates the gateway
+configuration from the canonical source. A rerun changes nothing.
+
 ```sh
+go run ./cmd/quota-controller setup
+$EDITOR deploy/.env                            # fill in the provider credentials
 cd deploy
-test -f .env || install -m 600 .env.example .env   # first setup only; do not clobber
-$EDITOR .env                                      # fill in BOTH keys
 docker compose up -d --build --wait
 ```
 
@@ -645,6 +670,9 @@ limits, the health checks, the day-to-day commands, the troubleshooting matrix
 and the upgrade and rollback procedures, and
 [docs/routing-modes.md](./docs/routing-modes.md) for the routing mode contract,
 the per-request override, the activation checklist and the rollback.
+[docs/deployment.md](./docs/deployment.md#bootstrap) has the bootstrap in
+detail: the fresh install, the rerun, the smoke check, the rotation, the
+backup and the teardown.
 
 ## Smoke test
 
