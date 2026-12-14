@@ -60,6 +60,8 @@ fi
 reference="$image@$manifest"
 echo "image=$reference" >> "$output"
 echo "digest=$manifest" >> "$output"
+echo "index_image=$image@$digest" >> "$output"
+echo "index_digest=$digest" >> "$output"
 
 if [ -n "$digest_file" ]; then
   printf '%s\n' "$manifest" > "$digest_file"
