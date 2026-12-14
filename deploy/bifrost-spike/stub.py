@@ -18,16 +18,17 @@ open at a barrier after the first event, until the proof releases them. The
 proof of the shutdown uses it to stop the gateway while a stream is really
 open, instead of hoping that it is.
 """
+import copy
 import json
 import os
-import threading
 import time
-from typing import Any, Dict, List, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 import anyio
 from litestar import Litestar, Request, Response, get, post
 from litestar.datastructures import State
-from litestar.params import FromPath, FromQuery
+from litestar.params import FromPath, FromQuery, JSONBody
 from litestar.response import Stream
 
 # The headers that carry the identity of the request at the provider. The
@@ -39,6 +40,37 @@ IDENTITY_HEADERS = ("x-quota-request-id", "x-request-id", "request-id",
 # The longest a stream waits at the barrier. A proof that dies leaves no
 # stream of the double waiting forever.
 HOLD_TIMEOUT = 300
+# The time a reset waits for the streams of the case before to end. A reset
+# that cannot end them fails: a state that is not clean is not the state of
+# a new case.
+RESET_TIMEOUT = 30.0
+
+
+@dataclass
+class ControlBody:
+    """The body of the control of the double."""
+
+    instance: Optional[str] = None
+    status: int = 0
+    mode: str = "ok"
+    after: int = 1
+    delay: Optional[int] = None
+    usage_status: Optional[int] = None
+
+
+@dataclass
+class ConsumeBody:
+    """The body of the consumption of a decision."""
+
+    session_id: str = ""
+
+
+@dataclass
+class AdmitBody:
+    """The body of the admission of an attempt."""
+
+    session_id: str = ""
+    attempt_id: str = ""
 
 
 class StubState:
@@ -48,58 +80,107 @@ class StubState:
     in the same process do not share a decision, a consumption or a call.
 
     Every mutation of the state is synchronous and happens between two
-    awaits, so the event loop cannot interleave two of them. The lock is
-    the belt of that rule: it keeps a mutation atomic even if a handler is
-    ever run outside the loop of the application.
+    awaits, so the event loop cannot interleave two of them: the
+    consumption of a decision is atomic without a lock of its own.
+
+    A case of a proof is a generation of the state. A reset starts a new
+    generation, and a stream of the generation before it does not touch
+    the counters of the generation after it.
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
         self._holds = {"a": False, "b": False}
         self._hold_events: Dict[str, anyio.Event] = {}
-        self.reset()
+        self._generation = 0
+        # The streams that are open now: the token of the stream and the
+        # generation it belongs to.
+        self._streams: Dict[int, int] = {}
+        self._next_token = 0
+        self._idle: Optional[anyio.Event] = None
+        self._clear()
 
     # The state of the double, and its reset. The reset is the beginning of
     # a case of a proof: the calls, the admissions, the consumptions and the
     # usage events of the case before it are not the state of this one.
-    def reset(self) -> None:
-        with self._lock:
-            self.calls: List[Dict[str, Any]] = []
-            self.next_call_id = 0
-            self.controller: List[Dict[str, Any]] = []
-            self.consumes: List[Dict[str, Any]] = []
-            self.admits: List[Dict[str, Any]] = []
-            self.consumed: Dict[str, str] = {}
-            self.disconnects = 0
-            self.complete = 0
-            self.open_streams = 0
-            self.held = 0
-            self.usage: List[Dict[str, Any]] = []
-            self.usage_status = 0
-            self.behavior = {
-                "a": {"status": 0, "mode": "ok"},
-                "b": {"status": 0, "mode": "ok"},
-            }
+    def _clear(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+        self.next_call_id = 0
+        self.controller: List[Dict[str, Any]] = []
+        self.consumes: List[Dict[str, Any]] = []
+        self.admits: List[Dict[str, Any]] = []
+        self.consumed: Dict[str, str] = {}
+        self.disconnects = 0
+        self.complete = 0
+        self.open_streams = 0
+        self.held = 0
+        self.usage: List[Dict[str, Any]] = []
+        self.usage_status = 0
+        self.behavior = {
+            "a": {"status": 0, "mode": "ok", "delay": 0},
+            "b": {"status": 0, "mode": "ok", "delay": 0},
+        }
+
+    async def reset(self, timeout: float = RESET_TIMEOUT) -> bool:
+        """Start a new case of a proof and report whether it started.
+
+        The streams of the case before are released first and the reset
+        waits for them to end: a stream that is still running would count
+        itself into the counters of the new case and would close itself
+        into a negative number of open streams.
+
+        False means that the streams of the case before did not end in
+        time: the state of the case before is still the state of the
+        double, and the caller of the reset has to say so.
+        """
         self.release_streams()
+        if not await self.wait_for_idle(timeout):
+            return False
+        self._generation += 1
+        self._clear()
+        return True
+
+    async def wait_for_idle(self, timeout: float) -> bool:
+        """Wait for the streams that are open now to end."""
+        deadline = time.monotonic() + timeout
+        while self._streams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            event = self._idle_event()
+            with anyio.move_on_after(remaining):
+                await event.wait()
+        return True
+
+    def _idle_event(self) -> anyio.Event:
+        """The event that is set when the last stream ends."""
+        event = self._idle
+        if event is None:
+            event = anyio.Event()
+            self._idle = event
+        return event
 
     def snapshot(self) -> Dict[str, Any]:
-        """The state of the double, as the proofs read it."""
-        with self._lock:
-            return {
-                "calls": list(self.calls),
-                "next_call_id": self.next_call_id,
-                "controller": list(self.controller),
-                "consumes": list(self.consumes),
-                "admits": list(self.admits),
-                "consumed": dict(self.consumed),
-                "disconnects": self.disconnects,
-                "complete": self.complete,
-                "open_streams": self.open_streams,
-                "held": self.held,
-                "usage": list(self.usage),
-                "usage_status": self.usage_status,
-                "behavior": {name: dict(value) for name, value in self.behavior.items()},
-            }
+        """The state of the double, as the proofs read it.
+
+        The snapshot is a copy: the state of the double goes on without it,
+        and a proof that reads the snapshot reads the state of the moment
+        it asked for and not the state of the moment it looks at it.
+        """
+        return {
+            "calls": copy.deepcopy(self.calls),
+            "next_call_id": self.next_call_id,
+            "controller": copy.deepcopy(self.controller),
+            "consumes": copy.deepcopy(self.consumes),
+            "admits": copy.deepcopy(self.admits),
+            "consumed": dict(self.consumed),
+            "disconnects": self.disconnects,
+            "complete": self.complete,
+            "open_streams": self.open_streams,
+            "held": self.held,
+            "usage": copy.deepcopy(self.usage),
+            "usage_status": self.usage_status,
+            "behavior": copy.deepcopy(self.behavior),
+        }
 
     # The barrier of the held streams. A stream of a held instance waits on
     # it after its first event, and the state of the double says how many
@@ -114,11 +195,10 @@ class StubState:
 
     def hold_streams(self, instance: str, hold: bool) -> None:
         """Hold the streams of an instance at the barrier, or let them go."""
-        with self._lock:
-            previous = self._hold_events.get(instance)
-            if hold:
-                self._hold_events[instance] = anyio.Event()
-            self._holds[instance] = hold
+        previous = self._hold_events.get(instance)
+        if hold:
+            self._hold_events[instance] = anyio.Event()
+        self._holds[instance] = hold
         if previous is not None:
             # The streams that waited at the previous barrier of the
             # instance wake up and read the new state of the barrier.
@@ -126,32 +206,30 @@ class StubState:
 
     def release_streams(self) -> None:
         """Release every stream that waits at the barrier."""
-        with self._lock:
-            for instance in self._holds:
-                self._holds[instance] = False
-            events = list(self._hold_events.values())
+        for instance in self._holds:
+            self._holds[instance] = False
+        events = list(self._hold_events.values())
         for event in events:
             event.set()
 
     async def wait_for_release(self, instance: str) -> bool:
         """Wait at the barrier. False when the wait ran out of time."""
         while True:
-            with self._lock:
-                if not self._holds.get(instance):
-                    return True
-                event = self._hold_event(instance)
+            if not self._holds.get(instance):
+                return True
+            event = self._hold_event(instance)
             try:
                 with anyio.fail_after(HOLD_TIMEOUT):
                     await event.wait()
             except TimeoutError:
                 return False
 
-    def enter_barrier(self) -> None:
-        with self._lock:
+    def enter_barrier(self, token: int) -> None:
+        if self._streams.get(token) == self._generation:
             self.held += 1
 
-    def leave_barrier(self) -> None:
-        with self._lock:
+    def leave_barrier(self, token: int) -> None:
+        if self._streams.get(token) == self._generation:
             self.held -= 1
 
     # The decision of the controller. A decision of the family of the proof
@@ -202,8 +280,7 @@ class StubState:
         return 404, {"error": "not found"}
 
     def record_controller_read(self, decision_id: str, session_id: str) -> None:
-        with self._lock:
-            self.controller.append({"id": decision_id, "session": session_id})
+        self.controller.append({"id": decision_id, "session": session_id})
 
     def consume(self, decision_id: str, session_id: str) -> Tuple[int, Dict[str, Any]]:
         """Consume a decision, exactly once.
@@ -214,20 +291,17 @@ class StubState:
         """
         status, doc = self.decision_for(decision_id, session_id)
         if status != 200 or doc.get("session_id") != session_id:
-            with self._lock:
-                self.consumes.append({"id": decision_id, "session": session_id, "status": 404})
+            self.consumes.append({"id": decision_id, "session": session_id, "status": 404})
             return 404, {"error": "not found"}
         if decision_id == "dec-ambiguous":
             # The controller failed after it may have written the consumption.
-            with self._lock:
-                self.consumes.append({"id": decision_id, "session": session_id, "status": 500})
+            self.consumes.append({"id": decision_id, "session": session_id, "status": 500})
             return 500, {"error": "the controller failed"}
-        with self._lock:
-            if self.consumed.get(decision_id):
-                self.consumes.append({"id": decision_id, "session": session_id, "status": 409})
-                return 409, {"error": "decision already consumed"}
-            self.consumed[decision_id] = session_id
-            self.consumes.append({"id": decision_id, "session": session_id, "status": 200})
+        if self.consumed.get(decision_id):
+            self.consumes.append({"id": decision_id, "session": session_id, "status": 409})
+            return 409, {"error": "decision already consumed"}
+        self.consumed[decision_id] = session_id
+        self.consumes.append({"id": decision_id, "session": session_id, "status": 200})
         provider = doc["chosen_deployment"].split("/", 1)[0]
         return 200, {
             "decision_id": decision_id,
@@ -244,37 +318,32 @@ class StubState:
         status, _doc = self.decision_for(decision_id, session_id)
         if status != 200:
             return False
-        with self._lock:
-            self.admits.append({
-                "id": decision_id,
-                "session": session_id,
-                "attempt": attempt,
-                "request_id": request_id[:256],
-                "attempt_number": attempt_number[:16],
-            })
+        self.admits.append({
+            "id": decision_id,
+            "session": session_id,
+            "attempt": attempt,
+            "request_id": request_id[:256],
+            "attempt_number": attempt_number[:16],
+        })
         return True
 
     def record_usage(self, event: Dict[str, Any]) -> int:
         """Record a usage event, unless the controller refuses it."""
-        with self._lock:
-            usage_status = self.usage_status
-            if not usage_status:
-                self.usage.append(event)
+        usage_status = self.usage_status
+        if not usage_status:
+            self.usage.append(event)
         # A refusal of the controller does not record the event: the gateway
         # has to keep it and deliver it again later.
         return usage_status or 202
 
     def set_usage_status(self, status: int) -> None:
-        with self._lock:
-            self.usage_status = int(status or 0)
+        self.usage_status = int(status or 0)
 
     def set_behavior(self, instance: str, behavior: Dict[str, Any]) -> None:
-        with self._lock:
-            self.behavior[instance] = behavior
+        self.behavior[instance] = behavior
 
     def behavior_of(self, instance: str) -> Dict[str, Any]:
-        with self._lock:
-            return dict(self.behavior.get(instance, {"status": 0, "mode": "ok"}))
+        return dict(self.behavior.get(instance, {"status": 0, "mode": "ok", "delay": 0}))
 
     def register_call(self, call: Dict[str, Any]) -> Dict[str, Any]:
         """Register a provider call and return it.
@@ -283,22 +352,37 @@ class StubState:
         counter cannot say which request broke or finished, but the call
         itself can.
         """
-        with self._lock:
-            self.next_call_id += 1
-            call["call_id"] = self.next_call_id
-            self.calls.append(call)
-            return call
+        self.next_call_id += 1
+        call["call_id"] = self.next_call_id
+        self.calls.append(call)
+        return call
 
-    def open_stream(self, call: Dict[str, Any]) -> None:
-        with self._lock:
-            self.open_streams += 1
-            call["lifecycle"] = "open"
-            call["stream_opened"] = True
-            call["stream_open"] = True
+    def open_stream(self, call: Dict[str, Any]) -> int:
+        """Open a stream and return the token of the stream."""
+        token = self._next_token
+        self._next_token += 1
+        self._streams[token] = self._generation
+        if self._idle is None or self._idle.is_set():
+            # The event of the idle state belongs to the streams that ended:
+            # a stream that opens starts a new one.
+            self._idle = anyio.Event()
+        self.open_streams += 1
+        call["lifecycle"] = "open"
+        call["stream_opened"] = True
+        call["stream_open"] = True
+        return token
 
-    def finish_stream(self, call: Dict[str, Any], completed: bool) -> None:
-        """Close a stream. A stream that was cut is a disconnect."""
-        with self._lock:
+    def finish_stream(self, token: int, call: Dict[str, Any], completed: bool) -> None:
+        """Close a stream. A stream that was cut is a disconnect.
+
+        A stream of the case before a reset does not touch the counters of
+        the case after it: the state of a new case is not the state of the
+        streams that ended in the middle of it.
+        """
+        generation = self._streams.pop(token, None)
+        if generation is None:
+            return
+        if generation == self._generation:
             if completed:
                 self.complete += 1
                 call["lifecycle"] = "completed"
@@ -309,22 +393,11 @@ class StubState:
                 call["stream_disconnected"] = True
             call["stream_open"] = False
             self.open_streams -= 1
+        if not self._streams and self._idle is not None:
+            self._idle.set()
 
     def complete_call(self, call: Dict[str, Any]) -> None:
-        with self._lock:
-            call["lifecycle"] = "completed"
-
-
-async def _body(request: Request) -> Dict[str, Any]:
-    """The JSON body of a request, or an empty document."""
-    raw = await request.body()
-    if not raw:
-        return {}
-    try:
-        document = json.loads(raw)
-    except ValueError:
-        return {}
-    return document if isinstance(document, dict) else {}
+        call["lifecycle"] = "completed"
 
 
 @get("/health")
@@ -344,10 +417,17 @@ async def read_state(state: State) -> Dict[str, Any]:
 
 
 @post("/reset", status_code=200)
-async def reset(state: State) -> Dict[str, Any]:
-    """Reset the double and release the streams that wait at the barrier."""
-    state.stub.reset()
-    return {"ok": True}
+async def reset(state: State) -> Response:
+    """Reset the double and release the streams that wait at the barrier.
+
+    The reset waits for the streams of the case before to end. A reset
+    that cannot end them fails and says so: the state of the double is not
+    the state of a new case and the caller of the reset has to know it.
+    """
+    if not await state.stub.reset():
+        return Response(content={"error": "the streams of the double did not end"},
+                        status_code=500)
+    return Response(content={"ok": True})
 
 
 @post("/release", status_code=200)
@@ -358,20 +438,20 @@ async def release(state: State) -> Dict[str, Any]:
 
 
 @post("/control", status_code=200)
-async def control(request: Request, state: State) -> Response:
+async def control(data: JSONBody[ControlBody], state: State) -> Response:
     """Change the behavior of the double."""
     stub = state.stub
-    body = await _body(request)
-    if "usage_status" in body:
-        stub.set_usage_status(int(body.get("usage_status") or 0))
-        return Response(content={"ok": True, "usage_status": body.get("usage_status")})
-    instance = body.get("instance")
+    if data.usage_status is not None:
+        stub.set_usage_status(int(data.usage_status or 0))
+        return Response(content={"ok": True, "usage_status": data.usage_status})
+    instance = data.instance
     if instance not in ("a", "b"):
         return Response(content={"error": "instance must be a or b"}, status_code=400)
     behavior = {
-        "status": int(body.get("status", 0) or 0),
-        "mode": body.get("mode", "ok"),
-        "after": int(body.get("after", 1) or 1),
+        "status": int(data.status or 0),
+        "mode": data.mode or "ok",
+        "after": int(data.after or 1),
+        "delay": int(data.delay or 0),
     }
     stub.set_behavior(instance, behavior)
     # A held instance keeps its streams at the barrier after the first
@@ -392,23 +472,23 @@ async def read_decision(decision_id: FromPath[str], session_id: FromQuery[str],
 
 
 @post("/v1/alias/decisions/{decision_id:str}/consume", status_code=200)
-async def consume_decision(request: Request, decision_id: FromPath[str], state: State) -> Response:
+async def consume_decision(data: JSONBody[ConsumeBody], decision_id: FromPath[str],
+                           state: State) -> Response:
     """Consume a decision, exactly once."""
     stub = state.stub
-    body = await _body(request)
-    status, doc = stub.consume(decision_id, str(body.get("session_id", "")))
+    status, doc = stub.consume(decision_id, str(data.session_id or ""))
     return Response(content=doc, status_code=status)
 
 
 @post("/v1/alias/decisions/{decision_id:str}/admit", status_code=200)
-async def admit_decision(request: Request, decision_id: FromPath[str], state: State) -> Response:
+async def admit_decision(request: Request, data: JSONBody[AdmitBody], decision_id: FromPath[str],
+                         state: State) -> Response:
     """Admit an attempt of a decision the controller knows."""
     stub = state.stub
-    body = await _body(request)
     admitted = stub.admit(
         decision_id,
-        str(body.get("session_id", "")),
-        str(body.get("attempt_id", "")),
+        str(data.session_id or ""),
+        str(data.attempt_id or ""),
         request.headers.get("x-quota-request-id", "") or "",
         request.headers.get("x-quota-attempt", "") or "",
     )
@@ -418,15 +498,15 @@ async def admit_decision(request: Request, decision_id: FromPath[str], state: St
 
 
 @post("/v1/usage", status_code=202)
-async def usage(request: Request, state: State) -> Response:
+async def usage(data: JSONBody[Dict[str, Any]], state: State) -> Response:
     """Record a usage event, unless the controller refuses it."""
     stub = state.stub
-    body = await _body(request)
-    status = stub.record_usage(body)
+    status = stub.record_usage(data)
     return Response(content={"ok": True}, status_code=status)
 
 
-async def provider_call(request: Request, state: State) -> Response:
+async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
+                        state: State) -> Response:
     """A call of a provider instance.
 
     The call is registered before the answer is produced: the lifecycle of
@@ -435,7 +515,7 @@ async def provider_call(request: Request, state: State) -> Response:
     """
     stub = state.stub
     instance = request.url.path.split("/")[1] if request.url.path.startswith(("/a/", "/b/")) else ""
-    body = await _body(request)
+    body = data
     identity = ""
     for name in IDENTITY_HEADERS:
         value = request.headers.get(name)
@@ -463,7 +543,9 @@ async def provider_call(request: Request, state: State) -> Response:
     behavior = stub.behavior_of(instance)
 
     if behavior["mode"] == "timeout":
-        await anyio.sleep(10)
+        # A gateway that does not answer: the proof of a bounded wait has to
+        # see the failure of the wait and not a hang.
+        await anyio.sleep(behavior.get("delay") or 10)
     if behavior["status"]:
         stub.complete_call(call)
         return Response(content={"error": {"type": "stub_error", "message": "stub returned an error"}},
@@ -500,7 +582,7 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
     # a proof that stops the gateway in the middle of a stream holds it at
     # the moment it needs.
     hold_after = max(1, int(behavior.get("after", 1) or 1))
-    stub.open_stream(call)
+    token = stub.open_stream(call)
     completed = False
     try:
         for index in range(limit):
@@ -517,11 +599,11 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
                 # The barrier: the stream is open and cannot finish until
                 # the proof releases it, so the proof can stop the gateway
                 # while the stream is really in flight.
-                stub.enter_barrier()
+                stub.enter_barrier(token)
                 try:
                     await stub.wait_for_release(instance)
                 finally:
-                    stub.leave_barrier()
+                    stub.leave_barrier(token)
             await anyio.sleep(0.05)
         if behavior["mode"] in ("stream_error", "partial"):
             return
@@ -533,7 +615,7 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
         yield b"data: [DONE]\n\n"
         completed = True
     finally:
-        stub.finish_stream(call, completed)
+        stub.finish_stream(token, call, completed)
 
 
 def create_app() -> Litestar:

@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 
 import anyio
 import httpx
+from httpx_sse import aconnect_sse
 
 BENCH = os.path.dirname(os.path.abspath(__file__))
 DEPLOY = os.path.dirname(BENCH)
@@ -41,7 +42,7 @@ sys.path.insert(0, BENCH)
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
 from bifrost_proofs.signals import stop_on_signals  # noqa: E402
-from bifrost_proofs.waiting import wait_for  # noqa: E402
+from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
 import cancel_client  # noqa: E402
 import cancel_report  # noqa: E402
@@ -265,17 +266,17 @@ class Proof:
                    "x-qr-sid": session}
         entry: Dict[str, Any] = {"index": index, "exit_code": 0, "terminated": False}
         try:
-            async with self.http.stream(
-                    "POST", self.gateway_url() + "/v1/chat/completions",
+            async with aconnect_sse(
+                    self.http, "POST", self.gateway_url() + "/v1/chat/completions",
                     json=payload, headers=headers,
-                    timeout=http_client.timeouts(read=180.0)) as response:
-                entry["status"] = response.status_code
+                    timeout=http_client.timeouts(read=180.0)) as source:
+                entry["status"] = source.response.status_code
                 terminated = False
-                async for line in response.aiter_lines():
-                    if line.strip() == "data: [DONE]":
+                async for event in source.aiter_sse():
+                    if str(event.data or "").strip() == "[DONE]":
                         terminated = True
             entry["terminated"] = terminated
-            if response.status_code != 200 or not terminated:
+            if entry.get("status") != 200 or not terminated:
                 entry["exit_code"] = 1
         except Exception as error:  # noqa: BLE001 - the report records the failure
             entry["exit_code"] = 1
@@ -385,19 +386,11 @@ class Proof:
 
     async def wait_ready(self) -> bool:
         """The readiness of the run: the double and the gateway answer."""
-
-        async def healthy() -> bool:
-            for url in (self.stub_url() + "/health", self.gateway_url() + "/health"):
-                try:
-                    response = await self.http.get(url, timeout=5.0)
-                except httpx.HTTPError:
-                    return False
-                if response.status_code != 200:
-                    return False
-            return True
-
-        ready, _value = await wait_for(healthy, timeout=120, interval=1.0)
-        return ready
+        for url in (self.stub_url() + "/health", self.gateway_url() + "/health"):
+            if not await wait_for_url(self.http, url, timeout=120, interval=1.0,
+                                     request_timeout=5.0):
+                return False
+        return True
 
     async def cleanup(self) -> None:
         """Remove the resources of the run, and nothing else."""
@@ -437,7 +430,7 @@ async def run(proof: Proof) -> int:
     async with http_client.client() as http:
         proof.http = http
         try:
-            with stop_on_signals(signal.SIGTERM, signal.SIGINT):
+            async with stop_on_signals(signal.SIGTERM, signal.SIGINT):
                 if not await proof.prepare():
                     proof.failures.append("the run of the proof is not prepared")
                 elif not await proof.wait_ready():
@@ -445,14 +438,20 @@ async def run(proof: Proof) -> int:
                 else:
                     for mode in ("early", "mid"):
                         await proof.run_case(mode)
-                # The report is written before the cleanup: the measurements of
-                # the run are the files of the work directory, and the cleanup
-                # of the run removes them.
-                document, failed = cancel_report.write_report(
-                    proof.work, proof.report_path, image=proof.image, digest=proof.digest,
-                    load_expected=proof.load, failures=proof.failures)
         finally:
-            await proof.cleanup()
+            # The report of the run and the cleanup of its resources happen
+            # even when the run was stopped: the report is the evidence of
+            # the run and the resources of the run belong to the run. The
+            # scope is shielded, so a cancellation does not interrupt them.
+            with anyio.CancelScope(shield=True):
+                # The report is written before the cleanup: the measurements
+                # of the run are the files of the work directory, and the
+                # cleanup of the run removes them.
+                document, failed = cancel_report.write_report(
+                    proof.work, proof.report_path, image=proof.image,
+                    digest=proof.digest, load_expected=proof.load,
+                    failures=proof.failures)
+                await proof.cleanup()
     print("wrote", proof.report_path)
     if failed:
         for reason in failed:

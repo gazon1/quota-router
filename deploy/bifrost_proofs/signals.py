@@ -2,39 +2,60 @@
 
 A proof owns containers, volumes and processes. When the run is asked to
 stop, the signal arrives while the proof waits, so the handler cancels the
-task of the proof: the cleanup of the run runs on the way out and the
-report of the run is written before the proof leaves.
+run: the cleanup of the run runs on the way out and the report of the run
+is written before the proof leaves.
+
+The signals are received by AnyIO and the cancellation is the cancellation
+of a scope of AnyIO, so the cleanup of the proof runs under the same rules
+as the rest of the run. A signal that stops a proof is not a successful
+proof: the cancellation travels on and the proof leaves with it.
 """
-import asyncio
-import signal
-from contextlib import contextmanager
-from typing import Iterator, List
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+import anyio
 
 
-@contextmanager
-def stop_on_signals(*numbers: int) -> Iterator[None]:
-    """Cancel the task of the proof when the run is asked to stop.
+@asynccontextmanager
+async def stop_on_signals(*numbers: int) -> AsyncIterator[None]:
+    """Cancel the proof run when the run is asked to stop.
 
-    The handler is installed on the loop of the run, so the cancellation
-    reaches the proof at its next await and not in the middle of a byte
-    code of the loop itself.
+    The receiver is installed before the proof starts its work, so a signal
+    that arrives in the first moments of the run is not lost. It is removed
+    when the run ends, whatever ended it.
     """
-    task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
+    stopped = False
+    failure: BaseException | None = None
+    async with anyio.create_task_group() as group:
+        with anyio.open_signal_receiver(*numbers) as signals:
 
-    def stop() -> None:
-        if task is not None and not task.done():
-            task.cancel()
+            async def watch() -> None:
+                nonlocal stopped
+                async for _number in signals:
+                    stopped = True
+                    # The scope of the group holds the proof: cancelling it
+                    # stops the proof at its next await and lets the cleanup
+                    # of the run run on the way out.
+                    group.cancel_scope.cancel()
+                    return
 
-    installed: List[int] = []
-    for number in numbers:
-        try:
-            loop.add_signal_handler(number, stop)
-        except (NotImplementedError, RuntimeError, ValueError):
-            continue
-        installed.append(number)
-    try:
-        yield
-    finally:
-        for number in installed:
-            loop.remove_signal_handler(number)
+            group.start_soon(watch)
+            try:
+                yield
+            except BaseException as error:
+                # The failure of the proof is not the failure of the group
+                # of the watch: the group would wrap it in a group of
+                # exceptions and the caller of the proof would read the
+                # wrapper and not the failure.
+                failure = error
+            finally:
+                # The watch waits for a signal that will never come when the
+                # proof ends on its own: the scope of the group ends it.
+                group.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    if stopped:
+        # The scope of the group owns the cancellation it asked for and
+        # swallows it on the way out. The proof was stopped and not
+        # finished, and the run has to say so.
+        raise anyio.get_cancelled_exc_class()()

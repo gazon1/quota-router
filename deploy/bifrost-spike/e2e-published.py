@@ -33,10 +33,11 @@ import sys
 import tempfile
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Optional
 
 import anyio
 import httpx
+from httpx_sse import aconnect_sse
 
 SPIKE = os.path.dirname(os.path.abspath(__file__))
 DEPLOY = os.path.dirname(SPIKE)
@@ -55,7 +56,7 @@ from bifrost_proofs.identity import (  # noqa: E402
     usage_events,
     usage_identities,
 )
-from bifrost_proofs.waiting import wait_for  # noqa: E402
+from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
 import cancel_client  # noqa: E402
 
@@ -421,7 +422,7 @@ class Proof:
             return False
         self.stub_started = True
         self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
-        if not self.stub_port or not await self.wait_for_url(self.stub_url() + "/state"):
+        if not self.stub_port or not await wait_for_url(self.http, self.stub_url() + "/state"):
             self.check("stub: the controller double answers", False, "no answer")
             return False
         # The gateway and the proof read the same double through the network
@@ -461,7 +462,7 @@ class Proof:
             self.check("gateway: Docker publishes a loopback port", False, "no port")
             return False
         self.gateway = "http://127.0.0.1:%d" % port
-        healthy = await self.wait_for_url(self.gateway + "/health")
+        healthy = await wait_for_url(self.http, self.gateway + "/health")
         self.check("gateway: the health check answers", healthy, self.gateway + "/health")
         if not healthy:
             logs = await docker.run(["docker", "logs", "--tail", "40", self.container],
@@ -575,7 +576,7 @@ class Proof:
         if not port:
             return False
         self.gateway = "http://127.0.0.1:%d" % port
-        healthy = await self.wait_for_url(self.gateway + "/health")
+        healthy = await wait_for_url(self.http, self.gateway + "/health")
         self.check("gateway: the gateway answers after the restart", healthy, "health after the restart")
         # The state of the spool after the restart is the state of the new
         # process: the file of the previous process is not evidence of
@@ -623,7 +624,7 @@ class Proof:
         if not port:
             return False
         self.gateway = "http://127.0.0.1:%d" % port
-        healthy = await self.wait_for_url(self.gateway + "/health")
+        healthy = await wait_for_url(self.http, self.gateway + "/health")
         self.check("gateway: the gateway restarts with an undelivered event", healthy,
                    "health after the restart")
         spool = await self.wait_for_spool(after=previous_spool_update)
@@ -658,19 +659,6 @@ class Proof:
         await self.case_shutdown()
 
         return all(entry["ok"] for entry in self.checks)
-
-    async def wait_for_url(self, url, timeout=60):
-        """Wait for an endpoint that answers with a success status."""
-
-        async def reachable() -> bool:
-            try:
-                response = await self.http.get(url, timeout=5.0)
-            except httpx.HTTPError:
-                return False
-            return response.status_code == 200
-
-        ready, _value = await wait_for(reachable, timeout=timeout, interval=1.0)
-        return ready
 
     # The state of the upstream double: the calls it got, the decisions it
     # consumed, the attempts it admitted and the usage events it recorded.
@@ -751,8 +739,9 @@ class Proof:
 
         The answer is read with the transport of HTTPX: the status line, the
         headers and the chunked encoding are decoded by the library. The
-        only framing the proof does itself is the framing of the events of
-        the stream, because that is what the proof measures.
+        framing of the events of the stream is the framing of httpx-sse: an
+        event that arrives in pieces is one event, and the marker of the end
+        of the stream is not an event of the stream.
         """
         payload = {"model": model, "messages": [{"role": "user", "content": "ping"}],
                    "stream": True, "max_tokens": 16}
@@ -761,25 +750,28 @@ class Proof:
         moments = []
         terminal = False
         status = 0
-        async with self.http.stream("POST", self.gateway + "/v1/chat/completions",
-                                    json=payload, headers=headers,
-                                    timeout=http_client.timeouts(read=120.0)) as response:
-            status = response.status_code
-            buffer = b""
-            async for piece in response.aiter_bytes():
-                buffer += piece
-                frames, buffer = cancel_client.take_frames(buffer)
-                for frame in frames:
-                    if cancel_client.is_terminal(frame):
-                        terminal = True
-                        continue
-                    if cancel_client.frame_payload(frame) is None:
-                        continue
-                    moments.append(round((time.monotonic() - started) * 1000, 1))
-                    if progress is not None and len(moments) == 1:
-                        # The caller of the proof learns that the stream is
-                        # really in flight, and not only that it was started.
-                        progress["first_event_ms"] = moments[0]
+        async with aconnect_sse(self.http, "POST", self.gateway + "/v1/chat/completions",
+                                json=payload, headers=headers,
+                                timeout=http_client.timeouts(read=120.0)) as source:
+            status = source.response.status_code
+            async for event in source.aiter_sse():
+                data = str(event.data or "").strip()
+                if not data:
+                    continue
+                if data == "[DONE]":
+                    # The marker of the end of the stream is not an event
+                    # of the stream.
+                    terminal = True
+                    continue
+                try:
+                    json.loads(data)
+                except ValueError:
+                    continue
+                moments.append(round((time.monotonic() - started) * 1000, 1))
+                if progress is not None and len(moments) == 1:
+                    # The caller of the proof learns that the stream is
+                    # really in flight, and not only that it was started.
+                    progress["first_event_ms"] = moments[0]
         return {
             "status": status,
             "events": len(moments),
@@ -1286,7 +1278,7 @@ class Proof:
             self.check("shutdown: Docker publishes the gateway after the restart", False, "no port")
             return
         self.gateway = "http://127.0.0.1:%d" % port
-        healthy = await self.wait_for_url(self.gateway + "/health")
+        healthy = await wait_for_url(self.http, self.gateway + "/health")
         self.check("shutdown: the gateway starts again", healthy, "health after the restart")
         # The volume is read again after the restart: the shutdown itself
         # may have written the report of the attempt it interrupted, and

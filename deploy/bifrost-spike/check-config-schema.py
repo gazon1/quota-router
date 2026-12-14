@@ -5,8 +5,9 @@ The schema is the one of the pinned upstream commit, so the check is against
 the gateway that is actually built: a document the gateway would refuse never
 reaches a deployment.
 
-The check needs the jsonschema module:
-    python3 -m pip install jsonschema
+The check needs the jsonschema module: it is a part of the locked
+environment of the proofs (deploy/bifrost_proofs), so the check runs with
+the python of that environment.
 """
 import json
 import sys
@@ -19,7 +20,8 @@ def main():
     try:
         from jsonschema import Draft7Validator
     except ImportError:
-        print("the jsonschema module is missing: python3 -m pip install jsonschema", file=sys.stderr)
+        print("the jsonschema module is missing: uv sync --project deploy/bifrost_proofs",
+              file=sys.stderr)
         return 2
     with open(sys.argv[1]) as handle:
         document = json.load(handle)

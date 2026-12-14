@@ -8,6 +8,7 @@ HTTPX client over TCP.
 """
 import anyio
 import pytest
+from httpx_sse import aconnect_sse
 
 from bifrost_proofs.waiting import wait_for
 
@@ -40,11 +41,12 @@ async def read_stream(client, url, body, release_after_first=False, base=""):
     stream of the double is really in flight when the proof acts.
     """
     events = []
-    async with client.stream("POST", url, json=body) as response:
-        assert response.status_code == 200
-        async for line in response.aiter_lines():
-            if line.startswith("data:") and line.strip() != "data: [DONE]":
-                events.append(line)
+    async with aconnect_sse(client, "POST", url, json=body) as source:
+        assert source.response.status_code == 200
+        async for event in source.aiter_sse():
+            data = str(event.data or "").strip()
+            if data and data != "[DONE]":
+                events.append(data)
                 if release_after_first:
                     await client.post(base + "/release", json={})
     return events
@@ -151,7 +153,12 @@ async def test_the_cancellation_does_not_touch_the_other_requests(client, cancel
 
 
 async def test_the_server_stops_while_a_stream_is_open(client, stub_server):
-    """The shutdown of the server ends the stream and does not hang."""
+    """The shutdown of the server ends the stream and does not hang.
+
+    The shutdown really happens: the task of the server ends and the
+    stream of the client ends with it. A wait that ran out of time is not
+    a shutdown that worked.
+    """
     ended = anyio.Event()
 
     async def hold():
@@ -170,10 +177,12 @@ async def test_the_server_stops_while_a_stream_is_open(client, stub_server):
                                              lambda value: value["open_streams"] == 1)
         assert opened, state
 
-        with anyio.move_on_after(60):
-            stub_server.stop()
-        with anyio.move_on_after(30):
+        # The shutdown of the server is asked for while the stream is open.
+        await stub_server.stop(force=True)
+        assert stub_server.finished is True
+        with anyio.fail_after(30):
             await ended.wait()
+    assert stub_server.finished is True
 
 
 async def test_the_fixture_cleans_up_after_a_cancelled_task(stub_server, client):
@@ -182,3 +191,48 @@ async def test_the_fixture_cleans_up_after_a_cancelled_task(stub_server, client)
         await anyio.sleep(5)
     response = await client.get(stub_server.url + "/health")
     assert response.status_code == 200
+
+
+async def test_the_reset_ends_the_stream_that_was_open(client, stub_server):
+    """A reset releases the held stream and leaves a clean state.
+
+    The reset of a case of a proof is a reset of a real server: the stream
+    that waits at the barrier is released, it ends, and the counters of the
+    new case are the counters of a clean state - the stream of the case
+    before does not count itself into them.
+    """
+    await client.post(stub_server.url + "/control",
+                      json={"instance": "a", "mode": "hold", "after": 1})
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(read_stream, client, stub_server.url + "/a/v1/chat/completions",
+                         {"model": "m", "messages": [], "stream": True})
+        held, state = await wait_for_state(client, stub_server,
+                                           lambda value: value["held"] == 1)
+        assert held, state
+
+        response = await client.post(stub_server.url + "/reset", json={})
+        assert response.status_code == 200
+
+    state = await state_of(client, stub_server)
+    assert state["open_streams"] == 0, state
+    assert state["held"] == 0, state
+    assert state["calls"] == [], state
+    assert state["complete"] == 0, state
+    assert state["disconnects"] == 0, state
+
+
+async def test_a_gateway_that_does_not_answer_is_not_a_cancellation(client, cancel_client,
+                                                                     stub_server, monkeypatch):
+    """The wait for the answer of the gateway is bounded.
+
+    A gateway that never answers does not cancel anything: the client waits
+    for a moment that it knows and fails, instead of waiting forever.
+    """
+    await client.post(stub_server.url + "/control",
+                      json={"instance": "a", "mode": "timeout", "delay": 60})
+    monkeypatch.setattr(cancel_client, "HEAD_DEADLINE", 1.0)
+    with anyio.fail_after(30):
+        with pytest.raises(cancel_client.ProtocolError):
+            await cancel_client.run(stub_server.url + "/a/v1/chat/completions",
+                                    "dec-a", "sess-a", "early", model="m")

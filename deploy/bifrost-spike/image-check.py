@@ -12,35 +12,21 @@ Usage:
 import argparse
 import os
 import sys
-from typing import Optional
+from typing import List, Optional
 
 import anyio
-import httpx
 
 DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DEPLOY)
 
 from bifrost_proofs import client as http_client  # noqa: E402
-from bifrost_proofs.waiting import wait_for  # noqa: E402
-
-
-async def wait_for_health(http: httpx.AsyncClient, base: str, timeout: float) -> bool:
-    """Wait for the health check of the gateway to answer with a success."""
-
-    async def healthy() -> bool:
-        try:
-            response = await http.get(base + "/health", timeout=5.0)
-        except httpx.HTTPError:
-            return False
-        return response.status_code == 200
-
-    ready, _value = await wait_for(healthy, timeout=timeout, interval=2.0)
-    return ready
+from bifrost_proofs.waiting import wait_for_url  # noqa: E402
 
 
 async def run(base: str, timeout: float, ui: bool) -> int:
     async with http_client.client() as http:
-        if not await wait_for_health(http, base, timeout):
+        if not await wait_for_url(http, base + "/health", timeout=timeout, interval=2.0,
+                                 request_timeout=5.0):
             print("the gateway did not become healthy in %gs" % timeout, file=sys.stderr)
             return 1
         response = await http.get(base + "/health", timeout=10.0)

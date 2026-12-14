@@ -28,27 +28,13 @@ DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DEPLOY)
 
 from bifrost_proofs import client as http_client  # noqa: E402
-from bifrost_proofs.waiting import wait_for  # noqa: E402
+from bifrost_proofs.waiting import wait_for_url  # noqa: E402
 
 
 def parse_header(raw: str) -> Tuple[str, str]:
     """The name and the value of a header of the command line."""
     name, _, value = raw.partition(":")
     return name.strip(), value.strip()
-
-
-async def wait_for_endpoint(http: httpx.AsyncClient, url: str, timeout: float) -> bool:
-    """Wait for an endpoint that answers with a status below 400."""
-
-    async def answers() -> bool:
-        try:
-            response = await http.get(url, timeout=10.0)
-        except httpx.HTTPError:
-            return False
-        return response.status_code < 400
-
-    ready, _value = await wait_for(answers, timeout=timeout, interval=2.0)
-    return ready
 
 
 async def get(args: argparse.Namespace) -> int:
@@ -83,7 +69,8 @@ async def run(args: argparse.Namespace) -> int:
     """The command of the harness."""
     if args.command == "wait":
         async with http_client.client() as http:
-            if not await wait_for_endpoint(http, args.url, args.timeout):
+            if not await wait_for_url(http, args.url, timeout=args.timeout, interval=2.0,
+                                     ok=lambda status: status < 400):
                 print("the endpoint did not answer in %gs: %s" % (args.timeout, args.url),
                       file=sys.stderr)
                 return 1

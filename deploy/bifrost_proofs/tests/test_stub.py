@@ -6,10 +6,7 @@ admission carries the identity of the attempt, a provider call is recorded
 with the identity of the dispatch, and the state of the double belongs to
 the run and not to the process.
 """
-import json
-
 import anyio
-import httpx
 import pytest
 
 # The tests of this module are the tests of the event loop of AnyIO.
@@ -137,3 +134,86 @@ async def test_the_state_belongs_to_the_run_and_not_to_the_process(stub_module):
     first.state.stub.consume("dec-a", "sess-a")
     assert second.state.stub.snapshot()["consumed"] == {}
     assert first.state.stub.snapshot()["consumed"] == {"dec-a": "sess-a"}
+
+
+async def test_the_snapshot_does_not_change_with_the_state(stub):
+    """The snapshot is a copy: the state goes on without it.
+
+    A proof that reads the state of the double and keeps it must see the
+    state of the moment it asked for and not the state of the moment it
+    looks at it.
+    """
+    before = stub.snapshot()
+    assert before["consumed"] == {}
+    assert before["calls"] == []
+
+    stub.consume("dec-a", "sess-a")
+    stub.register_call({"instance": "a", "model": "m"})
+    stub.record_usage({"decision_id": "dec-a"})
+
+    assert before["consumed"] == {}
+    assert before["calls"] == []
+    assert before["usage"] == []
+    assert before["consumes"] == []
+    # The state of the double itself did change.
+    after = stub.snapshot()
+    assert after["consumed"] == {"dec-a": "sess-a"}
+    assert len(after["calls"]) == 1
+
+
+async def test_the_reset_fails_when_the_streams_do_not_end(stub):
+    """A reset that cannot end the streams of the case before fails.
+
+    The state of the double is the state of a new case only when the streams
+    of the case before really ended: a state that is not clean is not
+    announced as a clean one.
+    """
+    stub.consume("dec-a", "sess-a")
+    call = stub.register_call({"instance": "a", "model": "m"})
+    # A stream that stays open: the reset cannot end it.
+    stub.open_stream(call)
+
+    assert await stub.reset(timeout=0.2) is False
+    # The state of the case before is still the state of the double.
+    assert stub.snapshot()["consumed"] == {"dec-a": "sess-a"}
+    assert stub.snapshot()["open_streams"] == 1
+
+
+async def test_the_reset_waits_for_the_streams_and_clears_the_state(stub):
+    """A reset ends the streams of the case before and starts a clean one."""
+    stub.consume("dec-a", "sess-a")
+    call = stub.register_call({"instance": "a", "model": "m"})
+    token = stub.open_stream(call)
+
+    async def end_the_stream():
+        await anyio.sleep(0.1)
+        stub.finish_stream(token, call, True)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(end_the_stream)
+        assert await stub.reset(timeout=5) is True
+
+    state = stub.snapshot()
+    assert state["consumed"] == {}
+    assert state["calls"] == []
+    assert state["open_streams"] == 0
+
+
+async def test_a_body_that_is_not_json_is_refused(client, stub_server):
+    """A broken body is refused and does not change the state."""
+    response = await client.post(stub_server.url + "/control",
+                                 content=b"{not json",
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 400
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert state["behavior"] == {"a": {"status": 0, "mode": "ok", "delay": 0},
+                                  "b": {"status": 0, "mode": "ok", "delay": 0}}
+
+
+async def test_an_unknown_instance_is_refused(client, stub_server):
+    """The control of the double names an instance that exists."""
+    response = await client.post(stub_server.url + "/control",
+                                 json={"instance": "z", "mode": "hold"})
+    assert response.status_code == 400
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert state["behavior"]["a"]["mode"] == "ok"

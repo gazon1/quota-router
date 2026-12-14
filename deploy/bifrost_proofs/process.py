@@ -7,11 +7,21 @@ interpolated into a string of a shell.
 
 The command is bounded: a command that runs too long is killed and the
 answer of the proof says that it timed out.
+
+The command belongs to the run that started it. A run that is cancelled
+while it waits for the answer of its command kills the command and waits
+for its end: a Docker CLI of a proof that walks away from its container
+is a container of the proof that nobody owns any more.
 """
 import asyncio
 import os
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
+
+import anyio
+
+# The time a killed child may take to die and to be reaped.
+REAP_TIMEOUT = 10.0
 
 
 @dataclass
@@ -39,6 +49,9 @@ async def run(argv: Sequence[str], timeout: float = 120.0,
 
     The command is started without a shell: the arguments of the proof are
     the arguments of the command and nothing is interpolated into a string.
+
+    The command belongs to this call: a timeout and a cancellation of the
+    caller both kill it and wait for its end before this returns.
     """
     environment = dict(os.environ)
     if env:
@@ -55,11 +68,59 @@ async def run(argv: Sequence[str], timeout: float = 120.0,
         stdout, stderr = await asyncio.wait_for(
             process.communicate(stdin), timeout=timeout)
     except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
+        await _stop(process)
         return Result(returncode=124, stdout="", stderr="the command timed out after %gs" % timeout)
+    except BaseException:
+        # The run was cancelled or failed while it waited for the answer of
+        # the command. The command belongs to the run: it dies with the run
+        # and it is reaped before the failure travels on.
+        await _stop(process)
+        raise
     return Result(
         returncode=process.returncode or 0,
         stdout=stdout.decode("utf-8", "replace"),
         stderr=stderr.decode("utf-8", "replace"),
     )
+
+
+async def _stop(process: asyncio.subprocess.Process) -> None:
+    """Kill the child of the run and wait for its end.
+
+    The cleanup never raises: the failure that brought the run here is the
+    failure the caller has to see, and a cleanup that hides it is a worse
+    proof than a loud one.
+
+    The wait is shielded: a cancellation that arrives while the child dies
+    does not interrupt the kill and the wait, and the child of the run is
+    gone when this returns.
+    """
+    try:
+        if process.returncode is None:
+            process.kill()
+    except (ProcessLookupError, OSError):
+        pass
+    waiter = asyncio.ensure_future(process.wait())
+    try:
+        with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(REAP_TIMEOUT):
+                try:
+                    await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    # The cancellation of the run does not leave the child
+                    # of the run behind: the reap of the child carries on.
+                    pass
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        _close_pipes(process)
+
+
+def _close_pipes(process: asyncio.subprocess.Process) -> None:
+    """Close the pipes of the child, so that no handle of it is left open."""
+    transport = getattr(process, "_transport", None)
+    if transport is None:
+        return
+    try:
+        transport.close()
+    except Exception:  # noqa: BLE001 - the cleanup of the run must not fail
+        pass

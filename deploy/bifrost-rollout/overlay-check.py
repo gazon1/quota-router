@@ -1094,7 +1094,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     async def execute() -> int:
         async with http_client.client() as http:
             proof.http = http
-            with stop_on_signals(signal.SIGTERM, signal.SIGINT):
+            async with stop_on_signals(signal.SIGTERM, signal.SIGINT):
                 return await run(proof)
 
     try:

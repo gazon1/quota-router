@@ -136,10 +136,11 @@ jobs:
         id: build-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is built: a document the gateway would refuse never
-        # reaches a deployment.
+        # reaches a deployment. The module of the check is a part of the
+        # locked environment of the proofs: the venv of uv carries no pip of
+        # its own.
         run: |
           set -eu
-          python3 -m pip install --quiet jsonschema
           python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
       - name: Build the image
@@ -303,10 +304,11 @@ jobs:
         id: publish-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is published: a document the gateway would refuse
-        # never reaches a registry.
+        # never reaches a registry. The module of the check is a part of the
+        # locked environment of the proofs: the venv of uv carries no pip of
+        # its own.
         run: |
           set -eu
-          python3 -m pip install --quiet jsonschema
           python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
       - name: The registry
