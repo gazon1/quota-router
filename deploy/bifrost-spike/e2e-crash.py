@@ -28,7 +28,7 @@ Controller as a Controller without events: an unknown state is a failure of
 the proof and not a result of the case.
 
 The crash is a kill of the process and not a graceful restart: the graceful
-restart is proven by e2e-published.py, and a graceful stop flushes what a
+restart is proven by e2e-spool.py, and a graceful stop flushes what a
 crash leaves behind.
 
 The number of the provider calls is read from the double of the proof, so a

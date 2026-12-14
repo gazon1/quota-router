@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -246,7 +247,7 @@ func (e admissionFailure) Error() string { return e.message }
 // admit charges one attempt against the Go-owned daily request budget before
 // the upstream call. The canonical identity is resolved by Go from the
 // stored decision; the gateway only sends the attempt identity it generated.
-func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attemptID string) error {
+func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attemptID, requestID string, attemptNo int) error {
 	u := p.cfg.ControllerURL + "/v1/alias/decisions/" + url.PathEscape(decisionID) + "/admit"
 	body, err := json.Marshal(map[string]string{"session_id": sessionID, "attempt_id": attemptID})
 	if err != nil {
@@ -257,6 +258,8 @@ func (p *Plugin) admit(ctx *schemas.BifrostContext, decisionID, sessionID, attem
 		return admissionFailure{statusCode: http.StatusServiceUnavailable, message: "budget admission cannot be sent: " + err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(requestIDHeader, requestID)
+	req.Header.Set(attemptHeader, strconv.Itoa(attemptNo))
 	if p.cfg.ControllerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+p.cfg.ControllerToken)
 	}

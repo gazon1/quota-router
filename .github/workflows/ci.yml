@@ -52,6 +52,32 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
+  proofs:
+    # The proofs of the Bifrost gateway are Python: HTTPX clients, a
+    # Litestar double of the provider served by Uvicorn, and AnyIO task
+    # groups. Their tests are pytest, and they run against a real server on
+    # a real port of the loopback: a test that answers in the process of the
+    # test cannot prove a disconnect of a caller that goes away.
+    #
+    # The versions of the libraries are locked in deploy/bifrost_proofs and
+    # installed with uv, so every run of the tests measures the same
+    # libraries.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The tests of the proofs
+        working-directory: deploy/bifrost_proofs
+        run: .venv/bin/python -m pytest -q
+
   shim:
     # The usage callback shim (issue #69) is Python and runs inside the proxy
     # image, so its tests run here: the standard library alone, no install.
@@ -137,11 +163,15 @@ jobs:
         # every command and of every request, and it keeps the ports of one
         # run apart. A harness that does not do that makes the proofs
         # measure the wrong process, so its own tests run on every change.
-        # The dependencies are the pinned ones of the proofs.
+        # The dependencies are the pinned ones of the proofs: the locked
+        # environment of uv carries them all, so there is one manifest of the
+        # proofs and not one per directory.
         run: |
           set -eu
-          python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
-          python3 -m unittest discover -s deploy/bifrost-spike -p "test_*.py"
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+          deploy/bifrost_proofs/.venv/bin/python -m unittest discover \
+            -s deploy/bifrost-spike -p "test_*.py"
       - uses: actions/setup-go@v6
         with:
           # The embedded module reads the compiled form of its dependencies

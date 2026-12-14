@@ -1,266 +1,692 @@
 {
-  "image": "bifrost-local:review6",
   "checks": [
     {
       "check": "config: the virtual key is configured",
-      "ok": true,
-      "detail": "virtual key codex-router"
+      "detail": "virtual key codex-router",
+      "ok": true
     },
     {
       "check": "config: the plugin is enabled",
-      "ok": true,
-      "detail": "quota-decision"
+      "detail": "quota-decision",
+      "ok": true
     },
     {
       "check": "config: the authentication is enforced",
-      "ok": true,
-      "detail": "enforce_auth_on_inference"
+      "detail": "enforce_auth_on_inference",
+      "ok": true
     },
     {
       "check": "config: the spool is on a volume",
-      "ok": true,
-      "detail": "/app/data/usage-outbox"
+      "detail": "/app/data/usage-outbox",
+      "ok": true
     },
     {
       "check": "config: a managed request is dispatched once",
-      "ok": true,
-      "detail": "max_retries=0"
+      "detail": "max_retries=0",
+      "ok": true
     },
     {
       "check": "gateway: the health check answers",
-      "ok": true,
-      "detail": "http://127.0.0.1:38709/health"
+      "detail": "http://127.0.0.1:33031/health",
+      "ok": true
     },
     {
       "check": "gateway: a caller without the key is refused",
-      "ok": true,
-      "detail": "status 401"
+      "detail": "status 401",
+      "ok": true
     },
     {
       "check": "gateway: a request without a decision is refused",
-      "ok": true,
-      "detail": "status 403"
+      "detail": "status 403",
+      "ok": true
     },
     {
       "check": "gateway: a request without a decision calls no provider",
-      "ok": true,
-      "detail": "0 provider calls"
+      "detail": "0 provider calls",
+      "ok": true
     },
     {
       "check": "gateway: a request with a decision is served",
-      "ok": true,
-      "detail": "status 200"
+      "detail": "status 200",
+      "ok": true
     },
     {
       "check": "gateway: the request reached the provider",
-      "ok": true,
-      "detail": "1 provider calls"
+      "detail": "1 provider calls",
+      "ok": true
     },
     {
       "check": "controller: the usage event arrives",
-      "ok": true,
-      "detail": "1 usage events"
+      "detail": "1 usage events",
+      "ok": true
     },
     {
       "check": "controller: the event carries the attempt",
-      "ok": true,
-      "detail": "attempt 1"
+      "detail": "attempt 1",
+      "ok": true
     },
     {
       "check": "controller: the event carries the request",
-      "ok": true,
-      "detail": "request id '3007b69d-67aa-4b6e-9c8e-9b9a9e3163f6'"
+      "detail": "request id 'fb820720-69f0-4875-9bf9-06a2db7c54d1'",
+      "ok": true
+    },
+    {
+      "check": "identity: the provider, the admission and the usage carry one identity",
+      "detail": "provider ('fb820720-69f0-4875-9bf9-06a2db7c54d1', '1') admission ('fb820720-69f0-4875-9bf9-06a2db7c54d1', '1') usage ('fb820720-69f0-4875-9bf9-06a2db7c54d1', '1')",
+      "ok": true
+    },
+    {
+      "check": "identity: the request with a forged identity is served",
+      "detail": "status 200",
+      "ok": true
+    },
+    {
+      "check": "identity: the forged identity does not reach the provider",
+      "detail": "provider ('7c078977-0cc3-4a0e-aa16-8ba658008767', '1')",
+      "ok": true
+    },
+    {
+      "check": "identity: the forged request still matches its usage event",
+      "detail": "provider ('7c078977-0cc3-4a0e-aa16-8ba658008767', '1') usage ('7c078977-0cc3-4a0e-aa16-8ba658008767', '1')",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is written",
-      "ok": true,
-      "detail": ""
+      "detail": "",
+      "ok": true
     },
     {
       "check": "spool: the backlog is empty",
-      "ok": true,
-      "detail": "pending 0"
+      "detail": "pending 0",
+      "ok": true
     },
     {
       "check": "spool: nothing is dead lettered",
-      "ok": true,
-      "detail": "dead letter 0"
+      "detail": "dead letter 0",
+      "ok": true
     },
     {
       "check": "spool: no file is quarantined",
-      "ok": true,
-      "detail": "corrupt 0"
+      "detail": "corrupt 0",
+      "ok": true
     },
     {
       "check": "spool: no reservation is left",
-      "ok": true,
-      "detail": "reservations 0"
+      "detail": "reservations 0",
+      "ok": true
     },
     {
       "check": "spool: the file system of the spool works",
-      "ok": true,
-      "detail": "storage errors 0"
+      "detail": "storage errors 0",
+      "ok": true
     },
     {
       "check": "spool: the recovery of the spool finished",
-      "ok": true,
-      "detail": "recovery errors 0"
+      "detail": "recovery errors 0",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is healthy",
-      "ok": true,
-      "detail": "healthy True"
+      "detail": "healthy True",
+      "ok": true
     },
     {
       "check": "gateway: the container really restarts",
-      "ok": true,
-      "detail": "2026-12-12T15:07:44.416518637Z"
+      "detail": "2026-12-13T23:26:03.759198327Z",
+      "ok": true
     },
     {
       "check": "gateway: the gateway answers after the restart",
-      "ok": true,
-      "detail": "health after the restart"
+      "detail": "health after the restart",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is written",
-      "ok": true,
-      "detail": " after the restart"
+      "detail": " after the restart",
+      "ok": true
     },
     {
       "check": "spool: the backlog is empty after the restart",
-      "ok": true,
-      "detail": "pending 0"
+      "detail": "pending 0",
+      "ok": true
     },
     {
       "check": "spool: nothing is dead lettered after the restart",
-      "ok": true,
-      "detail": "dead letter 0"
+      "detail": "dead letter 0",
+      "ok": true
     },
     {
       "check": "spool: no file is quarantined after the restart",
-      "ok": true,
-      "detail": "corrupt 0"
+      "detail": "corrupt 0",
+      "ok": true
     },
     {
       "check": "spool: no reservation is left after the restart",
-      "ok": true,
-      "detail": "reservations 0"
+      "detail": "reservations 0",
+      "ok": true
     },
     {
       "check": "spool: the file system of the spool works after the restart",
-      "ok": true,
-      "detail": "storage errors 0"
+      "detail": "storage errors 0",
+      "ok": true
     },
     {
       "check": "spool: the recovery of the spool finished after the restart",
-      "ok": true,
-      "detail": "recovery errors 0"
+      "detail": "recovery errors 0",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is healthy after the restart",
-      "ok": true,
-      "detail": "healthy True"
+      "detail": "healthy True",
+      "ok": true
     },
     {
       "check": "spool: the request of the recovery was served",
-      "ok": true,
-      "detail": "status 200"
+      "detail": "status 200",
+      "ok": true
     },
     {
       "check": "controller: the refused usage was not recorded",
-      "ok": true,
-      "detail": "0 usage events"
+      "detail": "0 usage events",
+      "ok": true
     },
     {
       "check": "spool: the undelivered event is on the volume",
-      "ok": true,
-      "detail": "1 event files"
+      "detail": "1 event files",
+      "ok": true
     },
     {
       "check": "spool: the spool holds the event and nothing else",
-      "ok": true,
-      "detail": "event-2c2bff55-7aa1-4ed0-b304-e0a02c8cb0dc-1-db9bca01.json"
+      "detail": "event-a95cc8f6-6096-4dd7-8980-2c7f2065d443-1-74e6825d.json",
+      "ok": true
     },
     {
       "check": "gateway: the container really restarts with an undelivered event",
-      "ok": true,
-      "detail": "2026-12-12T15:07:47.910290704Z"
+      "detail": "2026-12-13T23:26:05.701034148Z",
+      "ok": true
     },
     {
       "check": "gateway: the gateway restarts with an undelivered event",
-      "ok": true,
-      "detail": "health after the restart"
+      "detail": "health after the restart",
+      "ok": true
     },
     {
       "check": "spool: the event waits for the delivery after the restart",
-      "ok": true,
-      "detail": "pending 1"
+      "detail": "pending 1",
+      "ok": true
     },
     {
       "check": "controller: the event of the restart is delivered",
-      "ok": true,
-      "detail": "1 usage events"
+      "detail": "1 usage events",
+      "ok": true
     },
     {
       "check": "controller: the event carries the decision",
-      "ok": true,
-      "detail": "decision 'dec-m1'"
+      "detail": "decision 'dec-m1'",
+      "ok": true
     },
     {
       "check": "controller: the event carries the attempt",
-      "ok": true,
-      "detail": "attempt 1"
+      "detail": "attempt 1",
+      "ok": true
     },
     {
       "check": "controller: the event is not ambiguous",
-      "ok": true,
-      "detail": "outcome 'SUCCESS'"
+      "detail": "outcome 'SUCCESS'",
+      "ok": true
     },
     {
       "check": "spool: the spool holds no record after the delivery",
-      "ok": true,
-      "detail": ""
+      "detail": "",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is written",
-      "ok": true,
-      "detail": " after the delivery"
+      "detail": " after the delivery",
+      "ok": true
     },
     {
       "check": "spool: the backlog is empty after the delivery",
-      "ok": true,
-      "detail": "pending 0"
+      "detail": "pending 0",
+      "ok": true
     },
     {
       "check": "spool: nothing is dead lettered after the delivery",
-      "ok": true,
-      "detail": "dead letter 0"
+      "detail": "dead letter 0",
+      "ok": true
     },
     {
       "check": "spool: no file is quarantined after the delivery",
-      "ok": true,
-      "detail": "corrupt 0"
+      "detail": "corrupt 0",
+      "ok": true
     },
     {
       "check": "spool: no reservation is left after the delivery",
-      "ok": true,
-      "detail": "reservations 0"
+      "detail": "reservations 0",
+      "ok": true
     },
     {
       "check": "spool: the file system of the spool works after the delivery",
-      "ok": true,
-      "detail": "storage errors 0"
+      "detail": "storage errors 0",
+      "ok": true
     },
     {
       "check": "spool: the recovery of the spool finished after the delivery",
-      "ok": true,
-      "detail": "recovery errors 0"
+      "detail": "recovery errors 0",
+      "ok": true
     },
     {
       "check": "spool: the state of the spool is healthy after the delivery",
-      "ok": true,
-      "detail": "healthy True"
+      "detail": "healthy True",
+      "ok": true
+    },
+    {
+      "check": "stream: the request is served",
+      "detail": "status 200",
+      "ok": true
+    },
+    {
+      "check": "stream: the answer carries more than one event",
+      "detail": "40 events",
+      "ok": true
+    },
+    {
+      "check": "stream: the terminal event reaches the client",
+      "detail": "terminal event",
+      "ok": true
+    },
+    {
+      "check": "stream: the first event reaches the client before the last one is produced",
+      "detail": "1975.4999999999998 ms between the first and the last event",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every request of the burst finished",
+      "detail": "0 requests did not finish",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the provider dispatches equal the size of the burst",
+      "detail": "16 provider dispatches for 16 requests",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every provider dispatch carries a distinct request identity",
+      "detail": "16 provider identities, 16 distinct",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every request produced exactly one usage event",
+      "detail": "16 usage identities, 16 distinct",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every attempt was admitted once",
+      "detail": "16 admission identities, 16 distinct",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every provider dispatch correlates with its admission and usage event",
+      "detail": "provider-only [] admission-only [] usage-only []",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the first attempt of every request is numbered once",
+      "detail": "['1']",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every decision of the burst was consumed once",
+      "detail": "16 consumptions, 16 successful",
+      "ok": true
+    },
+    {
+      "check": "concurrency: no failed consumption hides behind a successful one",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every decision of the burst was accounted once",
+      "detail": "16 accounted decisions",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every decision of the burst was consumed by its own session",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every attempt was admitted for its own session",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every usage event belongs to the attempt of its own decision",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: every request of the burst but the cancelled one was served",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the cancelled request was accounted once",
+      "detail": "[{'request_id': 'd1d73b9d-babf-4c2f-8054-e459bd458162', 'attempt': 1, 'attempt_id': '00248a2a-a2e0-4bd9-b5cc-ee74a1c97ba1', 'provider': 'commandcode-account-a', 'model': 'stealth/glyph-cluster:free', 'route_source': 'controller', 'source': 'bifrost.quota_decision', 'decision_id': 'dec-mmc17', 'latency_ms': 250, 'outcome': 'CANCELLED', 'stream_state': 'interrupted'}]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the cancelled request keeps exactly its own provider and Controller identities",
+      "detail": "identity ('d1d73b9d-babf-4c2f-8054-e459bd458162', '1') provider 1 usage 1 admission 1",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the client of the cancelled request went away",
+      "detail": "{'mode': 'mid', 'status': 200, 'bytes_received': 3473, 'sse_events': 1, 'first_event_ms': 85.02, 'cancelled': True, 'closed_before_the_first_event': False, 'closed_after_the_first_event': True, 'elapsed_ms': 85.08}",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a foreign decision is refused",
+      "detail": "status 404",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a foreign decision calls no provider",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a foreign decision leaves no usage event",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: an already consumed decision is refused",
+      "detail": "status 403",
+      "ok": true
+    },
+    {
+      "check": "concurrency: an already consumed decision calls no provider",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: an already consumed decision leaves no usage event",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: the decision of the mismatched case is a decision of the Controller",
+      "detail": "status 200",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a decision of another session is refused",
+      "detail": "status 404",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a decision of another session calls no provider",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "concurrency: a decision of another session leaves no usage event",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the request before the stop is served",
+      "detail": "status 200",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the event of the request before the stop is on the volume",
+      "detail": "[{'file': 'event-0209b0f6-75b3-488c-a6d9-0fa1595f223d-1-250c11d0.json', 'decision_id': 'dec-mstop', 'request_id': '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 'attempt': 1}]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the first event of the stream reaches the client",
+      "detail": "first event 87.9 ms",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the upstream holds the stream open",
+      "detail": "held 1 open streams 1 (the barrier waits after the event 1)",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the open stream has one provider call identity",
+      "detail": "[{'call_id': 2, 'instance': 'a', 'path': '/a/v1/chat/completions', 'model': 'stealth/glyph-cluster:free', 'stream': True, 'request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_attempt': '1', 'fallbacks': None, 'lifecycle': 'open', 'stream_opened': True, 'stream_open': True, 'stream_finished': False, 'stream_disconnected': False}]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the docker stop worker finished",
+      "detail": "worker alive False",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the container received the signal",
+      "detail": "docker stop: bifrost-e2e-2733137-1797204351391, the exit code of the container: 0",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the container stops inside the grace period",
+      "detail": "32.7 s, the barrier was released: True, the state of the container: exited 0",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the container exited",
+      "detail": "exited 0",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the client of the stream in flight ends without hanging",
+      "detail": "{'status': 200, 'events': 38, 'first_event_ms': 87.9, 'last_event_ms': 32238.6, 'terminal_event': True, 'elapsed_ms': 32238.8}",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the stream in flight ended as the shutdown documents it",
+      "detail": "{'status': 200, 'events': 38, 'first_event_ms': 87.9, 'last_event_ms': 32238.6, 'terminal_event': True, 'elapsed_ms': 32238.8} provider {'call_id': 2, 'instance': 'a', 'path': '/a/v1/chat/completions', 'model': 'stealth/glyph-cluster:free', 'stream': True, 'request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_attempt': '1', 'fallbacks': None, 'lifecycle': 'completed', 'stream_opened': True, 'stream_open': False, 'stream_finished': True, 'stream_disconnected': False}",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the provider stream is no longer open",
+      "detail": "{'call_id': 2, 'instance': 'a', 'path': '/a/v1/chat/completions', 'model': 'stealth/glyph-cluster:free', 'stream': True, 'request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_request_id': 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 'quota_attempt': '1', 'fallbacks': None, 'lifecycle': 'completed', 'stream_opened': True, 'stream_open': False, 'stream_finished': True, 'stream_disconnected': False}",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the stream in flight was not truncated",
+      "detail": "{'status': 200, 'events': 38, 'first_event_ms': 87.9, 'last_event_ms': 32238.6, 'terminal_event': True, 'elapsed_ms': 32238.8}",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the undelivered events are on the volume",
+      "detail": "2 event files",
+      "ok": true
+    },
+    {
+      "check": "shutdown: every undelivered event survives the stop",
+      "detail": "[('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)] of [('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1)]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: every event of the volume belongs to this round",
+      "detail": "[('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: Docker starts the gateway",
+      "detail": "bifrost-e2e-2733137-1797204351391",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the gateway starts again",
+      "detail": "health after the restart",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the events of the volume wait for the delivery",
+      "detail": "[('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)] of [('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the undelivered events wait on the volume",
+      "detail": "pending 2 of 2 events",
+      "ok": true
+    },
+    {
+      "check": "shutdown: every undelivered event is delivered after the restart",
+      "detail": "[('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)] of [('dec-mstop', '0209b0f6-75b3-488c-a6d9-0fa1595f223d', 1), ('dec-mstopstream', 'b3a62ffa-ffb3-4bb6-871f-684d34bb3cd8', 1)]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: no event is delivered twice",
+      "detail": "2 events",
+      "ok": true
+    },
+    {
+      "check": "shutdown: every other event is the report of the interrupted attempt",
+      "detail": "[]",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the spool holds no record after the delivery",
+      "detail": "",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the spool holds no pending event after the delivery",
+      "detail": "pending 0",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the spool holds no dead letter after the delivery",
+      "detail": "dead letter 0",
+      "ok": true
+    },
+    {
+      "check": "shutdown: the spool holds no reservation after the delivery",
+      "detail": "reservations 0",
+      "ok": true
     }
   ],
-  "status": "passed"
+  "image": "bifrost-identity:pr213",
+  "status": "passed",
+  "summary": {
+    "checks": {
+      "concurrency: a decision of another session calls no provider": true,
+      "concurrency: a decision of another session is refused": true,
+      "concurrency: a decision of another session leaves no usage event": true,
+      "concurrency: a foreign decision calls no provider": true,
+      "concurrency: a foreign decision is refused": true,
+      "concurrency: a foreign decision leaves no usage event": true,
+      "concurrency: an already consumed decision calls no provider": true,
+      "concurrency: an already consumed decision is refused": true,
+      "concurrency: an already consumed decision leaves no usage event": true,
+      "concurrency: every attempt was admitted for its own session": true,
+      "concurrency: every attempt was admitted once": true,
+      "concurrency: every decision of the burst was accounted once": true,
+      "concurrency: every decision of the burst was consumed by its own session": true,
+      "concurrency: every decision of the burst was consumed once": true,
+      "concurrency: every provider dispatch carries a distinct request identity": true,
+      "concurrency: every provider dispatch correlates with its admission and usage event": true,
+      "concurrency: every request of the burst but the cancelled one was served": true,
+      "concurrency: every request of the burst finished": true,
+      "concurrency: every request produced exactly one usage event": true,
+      "concurrency: every usage event belongs to the attempt of its own decision": true,
+      "concurrency: no failed consumption hides behind a successful one": true,
+      "concurrency: the cancelled request keeps exactly its own provider and Controller identities": true,
+      "concurrency: the cancelled request was accounted once": true,
+      "concurrency: the client of the cancelled request went away": true,
+      "concurrency: the decision of the mismatched case is a decision of the Controller": true,
+      "concurrency: the first attempt of every request is numbered once": true,
+      "concurrency: the provider dispatches equal the size of the burst": true,
+      "config: a managed request is dispatched once": true,
+      "config: the authentication is enforced": true,
+      "config: the plugin is enabled": true,
+      "config: the spool is on a volume": true,
+      "config: the virtual key is configured": true,
+      "controller: the event carries the attempt": true,
+      "controller: the event carries the decision": true,
+      "controller: the event carries the request": true,
+      "controller: the event is not ambiguous": true,
+      "controller: the event of the restart is delivered": true,
+      "controller: the refused usage was not recorded": true,
+      "controller: the usage event arrives": true,
+      "gateway: a caller without the key is refused": true,
+      "gateway: a request with a decision is served": true,
+      "gateway: a request without a decision calls no provider": true,
+      "gateway: a request without a decision is refused": true,
+      "gateway: the container really restarts": true,
+      "gateway: the container really restarts with an undelivered event": true,
+      "gateway: the gateway answers after the restart": true,
+      "gateway: the gateway restarts with an undelivered event": true,
+      "gateway: the health check answers": true,
+      "gateway: the request reached the provider": true,
+      "identity: the forged identity does not reach the provider": true,
+      "identity: the forged request still matches its usage event": true,
+      "identity: the provider, the admission and the usage carry one identity": true,
+      "identity: the request with a forged identity is served": true,
+      "shutdown: Docker starts the gateway": true,
+      "shutdown: every event of the volume belongs to this round": true,
+      "shutdown: every other event is the report of the interrupted attempt": true,
+      "shutdown: every undelivered event is delivered after the restart": true,
+      "shutdown: every undelivered event survives the stop": true,
+      "shutdown: no event is delivered twice": true,
+      "shutdown: the client of the stream in flight ends without hanging": true,
+      "shutdown: the container exited": true,
+      "shutdown: the container received the signal": true,
+      "shutdown: the container stops inside the grace period": true,
+      "shutdown: the docker stop worker finished": true,
+      "shutdown: the event of the request before the stop is on the volume": true,
+      "shutdown: the events of the volume wait for the delivery": true,
+      "shutdown: the first event of the stream reaches the client": true,
+      "shutdown: the gateway starts again": true,
+      "shutdown: the open stream has one provider call identity": true,
+      "shutdown: the provider stream is no longer open": true,
+      "shutdown: the request before the stop is served": true,
+      "shutdown: the spool holds no dead letter after the delivery": true,
+      "shutdown: the spool holds no pending event after the delivery": true,
+      "shutdown: the spool holds no record after the delivery": true,
+      "shutdown: the spool holds no reservation after the delivery": true,
+      "shutdown: the stream in flight ended as the shutdown documents it": true,
+      "shutdown: the stream in flight was not truncated": true,
+      "shutdown: the undelivered events are on the volume": true,
+      "shutdown: the undelivered events wait on the volume": true,
+      "shutdown: the upstream holds the stream open": true,
+      "spool: no file is quarantined": true,
+      "spool: no file is quarantined after the delivery": true,
+      "spool: no file is quarantined after the restart": true,
+      "spool: no reservation is left": true,
+      "spool: no reservation is left after the delivery": true,
+      "spool: no reservation is left after the restart": true,
+      "spool: nothing is dead lettered": true,
+      "spool: nothing is dead lettered after the delivery": true,
+      "spool: nothing is dead lettered after the restart": true,
+      "spool: the backlog is empty": true,
+      "spool: the backlog is empty after the delivery": true,
+      "spool: the backlog is empty after the restart": true,
+      "spool: the event waits for the delivery after the restart": true,
+      "spool: the file system of the spool works": true,
+      "spool: the file system of the spool works after the delivery": true,
+      "spool: the file system of the spool works after the restart": true,
+      "spool: the recovery of the spool finished": true,
+      "spool: the recovery of the spool finished after the delivery": true,
+      "spool: the recovery of the spool finished after the restart": true,
+      "spool: the request of the recovery was served": true,
+      "spool: the spool holds no record after the delivery": true,
+      "spool: the spool holds the event and nothing else": true,
+      "spool: the state of the spool is healthy": true,
+      "spool: the state of the spool is healthy after the delivery": true,
+      "spool: the state of the spool is healthy after the restart": true,
+      "spool: the state of the spool is written": true,
+      "spool: the undelivered event is on the volume": true,
+      "stream: the answer carries more than one event": true,
+      "stream: the first event reaches the client before the last one is produced": true,
+      "stream: the request is served": true,
+      "stream: the terminal event reaches the client": true
+    },
+    "status": "passed"
+  }
 }

@@ -9,9 +9,18 @@
 # rollback is to stop this service: the Codex Router path goes back to
 # LiteLLM without a change of the deployment.
 #
-# The gateway is only reachable from the loopback of the host and from the
-# internal network, and it authenticates the inference endpoint with a
-# virtual key. The Codex Router provider that points at it carries that key.
+# The gateway publishes itself on the loopback of the host, and it
+# authenticates the inference endpoint with a virtual key. The Codex Router
+# provider that points at it carries that key.
+#
+# The virtual key is the authentication boundary of the inference endpoint.
+# The port binding and the network of the deployment are not: the network
+# named "internal" is a plain bridge network, so every container of the
+# deployment can reach the gateway, and a request without the key is
+# refused by the gateway itself and never reaches a provider. The proof of
+# the overlay (deploy/bifrost-rollout/overlay-check.py) measures both: the
+# binding of the port at runtime and the refusal of a request from a second
+# container of the network.
 
 services:
   bifrost:

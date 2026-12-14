@@ -45,8 +45,8 @@ def load_proof():
     The name of the file of the proof has a dash in it, so the module is
     loaded by its path and not by its name.
     """
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "e2e-published.py")
-    spec = importlib.util.spec_from_file_location("e2e_published", path)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "e2e-spool.py")
+    spec = importlib.util.spec_from_file_location("e2e_spool", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

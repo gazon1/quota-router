@@ -25,6 +25,10 @@ on:
   pull_request:
     paths:
       - deploy/bifrost-spike/**
+      - deploy/bifrost-bench/**
+      - deploy/bifrost-rollout/**
+      - deploy/bifrost_proofs/**
+      - docs/fixtures/bifrost/**
       - deploy/bifrost-config.json
       - deploy/bifrost-config.source.yaml
       # The configuration of the gateway is generated: the generator and the
@@ -121,6 +125,19 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        # The proofs of the gateway are HTTPX clients, a Litestar and Uvicorn
+        # double of the provider and AnyIO task groups. The versions are
+        # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
+        # every run of a proof measures the same libraries.
+        #
+        # The environment of the proofs is not on the PATH of the run yet:
+        # the check of the schema of the configuration needs a python with
+        # a pip of its own, and the venv of uv carries none.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
       - name: The pinned upstream source
         # The lock file names a tag and a commit. The checkout is the commit,
         # and the tag of the checkout must be the tag of the lock file: a
@@ -129,20 +146,23 @@ jobs:
         id: upstream
         run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: The dependencies of the proofs
-        # The double of the Controller is a Litestar application and the
-        # proofs talk to it with httpx. The versions are pinned: a proof
-        # that changes with the day is not a proof.
-        run: python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
       - name: The generated configuration matches the schema of Bifrost
+        id: build-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is built: a document the gateway would refuse never
-        # reaches a deployment.
+        # reaches a deployment. The check runs with the python of the
+        # system, which carries a pip of its own, and the module of the
+        # check is the version of the lock file of the proofs.
         run: |
           set -eu
-          python3 -m pip install --quiet jsonschema
+          python3 -m pip install --quiet "jsonschema==4.26.0"
           python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
+      - name: The proofs run in the locked environment
+        # The venv of the proofs is on the PATH of the run from here on: the
+        # check of the schema above ran with the python of the system, and
+        # the proofs below run with the python of the locked environment.
+        run: echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: Build the image
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -164,13 +184,19 @@ jobs:
         # cannot drift apart.
         id: proof
         run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
+      - name: The spool of the image passes the proof
+        # The spool is proved apart from the contract of the gateway: the
+        # durability of the events of the usage is the state of the disk and
+        # not the answer of a request.
+        id: spool
+        run: python deploy/bifrost-spike/e2e-spool.py bifrost-image:ci --report spool-report.json
       - name: The crash matrix of the spool
         # The state machine of the package and the behavior of the artifact
         # are two different things, and only the first one is proven by the
         # tests of the package. The proof kills the gateway of the image at
         # the points where a crash changes what the spool holds.
         id: crash
-        run: python3 deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
+        run: python deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
       - name: The report of the crash matrix
         # The report of the crash matrix is a report of its own: it says
         # what the crash did to the spool, and it is read apart from the
@@ -188,6 +214,60 @@ jobs:
           name: bifrost-e2e-report
           path: e2e-report.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-cancellation-report
+          path: cancellation-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-spool-report
+          path: spool-report.json
+          if-no-files-found: error
+      - name: The deployment overlay of the image passes the proof
+        # The overlay of the deployment is what a deployment runs: the
+        # compose project of the deployment, the published ports on the
+        # loopback of the host, the rollback on the same volume. The proof
+        # of the overlay is a gate of the run and not a script that somebody
+        # runs by hand.
+        #
+        # The image of the proof is the image of this run: the artifact of
+        # the tree under test is the artifact the deployment will run. The
+        # digest that the deployment pins is proved by the publish job,
+        # before a pin is written, so that a digest that does not serve the
+        # overlay of the deployment never reaches the pin.
+        #
+        # The pin of the deployment must name an artifact: a pin without an
+        # image is a deployment without a gateway, and the run says so
+        # before it spends the time of the proof.
+        id: overlay
+        run: |
+          set -eu
+          pinned=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
+          test -n "$pinned"
+          python deploy/bifrost-rollout/overlay-check.py bifrost-image:ci \
+            --report overlay-report.json
+          python deploy/bifrost-spike/compare-report.py overlay-report.json \
+            docs/fixtures/bifrost/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-overlay-report
+          path: overlay-report.json
+          if-no-files-found: error
+      - name: The reports of this run match the committed evidence
+        id: build-reports
+        # The committed fixture must describe the results this run produced.
+        # A stale fixture is a failure, not a proof, and CI never rewrites
+        # it. The comparison is strict: every check of the fixture must be
+        # in the report, a check of the report that the fixture does not
+        # know is an error too, and a report that failed never passes the
+        # comparison.
+        run: |
+          set -eu
+          python deploy/bifrost-spike/compare-report.py e2e-report.json \
+            docs/fixtures/bifrost/e2e-image-summary.json
+          python deploy/bifrost-spike/compare-report.py cancellation-report.json \
+            docs/fixtures/bifrost/cancellation-summary.json
 
   reproducible:
     # The image is a function of its source: two builds of one commit
@@ -250,6 +330,19 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        # The proofs of the gateway are HTTPX clients, a Litestar and Uvicorn
+        # double of the provider and AnyIO task groups. The versions are
+        # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
+        # every run of a proof measures the same libraries.
+        #
+        # The environment of the proofs is not on the PATH of the run yet:
+        # the check of the schema of the configuration needs a python with
+        # a pip of its own, and the venv of uv carries none.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
       - name: The token of this run may open the deployment pin
         # The pin is a pull request, and the token of a run may not open
         # one. The probe asks the repository before anything is published,
@@ -265,20 +358,23 @@ jobs:
         id: upstream
         run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: The dependencies of the proofs
-        # The double of the Controller is a Litestar application and the
-        # proofs talk to it with httpx. The versions are pinned: a proof
-        # that changes with the day is not a proof.
-        run: python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
       - name: The generated configuration matches the schema of Bifrost
+        id: publish-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is published: a document the gateway would refuse
-        # never reaches a registry.
+        # never reaches a registry. The check runs with the python of the
+        # system, which carries a pip of its own, and the module of the
+        # check is the version of the lock file of the proofs.
         run: |
           set -eu
-          python3 -m pip install --quiet jsonschema
+          python3 -m pip install --quiet "jsonschema==4.26.0"
           python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
+      - name: The proofs run in the locked environment
+        # The venv of the proofs is on the PATH of the run from here on: the
+        # check of the schema above ran with the python of the system, and
+        # the proofs below run with the python of the locked environment.
+        run: echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The registry
         # The push needs a credential. Without it the push is anonymous and
         # the registry refuses it.
@@ -376,13 +472,19 @@ jobs:
         # written only after this proof passed for this digest.
         id: proof
         run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
+      - name: The spool of the published digest passes the proof
+        # The spool is proved apart from the contract of the gateway: the
+        # durability of the events of the usage is the state of the disk and
+        # not the answer of a request.
+        id: spool
+        run: python deploy/bifrost-spike/e2e-spool.py "${{ steps.digest.outputs.image }}" --report spool-report.json
       - name: The crash matrix of the spool
         # The crash matrix runs against the published digest, in the same
         # gate that proves every published digest: the gateway is killed at
         # the points where a crash changes what the spool holds, and the
         # state of the spool after the restart is checked.
         id: crash
-        run: python3 deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
+        run: python deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
       - name: The report of the crash matrix
         # The report of the crash matrix is a report of its own: it says what
         # the crash did to the spool, and it is read apart from the report of
@@ -399,6 +501,34 @@ jobs:
         with:
           name: bifrost-published-e2e-report
           path: e2e-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-cancellation-report
+          path: cancellation-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-spool-report
+          path: spool-report.json
+          if-no-files-found: error
+      - name: The deployment overlay of the published digest passes the proof
+        # The overlay of the deployment is proved against the digest that
+        # this run published: the pin of the deployment is written from
+        # this digest, and a digest that does not serve the overlay of the
+        # deployment must not reach the pin. The proof runs before the pin
+        # is written and before the pull request of the pin is opened.
+        id: overlay
+        run: |
+          set -eu
+          python deploy/bifrost-rollout/overlay-check.py "${{ steps.digest.outputs.image }}" \
+            --report overlay-report.json
+          python deploy/bifrost-spike/compare-report.py overlay-report.json \
+            docs/fixtures/bifrost/overlay-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-overlay-report
+          path: overlay-report.json
           if-no-files-found: error
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry

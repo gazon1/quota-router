@@ -13,11 +13,17 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/quota_decision/` | Embedded Go hook and its validation tests |
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
-| `stub.py` | Controller + two-instance upstream double (Litestar); records routing metadata only, never a credential or a prompt, and refuses a usage event it cannot identify |
-| `e2e-published.py` | Proof of the published image: the contract of the gateway end to end |
+| `stub.py` | Controller + two-instance upstream double (Litestar, served by Uvicorn); records routing metadata only |
+| `Dockerfile.stub` | The image of the double; it carries the locked environment of the proofs |
+| `image-check.py` | The readiness of a gateway and its dashboard, read by HTTPX |
+| `stub.py` | Controller + two-instance upstream double (Litestar, served by Uvicorn); records routing metadata only, never a credential or a prompt, and refuses a usage event it cannot identify |
+| `e2e-published.py` | Proof of the published image: the contract of the gateway end to end, the stream, the burst and the shutdown |
+| `e2e-spool.py` | Proof of the spool of the published image: the durability of the events of the usage |
 | `e2e-crash.py` | Proof of the crash matrix of the spool against the image |
 | `harness.py` | The observations, the deadlines and the cleanup of the two proofs |
 | `test_harness.py` | The tests of the harness: every request is bounded in time, every port of a run is a port of that run |
+| `test_stub.py` | The tests of the double: the answers the proofs measure |
+| `test_freshness.py` | The tests of the freshness of the spool and of the cleanup of the proofs |
 | `permission-answer.py` | Reads the answer of the permission probe, and nothing else |
 | `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
 | `check-reproducible.sh` | Two builds of one commit produce the same digest |
@@ -31,7 +37,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
-| `requirements.txt` | The dependencies of the proofs: Litestar, uvicorn and httpx |
+| `../bifrost_proofs/` | The locked environment of the proofs: HTTPX, httpx-sse, Litestar, Uvicorn, AnyIO and pytest |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |
 | `codex-router-hook.config.example.json` | Hook configuration: the managed and the unmanaged provider lists |
@@ -190,6 +196,15 @@ embedded plugin alone. The contract of the delivery is explicit:
   payload, and every other failure is terminal and never reported as
   delivered.
 
+The provider invocation carries the same dispatch identity. The embedded hook
+uses Bifrost's public `schemas.BifrostContextKeyExtraHeaders` extension point
+to set `X-Quota-Request-ID` and `X-Quota-Attempt` on the upstream request. The
+values come from the request state bound before admission, not from either
+incoming header: a caller-supplied value under the same name is replaced. The
+Controller admission and the usage event carry the same pair, with the
+Controller's opaque `attempt_id` linking the admission to the usage row. A
+retry keeps the request id and advances the attempt number.
+
 CommandCode's native Responses stream has a provider-side framing defect for
 the large tool echo of a real Codex CLI request: it truncates an event's JSON
 and starts the next `event:` inside it. The managed streaming route therefore
@@ -234,22 +249,13 @@ The CI job `bifrost-contract` runs the three suites above and adds the pinned
 Codex Router revision the reference patch is written against, so the check
 that the router forwards the decision headers cannot be skipped.
 
-The embedded hook tests run during the image build with:
-
-Run:
-
-The proofs need the dependencies of `requirements.txt`:
-
-```sh
-python3 -m pip install -r deploy/bifrost-spike/requirements.txt
-```
-
 The double of the Controller and of the upstream (`stub.py`) is a Litestar
 application served by uvicorn, the same framework the provider double of the
 end-to-end deployment uses (`deploy/e2e/stub_provider.py`). The proofs talk
 to it and to the gateway with httpx, so the proofs carry no hand written
 HTTP client and no hand written HTTP server. The versions are pinned: a
-proof that changes with the day is not a proof.
+proof that changes with the day is not a proof. The locked environment of the
+proofs carries them all: see "The environment of the proofs" below.
 
 ```sh
 git clone --depth 1 --branch transports/v2.9.0 \
@@ -267,3 +273,20 @@ The embedded hook tests run during the image build with:
 ```sh
 go test ./bifrost-http/quota_decision/
 ```
+
+## The environment of the proofs
+
+The proofs of the gateway are Python: HTTPX clients, a Litestar and Uvicorn
+double of the provider, AnyIO task groups and pytest for the tests. The
+versions of the libraries are locked in `deploy/bifrost_proofs/uv.lock` and
+installed with `uv`, so every run of a proof measures the same libraries:
+
+```sh
+uv sync --frozen --project deploy/bifrost_proofs
+cd deploy/bifrost_proofs && .venv/bin/python -m pytest -q
+```
+
+The shell harnesses of the proofs (`run-spike.sh`, `check-image.sh`,
+`cancel-check.sh`) use the environment of the repository when it is there and
+the Python of the machine otherwise, and they carry no HTTP logic of their
+own: the requests are made by the client of HTTPX.
