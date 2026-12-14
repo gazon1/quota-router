@@ -1,0 +1,33 @@
+# The Python dependencies of the proofs of the Bifrost gateway.
+#
+# The proofs are HTTPX clients, Litestar and Uvicorn applications and AnyIO
+# task groups, and the tests are pytest. The versions are locked in uv.lock
+# and installed with uv, so every run of a proof uses the same environment:
+# `uv sync --frozen`.
+#
+# The project itself is not a package: the proofs are scripts that the
+# repository runs.
+[project]
+name = "quota-router-proofs"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4.6,<5.0",
+    "httpx>=0.27,<1.0",
+    "litestar>=2.16,<3.0",
+    "pytest>=8.0,<10.0",
+    "uvicorn>=0.34,<1.0",
+]
+
+[dependency-groups]
+dev = []
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+# The tests of the proofs live in this package and import the proofs
+# themselves: the path of the package and the path of the repository are
+# on the path of the test run.
+testpaths = ["tests"]
+pythonpath = ["..", "."]

@@ -106,6 +106,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        # The proofs of the gateway are HTTPX clients, a Litestar and Uvicorn
+        # double of the provider and AnyIO task groups. The versions are
+        # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
+        # every run of a proof measures the same libraries.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+          echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The pinned upstream source
         # The lock file names a tag and a commit. The checkout is the commit,
         # and the tag of the checkout must be the tag of the lock file: a
@@ -269,6 +279,16 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        # The proofs of the gateway are HTTPX clients, a Litestar and Uvicorn
+        # double of the provider and AnyIO task groups. The versions are
+        # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
+        # every run of a proof measures the same libraries.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+          echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: The pinned upstream source
         run: |
           set -eu

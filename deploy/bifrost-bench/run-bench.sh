@@ -31,6 +31,20 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
+# The bench is Python: the client of the requests is HTTPX and the
+# libraries of the proofs live in the locked environment of the proofs. The
+# environment of the repository is used when it is there, and the Python of
+# the machine otherwise.
+PYTHON=${PYTHON:-}
+if [ -z "$PYTHON" ]; then
+  if [ -x "$root/deploy/bifrost_proofs/.venv/bin/python" ]; then
+    PYTHON="$root/deploy/bifrost_proofs/.venv/bin/python"
+  else
+    PYTHON=python3
+  fi
+fi
+PROBE="$root/deploy/bifrost_proofs/http_probe.py"
+
 report=${BENCH_REPORT:-docs/fixtures/bifrost/benchmark-report.json}
 work=$(mktemp -d)
 # The date of the run is part of the report: a measurement without a date is
@@ -141,13 +155,7 @@ docker run -d --name bench-litellm \
   "$litellm_image" --config /app/config.yaml >/dev/null
 
 wait_for() {
-  i=0
-  while [ "$i" -lt 90 ]; do
-    if curl -fsS "$1" >/dev/null 2>&1; then return 0; fi
-    i=$((i + 1))
-    sleep 2
-  done
-  return 1
+  "$PYTHON" "$PROBE" wait "$1" --timeout 180
 }
 wait_for "http://127.0.0.1:$bifrost_port/health" || { echo "the bifrost gateway did not become healthy" >&2; exit 1; }
 wait_for "http://127.0.0.1:$litellm_port/health/liveliness" || { echo "the litellm baseline did not become healthy" >&2; exit 1; }
@@ -184,9 +192,9 @@ run_case() {
   if [ "$auth" = "master" ]; then set -- "$@" --api-key "$virtual_key"; fi
   if [ -n "$controller" ]; then set -- "$@" --controller "$controller" --token "$token" --alias "$alias"; fi
   if [ "$stream" = "yes" ]; then set -- "$@" --stream; fi
-  python3 deploy/bifrost-bench/bench.py "$@" >/dev/null
+  "$PYTHON" deploy/bifrost-bench/bench.py "$@" >/dev/null
   runs="$runs $out"
-  echo "$label: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["requests"], "requests", d["ok"], "ok", d["errors"], "errors", d["p95_ms"], "ms p95")' "$out")"
+  echo "$label: $("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["requests"], "requests", d["ok"], "ok", d["errors"], "errors", d["p95_ms"], "ms p95")' "$out")"
 }
 
 # The single-shot cases run before the load: the free tier of the provider
@@ -250,9 +258,9 @@ oom_killed=$(docker inspect bench-bifrost --format '{{.State.OOMKilled}}' 2>/dev
 # The query asks for the whole history of the run: the default limit of the
 # endpoint is smaller than the workload, and a truncated answer would read
 # as fewer accounted attempts than the run made.
-usage=$(curl -fsS -H "authorization: Bearer $token" "http://127.0.0.1:$controller_port/v1/usage?limit=1000" 2>/dev/null || echo '{}')
+usage=$("$PYTHON" "$PROBE" get "http://127.0.0.1:$controller_port/v1/usage?limit=1000" --header "authorization: Bearer $token" 2>/dev/null || echo '{}')
 
-python3 - "$work" "$report" "$bifrost_image" "$litellm_image" "$model" "$graceful_ok" "$usage" "$exit_code" "$oom_killed" "$alias" "$upstream_model" "$api_base" "$config_source" <<'PYEOF'
+"$PYTHON" - "$work" "$report" "$bifrost_image" "$litellm_image" "$model" "$graceful_ok" "$usage" "$exit_code" "$oom_killed" "$alias" "$upstream_model" "$api_base" "$config_source" <<'PYEOF'
 import glob
 import json
 import os

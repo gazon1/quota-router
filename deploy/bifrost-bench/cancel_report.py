@@ -15,6 +15,12 @@ events of the attempt are the events of its decision, and the calls of the
 provider are the calls of the instance of its decision. The requests the
 gateway served at the same time do not belong to the attempt, and they must
 not be counted as if they did.
+
+The module reads the measurements the harness of the run wrote and turns
+them into the report of the proof. The harness is
+deploy/bifrost-bench/cancel_proof.py: it owns the containers of the run and
+the clients of the cancellation, and it hands the measurements of the run
+over as the files the report reads.
 """
 
 import json
@@ -33,6 +39,7 @@ INSTANCE = "a"
 
 
 def load(path):
+    """Read a JSON document of the run, or nothing when it cannot be read."""
     try:
         with open(path) as handle:
             return json.load(handle)
@@ -40,7 +47,7 @@ def load(path):
         return None
 
 
-def case(work, mode):
+def case(work, mode, expected_load=None):
     """The measurements of one case of the harness.
 
     The state of the double is read after the load of the case ended. The
@@ -63,7 +70,9 @@ def case(work, mode):
     state = state or {}
     load_results = load_results or []
     decision = DECISIONS[mode]
-    expected_load = int(os.environ.get("CANCEL_LOAD", "0") or 0)
+    if expected_load is None:
+        expected_load = int(os.environ.get("CANCEL_LOAD", "0") or 0)
+    expected_load = int(expected_load or 0)
     calls = [call for call in (state.get("calls") or [])
              if call.get("instance") == INSTANCE]
     load_calls = [call for call in (state.get("calls") or [])
@@ -256,11 +265,18 @@ def conditions(entry, mode):
     return checks
 
 
-def main():
-    work = os.environ["CANCEL_WORK"]
+def build(work, load_expected, image="", digest="", date="", failures=None):
+    """The document of the report and the conditions that did not hold.
+
+    The document is the report of the proof: the checks of every case of
+    the run and the verdict of the gate. The failures of the harness are
+    the conditions of the run itself: a run that did not measure what it
+    claims to have measured failed, even if the numbers it did measure
+    look right.
+    """
     cases = {
-        "cancelled_before_the_first_event": case(work, "early"),
-        "cancelled_after_the_first_event": case(work, "mid"),
+        "cancelled_before_the_first_event": case(work, "early", load_expected),
+        "cancelled_after_the_first_event": case(work, "mid", load_expected),
     }
     checks = {}
     failed = []
@@ -270,9 +286,12 @@ def main():
         for condition, ok in checks[name].items():
             if not ok:
                 failed.append("%s: %s" % (name, condition))
+    for reason in failures or []:
+        if reason not in failed:
+            failed.append(reason)
     document = {
         "issue": 181,
-        "date": os.environ.get("BENCH_DATE", ""),
+        "date": date,
         "status": "passed" if not failed else "failed",
         "verdict": "GO" if not failed else "NO-GO",
         "failed_conditions": failed,
@@ -288,17 +307,44 @@ def main():
         },
         "gate": "a cancelled request leaves no open upstream request",
         "conditions": checks,
-        "image": os.environ.get("CANCEL_IMAGE", ""),
-        "digest": os.environ.get("CANCEL_DIGEST", ""),
+        "image": image,
+        "digest": digest,
         "upstream": "the upstream double of deploy/bifrost-spike/stub.py with a per-call lifecycle: registered, stream opened, completed or disconnected",
-        "load": os.environ.get("CANCEL_LOAD", ""),
+        "load": str(load_expected),
         "cases": cases,
         "semantics": "the caller leaves in the middle of a stream while named load streams are held at the provider: the provider call of the cancelled request is opened and disconnected, every load call is open at the barrier and then completes, and the attempt is reported once with the outcome CANCELLED",
         "content_policy": "No prompt, provider response, tool payload or credential is stored.",
     }
-    report = os.environ["CANCEL_REPORT"]
+    return document, failed
+
+
+def write_report(work, report, image="", digest="", load_expected="", failures=None):
+    """Write the report of the run and return it with its failed conditions.
+
+    The report of the run is written where the caller of the proof asked
+    for it, and the failed conditions are returned to the caller: the
+    report of a failed proof is written too, because the report is the
+    evidence of the failure.
+    """
+    document, failed = build(work, load_expected, image=image, digest=digest,
+                             date=os.environ.get("BENCH_DATE", ""), failures=failures)
+    directory = os.path.dirname(os.path.abspath(report))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
     with open(report, "w") as handle:
         handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    return document, failed
+
+
+def main():
+    work = os.environ["CANCEL_WORK"]
+    report = os.environ["CANCEL_REPORT"]
+    document, failed = write_report(
+        work, report,
+        image=os.environ.get("CANCEL_IMAGE", ""),
+        digest=os.environ.get("CANCEL_DIGEST", ""),
+        load_expected=os.environ.get("CANCEL_LOAD", ""),
+    )
     print("wrote", report)
     if failed:
         for reason in failed:

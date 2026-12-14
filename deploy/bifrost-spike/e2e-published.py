@@ -18,39 +18,49 @@ contract of the gateway end to end:
 The addresses of the run are the only thing the proof changes in the
 configuration: the document itself is the generated one of the repository, so
 the proof runs the configuration a deployment runs.
+
+The HTTP clients are HTTPX and live as long as the run, the concurrency is
+AnyIO, and the Docker commands are started without a shell. The proof owns
+the containers, the network and the work directory of the run and nothing
+else.
 """
 import argparse
 import json
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
+import traceback
+from typing import Any, Dict, List, Optional, Tuple
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proof_support import (  # noqa: E402
+import anyio
+import httpx
+
+SPIKE = os.path.dirname(os.path.abspath(__file__))
+DEPLOY = os.path.dirname(SPIKE)
+BENCH = os.path.join(DEPLOY, "bifrost-bench")
+REPO = os.path.dirname(DEPLOY)
+sys.path.insert(0, DEPLOY)
+sys.path.insert(0, BENCH)
+
+from bifrost_proofs import client as http_client  # noqa: E402
+from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs.identity import (  # noqa: E402
     admission_identities,
-    http,
-    join_threads,
     provider_calls,
     provider_identities,
-    read_json,
     usage_by_decision,
     usage_events,
     usage_identities,
-    wait_for,
-    wait_for_url,
 )
+from bifrost_proofs.waiting import wait_for  # noqa: E402
 
-CONFIG = os.path.join(REPO, "deploy", "bifrost-config.json")
-STUB = os.path.join(REPO, "deploy", "bifrost-spike", "stub.py")
-STUB_IMAGE = "python:3.12-slim"
+import cancel_client  # noqa: E402
+
+CONFIG = os.path.join(DEPLOY, "bifrost-config.json")
+STUB = os.path.join(SPIKE, "stub.py")
 GATEWAY_SERVICE_PORT = 8080
 STUB_SERVICE_PORT = 8099
 # The virtual key of the gateway is carried by the header Bifrost reads it
@@ -82,6 +92,10 @@ STATUS_CONSUMED_DECISION = 403
 # deadline of the proof of the shutdown, not a sleep: the proof polls the
 # state of the container and never waits for a moment it does not measure.
 SHUTDOWN_GRACE = 60
+# The deadline of a burst of the concurrency proof. A request that does not
+# finish inside it did not finish, and the state of the provider cannot be
+# read as the result of that request.
+BURST_DEADLINE = 180.0
 # The moment of the stream the proof stops the gateway at. The proof runs
 # with different moments, so a shutdown is not proved for one moment of a
 # stream only.
@@ -98,6 +112,15 @@ def provider_call_summary(call):
     return {key: call.get(key) for key in keys if key in call}
 
 
+def read_json(path):
+    """Read a JSON document, or nothing when it cannot be read."""
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
 class Proof:
     def __init__(self, image, report):
         self.image = image
@@ -109,11 +132,13 @@ class Proof:
         self.stub_container = "bifrost-e2e-stub-%s" % suffix
         self.network = "bifrost-e2e-net-%s" % suffix
         self.gateway = ""
+        self.controller = ""
         self.stub_port = 0
         self.network_started = False
         self.stub_started = False
         self.gateway_started = False
         self.cleaned = False
+        self.http: Optional[httpx.AsyncClient] = None
 
     def check(self, name, ok, detail):
         self.checks.append({"check": name, "ok": bool(ok), "detail": detail})
@@ -121,7 +146,7 @@ class Proof:
                                   "ok" if ok else "FAILED", detail), flush=True)
         return bool(ok)
 
-    def cleanup(self):
+    async def cleanup(self):
         if self.cleaned:
             return
         self.cleaned = True
@@ -130,22 +155,18 @@ class Proof:
                               (self.stub_container, self.stub_started)):
             if not started:
                 continue
-            result = subprocess.run(["docker", "rm", "-f", name],
-                                    capture_output=True, text=True, timeout=60)
-            if result.returncode != 0:
-                errors.append("%s: %s" % (name, (result.stderr or result.stdout).strip()[:120]))
-            check = subprocess.run(["docker", "container", "inspect", name],
-                                   capture_output=True, text=True, timeout=30)
-            if check.returncode == 0:
+            result = await docker.run(["docker", "rm", "-f", name], timeout=120)
+            if not result.ok:
+                errors.append("%s: %s" % (name, result.output[:120]))
+            check = await docker.run(["docker", "container", "inspect", name], timeout=60)
+            if check.ok:
                 errors.append("%s is still present" % name)
         if self.network_started:
-            result = subprocess.run(["docker", "network", "rm", self.network],
-                                    capture_output=True, text=True, timeout=60)
-            if result.returncode != 0:
-                errors.append("network: %s" % (result.stderr or result.stdout).strip()[:120])
-            check = subprocess.run(["docker", "network", "inspect", self.network],
-                                   capture_output=True, text=True, timeout=30)
-            if check.returncode == 0:
+            result = await docker.run(["docker", "network", "rm", self.network], timeout=120)
+            if not result.ok:
+                errors.append("network: %s" % result.output[:120])
+            check = await docker.run(["docker", "network", "inspect", self.network], timeout=60)
+            if check.ok:
                 errors.append("the network is still present")
         shutil.rmtree(self.work, ignore_errors=True)
         if os.path.exists(self.work):
@@ -154,31 +175,25 @@ class Proof:
             self.check("gateway: cleanup removed the resources of the run", False,
                        "; ".join(errors))
 
-    def published_port(self, container, container_port):
+    async def published_port(self, container, container_port):
         """The loopback port Docker assigned to a published container port."""
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            result = subprocess.run(["docker", "port", container, "%d/tcp" % container_port],
-                                    capture_output=True, text=True, timeout=15)
+
+        async def published() -> Optional[int]:
+            result = await docker.run(
+                ["docker", "port", container, "%d/tcp" % container_port], timeout=30)
             for line in result.stdout.splitlines():
                 host, _, port = line.strip().rpartition(":")
                 if host in ("127.0.0.1", "::1") and port.isdigit():
                     return int(port)
-            time.sleep(0.2)
-        return 0
+            return None
+
+        ready, value = await wait_for(published, timeout=30, interval=0.2)
+        return int(value) if ready and value else 0
 
     def stub_url(self):
         return "http://127.0.0.1:%d" % self.stub_port
 
-    def refresh_gateway_url(self):
-        """Read the host port Docker assigned after a start or restart."""
-        port = self.published_port(self.container, GATEWAY_SERVICE_PORT)
-        if not port:
-            return False
-        self.gateway = "http://127.0.0.1:%d" % port
-        return True
-
-    def spool_status(self):
+    async def spool_status(self):
         """Read the status of the spool from inside the container.
 
         The spool belongs to the uid of the image, so the runner of the
@@ -186,24 +201,23 @@ class Proof:
         directory: the state of the spool is read the way an operator
         reads it, through the container itself.
         """
-        result = subprocess.run(
+        result = await docker.run(
             ["docker", "exec", self.container, "cat", "/app/data/usage-outbox/status.json"],
-            capture_output=True, text=True)
-        if result.returncode != 0:
+            timeout=60)
+        if not result.ok:
             return {}
         try:
             return json.loads(result.stdout)
         except ValueError:
             return {}
 
-    def spool_events(self):
+    async def spool_events(self):
         """List the pending events of the spool from inside the container."""
-        result = subprocess.run(
+        result = await docker.run(
             ["docker", "exec", self.container, "ls", "/app/data/usage-outbox"],
-            capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError("the spool events cannot be listed: %s" % (
-                (result.stderr or result.stdout).strip()[:200]))
+            timeout=60)
+        if not result.ok:
+            raise RuntimeError("the spool events cannot be listed: %s" % result.output[:200])
         return [name for name in result.stdout.split() if name.startswith("event-")]
 
     def spool_events_on_the_volume(self):
@@ -221,7 +235,7 @@ class Proof:
             raise RuntimeError("the spool volume cannot be read: %s" % error)
         return sorted(name for name in names if name.startswith("event-"))
 
-    def spool_records(self):
+    async def spool_records(self):
         """List the records of the spool from inside the container.
 
         Every kind of record is listed and not only the pending events: a
@@ -229,12 +243,11 @@ class Proof:
         spool too, so the proof of an empty spool is the absence of all of
         them and not the absence of the files of one kind.
         """
-        result = subprocess.run(
+        result = await docker.run(
             ["docker", "exec", self.container, "ls", "/app/data/usage-outbox"],
-            capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError("the spool records cannot be listed: %s" % (
-                (result.stderr or result.stdout).strip()[:200]))
+            timeout=60)
+        if not result.ok:
+            raise RuntimeError("the spool records cannot be listed: %s" % result.output[:200])
         return [name for name in result.stdout.split()
                 if name and not name.startswith("status.json")]
 
@@ -265,7 +278,7 @@ class Proof:
             })
         return events
 
-    def container_started_at(self):
+    async def container_started_at(self):
         """Read the moment the container started, as Docker sees it.
 
         The moment is the proof that the container really restarted: a
@@ -273,14 +286,14 @@ class Proof:
         restarted, and the state of the spool of the previous process is not
         the state of the spool of the new one.
         """
-        result = subprocess.run(
+        result = await docker.run(
             ["docker", "inspect", "--format", "{{.State.StartedAt}}", self.container],
-            capture_output=True, text=True)
-        if result.returncode != 0:
+            timeout=60)
+        if not result.ok:
             return ""
         return result.stdout.strip()
 
-    def restart_gateway(self):
+    async def restart_gateway(self):
         """Restart the container and prove that it really restarted.
 
         The result is the verdict and the evidence: the answer of Docker and
@@ -288,28 +301,31 @@ class Proof:
         a restart, and the proof of the recovery must not go on as if it was
         one.
         """
-        before = self.container_started_at()
-        result = subprocess.run(["docker", "restart", self.container],
-                                capture_output=True, text=True)
-        if result.returncode != 0:
-            return False, "docker restart failed: %s" % result.stderr.strip()[:200]
-        after = self.container_started_at()
+        before = await self.container_started_at()
+        result = await docker.run(["docker", "restart", self.container], timeout=180)
+        if not result.ok:
+            return False, "docker restart failed: %s" % result.output[:200]
+        after = await self.container_started_at()
         if not after:
             return False, "the container did not start again"
         if before and after == before:
             return False, "the container did not start again"
         return True, after
 
-    def wait_for_spool(self, after=None):
+    async def wait_for_spool(self, after=None):
         """Wait for the state of the spool and return it.
 
         The state is written by the background cycle of the spool, so the
         proof waits for a state that was written after the moment it cares
         about: the state of the previous process is not the state of the
         spool of the new one.
+
+        A wait that ran out of time is a failure of the proof and not the
+        last state that was read before the deadline: a stale state is not
+        a healthy spool.
         """
-        def fresh_status():
-            value = self.spool_status()
+        async def fresh_status():
+            value = await self.spool_status()
             if not value:
                 return {}
             if after is None:
@@ -319,10 +335,10 @@ class Proof:
                 return {}
             return value
 
-        ready, spool = wait_for(fresh_status, timeout=60, interval=1)
+        ready, spool = await wait_for(fresh_status, timeout=60, interval=1)
         if ready:
             return spool
-        return self.spool_status()
+        return {}
 
     def spool_status_on_volume(self):
         """Read the status file while the gateway container is stopped."""
@@ -363,7 +379,7 @@ class Proof:
             json.dump(document, handle, indent=2)
         return document
 
-    def run(self):
+    async def run(self):
         document = self.config()
 
         # The generated configuration is the one of the deployment: the proof
@@ -382,27 +398,30 @@ class Proof:
                    all(instance["network_config"]["max_retries"] == 0
                        for instance in document["providers"].values()), "max_retries=0")
 
-        network = subprocess.run(["docker", "network", "create", self.network],
-                                 capture_output=True, text=True, timeout=30)
-        if network.returncode != 0:
-            self.check("stub: the network starts", False, network.stderr.strip()[:200])
+        built = await docker.build_stub_image()
+        if not built.ok:
+            self.check("stub: the controller double starts", False, built.output[:200])
+            return False
+        network = await docker.run(["docker", "network", "create", self.network], timeout=60)
+        if not network.ok:
+            self.check("stub: the network starts", False, network.output[:200])
             return False
         self.network_started = True
-        stub = subprocess.run([
+        stub = await docker.run([
             "docker", "run", "-d", "--name", self.stub_container,
             "--network", self.network, "--network-alias", "stub",
             "-p", "127.0.0.1::%d" % STUB_SERVICE_PORT,
             "-e", "STUB_PORT=%d" % STUB_SERVICE_PORT,
             "-e", "STUB_HOST=0.0.0.0",
             "-v", "%s:/app/stub.py:ro" % STUB,
-            STUB_IMAGE, "python3", "/app/stub.py",
-        ], capture_output=True, text=True, timeout=120)
-        if stub.returncode != 0:
-            self.check("stub: the controller double starts", False, stub.stderr.strip()[:200])
+            docker.STUB_IMAGE,
+        ], timeout=180)
+        if not stub.ok:
+            self.check("stub: the controller double starts", False, stub.output[:200])
             return False
         self.stub_started = True
-        self.stub_port = self.published_port(self.stub_container, STUB_SERVICE_PORT)
-        if not self.stub_port or not wait_for_url(self.stub_url() + "/state"):
+        self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
+        if not self.stub_port or not await self.wait_for_url(self.stub_url() + "/state"):
             self.check("stub: the controller double answers", False, "no answer")
             return False
         # The gateway and the proof read the same double through the network
@@ -420,7 +439,7 @@ class Proof:
         # would measure the permissions of the host instead of the gateway.
         os.chmod(self.work, 0o777)
 
-        run = subprocess.run([
+        run_result = await docker.run([
             "docker", "run", "-d", "--name", self.container,
             "--network", self.network,
             "-p", "127.0.0.1::%d" % GATEWAY_SERVICE_PORT,
@@ -430,49 +449,60 @@ class Proof:
             "-e", "COMMANDCODE_API_KEY_A=stub-key",
             "-v", "%s:/app/data" % self.work,
             self.image,
-        ], capture_output=True, text=True, timeout=120)
-        if run.returncode != 0:
-            self.check("gateway: the container starts", False, run.stderr.strip()[:200])
+        ], timeout=180)
+        if not run_result.ok:
+            self.check("gateway: the container starts", False, run_result.output[:200])
             return False
         self.gateway_started = True
         os.chmod(self.work, 0o777)
 
-        if not self.refresh_gateway_url():
+        port = await self.published_port(self.container, GATEWAY_SERVICE_PORT)
+        if not port:
             self.check("gateway: Docker publishes a loopback port", False, "no port")
             return False
-        gateway = self.gateway
-        healthy = wait_for_url(gateway + "/health")
-        self.check("gateway: the health check answers", healthy, gateway + "/health")
+        self.gateway = "http://127.0.0.1:%d" % port
+        healthy = await self.wait_for_url(self.gateway + "/health")
+        self.check("gateway: the health check answers", healthy, self.gateway + "/health")
         if not healthy:
-            logs = subprocess.run(["docker", "logs", "--tail", "40", self.container],
-                                  capture_output=True, text=True).stdout
-            self.check("gateway: the logs", False, logs.strip()[-400:])
+            logs = await docker.run(["docker", "logs", "--tail", "40", self.container],
+                                     timeout=60)
+            self.check("gateway: the logs", False, logs.stdout.strip()[-400:])
             return False
 
-        status, _ = http("POST", gateway + "/v1/chat/completions", {
-            "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
-        })
-        self.check("gateway: a caller without the key is refused", status == 401, "status %d" % status)
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8})
+        self.check("gateway: a caller without the key is refused",
+                   response.status_code == 401, "status %d" % response.status_code)
 
-        http("POST", self.stub_url() + "/reset", {})
-        status, _ = http("POST", gateway + "/v1/chat/completions", {
-            "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
-        }, {"x-bf-vk": VIRTUAL_KEY})
-        state = json.loads(http("GET", self.stub_url() + "/state")[1])
-        self.check("gateway: a request without a decision is refused", status != 200, "status %d" % status)
-        self.check("gateway: a request without a decision calls no provider", len(state["calls"]) == 0,
-                   "%d provider calls" % len(state["calls"]))
+        await self.reset_stub()
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8},
+                                        headers={"x-bf-vk": VIRTUAL_KEY})
+        state = await self.stub_state()
+        self.check("gateway: a request without a decision is refused",
+                   response.status_code != 200, "status %d" % response.status_code)
+        self.check("gateway: a request without a decision calls no provider",
+                   len(state["calls"]) == 0, "%d provider calls" % len(state["calls"]))
 
-        http("POST", self.stub_url() + "/reset", {})
-        status, _ = http("POST", gateway + "/v1/chat/completions", {
-            "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
-        }, {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": DECISION, "x-qr-sid": SESSION})
-        state = json.loads(http("GET", self.stub_url() + "/state")[1])
-        self.check("gateway: a request with a decision is served", status == 200, "status %d" % status)
+        await self.reset_stub()
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8},
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": DECISION,
+                                                 "x-qr-sid": SESSION})
+        state = await self.stub_state()
+        self.check("gateway: a request with a decision is served",
+                   response.status_code == 200, "status %d" % response.status_code)
         self.check("gateway: the request reached the provider", len(state["calls"]) == 1,
                    "%d provider calls" % len(state["calls"]))
 
-        usage = self.wait_for_usage(1, timeout=30, decision=DECISION)
+        usage = await self.wait_for_usage(1, timeout=30, decision=DECISION)
         self.check("controller: the usage event arrives", len(usage) == 1,
                    "%d usage events" % len(usage))
         if usage:
@@ -495,15 +525,20 @@ class Proof:
         # request carries a forged header, and the gateway replaces it with
         # the identity of the dispatch before the Controller and the provider
         # observe the request.
-        self.reset_stub()
-        status, _ = http("POST", gateway + "/v1/chat/completions", {
-            "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
-        }, {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": "dec-mspoof", "x-qr-sid": "sess-mspoof",
-            "x-quota-request-id": "caller-chosen", "x-quota-attempt": "99"})
-        self.check("identity: the request with a forged identity is served", status == 200,
-                   "status %d" % status)
-        forged_usage = self.wait_for_usage(1, decision="dec-mspoof")
-        forged_state = self.stub_state()
+        await self.reset_stub()
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8},
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": "dec-mspoof",
+                                                 "x-qr-sid": "sess-mspoof",
+                                                 "x-quota-request-id": "caller-chosen",
+                                                 "x-quota-attempt": "99"})
+        self.check("identity: the request with a forged identity is served",
+                   response.status_code == 200, "status %d" % response.status_code)
+        forged_usage = await self.wait_for_usage(1, decision="dec-mspoof")
+        forged_state = await self.stub_state()
         forged_call = (provider_calls(forged_state) or [{}])[0]
         forged_event = forged_usage[0] if forged_usage else {}
         forged_identity = (forged_event.get("request_id"), str(forged_event.get("attempt")))
@@ -521,69 +556,82 @@ class Proof:
         # The state of the spool is written by the background cycle of the
         # spool, so the proof waits for the state instead of reading a file
         # that is not written yet.
-        spool = self.wait_for_spool()
+        spool = await self.wait_for_spool()
         self.check_spool("", spool)
 
         # The restart is part of the proof: the container must really start
         # again, and the state of the spool after the restart must be the
         # state of the new process.
-        previous_spool_update = self.spool_status().get("updated_at_unix")
+        previous_spool_update = (await self.spool_status()).get("updated_at_unix")
         if not isinstance(previous_spool_update, int):
             self.check("spool: the status before the restart has a timestamp", False,
                        "%r" % previous_spool_update)
             return False
-        restarted, detail = self.restart_gateway()
+        restarted, detail = await self.restart_gateway()
         self.check("gateway: the container really restarts", restarted, detail)
-        if not restarted or not self.refresh_gateway_url():
+        if not restarted:
             return False
-        gateway = self.gateway
-        healthy = wait_for_url(gateway + "/health")
+        port = await self.published_port(self.container, GATEWAY_SERVICE_PORT)
+        if not port:
+            return False
+        self.gateway = "http://127.0.0.1:%d" % port
+        healthy = await self.wait_for_url(self.gateway + "/health")
         self.check("gateway: the gateway answers after the restart", healthy, "health after the restart")
         # The state of the spool after the restart is the state of the new
         # process: the file of the previous process is not evidence of
         # anything.
-        spool = self.wait_for_spool(after=previous_spool_update)
+        spool = await self.wait_for_spool(after=previous_spool_update)
         self.check_spool(" after the restart", spool)
 
         # The durable part of the accounting: the Controller refuses the
         # usage, the event stays in the spool on the volume, the gateway
         # restarts, and the event is delivered exactly once when the
         # Controller answers again.
-        http("POST", self.stub_url() + "/reset", {})
-        http("POST", self.stub_url() + "/control", {"usage_status": 503})
-        status, _ = http("POST", gateway + "/v1/chat/completions", {
-            "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
-        }, {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": "dec-m1", "x-qr-sid": "sess-m1"})
-        state = json.loads(http("GET", self.stub_url() + "/state")[1])
-        self.check("spool: the request of the recovery was served", status == 200, "status %d" % status)
+        await self.reset_stub()
+        await self.http.post(self.stub_url() + "/control", json={"usage_status": 503})
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8},
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": "dec-m1",
+                                                 "x-qr-sid": "sess-m1"})
+        state = await self.stub_state()
+        self.check("spool: the request of the recovery was served",
+                   response.status_code == 200, "status %d" % response.status_code)
         self.check("controller: the refused usage was not recorded", len(state["usage"]) == 0,
                    "%d usage events" % len(state["usage"]))
-        events = self.spool_events()
+        events = await self.spool_events()
         self.check("spool: the undelivered event is on the volume", len(events) == 1,
                    "%d event files" % len(events))
-        records = self.spool_records()
+        records = await self.spool_records()
         self.check("spool: the spool holds the event and nothing else",
                    len(records) == 1 and records[0].startswith("event-"),
                    ", ".join(records))
 
-        previous_spool_update = self.spool_status().get("updated_at_unix")
+        previous_spool_update = (await self.spool_status()).get("updated_at_unix")
         if not isinstance(previous_spool_update, int):
             self.check("spool: the status before the second restart has a timestamp", False,
                        "%r" % previous_spool_update)
             return False
-        restarted, detail = self.restart_gateway()
-        self.check("gateway: the container really restarts with an undelivered event", restarted, detail)
-        if not restarted or not self.refresh_gateway_url():
+        restarted, detail = await self.restart_gateway()
+        self.check("gateway: the container really restarts with an undelivered event",
+                   restarted, detail)
+        if not restarted:
             return False
-        gateway = self.gateway
-        healthy = wait_for_url(gateway + "/health")
-        self.check("gateway: the gateway restarts with an undelivered event", healthy, "health after the restart")
-        spool = self.wait_for_spool(after=previous_spool_update)
+        port = await self.published_port(self.container, GATEWAY_SERVICE_PORT)
+        if not port:
+            return False
+        self.gateway = "http://127.0.0.1:%d" % port
+        healthy = await self.wait_for_url(self.gateway + "/health")
+        self.check("gateway: the gateway restarts with an undelivered event", healthy,
+                   "health after the restart")
+        spool = await self.wait_for_spool(after=previous_spool_update)
         self.check("spool: the event waits for the delivery after the restart",
                    spool.get("pending") == 1, "pending %r" % spool.get("pending"))
-        http("POST", self.stub_url() + "/control", {"usage_status": 0})
+        await self.http.post(self.stub_url() + "/control", json={"usage_status": 0})
 
-        delivered = self.wait_for_usage(1, timeout=120, decision="dec-m1")
+        delivered = await self.wait_for_usage(1, timeout=120, decision="dec-m1")
         self.check("controller: the event of the restart is delivered", len(delivered) == 1,
                    "%d usage events" % len(delivered))
         if delivered:
@@ -596,67 +644,77 @@ class Proof:
             # of a reservation of a previous process.
             self.check("controller: the event is not ambiguous", event.get("outcome") != "AMBIGUOUS",
                        "outcome %r" % event.get("outcome"))
-        records = self.spool_records()
+        records = await self.spool_records()
         self.check("spool: the spool holds no record after the delivery", not records,
                    ", ".join(records))
-        spool = self.wait_for_spool(after=previous_spool_update)
+        spool = await self.wait_for_spool(after=previous_spool_update)
         self.check_spool(" after the delivery", spool)
 
         # The properties of the image that the deployment depends on: the
         # answer arrives event by event, a burst of requests keeps its own
         # identity and a stop of the gateway keeps the events of the volume.
-        self.case_streaming()
-        self.case_concurrency()
-        self.case_shutdown()
+        await self.case_streaming()
+        await self.case_concurrency()
+        await self.case_shutdown()
 
         return all(entry["ok"] for entry in self.checks)
 
+    async def wait_for_url(self, url, timeout=60):
+        """Wait for an endpoint that answers with a success status."""
+
+        async def reachable() -> bool:
+            try:
+                response = await self.http.get(url, timeout=5.0)
+            except httpx.HTTPError:
+                return False
+            return response.status_code == 200
+
+        ready, _value = await wait_for(reachable, timeout=timeout, interval=1.0)
+        return ready
+
     # The state of the upstream double: the calls it got, the decisions it
     # consumed, the attempts it admitted and the usage events it recorded.
-    def stub_state(self):
-        status, body = http("GET", self.stub_url() + "/state")
-        if status != 200:
+    async def stub_state(self):
+        response = await self.http.get(self.stub_url() + "/state")
+        if response.status_code != 200:
             return {}
         try:
-            return json.loads(body)
+            return response.json()
         except ValueError:
             return {}
 
-    def reset_stub(self):
-        status, body = http("POST", self.stub_url() + "/reset", {})
-        if status != 200:
+    async def reset_stub(self):
+        response = await self.http.post(self.stub_url() + "/reset", json={})
+        if response.status_code != 200:
             raise RuntimeError("the upstream double did not reset: status %d %s" % (
-                status, body.decode("utf-8", "replace")[:200]))
+                response.status_code, response.text[:200]))
 
-    def stub_behavior(self, mode):
-        """Hold the streams of the provider at the barrier, or let them go."""
-        return self.stub_behavior_after(mode, 1)
-
-    def stub_behavior_after(self, mode, after):
+    async def stub_behavior_after(self, mode, after):
         """Hold the streams of the provider at the barrier, or let them go.
 
         The barrier waits after the event the proof names: a proof that
         stops the gateway in the middle of a stream holds it at the moment
         it needs.
         """
-        status, _ = http("POST", self.stub_url() + "/control",
-                         {"instance": "a", "mode": mode, "after": after})
-        return status == 200
+        response = await self.http.post(self.stub_url() + "/control",
+                                        json={"instance": "a", "mode": mode, "after": after})
+        return response.status_code == 200
 
-    def stub_release(self):
+    async def stub_release(self):
         """Release the streams that wait at the barrier of the provider."""
-        status, _ = http("POST", self.stub_url() + "/release", {})
-        if status != 200:
-            raise RuntimeError("the upstream barrier did not release: status %d" % status)
+        response = await self.http.post(self.stub_url() + "/release", json={})
+        if response.status_code != 200:
+            raise RuntimeError("the upstream barrier did not release: status %d"
+                               % response.status_code)
 
-    def container_state(self):
+    async def container_state(self):
         """The state of the container of the gateway, as Docker sees it."""
-        result = subprocess.run(
+        result = await docker.run(
             ["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}",
-             self.container], capture_output=True, text=True)
+             self.container], timeout=60)
         return result.stdout.strip()
 
-    def wait_for_state(self, predicate, timeout, label):
+    async def wait_for_state(self, predicate, timeout, label):
         """Wait for the state of the container and report what it was.
 
         The wait is bounded and it prints the state it saw, so the report of
@@ -665,62 +723,57 @@ class Proof:
         """
         seen = ""
 
-        def poll():
+        async def poll():
             nonlocal seen
-            state = self.container_state()
+            state = await self.container_state()
             if state != seen:
                 print("%s %s: %s" % (time.strftime("%H:%M:%S"), label, state), flush=True)
                 seen = state
             return state if predicate(state) else ""
 
-        ready, state = wait_for(poll, timeout=timeout, interval=0.5)
+        ready, state = await wait_for(poll, timeout=timeout, interval=0.5)
         return ready, state or seen
 
-    def wait_for_usage(self, count, timeout=90, decision=""):
+    async def wait_for_usage(self, count, timeout=90, decision=""):
         """Wait until the upstream double holds the usage events of a request."""
-        def matching():
-            events = self.stub_state().get("usage") or []
+
+        async def matching():
+            events = (await self.stub_state()).get("usage") or []
             if decision:
                 events = [event for event in events if event.get("decision_id") == decision]
             return events if len(events) >= count else []
 
-        ready, events = wait_for(matching, timeout=timeout, interval=1)
+        ready, events = await wait_for(matching, timeout=timeout, interval=1)
         return events
 
-    def stream_request(self, decision, session, model=MODEL, progress=None):
+    async def stream_request(self, decision, session, model=MODEL, progress=None):
         """Read one streaming answer of the gateway, event by event.
 
-        The answer is read with the parser of the standard library, one byte
-        at a time, so the moment of every event is the moment it reached the
-        client and not the moment the whole body was there.
+        The answer is read with the transport of HTTPX: the status line, the
+        headers and the chunked encoding are decoded by the library. The
+        only framing the proof does itself is the framing of the events of
+        the stream, because that is what the proof measures.
         """
         payload = {"model": model, "messages": [{"role": "user", "content": "ping"}],
                    "stream": True, "max_tokens": 16}
-        request = urllib.request.Request(self.gateway + "/v1/chat/completions",
-                                         data=json.dumps(payload).encode(), method="POST")
-        request.add_header("Content-Type", "application/json")
-        request.add_header("x-bf-vk", VIRTUAL_KEY)
-        request.add_header("x-qr-did", decision)
-        request.add_header("x-qr-sid", session)
+        headers = {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session}
         started = time.monotonic()
         moments = []
         terminal = False
-        body = b""
-        with urllib.request.urlopen(request, timeout=120) as response:
-            status = response.status
-            while True:
-                piece = response.read(1)
-                if not piece:
-                    break
-                body += piece
-                while b"\n\n" in body:
-                    frame, body = body.split(b"\n\n", 1)
-                    data = frame.strip()
-                    if not data.startswith(b"data:"):
-                        continue
-                    data = data[len("data:"):].strip()
-                    if data == b"[DONE]":
+        status = 0
+        async with self.http.stream("POST", self.gateway + "/v1/chat/completions",
+                                    json=payload, headers=headers,
+                                    timeout=http_client.timeouts(read=120.0)) as response:
+            status = response.status_code
+            buffer = b""
+            async for piece in response.aiter_bytes():
+                buffer += piece
+                frames, buffer = cancel_client.take_frames(buffer)
+                for frame in frames:
+                    if cancel_client.is_terminal(frame):
                         terminal = True
+                        continue
+                    if cancel_client.frame_payload(frame) is None:
                         continue
                     moments.append(round((time.monotonic() - started) * 1000, 1))
                     if progress is not None and len(moments) == 1:
@@ -736,71 +789,61 @@ class Proof:
             "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
         }
 
-    def stream_and_record(self, decision, session, sink):
+    async def stream_and_record(self, decision, session, sink):
         """One request of a burst, and what it ended up with."""
         try:
-            sink[(decision, session)] = self.stream_request(decision, session)
+            sink[(decision, session)] = await self.stream_request(decision, session)
         except Exception as error:  # noqa: BLE001 - the report records the failure
             sink[(decision, session)] = {"status": 0, "events": 0, "terminal_event": False,
                                          "error": "%s: %s" % (type(error).__name__, error)}
 
-    def stream_and_record_progress(self, decision, session, sink, progress):
+    async def stream_and_record_progress(self, decision, session, sink, progress):
         """One streaming request whose first event the proof waits for."""
         try:
-            sink[(decision, session)] = self.stream_request(decision, session, progress=progress)
+            sink[(decision, session)] = await self.stream_request(decision, session,
+                                                                  progress=progress)
         except Exception as error:  # noqa: BLE001 - the report records the failure
             sink[(decision, session)] = {"status": 0, "events": 0, "terminal_event": False,
                                          "error": "%s: %s" % (type(error).__name__, error)}
 
-    def cancel_request(self, decision, session, sink):
+    async def cancel_request(self, decision, session, sink):
         """One request of a burst that goes away in the middle of its stream.
 
         The client of the cancellation is the one of the bench: the proof
         does not write a second cancellation harness.
         """
-        command = [sys.executable, os.path.join(REPO, "deploy", "bifrost-bench", "cancel-client.py"),
-                   self.gateway + "/v1/chat/completions", decision, session, "mid", MODEL]
-        # The client of the cancellation authenticates itself the way a
-        # client of the deployment does: a gateway that refuses a caller
-        # without the virtual key never reaches the provider, and the proof
-        # would measure a refusal instead of a cancellation.
         try:
-            result = subprocess.run(command, capture_output=True, text=True,
-                                    env=dict(os.environ, BIFROST_VIRTUAL_KEY=VIRTUAL_KEY),
-                                    timeout=60)
-        except subprocess.TimeoutExpired as error:
+            measurement = await cancel_client.run(
+                self.gateway + "/v1/chat/completions", decision, session, "mid", MODEL,
+                client=self.http, virtual_key=VIRTUAL_KEY)
+            sink[(decision, session)] = measurement
+        except Exception as error:  # noqa: BLE001 - the report records the failure
             sink[(decision, session)] = {"status": 0, "events": 0,
-                                         "error": "the cancellation client timed out: %s" % error}
-            return
-        if result.returncode != 0:
-            sink[(decision, session)] = {"status": 0, "events": 0,
-                                         "error": result.stderr.strip()[:200]}
-            return
-        try:
-            sink[(decision, session)] = json.loads(result.stdout)
-        except ValueError:
-            sink[(decision, session)] = {"status": 0, "error": result.stderr.strip()[:200]}
+                                         "error": "%s: %s" % (type(error).__name__, error)}
 
-    def request_and_record(self, decision, session, sink):
+    async def request_and_record(self, decision, session, sink):
         """One request of a burst that is not allowed to reach a provider."""
-        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
-        status, _ = http("POST", self.gateway + "/v1/chat/completions", payload,
-                         {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session})
+        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
+                   "max_tokens": 8}
+        response = await self.http.post(self.gateway + "/v1/chat/completions", json=payload,
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": decision,
+                                                 "x-qr-sid": session})
         # The answer of a negative case is kept apart from the answer of the
         # request of the burst that carries the same decision: a consumed
         # decision is refused, and the request that used it first was
         # served.
-        sink[("refused", decision, session)] = {"status": status}
+        sink[("refused", decision, session)] = {"status": response.status_code}
 
-    def case_streaming(self):
+    async def case_streaming(self):
         """The answer of the gateway reaches the client event by event.
 
         The upstream double produces its events over two seconds, so a body
         that arrives at once and a body that arrives event by event are not
         the same thing, and the proof tells them apart.
         """
-        self.reset_stub()
-        result = self.stream_request("dec-mstream", "sess-mstream")
+        await self.reset_stub()
+        result = await self.stream_request("dec-mstream", "sess-mstream")
         gap = None
         if result["first_event_ms"] is not None and result["last_event_ms"] is not None:
             gap = result["last_event_ms"] - result["first_event_ms"]
@@ -814,7 +857,7 @@ class Proof:
                    gap is not None and gap > 500,
                    "%s ms between the first and the last event" % gap)
 
-    def case_concurrency(self):
+    async def case_concurrency(self):
         """A burst of concurrent managed requests keeps its own identity.
 
         Every request of the burst carries a decision of its own, and every
@@ -826,7 +869,7 @@ class Proof:
         positive and a negative request at the same time, so no request of
         the proof can take a decision away from another one.
         """
-        self.reset_stub()
+        await self.reset_stub()
         rounds = []
         for round_no in range(ROUNDS):
             names = []
@@ -843,34 +886,29 @@ class Proof:
 
         cancelled = []
         answers = {}
-        hung = []
+        hung = 0
         for round_no, names in enumerate(rounds):
             sink = {}
-            threads = []
-            for index, (decision, session) in enumerate(names):
-                if round_no == ROUNDS - 1 and index == CONCURRENCY - 1:
-                    # The last request of the last round goes away in the
-                    # middle of its stream: the cancellation of one request
-                    # must not touch the others of the burst.
-                    cancelled.append((decision, session))
-                    worker = threading.Thread(target=self.cancel_request,
-                                              args=(decision, session, sink))
-                    worker.daemon = True
-                    threads.append(worker)
-                    continue
-                worker = threading.Thread(target=self.stream_and_record,
-                                          args=(decision, session, sink))
-                worker.daemon = True
-                threads.append(worker)
-            for thread in threads:
-                thread.start()
-            # A thread that is still running when the deadline passes did
-            # not finish its request, and the state of the provider cannot
-            # be read as the result of that request.
-            hung.extend(join_threads(threads, 180))
+            try:
+                with anyio.fail_after(BURST_DEADLINE):
+                    async with anyio.create_task_group() as group:
+                        for index, (decision, session) in enumerate(names):
+                            if round_no == ROUNDS - 1 and index == CONCURRENCY - 1:
+                                # The last request of the last round goes away in the
+                                # middle of its stream: the cancellation of one request
+                                # must not touch the others of the burst.
+                                cancelled.append((decision, session))
+                                group.start_soon(self.cancel_request, decision, session, sink)
+                                continue
+                            group.start_soon(self.stream_and_record, decision, session, sink)
+            except TimeoutError:
+                # A request of the burst did not finish inside the deadline
+                # of the burst: the state of the provider cannot be read as
+                # the result of that request.
+                hung = 1
             answers.update(sink)
         self.check("concurrency: every request of the burst finished", not hung,
-                   "%d requests did not finish" % len(hung))
+                   "%d requests did not finish" % hung)
         if hung:
             raise RuntimeError("the concurrency burst has a worker that did not finish")
 
@@ -878,8 +916,8 @@ class Proof:
         # The usage events of a burst arrive after the requests that caused
         # them: the proof waits for them instead of reading the state of a
         # moment that is too early.
-        self.wait_for_usage(expected)
-        state = self.stub_state()
+        await self.wait_for_usage(expected)
+        state = await self.stub_state()
         calls = provider_calls(state)
         usage = usage_events(state)
         admits = state.get("admits") or []
@@ -1017,21 +1055,21 @@ class Proof:
         # burst, with a decision of its own, and every one of them is
         # measured on the state of the provider before and after it.
         consumed_decision, consumed_session = rounds[0][0]
-        self.negative_case("a foreign decision", "dec-foreign", "sess-foreign",
-                           STATUS_UNKNOWN_DECISION)
-        self.negative_case("an already consumed decision", consumed_decision, consumed_session,
-                           STATUS_CONSUMED_DECISION)
+        await self.negative_case("a foreign decision", "dec-foreign", "sess-foreign",
+                                  STATUS_UNKNOWN_DECISION)
+        await self.negative_case("an already consumed decision", consumed_decision, consumed_session,
+                                  STATUS_CONSUMED_DECISION)
         # The decision of the mismatched case is a real decision of the
         # Controller: the proof reads it for its own session before it
         # reuses it with a foreign one.
-        status, _ = http("GET", "%s/v1/alias/decisions/%s?session_id=%s" %
-                         (self.controller, MISMATCH_DECISION, MISMATCH_SESSION))
+        response = await self.http.get("%s/v1/alias/decisions/%s" % (self.controller, MISMATCH_DECISION),
+                                       params={"session_id": MISMATCH_SESSION})
         self.check("concurrency: the decision of the mismatched case is a decision of the Controller",
-                   status == 200, "status %d" % status)
-        self.negative_case("a decision of another session", MISMATCH_DECISION,
-                           "sess-another-session", STATUS_UNKNOWN_DECISION)
+                   response.status_code == 200, "status %d" % response.status_code)
+        await self.negative_case("a decision of another session", MISMATCH_DECISION,
+                                  "sess-another-session", STATUS_UNKNOWN_DECISION)
 
-    def negative_case(self, name, decision, session, expected):
+    async def negative_case(self, name, decision, session, expected):
         """One negative case of the burst, measured on its own.
 
         The case runs after the burst, so no request of the burst shares its
@@ -1043,24 +1081,33 @@ class Proof:
         the request: a refusal that reached a provider or that left a usage
         event behind is not a refusal of the contract.
         """
-        before = self.stub_state()
+        before = await self.stub_state()
         calls_before = set(provider_identities(before))
         usage_before = set(usage_identities(usage_events(before)))
-        status, _ = http("POST", self.gateway + "/v1/chat/completions",
-                         {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
-                          "max_tokens": 8},
-                         {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session})
-        after = self.stub_state()
+        response = await self.http.post(self.gateway + "/v1/chat/completions",
+                                        json={"model": MODEL,
+                                              "messages": [{"role": "user", "content": "ping"}],
+                                              "max_tokens": 8},
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": decision,
+                                                 "x-qr-sid": session})
+        after = await self.stub_state()
         calls_after = set(provider_identities(after))
         usage_after = set(usage_identities(usage_events(after)))
-        self.check("concurrency: %s is refused" % name, status == expected,
-                   "status %d" % status)
+        self.check("concurrency: %s is refused" % name,
+                   response.status_code == expected, "status %d" % response.status_code)
         self.check("concurrency: %s calls no provider" % name, calls_after == calls_before,
                    "%s" % sorted(calls_after - calls_before))
         self.check("concurrency: %s leaves no usage event" % name, usage_after == usage_before,
                    "%s" % sorted(usage_after - usage_before))
 
-    def case_shutdown(self):
+    async def stop_gateway(self, stop_result):
+        """Stop the gateway of the run and collect the answer of Docker."""
+        stop_result["result"] = await docker.run(
+            ["docker", "stop", "--timeout", str(SHUTDOWN_GRACE), self.container],
+            timeout=SHUTDOWN_GRACE + 60)
+
+    async def case_shutdown(self):
         """The gateway stops inside the grace period and keeps the events.
 
         The Controller refuses the usage of this round, so the events of the
@@ -1073,13 +1120,16 @@ class Proof:
         on its own, so a gateway that drains the stream it owns can finish
         it, and the proof tells the two ways of ending apart.
         """
-        self.reset_stub()
-        http("POST", self.stub_url() + "/control", {"usage_status": 503})
-        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
-        status, _ = http("POST", self.gateway + "/v1/chat/completions", payload,
-                         {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": "dec-mstop", "x-qr-sid": "sess-mstop"})
-        self.check("shutdown: the request before the stop is served", status == 200,
-                   "status %d" % status)
+        await self.reset_stub()
+        await self.http.post(self.stub_url() + "/control", json={"usage_status": 503})
+        payload = {"model": MODEL, "messages": [{"role": "user", "content": "ping"}],
+                   "max_tokens": 8}
+        response = await self.http.post(self.gateway + "/v1/chat/completions", json=payload,
+                                        headers={"x-bf-vk": VIRTUAL_KEY,
+                                                 "x-qr-did": "dec-mstop",
+                                                 "x-qr-sid": "sess-mstop"})
+        self.check("shutdown: the request before the stop is served",
+                   response.status_code == 200, "status %d" % response.status_code)
 
         # The identity of the events that are on the volume before the
         # stop: the recovery has to deliver exactly these events, once
@@ -1090,76 +1140,64 @@ class Proof:
 
         sink = {}
         progress = {}
-        thread = threading.Thread(target=self.stream_and_record_progress,
-                                  args=("dec-mstopstream", "sess-mstopstream", sink, progress))
-        thread.daemon = True
+        stop_result = {}
         # The upstream holds the stream at a barrier: the stream cannot end
         # before the proof releases it, so it is open when the container is
         # stopped.
-        self.stub_behavior_after("hold", SHUTDOWN_HOLD_AFTER)
-        thread.start()
-        first, _value = wait_for(lambda: progress.get("first_event_ms"), timeout=60, interval=0.2)
-        self.check("shutdown: the first event of the stream reaches the client",
-                   bool(first),
-                   "first event %s ms" % progress.get("first_event_ms"))
-        held, _value = wait_for(lambda: (self.stub_state().get("held") or 0) >= 1, timeout=60)
-        state = self.stub_state()
-        open_at_barrier = [call for call in provider_calls(state) if call.get("stream_open")]
-        stream_call_id = open_at_barrier[0].get("call_id") if len(open_at_barrier) == 1 else None
-        self.check("shutdown: the upstream holds the stream open", bool(held),
-                   "held %r open streams %r (the barrier waits after the event %d)"
-                   % (state.get("held"), state.get("open_streams"), SHUTDOWN_HOLD_AFTER))
-        self.check("shutdown: the open stream has one provider call identity",
-                   stream_call_id is not None,
-                   "%s" % [provider_call_summary(call) for call in open_at_barrier])
-        if not first or not held or stream_call_id is None:
-            self.stub_release()
-            remaining = join_threads([thread], 150)
-            self.check("shutdown: the stream worker ends after a failed barrier",
-                       not remaining, "%d worker(s) still running" % len(remaining))
-            raise RuntimeError("the shutdown barrier was not observed")
-        # The container is stopped while the stream is open. The stop runs
-        # in a thread of its own: the proof waits for the container and does
-        # not block on the command of Docker.
-        stop_result = {}
+        await self.stub_behavior_after("hold", SHUTDOWN_HOLD_AFTER)
+        async with anyio.create_task_group() as group:
+            group.start_soon(self.stream_and_record_progress,
+                             "dec-mstopstream", "sess-mstopstream", sink, progress)
+            first, _value = await wait_for(lambda: progress.get("first_event_ms"),
+                                           timeout=60, interval=0.2)
+            self.check("shutdown: the first event of the stream reaches the client",
+                       bool(first),
+                       "first event %s ms" % progress.get("first_event_ms"))
 
-        def stop():
-            stop_result["result"] = subprocess.run(
-                ["docker", "stop", "--timeout", str(SHUTDOWN_GRACE), self.container],
-                capture_output=True, text=True, timeout=SHUTDOWN_GRACE + 60)
-        stopper = threading.Thread(target=stop)
-        stopper.daemon = True
-        started = time.monotonic()
-        stopper.start()
-        # The gateway has to stop on its own while the stream is open. A
-        # gateway that drains the stream it owns does not, and the barrier
-        # is released then: the request it owns can end.
-        exited, _ = self.wait_for_state(lambda state: state.startswith("exited"), 30,
-                                        "the container")
-        released = False
-        if not exited:
-            # The gateway did not stop on its own while the stream was
-            # open: it drains the request it owns, as the deployment
-            # promises. The barrier is released then, and the request it
-            # owns can end.
-            self.stub_release()
-            released = True
-            exited, _ = self.wait_for_state(lambda state: state.startswith("exited"), 90,
-                                            "the container")
-        # The gateway is gone. The upstream, if it still holds the stream,
-        # sees the broken connection now. The lifecycle of this call, not a
-        # global disconnect counter, says which of the two happened.
-        self.stub_release()
-        alive_stoppers = join_threads([stopper], 120)
-        self.check("shutdown: the docker stop worker finished", not alive_stoppers,
-                   "worker alive %s" % bool(alive_stoppers))
-        if alive_stoppers:
-            join_threads(alive_stoppers, 30)
-        if any(worker.is_alive() for worker in alive_stoppers):
-            raise RuntimeError("the docker stop worker did not finish")
+            async def held() -> bool:
+                return int((await self.stub_state()).get("held") or 0) >= 1
+
+            is_held, _value = await wait_for(held, timeout=60, interval=0.5)
+            state = await self.stub_state()
+            open_at_barrier = [call for call in provider_calls(state) if call.get("stream_open")]
+            stream_call_id = open_at_barrier[0].get("call_id") if len(open_at_barrier) == 1 else None
+            self.check("shutdown: the upstream holds the stream open", bool(is_held),
+                       "held %r open streams %r (the barrier waits after the event %d)"
+                       % (state.get("held"), state.get("open_streams"), SHUTDOWN_HOLD_AFTER))
+            self.check("shutdown: the open stream has one provider call identity",
+                       stream_call_id is not None,
+                       "%s" % [provider_call_summary(call) for call in open_at_barrier])
+            if not first or not is_held or stream_call_id is None:
+                await self.stub_release()
+                raise RuntimeError("the shutdown barrier was not observed")
+
+            # The container is stopped while the stream is open. The stop
+            # runs in a task of its own: the proof waits for the container
+            # and does not block on the command of Docker.
+            group.start_soon(self.stop_gateway, stop_result)
+            started = time.monotonic()
+            # The gateway has to stop on its own while the stream is open. A
+            # gateway that drains the stream it owns does not, and the barrier
+            # is released then: the request it owns can end.
+            exited, _value = await self.wait_for_state(lambda state: state.startswith("exited"),
+                                                       30, "the container")
+            released = False
+            if not exited:
+                # The gateway did not stop on its own while the stream was
+                # open: it drains the request it owns, as the deployment
+                # promises. The barrier is released then, and the request it
+                # owns can end.
+                await self.stub_release()
+                released = True
+                exited, _value = await self.wait_for_state(lambda state: state.startswith("exited"),
+                                                           90, "the container")
+            # The gateway is gone. The upstream, if it still holds the stream,
+            # sees the broken connection now. The lifecycle of this call, not a
+            # global disconnect counter, says which of the two happened.
+            await self.stub_release()
         elapsed = time.monotonic() - started
         result = stop_result.get("result")
-        state = self.container_state()
+        state = await self.container_state()
         exit_code = 0
         parts = state.split()
         if len(parts) > 1:
@@ -1173,26 +1211,27 @@ class Proof:
         # handled it; a container that ends with the code of a kill (137)
         # was killed, and the shutdown of the deployment is not proved.
         self.check("shutdown: the container received the signal",
-                   result is not None and result.returncode == 0 and exit_code != 137,
+                   result is not None and result.ok and exit_code != 137,
                    "docker stop: %s, the exit code of the container: %s"
                    % ((result.stdout.strip() if result else "no answer"), exit_code))
         self.check("shutdown: the container stops inside the grace period",
-                   bool(exited) and result is not None and result.returncode == 0
+                   bool(exited) and result is not None and result.ok
                    and elapsed < SHUTDOWN_GRACE + 30,
                    "%.1f s, the barrier was released: %s, the state of the container: %s"
                    % (elapsed, released, state))
         self.check("shutdown: the container exited", state.startswith("exited"), state)
+        self.check("shutdown: the docker stop worker finished", result is not None,
+                   "the worker of the stop of the container")
 
         # The client of the stream in flight must not hang: the answer was
         # drained or the connection ended, and one of the two is enough for
         # the caller. A client that waits for an answer that will never come
         # is a broken shutdown.
-        alive = join_threads([thread], 150)
         answer = sink.get(("dec-mstopstream", "sess-mstopstream")) or {}
         self.check("shutdown: the client of the stream in flight ends without hanging",
-                   not alive,
-                   "%s" % ("the client is still waiting" if alive else answer))
-        after = self.stub_state()
+                   bool(answer),
+                   "%s" % ("the client is still waiting" if not answer else answer))
+        after = await self.stub_state()
         stream_calls = [call for call in provider_calls(after) if call.get("call_id") == stream_call_id]
         stream_call = stream_calls[0] if len(stream_calls) == 1 else {}
         drained = stream_call.get("stream_finished") is True and stream_call.get("stream_disconnected") is False
@@ -1237,16 +1276,17 @@ class Proof:
             self.check("shutdown: the status before the restart has a timestamp", False,
                        "%r" % previous_spool_update)
             raise RuntimeError("the spool status before the shutdown restart has no timestamp")
-        started_container = subprocess.run(["docker", "start", self.container],
-                                           capture_output=True, text=True, timeout=120)
-        self.check("shutdown: Docker starts the gateway", started_container.returncode == 0,
-                   (started_container.stderr or started_container.stdout).strip()[:200])
-        if started_container.returncode != 0:
+        started_container = await docker.run(["docker", "start", self.container], timeout=180)
+        self.check("shutdown: Docker starts the gateway", started_container.ok,
+                   started_container.output[:200])
+        if not started_container.ok:
             return
-        if not self.refresh_gateway_url():
+        port = await self.published_port(self.container, GATEWAY_SERVICE_PORT)
+        if not port:
             self.check("shutdown: Docker publishes the gateway after the restart", False, "no port")
             return
-        healthy = wait_for_url(self.gateway + "/health")
+        self.gateway = "http://127.0.0.1:%d" % port
+        healthy = await self.wait_for_url(self.gateway + "/health")
         self.check("shutdown: the gateway starts again", healthy, "health after the restart")
         # The volume is read again after the restart: the shutdown itself
         # may have written the report of the attempt it interrupted, and
@@ -1261,7 +1301,7 @@ class Proof:
                    and all(identity[0] in ("dec-mstop", "dec-mstopstream")
                            for identity in waiting),
                    "%s of %s" % (waiting, pending))
-        spool = self.wait_for_spool(after=previous_spool_update)
+        spool = await self.wait_for_spool(after=previous_spool_update)
         self.check("shutdown: the undelivered events wait on the volume",
                    (spool.get("pending") or 0) == len(waiting) and len(waiting) > 0,
                    "pending %r of %d events" % (spool.get("pending"), len(waiting)))
@@ -1269,16 +1309,17 @@ class Proof:
         # The Controller accepts the events again: every event of the volume
         # is delivered, once, and the identity of every delivery is the
         # identity of the event it delivers.
-        http("POST", self.stub_url() + "/control", {"usage_status": 0})
-        def all_waiting_delivered():
-            events = usage_events(self.stub_state())
+        await self.http.post(self.stub_url() + "/control", json={"usage_status": 0})
+
+        async def all_waiting_delivered():
+            events = usage_events(await self.stub_state())
             identities = [(event.get("decision_id"), event.get("request_id"),
                            event.get("attempt")) for event in events]
             if waiting and all(identities.count(identity) == 1 for identity in waiting):
                 return events
             return []
 
-        _ready, delivered = wait_for(all_waiting_delivered, timeout=120, interval=2)
+        _ready, delivered = await wait_for(all_waiting_delivered, timeout=120, interval=2)
         identities = [(event.get("decision_id"), event.get("request_id"),
                        event.get("attempt")) for event in delivered]
         self.check("shutdown: every undelivered event is delivered after the restart",
@@ -1294,10 +1335,10 @@ class Proof:
         self.check("shutdown: every other event is the report of the interrupted attempt",
                    all(event.get("outcome") == "AMBIGUOUS" for event in extra),
                    "%s" % extra)
-        records = self.spool_records()
+        records = await self.spool_records()
         self.check("shutdown: the spool holds no record after the delivery", not records,
                    ", ".join(records))
-        spool = self.wait_for_spool(after=previous_spool_update)
+        spool = await self.wait_for_spool(after=previous_spool_update)
         self.check("shutdown: the spool holds no pending event after the delivery",
                    spool.get("pending") == 0, "pending %r" % spool.get("pending"))
         self.check("shutdown: the spool holds no dead letter after the delivery",
@@ -1326,6 +1367,22 @@ class Proof:
         return report
 
 
+async def run(proof: Proof) -> bool:
+    """The run of the proof and the report of it."""
+    async with http_client.client() as http:
+        proof.http = http
+        try:
+            ok = await proof.run()
+        except Exception as error:  # noqa: BLE001 - the report records the failure
+            traceback.print_exc()
+            proof.check("gateway: the proof ran to the end", False,
+                        "%s: %s" % (type(error).__name__, error))
+            ok = False
+        finally:
+            await proof.cleanup()
+    return all(entry["ok"] for entry in proof.checks)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="the published image reference, with its digest")
@@ -1337,25 +1394,19 @@ def main():
         # A proof that is killed leaves nothing behind: the container of the
         # run and the double of the Controller are removed before the proof
         # leaves.
-        proof.cleanup()
-        os.kill(os.getpid(), number)
+        raise KeyboardInterrupt("the proof was asked to stop")
 
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, on_signal)
     try:
-        try:
-            ok = proof.run()
-        except Exception as error:  # noqa: BLE001 - the report records the failure
-            proof.check("gateway: the proof ran to the end", False,
-                        "%s: %s" % (type(error).__name__, error))
-            ok = False
-    finally:
-        proof.cleanup()
-        report = proof.write_report()
-        ok = all(entry["ok"] for entry in proof.checks)
+        ok = anyio.run(run, proof)
+    except KeyboardInterrupt:
+        ok = False
+    report = proof.write_report()
     print(json.dumps(report, indent=2))
     sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
     main()
+

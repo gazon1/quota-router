@@ -52,6 +52,32 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
+  proofs:
+    # The proofs of the Bifrost gateway are Python: HTTPX clients, a
+    # Litestar double of the provider served by Uvicorn, and AnyIO task
+    # groups. Their tests are pytest, and they run against a real server on
+    # a real port of the loopback: a test that answers in the process of the
+    # test cannot prove a disconnect of a caller that goes away.
+    #
+    # The versions of the libraries are locked in deploy/bifrost_proofs and
+    # installed with uv, so every run of the tests measures the same
+    # libraries.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The tests of the proofs
+        working-directory: deploy/bifrost_proofs
+        run: .venv/bin/python -m pytest -q
+
   shim:
     # The usage callback shim (issue #69) is Python and runs inside the proxy
     # image, so its tests run here: the standard library alone, no install.

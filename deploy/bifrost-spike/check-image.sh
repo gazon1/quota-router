@@ -38,6 +38,19 @@ fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
+# The proofs of the image are Python: the client of the requests is HTTPX
+# and the libraries of the proofs live in the locked environment of the
+# proofs. The environment of the repository is used when it is there, and
+# the Python of the machine otherwise.
+PYTHON=${PYTHON:-}
+if [ -z "$PYTHON" ]; then
+  if [ -x "$root/deploy/bifrost_proofs/.venv/bin/python" ]; then
+    PYTHON="$root/deploy/bifrost_proofs/.venv/bin/python"
+  else
+    PYTHON=python3
+  fi
+fi
+
 # The binary is static: the loader of the image finds no shared object in
 # it.
 if docker run --rm --entrypoint /bin/sh "$image" -c 'ldd /app/main 2>&1' | grep -q '=>'; then
@@ -87,20 +100,9 @@ for _ in $(seq 1 60); do
   sleep 0.2
 done
 [ -n "$port" ] || { echo "Docker did not publish the gateway of $image" >&2; exit 1; }
-ready=0
-for _ in $(seq 1 60); do
-  if curl -fsS --max-time 5 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 2
-done
-if [ "$ready" -ne 1 ]; then
-  echo "the gateway of the image did not become healthy" >&2
-  exit 1
-fi
-curl -fsS "http://127.0.0.1:$port/health"
-curl -fsS "http://127.0.0.1:$port/" | grep -qi '<html\|<!doctype html'
+# The client of the proof is HTTPX: the readiness of the gateway and the
+# dashboard of the operator are read by the same client of the proofs.
+"$PYTHON" deploy/bifrost-spike/image-check.py "http://127.0.0.1:$port" --timeout 120 --ui
 docker rm -f "$container" >/dev/null
 if docker container inspect "$container" >/dev/null 2>&1; then
   echo "the gateway container of the image proof was not removed" >&2
@@ -114,7 +116,7 @@ container_started=0
 # dispatch of a request with a decision and the arrival of the usage event,
 # the stream that arrives event by event, the burst of concurrent requests
 # and the shutdown that keeps the undelivered events on the volume.
-python3 deploy/bifrost-spike/e2e-published.py "$image" --report "$report"
+"$PYTHON" deploy/bifrost-spike/e2e-published.py "$image" --report "$report"
 
 # The cancellation is proved against the same image: the caller that goes
 # away in the middle of a stream leaves no open request at the provider and

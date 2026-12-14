@@ -13,7 +13,9 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `embedded/quota_decision/` | Embedded Go hook and its validation tests |
 | `embedded/plugins.patch` | Registers the embedded hook in Bifrost's built-in plugin switch |
 | `Dockerfile.embedded` | Static Bifrost build with the real UI and embedded hook |
-| `stub.py` | Controller + two-instance upstream double; records routing metadata only |
+| `stub.py` | Controller + two-instance upstream double (Litestar, served by Uvicorn); records routing metadata only |
+| `Dockerfile.stub` | The image of the double; it carries the locked environment of the proofs |
+| `image-check.py` | The readiness of a gateway and its dashboard, read by HTTPX |
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
@@ -176,3 +178,20 @@ The embedded hook tests run during the image build with:
 ```sh
 go test ./bifrost-http/quota_decision/
 ```
+
+## The environment of the proofs
+
+The proofs of the gateway are Python: HTTPX clients, a Litestar and Uvicorn
+double of the provider, AnyIO task groups and pytest for the tests. The
+versions of the libraries are locked in `deploy/bifrost_proofs/uv.lock` and
+installed with `uv`, so every run of a proof measures the same libraries:
+
+```sh
+uv sync --frozen --project deploy/bifrost_proofs
+cd deploy/bifrost_proofs && .venv/bin/python -m pytest -q
+```
+
+The shell harnesses of the proofs (`run-spike.sh`, `check-image.sh`,
+`cancel-check.sh`) use the environment of the repository when it is there and
+the Python of the machine otherwise, and they carry no HTTP logic of their
+own: the requests are made by the client of HTTPX.
