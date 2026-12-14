@@ -24,6 +24,20 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
+# The HTTP logic of the repository lives in Python: the client of the
+# requests is HTTPX and the libraries of the proofs live in the locked
+# environment of the proofs. The environment of the repository is used when
+# it is there, and the Python of the machine otherwise.
+PYTHON=${PYTHON:-}
+if [ -z "$PYTHON" ]; then
+  if [ -x "$root/deploy/bifrost_proofs/.venv/bin/python" ]; then
+    PYTHON="$root/deploy/bifrost_proofs/.venv/bin/python"
+  else
+    PYTHON=python3
+  fi
+fi
+PROBE="$root/deploy/bifrost_proofs/http_probe.py"
+
 report=docs/fixtures/bifrost/canary-rollback-report.json
 # The compose project of the demonstration is unique: two runs on one host
 # must not fight over the same containers and the same volume, and the
@@ -99,13 +113,9 @@ compose() {
 }
 
 wait_for() {
-  i=0
-  while [ "$i" -lt 90 ]; do
-    if curl -fsS "$1" >/dev/null 2>&1; then return 0; fi
-    i=$((i + 1))
-    sleep 2
-  done
-  return 1
+  # The wait is the one of the proofs: a bounded wait of HTTPX that never
+  # guesses the state of the endpoint.
+  "$PYTHON" "$PROBE" wait "$1" --timeout 180
 }
 
 # ask_decision asks the Controller for one decision of the alias and returns
@@ -114,7 +124,7 @@ wait_for() {
 ask_decision() {
   session=$1
   payload=$(printf '{"version":1,"session_id":"%s","capabilities":{},"override":{"model_alias":"%s"}}' "$session" "$alias")
-  curl -fsS -X POST "$controller/v1/routing/select"   -H "authorization: Bearer $token" -H 'content-type: application/json'   -d "$payload"   | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("decision") or d).get("decision_id",""))'
+  "$PYTHON" "$PROBE" get "$controller/v1/routing/select"   --method POST --header "authorization: Bearer $token" --header 'content-type: application/json'   --data "$payload"   | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("decision") or d).get("decision_id",""))'
 }
 
 echo "bringing the deployment up with the overlay"
@@ -197,12 +207,12 @@ if [ -z "$decision_id" ] || [ -z "$unauth_decision_id" ] || [ -z "$rollback_deci
 fi
 
 # Without the virtual key the inference endpoint is closed.
-unauthenticated=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$gateway/v1/chat/completions"   -H 'content-type: application/json' -H "x-qr-did: $unauth_decision_id" -H "x-qr-sid: canary-unauthenticated"   -d '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}')
+unauthenticated=$("$PYTHON" "$PROBE" get "$gateway/v1/chat/completions"   --method POST --header 'content-type: application/json' --header "x-qr-did: $unauth_decision_id" --header "x-qr-sid: canary-unauthenticated"   --data '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}'   --status --out /dev/null --timeout 120)
 
 # With the virtual key the request is served. The provider may refuse it (the
 # free tier of CommandCode rate-limits), and a refusal is recorded as a
 # refusal of the provider, not as a fault of the gateway.
-managed=$(curl -s -o "$work/managed.json" -w '%{http_code}' --max-time 120 -X POST "$gateway/v1/chat/completions"   -H 'content-type: application/json' -H "x-bf-vk: $virtual_key"   -H "x-qr-did: $decision_id" -H 'x-qr-sid: canary-managed'   -d '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}')
+managed=$("$PYTHON" "$PROBE" get "$gateway/v1/chat/completions"   --method POST --header 'content-type: application/json' --header "x-bf-vk: $virtual_key"   --header "x-qr-did: $decision_id" --header 'x-qr-sid: canary-managed'   --data '{"model":"stealth/glyph-cluster:free","messages":[{"role":"user","content":"ping"}]}'   --status --out "$work/managed.json" --timeout 120)
 # The refusal of the provider and the refusal of the gateway look alike from
 # the outside, so the body of the answer decides which one it was. Only the
 # class of the answer is kept: the text of the provider stays out of the
@@ -231,7 +241,7 @@ wait_for_gateway_health || echo "the Docker health check of the gateway did not 
 spool=$(spool_state)
 marker=$(spool_marker)
 health=$(gateway_health)
-usage=$(curl -fsS -H "authorization: Bearer $token" "$controller/v1/usage" 2>/dev/null || echo '{}')
+usage=$("$PYTHON" "$PROBE" get "$controller/v1/usage" --header "authorization: Bearer $token" 2>/dev/null || echo '{}')
 usage_rows=$(printf '%s' "$usage" | python3 -c '
 import json,sys
 try:
@@ -294,8 +304,8 @@ volume_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usag
 # and the quarantined files. The state file of the spool is not among them.
 records_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | grep -E "^(event|dead|resv|corrupt)-" | sort' 2>/dev/null || echo "")
 compose stop bifrost >/dev/null
-gateway_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$gateway/health" 2>/dev/null || echo 000)
-litellm_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$litellm/health/liveliness" 2>/dev/null || echo 000)
+gateway_after=$("$PYTHON" "$PROBE" get "$gateway/health" --status --out /dev/null --timeout 5)
+litellm_after=$("$PYTHON" "$PROBE" get "$litellm/health/liveliness" --status --out /dev/null --timeout 10)
 # The LiteLLM baseline answers the request of the alias on its own. The
 # provider may refuse it; what matters is that the proxy answers.
 #
@@ -305,7 +315,7 @@ litellm_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$litellm/h
 # routing-plugin filtering"). Such an answer proves nothing about the
 # baseline, so the request carries the metadata of a decision of its own and
 # reaches the provider the way the traffic of the deployment reaches it.
-litellm_request=$(curl -s -o "$work/litellm.json" -w '%{http_code}' --max-time 60 -X POST "$litellm/v1/chat/completions"   -H 'content-type: application/json' -H "authorization: Bearer $master_key"   -d '{"model":"'"$alias"'","messages":[{"role":"user","content":"ping"}],"metadata":{"decision_id":"'"$rollback_decision_id"'","session_id":"canary-rollback"}}' 2>/dev/null || echo 000)
+litellm_request=$("$PYTHON" "$PROBE" get "$litellm/v1/chat/completions"   --method POST --header 'content-type: application/json' --header "authorization: Bearer $master_key"   --data '{"model":"'"$alias"'","messages":[{"role":"user","content":"ping"}],"metadata":{"decision_id":"'"$rollback_decision_id"'","session_id":"canary-rollback"}}'   --status --out "$work/litellm.json" --timeout 60)
 # The outcome of the baseline is classified the way the outcome of the
 # managed request is: a served answer, a refusal of the provider or a fault
 # of the deployment. Only the class of the answer is kept.
@@ -339,7 +349,7 @@ elif "routing-plugin filtering" in message:
 elif not kind:
     kind = "unknown"
 print(kind)' "$litellm_request" "$work/litellm.json")
-controller_after=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$controller/health" 2>/dev/null || echo 000)
+controller_after=$("$PYTHON" "$PROBE" get "$controller/health" --status --out /dev/null --timeout 10)
 # The data of the gateway survives the rollback: the volume keeps its content
 # and its records after the gateway is gone.
 volume_after=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | sort' 2>/dev/null || echo "")
@@ -367,7 +377,7 @@ recovered_spool='{}'
 recovered_usage='{"rows":0,"attempts":[],"outcomes":[]}'
 i=0
 while [ "$i" -lt 60 ]; do
-  usage=$(curl -fsS -H "authorization: Bearer $token" "$controller/v1/usage" 2>/dev/null || echo '{}')
+  usage=$("$PYTHON" "$PROBE" get "$controller/v1/usage" --header "authorization: Bearer $token" 2>/dev/null || echo '{}')
   recovered_usage=$(printf '%s' "$usage" | python3 deploy/bifrost-rollout/usage-rows.py "$recovery_decision_id")
   if printf '%s' "$recovered_usage" | grep -q '"rows": 1'; then
     recovered=1
@@ -390,7 +400,7 @@ compose stop bifrost >/dev/null 2>&1 || true
 digest=$(sed -n 's/^BIFROST_DIGEST=//p' deploy/bifrost-image.env)
 if [ -n "${CANARY_BIFROST_IMAGE:-}" ]; then digest=""; fi
 
-export BENCH_DATE=${BENCH_DATE:-$(date -u +%F)}
+export BENCH_DATE="${BENCH_DATE:-$(date -u +%F)}"
 export CANARY_REPORT="$report"
 export CANARY_IMAGE="$bifrost_image"
 export CANARY_DIGEST="$digest"

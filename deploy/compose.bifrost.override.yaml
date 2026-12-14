@@ -9,9 +9,18 @@
 # rollback is to stop this service: the Codex Router path goes back to
 # LiteLLM without a change of the deployment.
 #
-# The gateway is only reachable from the loopback of the host and from the
-# internal network, and it authenticates the inference endpoint with a
-# virtual key. The Codex Router provider that points at it carries that key.
+# The gateway publishes itself on the loopback of the host, and it
+# authenticates the inference endpoint with a virtual key. The Codex Router
+# provider that points at it carries that key.
+#
+# The virtual key is the authentication boundary of the inference endpoint.
+# The port binding and the network of the deployment are not: the network
+# named "internal" is a plain bridge network, so every container of the
+# deployment can reach the gateway, and a request without the key is
+# refused by the gateway itself and never reaches a provider. The proof of
+# the overlay (deploy/bifrost-rollout/overlay-check.py) measures both: the
+# binding of the port at runtime and the refusal of a request from a second
+# container of the network.
 
 services:
   bifrost:
@@ -19,7 +28,7 @@ services:
     # names the bytes: a deployment runs the artifact the digest names, even
     # when the tag moves. The digest is the one the publication workflow
     # recorded in deploy/bifrost-image.env.
-    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:085d4beac08a5f53eba94c5d16c1799c24aea0d7c94756e983f89d4bf66898f9
+    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:4bc5dcce8a96000a8dd4049d89c22e0ce8d13878f0e081edaa055a6c2d64f61d
     restart: unless-stopped
     read_only: true
     # The root filesystem of the gateway is read-only, but its SQLite store

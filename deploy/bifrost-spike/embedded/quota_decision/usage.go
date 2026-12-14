@@ -16,12 +16,34 @@ import (
 
 // The outcomes of an attempt, as the Controller knows them.
 const (
+	requestIDHeader = "x-quota-request-id"
+	attemptHeader   = "x-quota-attempt"
+
 	outcomeSuccess                = "SUCCESS"
 	outcomePartialStream          = "PARTIAL_STREAM"
 	outcomeAmbiguous              = "AMBIGUOUS"
 	outcomeCancelled              = "CANCELLED"
 	outcomeFailedBeforeFirstToken = "FAILED_BEFORE_FIRST_TOKEN"
 )
+
+// setDispatchIdentityHeaders publishes the trusted identity of one dispatch
+// through Bifrost's request-scoped extra headers. The provider sees the same
+// values as the Controller admission and the usage event. An incoming header
+// with either name is replaced, so a caller cannot choose the upstream
+// identity.
+func setDispatchIdentityHeaders(ctx *schemas.BifrostContext, requestID string, attemptNo int) {
+	headers, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	trusted := make(map[string][]string, len(headers)+2)
+	for name, values := range headers {
+		if strings.EqualFold(name, requestIDHeader) || strings.EqualFold(name, attemptHeader) {
+			continue
+		}
+		trusted[name] = values
+	}
+	trusted[requestIDHeader] = []string{requestID}
+	trusted[attemptHeader] = []string{strconv.Itoa(attemptNo)}
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, trusted)
+}
 
 // The classes of a failure, as the Controller knows them.
 const (

@@ -187,8 +187,31 @@ type usageOutbox struct {
 	delivered      int
 	storageErrors  int
 	recoveryErrors int
-	lastError      string
-	lastDelivery   time.Time
+	// publishMu serializes the publication of the state of the spool. The
+	// publication is a sequence of file operations: the state is read, the
+	// state file is written, the marker is withdrawn and the metrics are
+	// written. Two publications that run at the same time write two states
+	// that do not belong to the same moment, and the one that finishes last
+	// wins: a publication that carries an older state overwrites the newer
+	// one and the newer evidence is lost.
+	//
+	// The lock of the spool is not the lock of the publication: the lock of
+	// the spool is held while the state is read, and the files are written
+	// without it, so a slow disk does not stop the spool from serving.
+	publishMu sync.Mutex
+	// publishedRefused is the count of the refusals that the last successful
+	// publication carried. A refusal that is not in it yet is a refusal the
+	// operator does not see, and it has to be published.
+	publishedRefused int
+	// refused is the number of the records the spool refused to write
+	// because a bound was reached. The count is never reset by a later
+	// success: a spool that was full once is a fact the operator has to see.
+	refused int
+	// refusedReason is the stable code of the bound that refused the last
+	// record: "max_events" or "max_bytes".
+	refusedReason string
+	lastError     string
+	lastDelivery  time.Time
 }
 
 // outboxStatus is the aggregated state of the spool. It is the evidence the
@@ -247,7 +270,66 @@ type outboxStatus struct {
 	// DeadReasons are the reasons of the refusals of the Controller. They
 	// survive the restart of the gateway: they are stored with the event.
 	DeadReasons []string `json:"dead_letter_reasons"`
+	// Refused is the number of the records the spool refused to write
+	// because a bound was reached. A record that was refused is a usage event
+	// that was not recorded, so the count is never reset by a later success:
+	// the operator has to look at it.
+	Refused int `json:"refused"`
+	// RefusedReason is the stable code of the bound that refused the last
+	// record: "max_events" or "max_bytes". The code is a code and not a
+	// message, so a monitoring can alert on it without parsing a text.
+	RefusedReason string `json:"refused_reason"`
+	// Reason is the stable code of the state of the spool: "ok",
+	// "max_events", "max_bytes", "refused", "backlog", "dead_letter",
+	// "corrupt", "uncertain", "storage_error", "recovery_error" or
+	// "delivery_error". It is the code of the state the spool is in, and not
+	// the message of the last error: a monitoring alerts on the code.
+	//
+	// The codes of the bounds ("max_events" and "max_bytes") are the codes
+	// of a spool that refused a record: a usage event that was not recorded
+	// is a loss, and the code of the bound that refused it is what the
+	// operator has to see.
+	Reason string `json:"reason"`
 }
+
+// The stable codes of the state of the spool and of the bounds that refused
+// a record.
+//
+// The codes are the contract of the status file: an alert names them and
+// does not parse a message. A message changes with the wording of the code
+// that produced it, a code does not.
+const (
+	// reasonOK is the code of a spool that holds nothing that needs an
+	// operator.
+	reasonOK = "ok"
+	// reasonBacklog is the code of a spool that holds events that wait for
+	// the delivery.
+	reasonBacklog = "backlog"
+	// reasonDeadLetter is the code of a spool that holds events the
+	// Controller refused for good.
+	reasonDeadLetter = "dead_letter"
+	// reasonCorrupt is the code of a spool that holds files it could not
+	// read.
+	reasonCorrupt = "corrupt"
+	// reasonUncertain is the code of a spool that holds reservations whose
+	// outcome could not be established.
+	reasonUncertain = "uncertain"
+	// reasonStorageError is the code of a spool whose file system failed.
+	reasonStorageError = "storage_error"
+	// reasonRecoveryError is the code of a spool whose recovery did not
+	// finish.
+	reasonRecoveryError = "recovery_error"
+	// reasonDeliveryError is the code of a spool whose last cycle failed.
+	reasonDeliveryError = "delivery_error"
+	// reasonRefused is the code of a spool that refused a record and does not
+	// name the bound that refused it. The bound is known in every normal
+	// case, so the code is the fallback of a damaged state.
+	reasonRefused = "refused"
+	// reasonMaxEvents is the code of the bound on the number of the records.
+	reasonMaxEvents = "max_events"
+	// reasonMaxBytes is the code of the bound on the size of the records.
+	reasonMaxBytes = "max_bytes"
+)
 
 // outboxEntry is one record of the spool.
 type outboxEntry struct {
@@ -433,10 +515,265 @@ func openUsageOutboxWithFS(dir string, maxEvents int, maxBytes int64, fs outboxF
 		corrupt:      map[string]*outboxEntry{},
 		reservations: map[string]*outboxEntry{},
 	}
+	// The history of the refusals is restored before anything else: the
+	// state of the spool is written right after the open, and a state that
+	// forgets the refusals of the previous run would publish a healthy spool
+	// over the evidence of a lost usage event.
+	o.restoreRefusalHistory()
 	if err := o.recover(); err != nil {
 		return nil, err
 	}
 	return o, nil
+}
+
+// restoreRefusalHistory takes the count of the refusals of the previous run
+// of the gateway from the state file of the spool.
+//
+// The count of the refusals is the evidence of the usage events the spool
+// did not record, so it has to survive the restart of the gateway: a loss
+// that happened before the restart and becomes invisible after it is a loss
+// nobody looks at.
+//
+// The state file is written the way every record is written, so a state file
+// that cannot be read is not the state of the spool. The history cannot be
+// restored from it, and the spool says so instead of claiming to be healthy.
+// The count is restored even when the code of the bound is damaged: the
+// evidence of the loss is not thrown away because its code is broken.
+//
+// The state file of a version of the gateway that did not know the history
+// of the refusals is read as well: an upgrade of the gateway must not leave
+// the spool of a running deployment unhealthy for good. Such a file carries
+// no evidence of a refused record, so the history of the refusals starts
+// where the new version starts and nothing is invented.
+func (o *usageOutbox) restoreRefusalHistory() {
+	// The marker of a failed write of the state means the state file on the
+	// disk is not the state of the spool any more.
+	if _, err := o.fs.stat(filepath.Join(o.dir, statusErrorName)); err == nil {
+		o.recoveryError("usage outbox status marker is on the disk: the state of the spool could not be written before the restart")
+	} else if !os.IsNotExist(err) {
+		o.recoveryError(fmt.Sprintf("usage outbox status marker could not be read: %v", err))
+	}
+	payload, err := o.fs.readFile(filepath.Join(o.dir, statusName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			// The spool never wrote a state: there is no history to restore.
+			return
+		}
+		o.recoveryError(fmt.Sprintf("usage outbox status could not be read: %v", err))
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox status could not be read: %v", err))
+		return
+	}
+	// The count of the refusals and the code of the bound are the fields the
+	// history lives in.
+	refusedRaw, hasRefused := fields["refused"]
+	reasonRaw, hasReason := fields["refused_reason"]
+	switch {
+	case !hasRefused && !hasReason:
+		// The state file of a version of the gateway that did not know the
+		// history of the refusals. It is the state of the spool, and it is
+		// not a damaged one: the upgrade of the gateway reads it and goes on.
+		o.restoreLegacyStatus(fields)
+		return
+	case hasRefused != hasReason:
+		// One field of the two: the history of the refusals is half known,
+		// and half known is not known. The spool says so instead of taking
+		// the missing half for a zero.
+		o.recoveryError("usage outbox status carries only one of the count of the refusals and the code of the bound")
+		return
+	}
+	// The values are read strictly: a value that is not a number, and a
+	// value that is null, are not a zero. The evidence of a lost usage event
+	// is never counted as nothing because the file that carries it is
+	// damaged.
+	count, err := decodeRefusalCount(refusedRaw)
+	if err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox status carries a count of the refusals that is not a number: %v", err))
+		return
+	}
+	code, err := decodeRefusalCode(reasonRaw)
+	if err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox status carries a code of a refusal that is not a text: %v", err))
+		return
+	}
+	if count < 0 {
+		o.recoveryError("usage outbox status carries a negative count of refusals")
+		return
+	}
+	if count == 0 {
+		if code != "" {
+			o.recoveryError("usage outbox status carries the code of a refusal without a refusal")
+		}
+		return
+	}
+	o.refused = count
+	o.refusedReason = code
+	if code != reasonMaxEvents && code != reasonMaxBytes {
+		o.recoveryError(fmt.Sprintf("usage outbox status carries the unknown code of a refusal %q", code))
+	}
+}
+
+// legacyStatusFields are the fields of the state file of a version of the
+// gateway that did not know the history of the refusals. Every version that
+// wrote the state file wrote all of them, so a state file that carries all
+// of them and none of the new ones is the state of a spool of an older
+// version of the gateway.
+var legacyStatusFields = []string{
+	"healthy",
+	"pending",
+	"delivered",
+	"dead_letter",
+	"corrupt",
+	"reservations",
+	"uncertain",
+	"bytes",
+	"storage_errors",
+	"recovery_errors",
+	"last_error",
+	"last_delivery_at",
+	"updated_at",
+	"updated_at_unix",
+	"dead_letter_reasons",
+}
+
+// legacyOutboxStatus is the state of the spool as a version of the gateway
+// that did not know the history of the refusals wrote it. It is read to
+// tell a state file of an older version from a file that is not a state file
+// at all.
+type legacyOutboxStatus struct {
+	Healthy        bool     `json:"healthy"`
+	Pending        int      `json:"pending"`
+	Delivered      int      `json:"delivered"`
+	DeadLetter     int      `json:"dead_letter"`
+	Corrupt        int      `json:"corrupt"`
+	Reservations   int      `json:"reservations"`
+	Uncertain      int      `json:"uncertain"`
+	Bytes          int64    `json:"bytes"`
+	StorageErrors  int      `json:"storage_errors"`
+	RecoveryErrors int      `json:"recovery_errors"`
+	LastError      string   `json:"last_error"`
+	LastDelivery   string   `json:"last_delivery_at"`
+	UpdatedAt      string   `json:"updated_at"`
+	UpdatedAtUnix  int64    `json:"updated_at_unix"`
+	DeadReasons    []string `json:"dead_letter_reasons"`
+}
+
+// restoreLegacyStatus reads the state file of a version of the gateway that
+// did not know the history of the refusals.
+//
+// The file is the state of the spool of that version, and it is not a
+// damaged one: the upgrade of the gateway reads it and goes on. The file
+// carries no evidence of a refused record, so the history of the refusals
+// starts with this version and nothing is invented.
+//
+// A file that carries neither the new fields nor the fields of the state of
+// the spool is not the state of a spool of any version: it is incomplete,
+// and the spool says so instead of claiming to be healthy.
+func (o *usageOutbox) restoreLegacyStatus(fields map[string]json.RawMessage) {
+	// The values of the file are read as well: a state file of an older
+	// version carries the fields of the state of the spool, and a file that
+	// carries them with the wrong types is a damaged file.
+	if _, err := decodeLegacyStatus(fields); err != nil {
+		o.recoveryError(fmt.Sprintf("usage outbox status could not be read: %v", err))
+	}
+}
+
+// decodeLegacyStatus reads the state file of a version of the gateway that
+// did not know the history of the refusals.
+//
+// Every mandatory field has to carry a value of the type of the state of
+// the spool. A field of another type, and a field that is null, are a
+// damaged file and not the state of an older version: the keys of the file
+// alone do not make it the state of a spool of any version.
+//
+// The list of the reasons of the dead letters is the one exception: the old
+// version wrote a null list, so a null list is a list it wrote and not a
+// damaged file.
+func decodeLegacyStatus(fields map[string]json.RawMessage) (legacyOutboxStatus, error) {
+	var legacy legacyOutboxStatus
+	for _, name := range legacyStatusFields {
+		if _, ok := fields[name]; !ok {
+			return legacy, fmt.Errorf("the state of the spool does not carry the field %q", name)
+		}
+	}
+	scalars := []struct {
+		name string
+		out  any
+	}{
+		{"healthy", &legacy.Healthy},
+		{"pending", &legacy.Pending},
+		{"delivered", &legacy.Delivered},
+		{"dead_letter", &legacy.DeadLetter},
+		{"corrupt", &legacy.Corrupt},
+		{"reservations", &legacy.Reservations},
+		{"uncertain", &legacy.Uncertain},
+		{"bytes", &legacy.Bytes},
+		{"storage_errors", &legacy.StorageErrors},
+		{"recovery_errors", &legacy.RecoveryErrors},
+		{"last_error", &legacy.LastError},
+		{"last_delivery_at", &legacy.LastDelivery},
+		{"updated_at", &legacy.UpdatedAt},
+		{"updated_at_unix", &legacy.UpdatedAtUnix},
+	}
+	for _, scalar := range scalars {
+		raw := fields[scalar.name]
+		// A null value is not a value of the type of the field, and the
+		// decoder of the standard library does not say so: it leaves the
+		// value of the field as it was and reports no error. The check is
+		// here, before the value is read.
+		if isJSONNull(raw) {
+			return legacy, fmt.Errorf("the field %q of the state of the spool is null", scalar.name)
+		}
+		if err := json.Unmarshal(raw, scalar.out); err != nil {
+			return legacy, fmt.Errorf("the field %q of the state of the spool is damaged: %w", scalar.name, err)
+		}
+	}
+	// The list of the reasons of the dead letters is a list of texts, and a
+	// null list is a list the old version wrote.
+	if raw := fields["dead_letter_reasons"]; !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &legacy.DeadReasons); err != nil {
+			return legacy, fmt.Errorf("the field %q of the state of the spool is damaged: %w", "dead_letter_reasons", err)
+		}
+	}
+	return legacy, nil
+}
+
+// isJSONNull tells whether a value of the state file is a null.
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+// decodeRefusalCount reads the count of the refusals of the state file.
+// The count is a number: a value that is not a number, and a value that is
+// null, are not a count of nothing.
+func decodeRefusalCount(raw json.RawMessage) (int, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, fmt.Errorf("the count of the refusals is not a number")
+	}
+	var count int
+	if err := json.Unmarshal(raw, &count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// decodeRefusalCode reads the code of the bound that refused a record from
+// the state file. The code is a text: a value that is not a text, and a
+// value that is null, are not a code of nothing.
+func decodeRefusalCode(raw json.RawMessage) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", fmt.Errorf("the code of a refusal is not a text")
+	}
+	var code string
+	if err := json.Unmarshal(raw, &code); err != nil {
+		return "", err
+	}
+	return code, nil
 }
 
 // recover takes over the files of a previous run of the gateway.
@@ -1113,6 +1450,48 @@ func (o *usageOutbox) recoveryError(message string) {
 	o.lastError = message
 }
 
+// noteRefusal records a record the spool refused to write because a bound
+// was reached. The count and the code of the bound are part of the state of
+// the spool: a record that was refused is a usage event that was not
+// recorded, and the operator has to see it.
+//
+// The caller holds the lock of the spool.
+func (o *usageOutbox) noteRefusal(reason string) {
+	o.refused++
+	o.refusedReason = reason
+}
+
+// publishRefusal writes the state of the spool when a refusal was recorded
+// since the last write.
+//
+// The count of the refusals is the evidence of a usage event the spool did
+// not record, and the evidence has to be on the disk before the gateway does
+// anything else: a gateway that dies right after the refusal must not lose
+// the count of it. The state is written the way every record is written, so
+// a state file that cannot be written is a state file that says so.
+//
+// The publication is serialized with the other publications of the spool,
+// and the count of the refusals is compared with the count of the last
+// publication under that lock: two refusals that happen at the same time
+// publish the state of the spool twice, and the state file carries the
+// bigger count and never the smaller one.
+//
+// The caller does not hold the lock of the spool.
+func (o *usageOutbox) publishRefusal() {
+	o.mu.Lock()
+	refused := o.refused
+	o.mu.Unlock()
+	o.publishMu.Lock()
+	published := o.publishedRefused
+	o.publishMu.Unlock()
+	if refused <= published {
+		return
+	}
+	if err := o.writeStatus(); err != nil {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status could not be written after a refusal: %v\n", err)
+	}
+}
+
 // eventCount is the number of the records the spool holds: the pending
 // events, the dead letters, the reservations and the quarantined files.
 //
@@ -1164,8 +1543,12 @@ func (o *usageOutbox) actualBytesLocked() int64 {
 // stored.
 func (o *usageOutbox) store(event usageEvent) (string, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.storeLocked(event)
+	name, err := o.storeLocked(event)
+	o.mu.Unlock()
+	// A refusal is published right away: the count of the lost events is on
+	// the disk before the gateway does anything else.
+	o.publishRefusal()
+	return name, err
 }
 
 // storeLocked is the store of an event with the lock of the spool held.
@@ -1190,6 +1573,7 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	}
 	if !known {
 		if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+			o.noteRefusal(reasonMaxEvents)
 			return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
 		}
 	}
@@ -1198,6 +1582,7 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 	// old size, so the difference counts, not the whole payload.
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used-oldSize+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 
@@ -1233,8 +1618,10 @@ func (o *usageOutbox) storeLocked(event usageEvent) (string, error) {
 // a request whose spend nobody knows.
 func (o *usageOutbox) reserve(event usageEvent) (string, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.reserveLocked(event)
+	name, err := o.reserveLocked(event)
+	o.mu.Unlock()
+	o.publishRefusal()
+	return name, err
 }
 
 // reserveLocked is the reserve of an attempt with the lock of the spool
@@ -1259,10 +1646,12 @@ func (o *usageOutbox) reserveLocked(event usageEvent) (string, error) {
 	}
 	name := reservationFileName(event)
 	if o.maxEvents > 0 && o.eventCount() >= o.maxEvents {
+		o.noteRefusal(reasonMaxEvents)
 		return "", fmt.Errorf("usage outbox holds %d events, the bound is %d", o.eventCount(), o.maxEvents)
 	}
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
 	if err := o.writeEvent(name, payload); err != nil {
@@ -1513,8 +1902,10 @@ func (o *usageOutbox) recordArmFailureLocked(reservation string, entry *outboxEn
 // lost.
 func (o *usageOutbox) commit(reservation string, event usageEvent) (string, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.commitLocked(reservation, event)
+	name, err := o.commitLocked(reservation, event)
+	o.mu.Unlock()
+	o.publishRefusal()
+	return name, err
 }
 
 // commitLocked is the commit of a reservation with the lock of the spool
@@ -1553,9 +1944,13 @@ func (o *usageOutbox) commitLocked(reservation string, event usageEvent) (string
 	// no free slot.
 	used := o.actualBytesLocked()
 	if o.maxBytes > 0 && used-reservedSize-oldSize+int64(len(payload)) > o.maxBytes {
+		o.noteRefusal(reasonMaxBytes)
 		return "", fmt.Errorf("usage outbox holds %d bytes, the bound is %d", used, o.maxBytes)
 	}
-	result, err := o.writeEventResult(name, payload)
+	// The write of the terminal event is the point of the crash matrix that
+	// kills the gateway inside the write: the content of the event is
+	// durable and the file does not carry the name of the record yet.
+	result, err := o.writeEventResultAt(crashDuringEventWrite, name, payload)
 	if err != nil {
 		o.storageErrors++
 		o.lastError = err.Error()
@@ -1789,6 +2184,16 @@ func (o *usageOutbox) writeEvent(name string, payload []byte) error {
 // the caller. The result matters for a rewrite: after a failed directory
 // flush the old content may already be replaced.
 func (o *usageOutbox) writeEventResult(name string, payload []byte) (writeResult, error) {
+	return o.writeEventResultAt("", name, payload)
+}
+
+// writeEventResultAt is writeEventResult with a seam of the proof of the
+// crash matrix. The seam is the point after the content of the record is
+// durable in its temporary file and before the file carries the name of the
+// record: a crash there leaves a record that was written and never named.
+// The seam is empty for every write but the one of the proof, and it waits
+// for nothing when it is empty.
+func (o *usageOutbox) writeEventResultAt(seam string, name string, payload []byte) (writeResult, error) {
 	var result writeResult
 	// The name of the record is part of the name of the temporary file: a
 	// temporary file that survives a crash says which record it carried, and
@@ -1818,6 +2223,9 @@ func (o *usageOutbox) writeEventResult(name string, payload []byte) (writeResult
 	if err := tmp.close(); err != nil {
 		removeTemp()
 		return result, fmt.Errorf("close usage event %s: %w", name, err)
+	}
+	if seam != "" {
+		crashPoint(seam)
 	}
 	if err := o.fs.rename(tmpName, filepath.Join(o.dir, name)); err != nil {
 		removeTemp()
@@ -2051,6 +2459,8 @@ func (o *usageOutbox) status() outboxStatus {
 		Bytes:          o.bytes,
 		StorageErrors:  o.storageErrors,
 		RecoveryErrors: o.recoveryErrors,
+		Refused:        o.refused,
+		RefusedReason:  o.refusedReason,
 		LastError:      o.lastError,
 		DeadReasons:    reasons,
 		UpdatedAt:      now.Format(time.RFC3339),
@@ -2059,11 +2469,36 @@ func (o *usageOutbox) status() outboxStatus {
 	if !o.lastDelivery.IsZero() {
 		state.LastDelivery = o.lastDelivery.UTC().Format(time.RFC3339)
 	}
-	// The spool is healthy when it holds nothing that needs an operator: no
-	// event waits for the delivery, no event was refused for good, nothing
-	// was lost and the file system of the spool works.
-	state.Healthy = state.Pending == 0 && state.DeadLetter == 0 && state.Corrupt == 0 && state.Uncertain == 0 &&
-		state.StorageErrors == 0 && state.RecoveryErrors == 0 && state.LastError == ""
+	// The code of the state is the code of the first thing that needs an
+	// operator, in the order of what an operator has to look at first. The
+	// spool is healthy when it holds nothing that needs an operator, and the
+	// code says which one it is not.
+	//
+	// A refusal comes first: a record the spool refused is a usage event that
+	// was never recorded, and the loss of an event is worse than the events
+	// that wait, than a file that needs an operator and than a cycle that
+	// failed. The count of the refusals is never reset, so the code of the
+	// refusal stays until the operator looks at the spool.
+	state.Reason = reasonOK
+	switch {
+	case state.Refused > 0:
+		state.Reason = refusalReason(state.RefusedReason)
+	case state.DeadLetter > 0:
+		state.Reason = reasonDeadLetter
+	case state.Corrupt > 0:
+		state.Reason = reasonCorrupt
+	case state.Uncertain > 0:
+		state.Reason = reasonUncertain
+	case state.StorageErrors > 0:
+		state.Reason = reasonStorageError
+	case state.RecoveryErrors > 0:
+		state.Reason = reasonRecoveryError
+	case state.Pending > 0:
+		state.Reason = reasonBacklog
+	case state.LastError != "":
+		state.Reason = reasonDeliveryError
+	}
+	state.Healthy = state.Reason == reasonOK
 	return state
 }
 
@@ -2148,6 +2583,21 @@ func (o *usageOutbox) failStatus(cause error, detail string) error {
 	return cause
 }
 
+// refusalReason is the code of the state of a spool that refused a record.
+// The code of the bound is the code of the state: an operator has to know
+// which bound of the spool was reached. A code that is not known falls back
+// to the generic code of a refusal, so the state of the spool is never
+// reported as the healthy one.
+func refusalReason(code string) string {
+	switch code {
+	case reasonMaxEvents, reasonMaxBytes:
+		return code
+	default:
+		return reasonRefused
+	}
+
+}
+
 // writeStatus records the state of the spool in the status file of the
 // directory. The file is the evidence a health check reads: a backlog that
 // grows is a gateway that is losing its usage events, and a dead letter is a
@@ -2157,6 +2607,17 @@ func (o *usageOutbox) failStatus(cause error, detail string) error {
 // spool was healthy. The marker of the failed write is what tells the health
 // check that the file is not the state of the spool any more.
 func (o *usageOutbox) writeStatus() error {
+	// The publication is a sequence of file operations, and it is one
+	// sequence: the state that is written, the marker that is withdrawn and
+	// the metrics that are written belong to the same moment. The lock is
+	// taken before the state is read, so a publication that waits for the
+	// lock reads the state of the spool after the publication it waited for,
+	// and it never writes a state that is older than the one on the disk.
+	//
+	// The lock of the spool is not held while the files are written: the
+	// state is read under that lock and the disk is slow on its own.
+	o.publishMu.Lock()
+	defer o.publishMu.Unlock()
 	state := o.status()
 	payload, err := json.Marshal(state)
 	if err != nil {
@@ -2181,6 +2642,9 @@ func (o *usageOutbox) writeStatus() error {
 	if err := o.fs.syncDir(o.dir); err != nil {
 		return o.failStatus(err, fmt.Sprintf("usage outbox directory %s could not be flushed after status: %v", o.dir, err))
 	}
+	// The state of the spool is on the disk now, and the count of the
+	// refusals it carries is the count the operator sees.
+	o.publishedRefused = state.Refused
 	return nil
 }
 

@@ -31,7 +31,13 @@ from harness import (  # noqa: E402 - the module of the proof sits next to it
     PORT_ATTEMPTS,
     Ports,
     Recorder,
+    SPOOL_INT_FIELDS,
+    SPOOL_REASON_CODES,
+    SPOOL_REFUSAL_CODES,
+    ReadError,
     port_is_free,
+    read_spool_status,
+    validate_spool_status,
     with_a_port,
 )
 
@@ -264,6 +270,100 @@ class RecorderTest(unittest.TestCase):
         report = recorder.write_report("")
         self.assertEqual("passed", report["status"])
         self.assertEqual([], report["problems"])
+
+
+def a_spool_status(**overrides):
+    """The status of a spool that holds nothing that needs an operator."""
+    status = {
+        "healthy": True,
+        "pending": 0,
+        "delivered": 0,
+        "dead_letter": 0,
+        "corrupt": 0,
+        "reservations": 0,
+        "uncertain": 0,
+        "storage_errors": 0,
+        "recovery_errors": 0,
+        "refused": 0,
+        "refused_reason": "",
+        "reason": "ok",
+    }
+    status.update(overrides)
+    return status
+
+
+class SpoolStatusTest(unittest.TestCase):
+    """The status of the spool is read as a structure, not as a text.
+
+    The status is the evidence the proofs read. A status that is missing a
+    field, that carries an unknown code or that contradicts itself is not the
+    state of a spool, and a proof that accepts it proves nothing.
+    """
+
+    def test_the_state_of_a_spool_that_holds_nothing_is_read(self):
+        status = validate_spool_status(a_spool_status())
+        self.assertTrue(status["healthy"])
+
+    def test_every_field_of_the_status_is_mandatory(self):
+        for field in SPOOL_INT_FIELDS:
+            with self.subTest(field=field):
+                status = a_spool_status()
+                del status[field]
+                with self.assertRaises(ReadError):
+                    validate_spool_status(status)
+
+    def test_a_field_that_is_not_a_number_is_refused(self):
+        for field in SPOOL_INT_FIELDS:
+            with self.subTest(field=field):
+                with self.assertRaises(ReadError):
+                    validate_spool_status(a_spool_status(**{field: "1"}))
+
+    def test_an_unknown_code_of_the_state_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(reason="something_new"))
+
+    def test_the_codes_of_the_bounds_are_known(self):
+        for code in ("max_events", "max_bytes"):
+            with self.subTest(code=code):
+                self.assertIn(code, SPOOL_REASON_CODES)
+                self.assertIn(code, SPOOL_REFUSAL_CODES)
+
+    def test_an_unknown_code_of_a_refusal_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(refused=1, refused_reason="full", reason="refused"))
+
+    def test_a_healthy_spool_with_refusals_is_refused(self):
+        # The usage event was lost: a status that says healthy hides the
+        # loss from the operator.
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(healthy=True, refused=1, refused_reason="max_events"))
+
+    def test_a_spool_with_refusals_and_the_code_ok_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(healthy=False, refused=1, refused_reason="max_events", reason="ok"))
+
+    def test_a_refused_spool_is_read_with_the_code_of_the_bound(self):
+        for code in ("max_events", "max_bytes"):
+            with self.subTest(code=code):
+                status = validate_spool_status(
+                    a_spool_status(healthy=False, refused=3, refused_reason=code, reason=code))
+                self.assertEqual(3, status["refused"])
+
+    def test_a_healthy_spool_with_another_code_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(healthy=True, reason="backlog"))
+
+    def test_a_code_of_a_refusal_without_a_refusal_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(refused=0, refused_reason="max_bytes"))
+
+    def test_a_refusal_without_a_code_is_refused(self):
+        with self.assertRaises(ReadError):
+            validate_spool_status(a_spool_status(healthy=False, refused=1, refused_reason="", reason="refused"))
+
+    def test_a_status_that_is_not_json_is_refused(self):
+        with self.assertRaises(ReadError):
+            read_spool_status("{not json")
 
 
 if __name__ == "__main__":

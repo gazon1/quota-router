@@ -58,10 +58,12 @@ if ! printf '%s' "$manifest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
 fi
 
 reference="$image@$manifest"
-echo "image=$reference" >> "$output"
-echo "digest=$manifest" >> "$output"
-echo "index_image=$image@$digest" >> "$output"
-echo "index_digest=$digest" >> "$output"
+{
+  echo "image=$reference"
+  echo "digest=$manifest"
+  echo "index_image=$image@$digest"
+  echo "index_digest=$digest"
+} >> "$output"
 
 if [ -n "$digest_file" ]; then
   printf '%s\n' "$manifest" > "$digest_file"

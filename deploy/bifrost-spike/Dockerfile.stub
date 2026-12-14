@@ -1,0 +1,23 @@
+# The image of the upstream double of the proofs of the gateway.
+#
+# The double is a Litestar application served by Uvicorn, so the image
+# carries the environment of the proofs: the versions of Litestar, Uvicorn,
+# HTTPX and AnyIO are locked in deploy/bifrost_proofs/uv.lock and installed
+# with uv, so every run of a proof measures the same double.
+#
+# The proofs mount the double of the repository over the copy of the image,
+# so the file that runs is always the file of the tree.
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /usr/local/bin/
+COPY deploy/bifrost_proofs/pyproject.toml deploy/bifrost_proofs/uv.lock /opt/proofs/
+RUN cd /opt/proofs && \
+    uv sync --frozen --no-dev --no-managed-python --python /usr/local/bin/python3
+
+ENV PATH="/opt/proofs/.venv/bin:$PATH"
+ENV PYTHONDONTWRITEBYTECODE=1
+
+COPY deploy/bifrost-spike/stub.py /app/stub.py
+
+EXPOSE 8099
+CMD ["python3", "/app/stub.py"]

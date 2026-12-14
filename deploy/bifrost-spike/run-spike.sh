@@ -22,6 +22,20 @@ PORT=${PORT:-18081}
 STUB_PORT=${STUB_PORT:-19090}
 REPORT=${REPORT:-"$REPO/docs/fixtures/bifrost/spike-report.json"}
 
+# The proof of the spike is Python: the client of the requests is HTTPX,
+# the double of the provider is a Litestar application served by Uvicorn,
+# and the libraries live in the locked environment of the proofs. The
+# environment of the repository is used when it is there, and the Python of
+# the machine otherwise.
+PYTHON=${PYTHON:-}
+if [ -z "$PYTHON" ]; then
+  if [ -x "$REPO/deploy/bifrost_proofs/.venv/bin/python" ]; then
+    PYTHON="$REPO/deploy/bifrost_proofs/.venv/bin/python"
+  else
+    PYTHON=python3
+  fi
+fi
+
 [ -d "$BIFROST_SRC/transports" ] || { echo "BIFROST_SRC must be a Bifrost checkout at transports/v2.9.0" >&2; exit 1; }
 
 WORK=$(mktemp -d)
@@ -30,7 +44,7 @@ cleanup() {
   # The status of the run is kept: a failure of the cleanup must not mask the
   # failure of the build or of the proof.
   status=$?
-  [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null || true
+  if [ -n "$STUB_PID" ]; then kill "$STUB_PID" 2>/dev/null || true; fi
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
   exit $status
@@ -40,7 +54,7 @@ trap cleanup EXIT INT TERM
 # A port that is taken would make the proof talk to a stranger: the run stops
 # before it starts instead of measuring something else.
 port_is_free() {
-  python3 - "$1" <<'PY'
+  "$PYTHON" - "$1" <<'PY'
 import socket
 import sys
 
@@ -67,7 +81,7 @@ cp "$SPIKE/config.stub.example.json" "$WORK/config.json"
 # The example config names the port of the stub, so the copy of the config
 # names the port of this run. Without it the gateway would talk to a stub of
 # another run and the proof would measure the wrong thing.
-python3 - "$WORK/config.json" "$STUB_PORT" <<'PY'
+"$PYTHON" - "$WORK/config.json" "$STUB_PORT" <<'PY'
 import re
 import sys
 
@@ -78,29 +92,22 @@ with open(path, "w") as handle:
     handle.write(re.sub(r"127\.0\.0\.1:19090", f"127.0.0.1:{port}", config))
 PY
 
-# The double of the Controller is a Litestar application: the proof needs
-# the dependencies of the spike.
-python3 -c 'import litestar, uvicorn' 2>/dev/null || {
-  echo "the proof needs the dependencies of the spike:" >&2
-  echo "python3 -m pip install -r deploy/bifrost-spike/requirements.txt" >&2
-  exit 1
-}
-
-STUB_PORT=$STUB_PORT python3 "$SPIKE/stub.py" &
+STUB_PORT=$STUB_PORT "$PYTHON" "$SPIKE/stub.py" &
 STUB_PID=$!
-sleep 1
+# The double of the provider is up before the gateway starts: the readiness
+# of the double is read by the client of the proofs and not by a sleep.
+"$PYTHON" "$SPIKE/image-check.py" "http://127.0.0.1:$STUB_PORT" --timeout 60
 
 docker run -d --name "$CONTAINER" --network host \
-  -e APP_PORT=$PORT -e APP_DIR=/app/data \
+  -e APP_PORT="$PORT" -e APP_DIR=/app/data \
   -v "$WORK:/app/data" "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do
-  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" || true)" = 200 ] && break
-  sleep 1
-done
+# The readiness of the gateway is read by the client of the proofs: the
+# script does not carry its own HTTP logic.
+"$PYTHON" "$SPIKE/image-check.py" "http://127.0.0.1:$PORT" --timeout 60
 
 STATIC_CHECK=$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /app/main 2>&1 || true')
 GATEWAY_URL="http://127.0.0.1:$PORT" \
 STUB_URL="http://127.0.0.1:$STUB_PORT" \
 STATIC_CHECK="$STATIC_CHECK" \
 REPORT="$REPORT" \
-python3 "$SPIKE/probe.py"
+"$PYTHON" "$SPIKE/probe.py"

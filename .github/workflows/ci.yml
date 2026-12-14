@@ -52,6 +52,32 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
+  proofs:
+    # The proofs of the Bifrost gateway are Python: HTTPX clients, a
+    # Litestar double of the provider served by Uvicorn, and AnyIO task
+    # groups. Their tests are pytest, and they run against a real server on
+    # a real port of the loopback: a test that answers in the process of the
+    # test cannot prove a disconnect of a caller that goes away.
+    #
+    # The versions of the libraries are locked in deploy/bifrost_proofs and
+    # installed with uv, so every run of the tests measures the same
+    # libraries.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The tests of the proofs
+        working-directory: deploy/bifrost_proofs
+        run: .venv/bin/python -m pytest -q
+
   shim:
     # The usage callback shim (issue #69) is Python and runs inside the proxy
     # image, so its tests run here: the standard library alone, no install.
@@ -137,11 +163,15 @@ jobs:
         # every command and of every request, and it keeps the ports of one
         # run apart. A harness that does not do that makes the proofs
         # measure the wrong process, so its own tests run on every change.
-        # The dependencies are the pinned ones of the proofs.
+        # The dependencies are the pinned ones of the proofs: the locked
+        # environment of uv carries them all, so there is one manifest of the
+        # proofs and not one per directory.
         run: |
           set -eu
-          python3 -m pip install --quiet -r deploy/bifrost-spike/requirements.txt
-          python3 -m unittest discover -s deploy/bifrost-spike -p "test_*.py"
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+          deploy/bifrost_proofs/.venv/bin/python -m unittest discover \
+            -s deploy/bifrost-spike -p "test_*.py"
       - uses: actions/setup-go@v6
         with:
           # The embedded module reads the compiled form of its dependencies
@@ -149,8 +179,12 @@ jobs:
           # the module asks for and not with the version of the root module.
           go-version-file: deploy/bifrost-spike/embedded/go.mod
       - name: The embedded gateway hook
+        # The embedded module is a module of its own, so the race detector of
+        # the root module never reaches it. The outbox, the delivery and the
+        # recovery of the gateway are the code with the concurrency, and they
+        # are the code that has to run under the race detector (issue #203).
         working-directory: deploy/bifrost-spike/embedded
-        run: go test ./quota_decision/ -count=1
+        run: go test -race ./... -count=1
       - name: The pinned Codex Router forwards the decision headers
         # The pinned revision is the one the reference patch applies to. The
         # checkout is the check: a router that stopped forwarding the extra
@@ -159,6 +193,39 @@ jobs:
           git clone --filter=blob:none https://github.com/duolahypercho/codex-router.git /tmp/codex-router
           git -C /tmp/codex-router checkout eb47686
           CODEX_ROUTER_SRC=/tmp/codex-router node --test deploy/bifrost-spike/codex-router-hook.test.mjs
+
+  bifrost-path:
+    # The checks of the path of the Bifrost gateway are the checks of CI
+    # (issue #203). The shell scripts of the path are the tools of the
+    # operator and of the proofs of the image, and the deployment is
+    # validated by the tool that runs it. Neither of the two was checked by
+    # the build before, so a defect of the path was found by the next person
+    # who ran a script by hand.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        # The version is pinned: a linter that changes with the day is not a
+        # proof. A finding fails the job.
+        run: |
+          set -eu
+          version=v0.10.0
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/$version/shellcheck-$version.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          /tmp/shellcheck-$version/shellcheck \
+            deploy/bifrost-spike/*.sh \
+            deploy/bifrost-bench/*.sh \
+            deploy/bifrost-rollout/*.sh
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: The rendered deployment
+        # The tool that decides what the deployment is renders it: the
+        # assertions of the overlay are made against the merged document,
+        # and a deployment that Compose itself would refuse fails the job
+        # instead of the terminal of the operator.
+        run: go test ./deploy/ -count=1 -run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'
 
   codex-router-hook:
     # The Codex Router hook (issue #179) is a public extension point of the
