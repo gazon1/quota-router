@@ -487,7 +487,7 @@ func (s *Service) Refresh(ctx context.Context, target Target) error {
 		// The deployment is shutting down: the refresh did not fail, it was
 		// cut short. The published snapshot stays as it is and nothing is
 		// written, so a cancelled refresh leaves no trace of itself.
-		return err
+		return ctx.Err()
 	}
 	s.fail(ctx, target, err)
 	return err
@@ -523,9 +523,17 @@ func backoff(attempt int) time.Duration {
 // The boundary of a cancellation is the operation itself. A write that was
 // cut short by the shutdown is not a failure of the store: the refresh
 // writes no failure state and publishes nothing, so the last known good
-// listing stays as it is. A write that fails while the context is still
-// alive is a genuine failure of the store, and it is reported as one: a
-// real failure is never hidden behind a cancellation.
+// listing stays as it is. A write that reports a failure of the database is
+// a genuine failure of the store, and it is reported as one, even when the
+// shutdown happened in the same moment: a real failure is never hidden
+// behind a cancellation.
+//
+// The write is the end of the cancellable part of the operation. A listing
+// that is on the disk is published even when the shutdown began right after
+// the write: the published snapshot and the database are two views of one
+// state, and a listing that is persisted but not published would leave the
+// readers with the previous listing until the next refresh, six hours away
+// by default.
 func (s *Service) commit(ctx context.Context, target Target, models []string) error {
 	if ctx.Err() != nil {
 		// The refresh was cut short before it wrote anything: there is
@@ -585,13 +593,11 @@ func (s *Service) commit(ctx context.Context, target Target, models []string) er
 			return fmt.Errorf("persist the model discovery of %s: %w", target.Provider, err)
 		}
 	}
-	if ctx.Err() != nil {
-		// The shutdown ended the refresh between the write and the
-		// publication. The listing is on the disk, but the published snapshot
-		// stays as it is: the next refresh or the restart of the process
-		// publishes it. A cancelled refresh never changes the snapshot.
-		return ctx.Err()
-	}
+	// The listing is on the disk, so it is published. The shutdown may have
+	// begun in the meantime, but the write is done: a listing that was
+	// persisted and not published would leave the readers with the previous
+	// listing until the next refresh, and the database and the published
+	// snapshot would describe two different states.
 	s.publish(status)
 	s.log.Info("model catalogue refreshed", "provider", target.Provider, "models", len(models))
 	return nil
@@ -620,6 +626,11 @@ func (s *Service) fail(ctx context.Context, target Target, cause error) {
 	s.reconcile(&status)
 
 	if s.store != nil {
+		if ctx.Err() != nil {
+			// The shutdown began before the failure state was written: a
+			// refresh that was cut short writes no diagnostic state.
+			return
+		}
 		refresh := store.DiscoveryRefresh{
 			State: store.DiscoveryState{
 				Provider:      target.Provider,
@@ -630,13 +641,16 @@ func (s *Service) fail(ctx context.Context, target Target, cause error) {
 		}
 		if err := s.store.SaveDiscovery(ctx, refresh); err != nil {
 			s.log.Error("persist the model discovery", "provider", target.Provider, "error", err)
+			if cancelled(ctx, err) {
+				// The write was cut short by the shutdown: the failure is not
+				// on the disk, so it is not published either. A cancelled
+				// refresh leaves no trace of itself.
+				return
+			}
 		}
 	}
-	if ctx.Err() != nil {
-		// The shutdown ended the refresh before the publication: the failure
-		// is on the disk, but the published snapshot stays as it is.
-		return
-	}
+	// The failure is published: either it is on the disk, or the database
+	// refused the write, which is a failure the operator has to see as well.
 	s.publish(status)
 	s.log.Warn("model catalogue refresh failed", "provider", target.Provider, "error", status.Error)
 }
@@ -644,16 +658,20 @@ func (s *Service) fail(ctx context.Context, target Target, cause error) {
 // cancelled reports whether the error of a write is the cancellation of the
 // refresh rather than a failure of the store.
 //
-// The context of the operation decides: a write whose context ended was cut
-// short by the shutdown, and a store that says so is believed. A write that
-// failed while the context was still alive is a failure of the database, and
-// it is reported as one: a real failure is never hidden behind a
-// cancellation.
+// The error of the operation decides, not the state of the parent context.
+// A write that reports a cancellation was cut short by the shutdown, and a
+// write that reports a database error failed - even when the shutdown
+// happened in the same moment, a genuine failure of the database is never
+// hidden behind a cancellation. An operation that reported no error of its
+// own and ended with the context is a cancellation.
 func cancelled(ctx context.Context, err error) bool {
+	if err == nil {
+		return ctx.Err() != nil
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	return ctx.Err() != nil
+	return false
 }
 
 // reason maps an error to the closed reason a reader sees. The error of the

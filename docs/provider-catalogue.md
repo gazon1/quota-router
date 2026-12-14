@@ -70,6 +70,27 @@ Two ways, neither of which touches a tracked file:
    provider named `my-provider` is reported as
    `QUOTA_ROUTER_PROVIDERS__MY_H_PROVIDER__API_KEY`.
 
+### The id of a provider
+
+The id of a provider is a segment of the name of the variable that holds its
+credential, so it may hold **lowercase letters, digits and a hyphen** and
+nothing else:
+
+| Id | Accepted | Why |
+|---|---|---|
+| `commandcode` | yes | lowercase letters |
+| `foo-bar` | yes | the hyphen is written `_H_` in the variable name |
+| `provider123` | yes | digits |
+| `a_h_b` | no | `_h_` is the reserved escape and always decodes into a hyphen, so the id would address another provider |
+| `FooBar` | no | the loader folds every environment name to lower case, so an uppercase id addresses nothing |
+| `foo/bar` | no | a slash is not part of a name |
+| `foo bar` | no | a name is a single word |
+
+The configuration refuses such an id before the services start, and the
+setup refuses it before it reports a missing credential: a report that named
+a variable the environment cannot set would send the operator after a
+credential that does not exist.
+
 A provider of your own may declare a model listing as well:
 
 ```yaml
@@ -102,6 +123,9 @@ surface to be read and nothing would read it.
 
 The configuration is refused at startup when a definition contradicts itself:
 
+- A provider id the environment cannot address: the id is a segment of the
+  name of the variable that holds the credential, so it must hold lowercase
+  letters, digits and a hyphen (see [the id of a provider](#the-id-of-a-provider)).
 - `gateway.allowed_requests` without `inference_base_url`: the requests
   would have nowhere to go.
 - `discovery.enabled` without `inference_base_url`, without a

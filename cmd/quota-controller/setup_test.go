@@ -114,6 +114,51 @@ func TestTheProviderCredentialIsNamedTheWayTheLoaderReadsIt(t *testing.T) {
 	}
 }
 
+// A provider whose id the environment cannot address is refused before the
+// report of the missing credentials: the report would otherwise name a
+// variable that can never be set and send the operator after a credential
+// that does not exist.
+func TestSetupRefusesAProviderIDTheEnvironmentCannotAddress(t *testing.T) {
+	for _, id := range []string{"a_h_b", "FooBar", "foo/bar", "foo bar"} {
+		dir := t.TempDir()
+		source := filepath.Join(dir, "source.yaml")
+		body := "providers:\n  " + id + ":\n    base_url: https://api.example.test/v1\n"
+		if err := os.WriteFile(source, []byte(body), 0o600); err != nil {
+			t.Fatalf("write the canonical source: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := setup([]string{
+			"--secrets", filepath.Join(dir, ".env"),
+			"--source", source,
+			"--out", filepath.Join(dir, "bifrost-config.json"),
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("setup accepted the provider id %q:\n%s", id, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), id) {
+			t.Fatalf("the report does not name the provider id %q:\n%s", id, stderr.String())
+		}
+		if strings.Contains(stdout.String(), "missing credential") {
+			t.Fatalf("setup reported a missing credential for the provider id %q:\n%s", id, stdout.String())
+		}
+	}
+}
+
+// The setup knows which provider ids the environment cannot address, and it
+// refuses them by the same contract the configuration uses.
+func TestSetupKnowsTheProviderIDsTheEnvironmentCannotAddress(t *testing.T) {
+	cfg := config.Config{Providers: map[string]config.Provider{
+		"commandcode": {},
+		"foo-bar":     {},
+		"a_h_b":       {},
+		"FooBar":      {},
+	}}
+	invalid := invalidProviderIDs(cfg)
+	if len(invalid) != 2 || invalid[0] != "FooBar" || invalid[1] != "a_h_b" {
+		t.Fatalf("invalid provider ids = %v, want FooBar and a_h_b", invalid)
+	}
+}
+
 // The secrets file holds credentials: it is readable by its owner only.
 func TestSetupWritesTheSecretsFileForItsOwnerOnly(t *testing.T) {
 	secrets, out := setupPaths(t)

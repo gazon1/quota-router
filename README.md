@@ -602,6 +602,11 @@ of a `_FILE` variable is normalized like any other environment name, so a
 hyphen in a provider name is written as `_H_`
 (`QUOTA_ROUTER_PROVIDERS__MY_H_PROVIDER__API_KEY_FILE` sets
 `providers.my-provider.api_key`).
+The id of a provider is a segment of that name, so it holds lowercase letters,
+digits and a hyphen and nothing else: an id the environment cannot address —
+an uppercase letter, a slash, a space or the reserved `_h_` — is refused at
+startup, before the services run. See
+[docs/provider-catalogue.md](./docs/provider-catalogue.md#the-id-of-a-provider).
 Credentials print as `[REDACTED]` through `%s`, `%v`, `%#v`, `slog` text and
 JSON logs, and `json.Marshal`; an invalid URL is reported without echoing it, so
 a `user:password@host` cannot reach a log. `.env` is loaded only by Docker

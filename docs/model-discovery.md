@@ -85,10 +85,30 @@ update of one provider never drops the result of the other one.
 
 A refresh that the shutdown cut short is not a failure of the provider: it
 writes nothing, publishes nothing and leaves the last known good listing as
-it is. The cancellation is decided at the boundary of the operation — a write
-whose context ended was cut short by the shutdown, and a write that failed
-while the context was still alive is a real failure of the database, which is
-reported as `persistence_failed`.
+it is.
+
+The write is the end of the cancellable part of a refresh, and the two views
+of the state never disagree:
+
+- **Before the write** a cancellation changes nothing. The listing is not
+  written and not published, and the last known good listing stays as it is.
+- **After a successful write** the listing is published even when the
+  shutdown began in the same moment. The listing is on the disk, and a
+  listing that is persisted but not published would leave the readers with
+  the previous listing until the next refresh — six hours away by default —
+  while the database already holds the new one.
+
+The error of the write decides what happened, not the state of the context:
+
+- A write that reports a cancellation (`context.Canceled` or
+  `context.DeadlineExceeded`) was cut short by the shutdown. No failure state
+  is written and nothing is published.
+- A write that reports a database error is a real failure of the database,
+  even when the shutdown happened in the same moment. It is reported as
+  `persistence_failed`, so the operator sees the failure instead of a silent
+  loss of the diagnostic state.
+- A write that reports no error of its own and ended with the context is a
+  cancellation.
 
 The first refresh runs at startup and is bounded by the request timeout of one
 attempt, so a provider that does not answer costs one refresh and not the

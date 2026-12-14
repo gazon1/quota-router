@@ -160,6 +160,17 @@ func setup(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "setup: %v\n", err)
 		return 1
 	}
+	// A provider whose id the environment cannot address is reported before
+	// the credentials: the report would otherwise name a variable that can
+	// never be set, and send the operator after a credential that does not
+	// exist. The configuration refuses such an id as well, so this is the
+	// second line of the same contract.
+	if invalid := invalidProviderIDs(cfg); len(invalid) > 0 {
+		for _, id := range invalid {
+			fmt.Fprintf(stderr, "setup: the provider id %q cannot be addressed from the environment: use lowercase letters, digits and hyphens\n", id)
+		}
+		return 1
+	}
 	if opts.check {
 		fmt.Fprintf(stdout, "bifrost configuration: %s is the projection of %s\n", opts.out, opts.source)
 	} else {
@@ -493,6 +504,25 @@ func requiredCredentials(cfg config.Config, document map[string]any) []providerC
 		})
 	}
 	out = append(out, gatewayCredentials(document)...)
+	return out
+}
+
+// invalidProviderIDs returns the ids of the providers the environment cannot
+// address, in a stable order.
+//
+// The id of a provider is a segment of the name of the variable that holds
+// its credential. The loader folds the name to lower case and decodes the
+// reserved escape in it, so only lowercase letters, digits and a hyphen can
+// be addressed. An id outside of that set has no variable, and a report that
+// named one would send the operator after a credential that does not exist.
+func invalidProviderIDs(cfg config.Config) []string {
+	var out []string
+	for name := range cfg.Providers {
+		if !config.ValidProviderID(name) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

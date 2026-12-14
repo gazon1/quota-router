@@ -48,7 +48,12 @@ type Config struct {
 	// An empty provider entry is not refused here: a provider that documents
 	// no quota API has nothing to configure. A provider that does need a URL
 	// or a credential is refused at startup, by its own adapter.
-	Providers map[string]Provider `koanf:"providers" validate:"dive,keys,required"`
+	// The id of a provider is a name of a single word that the environment
+	// can address: the id is a segment of the name of the variable that holds
+	// its credential, and the encoding of that segment refuses everything
+	// but lowercase letters, digits and a hyphen. An id that the environment
+	// cannot address is refused here, before the services start.
+	Providers map[string]Provider `koanf:"providers" validate:"dive,keys,provider_id"`
 	Budgets   Budgets             `koanf:"budgets"`
 	Polling   Polling             `koanf:"polling"`
 	// ModelDiscovery configures the refresh of the model catalogue from the
@@ -636,6 +641,36 @@ func decodeEnvHyphens(name string) []string {
 func EnvProviderAPIKeyName(provider string) string {
 	segment := strings.ToUpper(encodeEnvHyphens(provider))
 	return EnvPrefix + "PROVIDERS" + EnvDelim + segment + EnvDelim + "API_KEY"
+}
+
+// ValidProviderID reports whether the id of a provider is one the
+// environment can address.
+//
+// The id of a provider is a segment of the name of the variable that holds
+// its credential. The loader folds every environment name to lower case and
+// decodes the reserved escape in it, so an id may hold lowercase letters,
+// digits and a hyphen and nothing else: an uppercase letter would be folded
+// away, and the escape itself is reserved, because it always decodes into a
+// hyphen. An id outside of this set can only be set in a configuration file,
+// and a provider whose credential cannot be set from the environment is a
+// deployment that cannot be bootstrapped.
+func ValidProviderID(id string) bool {
+	if id == "" {
+		return false
+	}
+	if strings.Contains(id, envHyphenEscape) {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9':
+		case r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // encodeEnvHyphens replaces every hyphen of a name segment with the escape

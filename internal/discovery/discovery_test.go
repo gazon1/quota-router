@@ -936,11 +936,12 @@ func TestACancelledRefreshAfterTheListingWritesNothing(t *testing.T) {
 }
 
 // cancelingStore ends the context of the refresh inside the write and
-// answers that the write succeeded: the state is on the disk and the
-// publication is still to come.
+// answers with the given error: the state is on the disk and the publication
+// is still to come. An empty error is a write that succeeded.
 type cancelingStore struct {
 	recordingStore
 	cancel context.CancelFunc
+	err    error
 }
 
 func (s *cancelingStore) SaveDiscovery(ctx context.Context, refresh store.DiscoveryRefresh) error {
@@ -948,13 +949,14 @@ func (s *cancelingStore) SaveDiscovery(ctx context.Context, refresh store.Discov
 	s.refreshes = append(s.refreshes, refresh)
 	s.mu.Unlock()
 	s.cancel()
-	return nil
+	return s.err
 }
 
-// A refresh that is cancelled between the write and the publication leaves
-// the published snapshot as it is: the listing is on the disk and the next
-// refresh or the restart of the process publishes it.
-func TestACancelledPublicationKeepsTheSnapshot(t *testing.T) {
+// A refresh that is cancelled between the write and the publication still
+// publishes the listing: the write is the end of the cancellable part of
+// the operation, and a listing that is on the disk but not published would
+// leave the readers with the previous listing until the next refresh.
+func TestACancelledPublicationAfterTheWriteStillPublishes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sink := &cancelingStore{cancel: cancel}
@@ -965,11 +967,133 @@ func TestACancelledPublicationKeepsTheSnapshot(t *testing.T) {
 	if len(sink.refreshes) != 1 {
 		t.Fatalf("the refresh wrote %d times, want the one write of the listing", len(sink.refreshes))
 	}
+	status := service.Status().Providers
+	if len(status) != 1 {
+		t.Fatalf("providers = %+v, want the written listing to be published", status)
+	}
+	if status[0].State != StateOK || len(status[0].Models) != 1 {
+		t.Fatalf("status = %+v, want the written listing to be published", status[0])
+	}
+	if err != nil {
+		t.Fatalf("the refresh failed although the listing was written: %v", err)
+	}
+}
+
+// failingCancellingStore answers a write with a real failure of the
+// database and ends the context of the refresh in the same moment: the
+// shutdown and the failure of the database happen together.
+type failingCancellingStore struct {
+	recordingStore
+	cancel context.CancelFunc
+	err    error
+}
+
+func (s *failingCancellingStore) SaveDiscovery(ctx context.Context, refresh store.DiscoveryRefresh) error {
+	s.mu.Lock()
+	s.refreshes = append(s.refreshes, refresh)
+	s.mu.Unlock()
+	s.cancel()
+	return s.err
+}
+
+// A database that fails while the shutdown begins is a real failure and is
+// reported as one: the state of the provider says that the listing could not
+// be written, and the error of the refresh is the error of the database and
+// not a cancellation.
+func TestAPersistenceErrorBesideACancellationIsReported(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	databaseError := errors.New("the database is locked")
+	sink := &failingCancellingStore{cancel: cancel, err: databaseError}
+	service := NewService(sink, nil, settings.Catalogue{}, Options{Interval: time.Hour, Attempts: 1}, nil)
+	target := Target{Provider: "commandcode", Fetcher: fetcher(listing(t, [][]string{{"a"}}))}
+
+	err := service.Refresh(ctx, target)
+	if err == nil {
+		t.Fatal("the refresh reported success although the write failed")
+	}
+	if !errors.Is(err, databaseError) {
+		t.Fatalf("the refresh reported %v, want the error of the database", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("the failure of the database was reported as a cancellation: %v", err)
+	}
+	status := service.Status().Providers
+	if len(status) != 1 {
+		t.Fatalf("providers = %+v, want the failure to be published", status)
+	}
+	if status[0].State != StateDegraded || status[0].Error != "persistence_failed" {
+		t.Fatalf("status = %+v, want the provider to be reported as persistence_failed", status[0])
+	}
+}
+
+// A write that was cut short by the shutdown is not a failure of the store:
+// nothing is published and no failure state is written, so the last known
+// good listing stays as it is.
+func TestACancelledWriteWithoutAFailurePublishesNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &cancelingStore{cancel: cancel, err: context.Canceled}
+	service := NewService(sink, nil, settings.Catalogue{}, Options{Interval: time.Hour, Attempts: 1}, nil)
+	target := Target{Provider: "commandcode", Fetcher: fetcher(listing(t, [][]string{{"a"}}))}
+
+	err := service.Refresh(ctx, target)
+	if err == nil {
+		t.Fatal("the cancelled refresh reported success")
+	}
 	if status := service.Status().Providers; len(status) != 0 {
 		t.Fatalf("providers = %+v, want the published snapshot to stay empty", status)
 	}
-	if err == nil {
-		t.Fatal("the cancelled refresh reported success")
+	for _, refresh := range sink.refreshes {
+		if refresh.State.State == StateDegraded {
+			t.Fatalf("the cancelled refresh wrote a failure state: %+v", refresh.State)
+		}
+	}
+}
+
+// A failure state that the shutdown cut short is neither written nor
+// published: a refresh that was cut short leaves no trace of itself, and
+// the last known good listing stays as it is.
+func TestACancelledFailureStateIsNotWritten(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &cancelingStore{cancel: cancel, err: context.Canceled}
+	service := NewService(sink, nil, settings.Catalogue{}, Options{Interval: time.Hour, Attempts: 1}, nil)
+	target := Target{Provider: "commandcode", Fetcher: &Fetcher{URL: server.URL + "/v1/models", Timeout: 5 * time.Second}}
+
+	if err := service.Refresh(ctx, target); err == nil {
+		t.Fatal("the refresh reported success although the provider failed")
+	}
+	if status := service.Status().Providers; len(status) != 0 {
+		t.Fatalf("providers = %+v, want the published snapshot to stay empty", status)
+	}
+}
+
+// A database that refuses the failure state does not hide the failure of the
+// provider: the provider is reported as degraded, so the operator sees that
+// the last refresh did not establish a listing.
+func TestAPersistenceErrorOfTheFailureStateIsPublished(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	sink := &failingStore{err: errors.New("the database is gone")}
+	service := NewService(sink, nil, settings.Catalogue{}, Options{Interval: time.Hour, Attempts: 1}, nil)
+	target := Target{Provider: "commandcode", Fetcher: &Fetcher{URL: server.URL + "/v1/models", Timeout: 5 * time.Second}}
+
+	if err := service.Refresh(context.Background(), target); err == nil {
+		t.Fatal("the refresh reported success although the provider failed")
+	}
+	status := service.Status().Providers
+	if len(status) != 1 {
+		t.Fatalf("providers = %+v, want the failure to be published", status)
+	}
+	if status[0].State != StateDegraded || status[0].Error != "unavailable" {
+		t.Fatalf("status = %+v, want the provider to be reported as degraded", status[0])
 	}
 }
 

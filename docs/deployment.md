@@ -107,7 +107,12 @@ The command does four things, and each of them is safe to repeat:
    adds is reported like a built-in one. The command fails when one is
    missing: a deployment with a missing credential is not ready.
    `--allow-missing` reports them and succeeds, for a deployment that is
-   prepared in two steps.
+   prepared in two steps. The id of a provider is a segment of the name of
+   that variable, so it holds lowercase letters, digits and a hyphen and
+   nothing else; a provider whose id the environment cannot address is
+   refused before the report, because the report would name a variable that
+   can never be set. See
+   [docs/provider-catalogue.md](./provider-catalogue.md#the-id-of-a-provider).
 4. **It generates the gateway configuration** from the canonical source
    (`deploy/bifrost-config.source.yaml` → `deploy/bifrost-config.json`).
    `--check` compares the committed file with the projection instead of
