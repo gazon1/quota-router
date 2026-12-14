@@ -179,8 +179,12 @@ jobs:
           # the module asks for and not with the version of the root module.
           go-version-file: deploy/bifrost-spike/embedded/go.mod
       - name: The embedded gateway hook
+        # The embedded module is a module of its own, so the race detector of
+        # the root module never reaches it. The outbox, the delivery and the
+        # recovery of the gateway are the code with the concurrency, and they
+        # are the code that has to run under the race detector (issue #203).
         working-directory: deploy/bifrost-spike/embedded
-        run: go test ./quota_decision/ -count=1
+        run: go test -race ./... -count=1
       - name: The pinned Codex Router forwards the decision headers
         # The pinned revision is the one the reference patch applies to. The
         # checkout is the check: a router that stopped forwarding the extra
@@ -189,6 +193,39 @@ jobs:
           git clone --filter=blob:none https://github.com/duolahypercho/codex-router.git /tmp/codex-router
           git -C /tmp/codex-router checkout eb47686
           CODEX_ROUTER_SRC=/tmp/codex-router node --test deploy/bifrost-spike/codex-router-hook.test.mjs
+
+  bifrost-path:
+    # The checks of the path of the Bifrost gateway are the checks of CI
+    # (issue #203). The shell scripts of the path are the tools of the
+    # operator and of the proofs of the image, and the deployment is
+    # validated by the tool that runs it. Neither of the two was checked by
+    # the build before, so a defect of the path was found by the next person
+    # who ran a script by hand.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        # The version is pinned: a linter that changes with the day is not a
+        # proof. A finding fails the job.
+        run: |
+          set -eu
+          version=v0.10.0
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/$version/shellcheck-$version.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          /tmp/shellcheck-$version/shellcheck \
+            deploy/bifrost-spike/*.sh \
+            deploy/bifrost-bench/*.sh \
+            deploy/bifrost-rollout/*.sh
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: The rendered deployment
+        # The tool that decides what the deployment is renders it: the
+        # assertions of the overlay are made against the merged document,
+        # and a deployment that Compose itself would refuse fails the job
+        # instead of the terminal of the operator.
+        run: go test ./deploy/ -count=1 -run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'
 
   codex-router-hook:
     # The Codex Router hook (issue #179) is a public extension point of the

@@ -463,6 +463,52 @@ The status file is the operational signal of the spool:
 | `last_error` | the last error of a delivery or of the storage | a change |
 | `last_delivery_at` | the time of the last accepted delivery | a stale value |
 | `updated_at` | the moment the state was written | a stale value |
+| `reason` | the stable code of the state of the spool: `ok`, `max_events`, `max_bytes`, `refused`, `backlog`, `dead_letter`, `corrupt`, `uncertain`, `storage_error`, `recovery_error` or `delivery_error` | a code that is not `ok` |
+| `refused` | the records the spool refused to write because a bound was reached | `> 0` |
+| `refused_reason` | the bound that refused the last record: `max_events` or `max_bytes` | a code that is not empty |
+
+The codes are codes and not messages: an alert names `reason` and it does not
+parse a text that changes with the wording of the code that produced it. The
+count of the refusals is never reset by a later success, so a spool that was
+full once says so for good.
+
+The code of the state is the first thing that needs an operator, in the order
+of what an operator has to look at first: a refusal (`max_events`,
+`max_bytes`, and `refused` when the bound is not known) comes before a dead
+letter, a dead letter before a quarantined file, a quarantined file before an
+uncertain reservation, and a backlog is the last of them. A refusal comes
+first because a record that was never written is a usage event that was lost,
+and a loss is worse than an event that waits.
+
+The count of the refusals is durable. It is written into the state file right
+after the refusal, and the gateway takes it from there when it opens the
+spool: the history of the lost events survives the restart of the gateway.
+The state file that cannot be read is not the state of the spool, so a
+damaged or incomplete state file is an error of the recovery and the spool
+does not claim to be healthy. The usage events themselves are never restored
+from the state file: they are restored from the records of the spool.
+
+The upgrade of the gateway reads the state file of the previous version. The
+state file of a version that did not know the count of the refusals carries
+the fields of the state of the spool and none of the new ones: it is the
+state of the spool and not a damaged file, so the upgrade goes on. The count
+of the refusals starts at zero there and nothing is invented: the file of the
+old version carries no evidence of a lost usage event. The counters of the
+errors of the previous run are the counters of that run, and the gateway
+counts the errors of its own run from the start. A state file that carries
+only one of the two new fields, a count that is not a number or a code that
+is not known is a damaged file: the spool says so and does not claim to be
+healthy.
+
+The publication of the state is one operation and it is serialized. The state
+of the spool is read, the state file is written, the marker of a failed write
+is withdrawn and the metrics are written under one lock, and the state is
+read after the lock is taken. Two refusals that happen at the same time
+publish the state of the spool twice, and the state file carries the bigger
+count of the refusals: a publication that waits for the lock never writes a
+state that is older than the one that is on the disk. The lock of the spool
+is not held while the files are written, so a slow disk does not stop the
+spool from serving.
 
 The health check of the container reads the aggregated `healthy` field of that
 file; an unhealthy container is a signal for the operator, but the operator
@@ -475,6 +521,54 @@ the spool. The health check of the container asks both, but the operator can
 tell them apart: a gateway that answers `/health` and a spool with a backlog
 is a gateway whose Controller is not answering, and a gateway that does not
 answer `/health` at all is a gateway that is down.
+
+## The crash matrix of the spool
+
+A record of the spool is written in five steps, and every one of them can be
+interrupted by a crash of the process or of the host:
+
+| The step | What the crash leaves behind | What the operator sees |
+|---|---|---|
+| the temporary file is created | nothing | nothing: the attempt was never recorded |
+| the content is written | a temporary file with a part of the record | an unfinished operation: the spool is unhealthy and the file is removed by the recovery |
+| the content is flushed (`fsync`) | a temporary file with the whole record | an unfinished operation, the same way |
+| the file is closed | a temporary file with the whole record | the same |
+| the file is renamed | the record under its name | a pending event: it waits for the delivery |
+| the directory is flushed | the record under its name, and the name is not durable yet | the recovery sees the record or the temporary file, never half of an event |
+| the record is removed | nothing: the record was delivered | nothing |
+
+Two rules hold at every one of the points:
+
+- **a half record is never a record.** The temporary file of an unfinished
+  write is never delivered, and the recovery of the next run removes it. A
+  write that breaks in the middle leaves the spool without the event of the
+  attempt, and the attempt stays a reservation.
+- **a record that was never named is a visible loss.** The attempt it
+  belonged to is still a reservation on the disk. A reservation that was
+  armed becomes an ambiguous event after the restart, so the attempt is
+  reported once and the provider is never called again for it.
+- **a refused record is a visible loss.** A spool that reached one of its
+  bounds refuses the record instead of writing it, and the count of the
+  refusals goes up. The count is written into the state file right after the
+  refusal and the gateway takes it from there when it opens the spool, so the
+  refusal survives the restart of the gateway. The operator sees `refused`,
+  the code of the bound (`max_events` or `max_bytes`) and a spool that is not
+  healthy: a usage event was lost, and a later delivery does not make it
+  whole again.
+
+The matrix is proven in two places, and neither of them is a manual run:
+
+- the operations of the file system are proven by the tests of the package,
+  which break one operation of one record at a time and read the state of
+  the spool right after the failure and after the restart
+  (`deploy/bifrost-spike/embedded/quota_decision/outbox_fault_test.go`);
+- the seams of the state machine are proven against the image the
+  deployment runs by `deploy/bifrost-spike/e2e-crash.py`, which kills the
+  gateway of the image at each seam - before the dispatch, after the
+  arming, inside the write of the event, after the write of the event and
+  while the Controller is away - and looks at the state of the spool after
+  the restart. The proof runs in the build of the image and against the
+  published digest.
 
 ## The durability level of the spool
 

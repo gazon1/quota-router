@@ -187,6 +187,10 @@ def main():
         "the spool holds no reservation": spool.get("reservations", 0) == 0,
         "the file system of the spool works": spool.get("storage_errors") == 0,
         "the recovery of the spool finished": spool.get("recovery_errors", 0) == 0,
+        # The spool refuses a record it cannot hold, and the refusal is
+        # visible: the count says how many and the code says which bound.
+        "the spool refused no record": spool.get("refused", 0) == 0,
+        "the state of the spool is the healthy one": spool.get("reason") == "ok",
         # The state of the spool must be the state of the spool: it is
         # written recently and its write did not fail. A state of an earlier
         # moment is not evidence of a healthy spool.

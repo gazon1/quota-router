@@ -56,7 +56,32 @@ SPOOL_INT_FIELDS = (
     "uncertain",
     "storage_errors",
     "recovery_errors",
+    "refused",
 )
+
+# The stable codes of the state of the spool. The reason is always one of
+# them, and the reason of a refusal is empty when nothing was refused: the
+# codes are the contract of the status, and a status that carries another one
+# is not the status of this spool.
+#
+# The codes of the bounds ("max_events" and "max_bytes") are the codes of a
+# spool that refused a record: a usage event that was not recorded is a loss,
+# and the loss keeps the spool unhealthy. The code "refused" is the code of
+# a refusal whose bound is not known.
+SPOOL_REASON_CODES = (
+    "ok",
+    "max_events",
+    "max_bytes",
+    "refused",
+    "backlog",
+    "dead_letter",
+    "corrupt",
+    "uncertain",
+    "storage_error",
+    "recovery_error",
+    "delivery_error",
+)
+SPOOL_REFUSAL_CODES = ("", "max_events", "max_bytes")
 
 
 class ReadError(Exception):
@@ -215,7 +240,8 @@ def docker(args, timeout=DOCKER_TIMEOUT, together=False):
 def validate_spool_status(document):
     """Check the status of the spool and answer it, or refuse it.
 
-    The status is a structure: a healthy flag and eight counters. A status
+    The status is a structure: a healthy flag, nine counters and the codes of
+    the state. A status
     that does not carry them is not a status of a spool, and a spool whose
     status cannot be read is not a healthy spool.
     """
@@ -228,6 +254,29 @@ def validate_spool_status(document):
         value = document.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
             raise ReadError("the status of the spool has no integer %s field" % field)
+    if document.get("reason") not in SPOOL_REASON_CODES:
+        raise ReadError("the status of the spool has no known reason code")
+    if document.get("refused_reason") not in SPOOL_REFUSAL_CODES:
+        raise ReadError("the status of the spool has no known refusal code")
+    # The count of the refusals and the code of the bound belong to each
+    # other: a count without a code and a code without a count are both a
+    # state that cannot be read.
+    refused = document["refused"]
+    refusal_code = document["refused_reason"]
+    if refused == 0 and refusal_code != "":
+        raise ReadError("the status of the spool carries the code of a refusal without a refusal")
+    if refused > 0 and refusal_code == "":
+        raise ReadError("the status of the spool carries refusals without the code of the bound")
+    # A spool that refused a record lost a usage event, and it is not
+    # healthy: a status that says otherwise hides the loss.
+    if refused > 0 and healthy:
+        raise ReadError("the status of the spool is healthy and holds %d refusals" % refused)
+    if refused > 0 and document["reason"] == "ok":
+        raise ReadError("the status of the spool says ok and holds %d refusals" % refused)
+    # The flag of the health and the code of the state say the same thing: a
+    # status that disagrees with itself is not a status of a spool.
+    if healthy and document["reason"] != "ok":
+        raise ReadError("the status of the spool is healthy and its reason is %r" % document["reason"])
     return document
 
 

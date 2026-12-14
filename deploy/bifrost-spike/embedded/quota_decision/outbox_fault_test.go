@@ -3,11 +3,14 @@ package quota_decision
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // The transitions of the spool are the places where the file system can
@@ -36,6 +39,10 @@ type faultFS struct {
 	// sticky keeps the fault alive: the operation fails every time. A file
 	// system that is broken for good is a different case than a moment.
 	sticky bool
+	// partial breaks the write in the middle: the file on the disk holds
+	// half of the record and the rest of it is lost. A half record is not a
+	// record, and the case proves that it is never delivered as one.
+	partial bool
 	// skip is the number of the matching operations that pass before the
 	// fault starts to fire. The arming of a reservation writes the same file
 	// as the reservation, so the fault of the arming skips the write of the
@@ -113,6 +120,10 @@ func (f *faultRule) matches(target string) bool {
 }
 
 func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
+	target := strings.TrimSuffix(strings.TrimPrefix(pattern, tempPrefix), "-*")
+	if err, fail := f.failure("create", target); fail {
+		return nil, err
+	}
 	file, err := f.osOutboxFS.createTemp(dir, pattern)
 	if err != nil {
 		return nil, err
@@ -120,7 +131,6 @@ func (f *faultFS) createTemp(dir, pattern string) (outboxFile, error) {
 	// The name of the temporary file carries the name of the record, so the
 	// fault can break the write of one record and not the writes of the
 	// others.
-	target := strings.TrimSuffix(strings.TrimPrefix(pattern, tempPrefix), "-*")
 	return &faultFile{outboxFile: file, owner: f, target: target}, nil
 }
 
@@ -189,6 +199,15 @@ func (f *commitSyncFailFS) syncDir(dir string) error {
 
 func (f *faultFile) Write(payload []byte) (int, error) {
 	if err, fail := f.owner.failure("write", f.target); fail {
+		if f.owner.partial {
+			// The write breaks in the middle: the file on the disk holds half
+			// of the record and the rest of it never arrives.
+			half := len(payload) / 2
+			if _, writeErr := f.outboxFile.Write(payload[:half]); writeErr != nil {
+				return 0, writeErr
+			}
+			return half, err
+		}
 		return 0, err
 	}
 	return f.outboxFile.Write(payload)
@@ -243,7 +262,7 @@ func recordNames(names []string) []string {
 // write of the reservation that fails must leave nothing behind: the
 // recovery would otherwise report an attempt that never reached a provider.
 func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
-	for _, op := range []string{"write", "sync", "close", "rename"} {
+	for _, op := range []string{"create", "write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -285,7 +304,7 @@ func TestTheReservationThatCouldNotBeWrittenLeavesNothingBehind(t *testing.T) {
 // uncertain and produces no pending record. The callback never falls through
 // to HTTP delivery after such an error.
 func TestTheCommitThatCouldNotBeWrittenLeavesTheReservationUncertain(t *testing.T) {
-	for _, op := range []string{"write", "sync", "close", "rename"} {
+	for _, op := range []string{"create", "write", "sync", "close", "rename"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			fs := &faultFS{op: op, err: os.ErrPermission}
@@ -1120,8 +1139,12 @@ func TestAFailedQuarantineKeepsTheSourceRecordAccounted(t *testing.T) {
 				t.Fatalf("reopen outbox: %v", err)
 			}
 			state = reopened.status()
-			if state.Corrupt != 1 || state.Bytes != int64(len(payload)) {
-				t.Fatalf("state = %+v, want one quarantined record of %d bytes", state, len(payload))
+			// The state of the spool is on the disk as well, and the accounting
+			// of the bytes covers every file of the directory: the record that
+			// was kept and the files of the state of the spool alike.
+			want := sizeOfTheDirectory(t, dir)
+			if state.Corrupt != 1 || state.Bytes != want {
+				t.Fatalf("state = %+v, want one quarantined record of %d bytes", state, want)
 			}
 			if state.Pending != 0 || state.DeadLetter != 0 || state.Reservations != 0 {
 				t.Fatalf("state = %+v, want the original state to be replaced by corrupt", state)
@@ -1130,6 +1153,79 @@ func TestAFailedQuarantineKeepsTheSourceRecordAccounted(t *testing.T) {
 				t.Fatalf("events = %d, want none: the corrupt record is not delivered", len(events))
 			}
 		})
+	}
+}
+
+// A write that breaks in the middle leaves half of the record in the
+// temporary file. Half of a record is not a record: it is never delivered,
+// and the spool does not hold it as an event.
+func TestAPartialWriteIsNeverDelivered(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{op: "write", err: os.ErrPermission, partial: true}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	fs.armed = true
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1}); err == nil {
+		t.Fatal("the reservation reported success, want the failure of the write")
+	}
+	if records := recordNames(spoolFiles(t, dir)); len(records) != 0 {
+		t.Fatalf("the disk holds %v, want no record: half of a record is not a record", records)
+	}
+	if events := outbox.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none: half of a record is never delivered", len(events))
+	}
+	if state := outbox.status(); state.Healthy {
+		t.Fatal("the spool is healthy after a partial write")
+	}
+	// The gateway restarts: half of a record is still not a record.
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d after the restart, want none", len(events))
+	}
+}
+
+// The half of a record that could not be removed stays on the disk. It is
+// counted as an unfinished operation and it keeps the spool unhealthy, and
+// the recovery of the next run removes it. It is never delivered.
+func TestTheHalfRecordThatCouldNotBeRemovedIsNotDelivered(t *testing.T) {
+	dir := t.TempDir()
+	fs := &faultFS{partial: true, rules: []*faultRule{
+		{op: "write", err: os.ErrPermission, sticky: true},
+		{op: "remove", targetPrefix: tempPrefix, err: os.ErrPermission, sticky: true},
+	}}
+	outbox, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	fs.armed = true
+	if _, err := outbox.reserve(usageEvent{RequestID: "req-1", Attempt: 1}); err == nil {
+		t.Fatal("the reservation reported success, want the failure of the write")
+	}
+	state := outbox.status()
+	if state.Bytes == 0 || state.Healthy {
+		t.Fatalf("state = %+v files=%v, want the half record counted and an unhealthy spool", state, spoolFiles(t, dir))
+	}
+	if events := outbox.events(); len(events) != 0 {
+		t.Fatalf("events = %d, want none: half of a record is never delivered", len(events))
+	}
+	// The gateway restarts with a file system that works: the half record is
+	// removed by the recovery and it was never an event.
+	fs.rules = nil
+	reopened, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state = reopened.status()
+	if state.Bytes != 0 {
+		t.Fatalf("bytes = %d after the recovery, want 0", state.Bytes)
+	}
+	if events := reopened.events(); len(events) != 0 {
+		t.Fatalf("events = %d after the recovery, want none", len(events))
 	}
 }
 
@@ -1214,5 +1310,821 @@ func assertFileMissing(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("%s exists or could not be checked: %v", filepath.Base(path), err)
+	}
+}
+
+// sizeOfTheDirectory is the size of every file of the directory. The
+// accounting of the bytes of the spool covers the whole directory, so a
+// test that asserts the accounting does not have to know which files are
+// in it.
+func sizeOfTheDirectory(t *testing.T, dir string) int64 {
+	t.Helper()
+	var total int64
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("measure the directory %s: %v", dir, err)
+	}
+	return total
+}
+
+// orderedFS is a file system that orders the writes of the state file: the
+// first write of the state waits for the test, and the writes that come
+// after it pass.
+//
+// The order is the point of the test: a publication of the state that is
+// not serialized with the other publications writes the state it read
+// before it waited, and the state that is on the disk at the end is the
+// older one. The test opens the gate at the moment it chooses, so the
+// order of the two publications is the order of the test and not the order
+// of the scheduler.
+type orderedFS struct {
+	osOutboxFS
+	mu      sync.Mutex
+	armed   bool
+	blocked bool
+	// waiting is closed when a write of the state waits for the test.
+	waiting chan struct{}
+	// release is closed by the test to let the waiting write pass.
+	release chan struct{}
+}
+
+// arm lets the first write of the state file wait for the test.
+func (f *orderedFS) arm() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.armed = true
+}
+
+// wait blocks the write of the state file when it is the first one and the
+// test armed the file system. The write that waits tells the test that it
+// waits.
+func (f *orderedFS) wait(target string) {
+	f.mu.Lock()
+	first := f.armed && !f.blocked && target == "status_json"
+	if first {
+		f.blocked = true
+	}
+	f.mu.Unlock()
+	if !first {
+		return
+	}
+	close(f.waiting)
+	<-f.release
+}
+
+func (f *orderedFS) createTemp(dir, pattern string) (outboxFile, error) {
+	file, err := f.osOutboxFS.createTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	target := strings.TrimSuffix(strings.TrimPrefix(pattern, tempPrefix), "-*")
+	return &orderedFile{outboxFile: file, owner: f, target: target}, nil
+}
+
+// orderedFile is a file whose write waits for the test when the write is
+// the one the test ordered.
+type orderedFile struct {
+	outboxFile
+	owner  *orderedFS
+	target string
+}
+
+func (f *orderedFile) Write(payload []byte) (int, error) {
+	f.owner.wait(f.target)
+	return f.outboxFile.Write(payload)
+}
+
+// waitForRefusals waits until the spool counts the given number of
+// refusals. The wait has a deadline: a state that does not come is a
+// failure of the test and not a wait that never ends.
+func waitForRefusals(t *testing.T, outbox *usageOutbox, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		outbox.mu.Lock()
+		refused := outbox.refused
+		outbox.mu.Unlock()
+		if refused >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the spool counted %d refusals, want %d", refused, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// waitForPublishedRefusals waits until the state file of the spool carries
+// the given number of refusals and answers whether it did. The deadline
+// ends the wait: the state that does not come is the answer of the test,
+// because the publications of the state are serialized.
+func waitForPublishedRefusals(t *testing.T, dir string, want int) bool {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(filepath.Join(dir, statusName))
+		if err == nil {
+			var saved struct {
+				Refused int `json:"refused"`
+			}
+			if json.Unmarshal(raw, &saved) == nil && saved.Refused >= want {
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// readStateOfTheSpool reads the state file of the spool.
+func readStateOfTheSpool(t *testing.T, dir string) outboxStatus {
+	t.Helper()
+	raw := readFileOfTheSpool(t, filepath.Join(dir, statusName))
+	var state outboxStatus
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		t.Fatalf("the state of the spool is not JSON: %v", err)
+	}
+	return state
+}
+
+// readFileOfTheSpool reads a file of the spool.
+func readFileOfTheSpool(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", filepath.Base(path), err)
+	}
+	return string(raw)
+}
+
+// Two refusals that happen at the same time must not lose one of them: the
+// state file carries the count of the refusals, and the count that the
+// gateway restores after a restart is the count of the usage events that
+// were lost.
+//
+// The test proves the loss and not the absence of a panic: the first
+// publication is held at the gate of the file system with its state in
+// hand, the second publication writes the state of the spool while the
+// first one waits, and the first publication is then allowed to write. A
+// publication that is not serialized writes the state it read before it
+// waited, and the count of the refusals on the disk is the smaller one.
+func TestTwoRefusalsAtTheSameTimeDoNotLoseARefusal(t *testing.T) {
+	dir := t.TempDir()
+	fs := &orderedFS{
+		waiting: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	outbox, err := openUsageOutboxWithFS(dir, 1, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	fs.arm()
+
+	// The first refusal publishes the state of the spool, and the write of
+	// the state file waits for the test with the state of the first refusal
+	// in hand.
+	first := make(chan error, 1)
+	go func() {
+		_, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1})
+		first <- err
+	}()
+	select {
+	case <-fs.waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first publication of the state did not reach the file system")
+	}
+
+	// The second refusal happens while the first publication waits.
+	second := make(chan error, 1)
+	go func() {
+		_, err := outbox.store(usageEvent{RequestID: "req-3", Attempt: 1})
+		second <- err
+	}()
+	waitForRefusals(t, outbox, 2)
+
+	// The state of the spool is written while the first publication waits,
+	// when the publications are not serialized. The state file carries the
+	// second refusal then, and the first publication overwrites it with the
+	// state it read before it waited.
+	published := waitForPublishedRefusals(t, dir, 2)
+	close(fs.release)
+	<-first
+	<-second
+
+	// The state file carries both refusals.
+	saved := readStateOfTheSpool(t, dir)
+	if saved.Refused != 2 {
+		if published {
+			t.Fatalf("the state of the spool carries %d refusals, want the two of them: the publication that waited wrote the state it read before it waited, and the newer state was lost", saved.Refused)
+		}
+		t.Fatalf("the state of the spool carries %d refusals, want the two of them", saved.Refused)
+	}
+	if saved.Healthy {
+		t.Fatal("the state of the spool is healthy with two refusals: a usage event was lost")
+	}
+	if saved.Reason != reasonMaxEvents {
+		t.Fatalf("reason = %q, want %q", saved.Reason, reasonMaxEvents)
+	}
+	// The metrics of the spool carry the same state as the state file: they
+	// are written from the same state.
+	metrics := readFileOfTheSpool(t, filepath.Join(dir, metricsName))
+	if !strings.Contains(metrics, "usage_outbox_healthy 0") {
+		t.Fatalf("the metrics of the spool do not carry the state of the state file:\n%s", metrics)
+	}
+
+	// The gateway restarts: the count of the refusals survives it.
+	reopened, err := openUsageOutboxWithFS(dir, 1, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Refused != 2 {
+		t.Fatalf("the spool restored %d refusals, want the two of them", state.Refused)
+	}
+	if state.Healthy {
+		t.Fatal("the spool is healthy after the restart with two refusals: a usage event was lost")
+	}
+	if state.Reason != reasonMaxEvents {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxEvents)
+	}
+}
+
+// A state file that cannot be read is not the state of the spool. The count
+// of the refusals cannot be restored from it, and the spool says so instead
+// of publishing a healthy state over the evidence of a lost usage event.
+func TestADamagedStateFileDoesNotMakeTheSpoolHealthy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, statusName), []byte("{not json"), 0o600); err != nil {
+		t.Fatalf("write the damaged state: %v", err)
+	}
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.Healthy {
+		t.Fatal("the spool is healthy with a damaged state file: the history of the refusals is unknown")
+	}
+	if state.RecoveryErrors == 0 {
+		t.Fatalf("state = %+v, want the damaged state file to be an error of the recovery", state)
+	}
+	if state.Reason != reasonRecoveryError {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonRecoveryError)
+	}
+}
+
+// A state file that does not carry the count of the refusals is incomplete.
+// The spool does not take the missing count for a zero: the history of the
+// refusals is not known, and the spool says so.
+func TestAnIncompleteStateFileDoesNotMakeTheSpoolHealthy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, statusName), []byte(`{"healthy":true}`), 0o600); err != nil {
+		t.Fatalf("write the incomplete state: %v", err)
+	}
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.Healthy {
+		t.Fatal("the spool is healthy with an incomplete state file: the history of the refusals is unknown")
+	}
+	if state.RecoveryErrors == 0 {
+		t.Fatalf("state = %+v, want the incomplete state file to be an error of the recovery", state)
+	}
+}
+
+// A state file that could not be written leaves no healthy state behind: the
+// old file is removed and the marker of the failed write is what the health
+// check reads. A gateway that cannot write its state is not healthy, and the
+// restart of the gateway says so as well.
+func TestAFailedWriteOfTheStateLeavesNoHealthyStateBehind(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	// The write of the state breaks, the write of the marker does not: the
+	// marker is the signal the health check reads.
+	fs := &faultFS{op: "write", target: "status_json", err: os.ErrPermission}
+	broken, err := openUsageOutboxWithFS(dir, 10, 1<<20, fs)
+	if err != nil {
+		t.Fatalf("open outbox on the broken file system: %v", err)
+	}
+	fs.armed = true
+	if err := broken.writeStatus(); err == nil {
+		t.Fatal("the write of the state reported success, want the error of the file system")
+	}
+	assertFileMissing(t, filepath.Join(dir, statusName))
+	if _, err := os.Stat(filepath.Join(dir, statusErrorName)); err != nil {
+		t.Fatalf("the marker of the failed write is not on the disk: %v", err)
+	}
+
+	// The gateway restarts: the state of the spool could not be written
+	// before the restart, so the history of the refusals is not known and the
+	// spool does not claim to be healthy.
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Healthy {
+		t.Fatal("the spool is healthy after a failed write of the state")
+	}
+	if state.RecoveryErrors == 0 {
+		t.Fatalf("state = %+v, want the failed write of the state to be an error of the recovery", state)
+	}
+}
+
+// The count of the refusals is on the disk before the gateway does anything
+// else: a gateway that dies right after the refusal must not lose the count
+// of the lost event.
+func TestTheCountOfTheRefusalsIsOnTheDiskRightAfterTheRefusal(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, statusName))
+	if err != nil {
+		t.Fatalf("read the state of the spool: %v", err)
+	}
+	var saved struct {
+		Refused int `json:"refused"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse the state of the spool: %v", err)
+	}
+	if saved.Refused != 1 {
+		t.Fatalf("the state of the spool holds %d refusals, want one", saved.Refused)
+	}
+}
+
+// legacyStatusPayload is the state file of a version of the gateway that
+// did not know the history of the refusals. It is written here as it was
+// written on the disk of a running deployment, so the compatibility of the
+// upgrade is proved against the bytes of the old version and not against
+// the struct of the new one.
+const legacyStatusPayload = `{"healthy":true,"pending":0,"delivered":3,"dead_letter":0,` +
+	`"corrupt":0,"reservations":0,"uncertain":0,"bytes":128,"storage_errors":0,` +
+	`"recovery_errors":0,"last_error":"","last_delivery_at":"2026-01-01T00:00:00Z",` +
+	`"updated_at":"2026-01-01T00:00:00Z","updated_at_unix":1767225600,` +
+	`"dead_letter_reasons":null}`
+
+// writeStatusFile writes a state file of the spool as it is on the disk.
+func writeStatusFile(t *testing.T, dir string, payload string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, statusName), []byte(payload), 0o600); err != nil {
+		t.Fatalf("write the state of the spool: %v", err)
+	}
+}
+
+// The state file of a version of the gateway that did not know the history
+// of the refusals is the state of the spool, and not a damaged file: the
+// upgrade of the gateway reads it and goes on. A spool that refuses a record
+// after the upgrade counts it from the start.
+func TestLegacyStatusWithoutRefusalFieldsIsRestored(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, legacyStatusPayload)
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the state file of the old version to be read and not to be an error of the recovery", state)
+	}
+	if state.Refused != 0 {
+		t.Fatalf("state = %+v, want the history of the refusals to start with the new version", state)
+	}
+	if state.RefusedReason != "" {
+		t.Fatalf("state = %+v, want no code of a refusal without a refusal", state)
+	}
+	if !state.Healthy {
+		t.Fatalf("state = %+v, want the spool of an upgraded deployment to be healthy", state)
+	}
+	// The spool keeps working after the upgrade.
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store after the upgrade: %v", err)
+	}
+	// A refusal after the upgrade is counted from the start and is not lost.
+	full, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open the full outbox: %v", err)
+	}
+	if _, err := full.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	state = full.status()
+	if state.Refused != 1 {
+		t.Fatalf("state = %+v, want the refusal after the upgrade to be counted", state)
+	}
+}
+
+// The state file of the old version becomes the state of the new version:
+// the file carries the count of the refusals from now on, and the restart
+// of the gateway reads it without an error of the recovery.
+func TestTheLegacyStatusBecomesTheStateOfTheNewVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, legacyStatusPayload)
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, statusName))
+	if err != nil {
+		t.Fatalf("read the state of the spool: %v", err)
+	}
+	var saved map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse the state of the spool: %v", err)
+	}
+	if _, ok := saved["refused"]; !ok {
+		t.Fatalf("the state of the spool does not carry the count of the refusals: %s", raw)
+	}
+	if _, ok := saved["refused_reason"]; !ok {
+		t.Fatalf("the state of the spool does not carry the code of a refusal: %s", raw)
+	}
+	// The gateway restarts: the state of the new version is read, and it is
+	// not an error of the recovery.
+	reopened, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the state of the new version to be read without an error of the recovery", state)
+	}
+	if state.Refused != 0 || state.RefusedReason != "" {
+		t.Fatalf("state = %+v, want the history of the refusals to start with the new version", state)
+	}
+	if !state.Healthy {
+		t.Fatalf("state = %+v, want the spool to be healthy after the upgrade and the restart", state)
+	}
+}
+
+// A state file that carries one of the two new fields is not the state of a
+// spool of any version: the history of the refusals is half known, and half
+// known is not known. The spool says so instead of taking the missing half
+// for a zero.
+func TestPartiallyMigratedStatusIsRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "the count without the code",
+			payload: `{"healthy":true,"pending":0,"delivered":3,"dead_letter":0,"corrupt":0,"reservations":0,"uncertain":0,"bytes":128,"storage_errors":0,"recovery_errors":0,"last_error":"","last_delivery_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","updated_at_unix":1767225600,"dead_letter_reasons":null,"refused":3}`,
+		},
+		{
+			name:    "the code without the count",
+			payload: `{"healthy":true,"pending":0,"delivered":3,"dead_letter":0,"corrupt":0,"reservations":0,"uncertain":0,"bytes":128,"storage_errors":0,"recovery_errors":0,"last_error":"","last_delivery_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","updated_at_unix":1767225600,"dead_letter_reasons":null,"refused_reason":"max_events"}`,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStatusFile(t, dir, testCase.payload)
+			outbox, err := openUsageOutbox(dir, 10, 1<<20)
+			if err != nil {
+				t.Fatalf("open outbox: %v", err)
+			}
+			state := outbox.status()
+			if state.Healthy {
+				t.Fatalf("state = %+v, want a half known history of the refusals to be an error of the recovery", state)
+			}
+			if state.RecoveryErrors == 0 {
+				t.Fatalf("state = %+v, want a half known history of the refusals to be an error of the recovery", state)
+			}
+			if state.Reason != reasonRecoveryError {
+				t.Fatalf("reason = %q, want %q", state.Reason, reasonRecoveryError)
+			}
+			if state.Refused != 0 || state.RefusedReason != "" {
+				t.Fatalf("state = %+v, want no history of the refusals to be invented", state)
+			}
+		})
+	}
+}
+
+// The state file of the new version carries the history of the refusals,
+// and the restart of the gateway reads it: the count and the code of the
+// bound are the ones the previous run wrote.
+func TestNewStatusRestoresRefusalHistory(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, `{"healthy":false,"pending":0,"delivered":3,"dead_letter":0,`+
+		`"corrupt":0,"reservations":0,"uncertain":0,"bytes":128,"storage_errors":0,`+
+		`"recovery_errors":0,"last_error":"","last_delivery_at":"2026-01-01T00:00:00Z",`+
+		`"updated_at":"2026-01-01T00:00:00Z","updated_at_unix":1767225600,`+
+		`"dead_letter_reasons":null,"refused":2,"refused_reason":"max_bytes","reason":"max_bytes"}`)
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.Refused != 2 {
+		t.Fatalf("state = %+v, want the two refusals of the previous run", state)
+	}
+	if state.RefusedReason != reasonMaxBytes {
+		t.Fatalf("state = %+v, want the code of the bound that refused the records", state)
+	}
+	if state.Healthy {
+		t.Fatalf("state = %+v, want the spool with a lost usage event to be unhealthy", state)
+	}
+	if state.Reason != reasonMaxBytes {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxBytes)
+	}
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the state of the new version to be read without an error of the recovery", state)
+	}
+}
+
+// A state file that carries a value that is not a count and not a code is a
+// damaged file: the evidence of a lost usage event is never counted as
+// nothing because the file that carries it is broken.
+func TestADamagedCountOfTheRefusalsIsNotAZero(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "the count is null",
+			payload: `{"refused":null,"refused_reason":"max_events"}`,
+		},
+		{
+			name:    "the count is a text",
+			payload: `{"refused":"3","refused_reason":"max_events"}`,
+		},
+		{
+			name:    "the count is negative",
+			payload: `{"refused":-1,"refused_reason":"max_events"}`,
+		},
+		{
+			name:    "the code is null",
+			payload: `{"refused":3,"refused_reason":null}`,
+		},
+		{
+			name:    "the code is a number",
+			payload: `{"refused":3,"refused_reason":7}`,
+		},
+		{
+			name:    "the code of a refusal without a refusal",
+			payload: `{"refused":0,"refused_reason":"max_events"}`,
+		},
+		{
+			name:    "the code of the bound is unknown",
+			payload: `{"refused":3,"refused_reason":"max_records"}`,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStatusFile(t, dir, testCase.payload)
+			outbox, err := openUsageOutbox(dir, 10, 1<<20)
+			if err != nil {
+				t.Fatalf("open outbox: %v", err)
+			}
+			state := outbox.status()
+			if state.Healthy {
+				t.Fatalf("state = %+v, want a damaged count of the refusals to be an error of the recovery", state)
+			}
+			if state.RecoveryErrors == 0 {
+				t.Fatalf("state = %+v, want a damaged count of the refusals to be an error of the recovery", state)
+			}
+			if testCase.name != "the code of the bound is unknown" && (state.Refused != 0 || state.RefusedReason != "") {
+				t.Fatalf("state = %+v, want no history of the refusals to be invented", state)
+			}
+		})
+	}
+}
+
+// The state file of the old version carries the counters of the errors of
+// the run that wrote it. Those counters belong to the run before the
+// upgrade, and they are not the counters of this run: the upgrade of the
+// gateway does not inherit the errors of a run that is over, and the spool
+// of an upgraded deployment does not stay unhealthy because of them.
+//
+// The restore does not zero the counters of this run either: an error of the
+// recovery stays an error of the recovery.
+func TestLegacyStatusPreservesExistingErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, `{"healthy":false,"pending":0,"delivered":3,"dead_letter":0,`+
+		`"corrupt":0,"reservations":0,"uncertain":0,"bytes":128,"storage_errors":3,`+
+		`"recovery_errors":2,"last_error":"the file system of the old run failed",`+
+		`"last_delivery_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",`+
+		`"updated_at_unix":1767225600,"dead_letter_reasons":null}`)
+	// A record the spool cannot read: the recovery of this run has an error
+	// of its own, and the restore of the old state file does not zero it.
+	name := eventFileName(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("not json"), 0o600); err != nil {
+		t.Fatalf("write the unreadable record: %v", err)
+	}
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the counters of the run before the upgrade not to be the counters of this run", state)
+	}
+	if state.Corrupt != 1 {
+		t.Fatalf("state = %+v, want the unreadable record to be counted", state)
+	}
+	if state.StorageErrors != 1 {
+		t.Fatalf("state = %+v, want the error of this run to stay an error of this run", state)
+	}
+	if state.Healthy {
+		t.Fatalf("state = %+v, want the unreadable record to need an operator", state)
+	}
+}
+
+// legacyStatusPayloadWith is the state file of the old version of the
+// gateway with one field replaced by another value. It is used to write a
+// file that carries the keys of the state of the spool and the wrong values
+// in them.
+func legacyStatusPayloadWith(overrides map[string]string) string {
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{"healthy", "true"},
+		{"pending", "0"},
+		{"delivered", "3"},
+		{"dead_letter", "0"},
+		{"corrupt", "0"},
+		{"reservations", "0"},
+		{"uncertain", "0"},
+		{"bytes", "128"},
+		{"storage_errors", "0"},
+		{"recovery_errors", "0"},
+		{"last_error", `""`},
+		{"last_delivery_at", `"2026-01-01T00:00:00Z"`},
+		{"updated_at", `"2026-01-01T00:00:00Z"`},
+		{"updated_at_unix", "1767225600"},
+		{"dead_letter_reasons", "null"},
+	}
+	for i := range fields {
+		if value, ok := overrides[fields[i].name]; ok {
+			fields[i].value = value
+		}
+	}
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		parts = append(parts, fmt.Sprintf("%q:%s", field.name, field.value))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// A state file of the old version of the gateway that carries a null in a
+// mandatory field is a damaged file, not the state of an older version.
+// The decoder of the standard library reads a null into a field of a struct
+// and reports no error, so the check of the types is explicit here.
+func TestADamagedLegacyStatusIsNotTheStateOfTheOldVersion(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"the health is null", "healthy", "null"},
+		{"the count of the pending records is null", "pending", "null"},
+		{"the count of the delivered records is null", "delivered", "null"},
+		{"the count of the dead letters is null", "dead_letter", "null"},
+		{"the count of the damaged records is null", "corrupt", "null"},
+		{"the count of the reservations is null", "reservations", "null"},
+		{"the count of the uncertain records is null", "uncertain", "null"},
+		{"the size of the spool is null", "bytes", "null"},
+		{"the count of the errors of the file system is null", "storage_errors", "null"},
+		{"the count of the errors of the recovery is null", "recovery_errors", "null"},
+		{"the last error is null", "last_error", "null"},
+		{"the time of the last delivery is null", "last_delivery_at", "null"},
+		{"the time of the update is null", "updated_at", "null"},
+		{"the time of the update is null as a number", "updated_at_unix", "null"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStatusFile(t, dir, legacyStatusPayloadWith(map[string]string{testCase.field: testCase.value}))
+			outbox, err := openUsageOutbox(dir, 10, 1<<20)
+			if err != nil {
+				t.Fatalf("open outbox: %v", err)
+			}
+			state := outbox.status()
+			if state.RecoveryErrors == 0 {
+				t.Fatalf("state = %+v, want a damaged state file to be an error of the recovery", state)
+			}
+			if state.Healthy {
+				t.Fatalf("state = %+v, want a damaged state file not to make the spool healthy", state)
+			}
+			if state.Reason != reasonRecoveryError {
+				t.Fatalf("reason = %q, want %q", state.Reason, reasonRecoveryError)
+			}
+		})
+	}
+}
+
+// A state file of the old version of the gateway that carries a value of
+// another type is a damaged file as well.
+func TestALegacyStatusWithTheWrongTypesIsRejected(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"the health is a text", "healthy", `"yes"`},
+		{"the health is a number", "healthy", "1"},
+		{"the count of the pending records is a text", "pending", `"0"`},
+		{"the count of the pending records is a float", "pending", "0.5"},
+		{"the size of the spool is a text", "bytes", `"128"`},
+		{"the last error is a number", "last_error", "7"},
+		{"the time of the update is a number", "updated_at", "1767225600"},
+		{"the list of the reasons of the dead letters is a text", "dead_letter_reasons", `"none"`},
+		{"the list of the reasons of the dead letters holds a number", "dead_letter_reasons", `[1]`},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStatusFile(t, dir, legacyStatusPayloadWith(map[string]string{testCase.field: testCase.value}))
+			outbox, err := openUsageOutbox(dir, 10, 1<<20)
+			if err != nil {
+				t.Fatalf("open outbox: %v", err)
+			}
+			state := outbox.status()
+			if state.RecoveryErrors == 0 {
+				t.Fatalf("state = %+v, want a damaged state file to be an error of the recovery", state)
+			}
+			if state.Healthy {
+				t.Fatalf("state = %+v, want a damaged state file not to make the spool healthy", state)
+			}
+			if state.Reason != reasonRecoveryError {
+				t.Fatalf("reason = %q, want %q", state.Reason, reasonRecoveryError)
+			}
+		})
+	}
+}
+
+// The list of the reasons of the dead letters is the one field the old
+// version of the gateway wrote as a null: a null list is a list it wrote
+// and not a damaged file.
+func TestTheNullListOfTheReasonsOfTheDeadLettersIsAccepted(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, legacyStatusPayloadWith(map[string]string{"dead_letter_reasons": "null"}))
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the null list of the old version to be read and not to be an error of the recovery", state)
+	}
+	if !state.Healthy {
+		t.Fatalf("state = %+v, want the spool of an upgraded deployment to be healthy", state)
+	}
+}
+
+// The state file of the old version of the gateway is read as it was
+// written on the disk of a running deployment: it is the state of the spool
+// and not a damaged file.
+func TestTheStateOfTheOldVersionIsAccepted(t *testing.T) {
+	dir := t.TempDir()
+	writeStatusFile(t, dir, legacyStatusPayload)
+	outbox, err := openUsageOutbox(dir, 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	state := outbox.status()
+	if state.RecoveryErrors != 0 {
+		t.Fatalf("state = %+v, want the state file of the old version to be read and not to be an error of the recovery", state)
+	}
+	if !state.Healthy {
+		t.Fatalf("state = %+v, want the spool of an upgraded deployment to be healthy", state)
 	}
 }

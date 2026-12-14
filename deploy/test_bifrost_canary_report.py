@@ -19,12 +19,14 @@ REPORT = os.path.join(REPO, "deploy", "bifrost-rollout", "report.py")
 
 SPOOL = {
     "healthy": True,
+    "reason": "ok",
     "pending": 0,
     "dead_letter": 0,
     "corrupt": 0,
     "reservations": 0,
     "storage_errors": 0,
     "recovery_errors": 0,
+    "refused": 0,
     "updated_at_unix": int(time.time()),
 }
 USAGE = {"rows": 1, "attempts": ["1"]}
@@ -185,6 +187,27 @@ class CanaryReportTest(unittest.TestCase):
         code, document = run_report(CANARY_SPOOL=json.dumps(spool))
         self.assertEqual(code, 1)
         self.assertIn("the recovery of the spool finished", document["failed_conditions"])
+
+    def test_a_refused_record_fails(self):
+        # The spool that refused a record is not healthy, whatever the
+        # counters of the other states say.
+        spool = dict(SPOOL)
+        spool["refused"] = 1
+        code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+        self.assertEqual(code, 1)
+        self.assertIn("the spool refused no record", document["failed_conditions"])
+
+    def test_a_state_that_is_not_the_healthy_one_fails(self):
+        # The state of the spool carries the code of its state: a spool that
+        # is not "ok" is not healthy, even when the counter of the health
+        # flag says otherwise.
+        for reason in ("backlog", "dead_letter", "corrupt", "uncertain", "storage_error"):
+            with self.subTest(reason=reason):
+                spool = dict(SPOOL)
+                spool["reason"] = reason
+                code, document = run_report(CANARY_SPOOL=json.dumps(spool))
+                self.assertEqual(code, 1)
+                self.assertIn("the state of the spool is the healthy one", document["failed_conditions"])
 
     def test_a_volume_that_kept_only_the_state_of_the_spool_fails(self):
         # A volume that holds nothing but the state file of the spool does

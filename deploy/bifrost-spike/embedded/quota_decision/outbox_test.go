@@ -373,6 +373,344 @@ func TestUsageOutboxChecksTheBoundOnARewrite(t *testing.T) {
 	}
 }
 
+// A spool that is full refuses the record and says so with a stable code and
+// a counter. The counter is never reset by a later success: a record that
+// was refused is a usage event that was not recorded, and the operator has
+// to see it.
+func TestUsageOutboxRefusesWithACodeAndACounter(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	state := outbox.status()
+	if state.Refused != 1 || state.RefusedReason != reasonMaxEvents {
+		t.Fatalf("state = %+v, want one refusal with the code %q", state, reasonMaxEvents)
+	}
+	// A later success does not erase the trace of the refusal.
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	if state := outbox.status(); state.Refused != 1 || state.RefusedReason != reasonMaxEvents {
+		t.Fatalf("state = %+v, want the refusal to survive a later success", state)
+	}
+}
+
+// The bound on the size refuses the record with its own code: an operator
+// has to know which bound of the spool was reached.
+func TestUsageOutboxRefusesWithTheCodeOfTheByteBound(t *testing.T) {
+	dir := t.TempDir()
+	small := usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}
+	outbox, err := openUsageOutbox(dir, 10, int64(len(mustMarshal(t, small)))+8)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(small); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	big := small
+	big.Model = "a-very-long-model-name-for-the-bound"
+	if _, err := outbox.store(big); err == nil {
+		t.Fatal("the spool accepted an event past its byte bound")
+	}
+	if state := outbox.status(); state.Refused != 1 || state.RefusedReason != reasonMaxBytes {
+		t.Fatalf("state = %+v, want one refusal with the code %q", state, reasonMaxBytes)
+	}
+}
+
+// A spool that refused a record is not healthy. A usage event that was not
+// recorded is a loss, and a gateway that reports a healthy usage path after
+// it hides the loss from the operator.
+func TestARefusalMakesTheSpoolUnhealthy(t *testing.T) {
+	t.Run("the bound of the count", func(t *testing.T) {
+		dir := t.TempDir()
+		outbox, err := openUsageOutbox(dir, 1, 1<<20)
+		if err != nil {
+			t.Fatalf("open outbox: %v", err)
+		}
+		if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+			t.Fatalf("store: %v", err)
+		}
+		if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+			t.Fatal("the full spool accepted another event")
+		}
+		state := outbox.status()
+		if state.Healthy {
+			t.Fatal("the spool is healthy after a refusal: a usage event was lost")
+		}
+		if state.Reason != reasonMaxEvents {
+			t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxEvents)
+		}
+	})
+
+	t.Run("the bound of the size", func(t *testing.T) {
+		dir := t.TempDir()
+		small := usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}
+		outbox, err := openUsageOutbox(dir, 10, int64(len(mustMarshal(t, small)))+8)
+		if err != nil {
+			t.Fatalf("open outbox: %v", err)
+		}
+		if _, err := outbox.store(small); err != nil {
+			t.Fatalf("store: %v", err)
+		}
+		big := small
+		big.Model = "a-very-long-model-name-for-the-bound"
+		if _, err := outbox.store(big); err == nil {
+			t.Fatal("the spool accepted an event past its byte bound")
+		}
+		state := outbox.status()
+		if state.Healthy {
+			t.Fatal("the spool is healthy after a refusal: a usage event was lost")
+		}
+		if state.Reason != reasonMaxBytes {
+			t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxBytes)
+		}
+	})
+}
+
+// A delivery that succeeds does not repair the history of the refusals: the
+// event that was not recorded is lost, and the operator has to see it.
+func TestASuccessfulDeliveryDoesNotMakeTheSpoolHealthyAgain(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 2, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := outbox.store(usageEvent{RequestID: fmt.Sprintf("req-%d", attempt), Attempt: 1}); err != nil {
+			t.Fatalf("store: %v", err)
+		}
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-3", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	// The Controller accepts the events: the spool waits for nothing and no
+	// error of the file system happened.
+	for _, event := range outbox.events() {
+		if err := outbox.remove(event.Name); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+	}
+	outbox.noteDelivery()
+	state := outbox.status()
+	if state.Healthy {
+		t.Fatal("the spool is healthy after a refusal: a usage event was lost")
+	}
+	if state.Refused != 1 {
+		t.Fatalf("refused = %d, want the refusal to survive the delivery", state.Refused)
+	}
+	if state.Pending != 0 {
+		t.Fatalf("pending = %d, want no event that waits", state.Pending)
+	}
+	if state.Reason != reasonMaxEvents {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxEvents)
+	}
+}
+
+// The history of the refusals survives the restart of the gateway: the count
+// is the evidence of a lost usage event, and the evidence is on the disk.
+func TestTheHistoryOfTheRefusalsSurvivesTheRestart(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	// The file itself holds the count: the evidence is on the disk and not
+	// only in the memory of the gateway.
+	raw, err := os.ReadFile(filepath.Join(dir, statusName))
+	if err != nil {
+		t.Fatalf("read the state of the spool: %v", err)
+	}
+	var saved struct {
+		Refused       int    `json:"refused"`
+		RefusedReason string `json:"refused_reason"`
+		Healthy       bool   `json:"healthy"`
+		Reason        string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse the state of the spool: %v", err)
+	}
+	if saved.Refused != 1 || saved.RefusedReason != reasonMaxEvents {
+		t.Fatalf("the state of the spool holds %d refusals with the code %q, want one with %q",
+			saved.Refused, saved.RefusedReason, reasonMaxEvents)
+	}
+	if saved.Healthy || saved.Reason != reasonMaxEvents {
+		t.Fatalf("the state of the spool says healthy=%v reason=%q, want an unhealthy spool with %q",
+			saved.Healthy, saved.Reason, reasonMaxEvents)
+	}
+
+	reopened, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Refused != 1 || state.RefusedReason != reasonMaxEvents {
+		t.Fatalf("state = %+v, want the refusal of the previous run", state)
+	}
+	if state.Healthy {
+		t.Fatal("the spool is healthy after the restart: a usage event was lost before it")
+	}
+	if state.Reason != reasonMaxEvents {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxEvents)
+	}
+}
+
+// The history of the refusals survives the restart even when the events
+// that were in the spool were delivered before it: the delivery does not
+// erase the loss that happened before it.
+func TestTheHistoryOfTheRefusalsSurvivesTheRestartAfterADelivery(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	name, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	if err := outbox.remove(name); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	outbox.noteDelivery()
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	reopened, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.Refused != 1 {
+		t.Fatalf("refused = %d, want the refusal to survive the restart", state.Refused)
+	}
+	if state.Healthy {
+		t.Fatal("the spool is healthy after the restart: a usage event was lost before it")
+	}
+}
+
+// The code of the bound that refused the record survives the restart as
+// well: an operator has to know which bound of the spool was reached.
+func TestTheCodeOfTheRefusalSurvivesTheRestart(t *testing.T) {
+	dir := t.TempDir()
+	small := usageEvent{RequestID: "req-1", Attempt: 1, Outcome: outcomeSuccess}
+	outbox, err := openUsageOutbox(dir, 10, int64(len(mustMarshal(t, small)))+8)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(small); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	big := small
+	big.Model = "a-very-long-model-name-for-the-bound"
+	if _, err := outbox.store(big); err == nil {
+		t.Fatal("the spool accepted an event past its byte bound")
+	}
+	if err := outbox.writeStatus(); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	reopened, err := openUsageOutbox(dir, 10, int64(len(mustMarshal(t, small)))+8)
+	if err != nil {
+		t.Fatalf("reopen outbox: %v", err)
+	}
+	state := reopened.status()
+	if state.RefusedReason != reasonMaxBytes {
+		t.Fatalf("refused_reason = %q, want %q", state.RefusedReason, reasonMaxBytes)
+	}
+	if state.Reason != reasonMaxBytes {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonMaxBytes)
+	}
+}
+
+// Several refusals grow the counter, and nothing lowers it: a delivery, a
+// write and a recovery all leave the count of the lost events alone.
+func TestTheCountOfTheRefusalsGrowsMonotonically(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	name, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1})
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	for attempt := 2; attempt <= 4; attempt++ {
+		if _, err := outbox.store(usageEvent{RequestID: fmt.Sprintf("req-%d", attempt), Attempt: 1}); err == nil {
+			t.Fatalf("the full spool accepted the event %d", attempt)
+		}
+	}
+	if state := outbox.status(); state.Refused != 3 {
+		t.Fatalf("refused = %d, want three refusals", state.Refused)
+	}
+	// A delivery and a recovery do not lower the count.
+	if err := outbox.remove(name); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	outbox.noteDelivery()
+	outbox.endCycle("")
+	if state := outbox.status(); state.Refused != 3 {
+		t.Fatalf("refused = %d, want the count of three refusals to survive", state.Refused)
+	}
+	if state := outbox.status(); state.Healthy {
+		t.Fatal("the spool is healthy: three usage events were lost")
+	}
+}
+
+// The code of the state says which thing an operator has to look at first.
+// A refusal comes first: a record that was never written is a loss, and the
+// loss is worse than the events that wait for the delivery.
+func TestTheCodeOfTheStateFollowsItsPriority(t *testing.T) {
+	dir := t.TempDir()
+	outbox, err := openUsageOutbox(dir, 1, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := outbox.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	// The spool holds an event that waits and refused another one.
+	if _, err := outbox.store(usageEvent{RequestID: "req-2", Attempt: 1}); err == nil {
+		t.Fatal("the full spool accepted another event")
+	}
+	state := outbox.status()
+	if state.Pending != 1 || state.Refused != 1 {
+		t.Fatalf("state = %+v, want one event that waits and one refusal", state)
+	}
+	if state.Reason != reasonMaxEvents {
+		t.Fatalf("reason = %q, want %q: the refusal comes before the backlog", state.Reason, reasonMaxEvents)
+	}
+
+	// A spool without a refusal reports the backlog.
+	other, err := openUsageOutbox(t.TempDir(), 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	if _, err := other.store(usageEvent{RequestID: "req-1", Attempt: 1}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if state := other.status(); state.Reason != reasonBacklog {
+		t.Fatalf("reason = %q, want %q", state.Reason, reasonBacklog)
+	}
+}
+
 // The write of an event is durable when it returns without an error: the
 // content of the file is flushed, the file is renamed and the directory is
 // flushed as well, so the rename itself survives a crash of the system.

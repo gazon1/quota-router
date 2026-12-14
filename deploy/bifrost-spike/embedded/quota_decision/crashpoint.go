@@ -39,6 +39,13 @@ const (
 	// and drops the reservation: the attempt is reported once and never
 	// twice.
 	crashAfterEventWrite = "after-event-write"
+	// crashDuringEventWrite is the point inside the write of the terminal
+	// event: the content of the event is durable in the temporary file and
+	// the file does not carry the name of the record yet. A crash here
+	// leaves an attempt whose outcome is unknown and a temporary file that
+	// was never committed, so the attempt is reported once as ambiguous and
+	// the provider is never called again for it.
+	crashDuringEventWrite = "during-event-write"
 )
 
 // crashPointWait is how long a seam waits before it gives up. The proof
