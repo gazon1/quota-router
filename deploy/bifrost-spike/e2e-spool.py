@@ -236,8 +236,12 @@ class Proof:
         stdout, error = docker(["exec", self.container, "ls", "/app/data/usage-outbox"])
         if error:
             return Observation(error=error)
+        # The status of the spool and its metrics describe the spool and
+        # are not records of it: the records are the events, the dead
+        # letters, the reservations and the quarantined files.
         return Observation(value=sorted(name for name in stdout.split()
-                                        if name and not name.startswith("status.json")))
+                                        if name and not name.startswith("status.json")
+                                        and name != "status.prom"))
 
     def container_started_at(self):
         """Read the moment the container started, as Docker sees it.

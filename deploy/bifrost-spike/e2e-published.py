@@ -249,8 +249,13 @@ class Proof:
             timeout=60)
         if not result.ok:
             raise RuntimeError("the spool records cannot be listed: %s" % result.output[:200])
+        # The status of the spool and its metrics are the state of the
+        # spool, not records of it: a proof of an empty spool measures the
+        # events, the dead letters, the reservations and the quarantined
+        # files, and not the file that describes them.
         return [name for name in result.stdout.split()
-                if name and not name.startswith("status.json")]
+                if name and not name.startswith("status.json")
+                and name != "status.prom"]
 
     def pending_events(self):
         """The identity of every pending event of the spool on the volume.
