@@ -304,6 +304,17 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 		"the record of the pin does not name the artifact by the digest of the run")
 }
 
+// The published image is identified by the manifest digest with the containerd
+// image store and by the config digest with the classic store. The pull check
+// accepts both identities of the same manifest.
+func TestPublishedImageAcceptsBothDockerImageStores(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish := document.Jobs["publish"]
+	pull, _ := stepOf(t, publish, "pull")
+	assert.Contains(t, pull.Run, `test "$config" = "$pulled" || test "$digest" = "$pulled"`,
+		"the pull check assumes one Docker image store")
+}
+
 // TestImageWorkflowKeepsTheRightsOfThePublication proves that only the job
 // that publishes holds the rights to write the deployment pin: the build of
 // a pull request needs none of them.
