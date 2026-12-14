@@ -28,7 +28,7 @@ services:
     # names the bytes: a deployment runs the artifact the digest names, even
     # when the tag moves. The digest is the one the publication workflow
     # recorded in deploy/bifrost-image.env.
-    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:aed2b8230cdf188faecbfc61669d7aa615e6c438e3974a57f85fe7a2809d42e1
+    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:085d4beac08a5f53eba94c5d16c1799c24aea0d7c94756e983f89d4bf66898f9
     restart: unless-stopped
     read_only: true
     # The root filesystem of the gateway is read-only, but its SQLite store
