@@ -19,6 +19,7 @@ proof of the shutdown uses it to stop the gateway while a stream is really
 open, instead of hoping that it is.
 """
 import copy
+import hmac
 import json
 import os
 import time
@@ -44,6 +45,137 @@ HOLD_TIMEOUT = 300
 # that cannot end them fails: a state that is not clean is not the state of
 # a new case.
 RESET_TIMEOUT = 30.0
+# The credential the upstream double expects of a call. The gateway of the
+# run calls the upstream with this key, and the double compares the
+# credential of a call with it: the state of the double keeps the answer of
+# the comparison and never the secret that answers it.
+UPSTREAM_KEY = "stub-key"
+# The wait of the timeout mode and the pause between two chunks of a stream
+# are read from the environment of the run, so a test shortens them without
+# waiting for the whole of them.
+TIMEOUT_DELAY = 10.0
+STREAM_DELAY = 0.05
+# The fields of a usage event. The set is closed, like the report of the
+# production ingestion: an unknown field is refused instead of ignored, so
+# a report cannot slip a prompt or a conversation through an event.
+USAGE_FIELDS = frozenset({
+    "request_id", "attempt", "provider", "model", "task_class", "route_source",
+    "input_tokens", "output_tokens", "provenance", "input_provenance",
+    "output_provenance", "source", "outcome", "error_class", "stream_state",
+    "ttft_ms", "latency_ms", "decision_id", "attempt_id", "observed_at",
+})
+# The channels a token count can come from (internal/store/types.go).
+TOKEN_PROVENANCE = frozenset({
+    "provider_reported", "proxy_reported", "agent_reported", "estimated", "reported",
+})
+
+
+def timeout_delay() -> float:
+    """The wait of the timeout mode, in seconds."""
+    try:
+        return float(os.environ.get("STUB_TIMEOUT_DELAY", TIMEOUT_DELAY))
+    except ValueError:
+        return TIMEOUT_DELAY
+
+
+def stream_delay() -> float:
+    """The pause between two chunks of a streamed answer, in seconds."""
+    try:
+        return float(os.environ.get("STUB_STREAM_DELAY", STREAM_DELAY))
+    except ValueError:
+        return STREAM_DELAY
+
+
+def expected_upstream_key() -> str:
+    """The credential the upstream double expects of a call."""
+    return os.environ.get("STUB_UPSTREAM_KEY", UPSTREAM_KEY)
+
+
+def authorized_call(header: str, expected: str) -> bool:
+    """Tell whether a call carries the expected credential.
+
+    The comparison is in constant time and it answers a question: it does
+    not keep the credential, not even a part of it.
+    """
+    if not expected or not header:
+        return False
+    prefix = "Bearer "
+    if len(header) <= len(prefix) or header[:len(prefix)].lower() != prefix.lower():
+        return False
+    return hmac.compare_digest(header[len(prefix):].strip(), expected)
+
+
+def usage_identity(body: Any) -> Tuple[Optional[str], Optional[int]]:
+    """The identity of the attempt an event belongs to.
+
+    The Controller of the deployment deduplicates on the request and the
+    number of the attempt, so the double does the same: a delivery of the
+    same attempt is the same observation, whatever the moment of the
+    delivery is.
+    """
+    if not isinstance(body, dict):
+        return (None, None)
+    request_id = body.get("request_id")
+    attempt = body.get("attempt")
+    if not isinstance(request_id, str) or not request_id.strip():
+        return (None, None)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        return (None, None)
+    return (request_id.strip(), attempt)
+
+
+def token_problem(name: str, body: Dict[str, Any]) -> str:
+    """Tell what is wrong with the count of a channel, or nothing."""
+    count = body.get("%s_tokens" % name)
+    specific = body.get("%s_provenance" % name)
+    fallback = body.get("provenance")
+    channel = specific if isinstance(specific, str) and specific.strip() else fallback
+    if isinstance(channel, str):
+        channel = channel.strip()
+    if not channel:
+        if count is None:
+            return ""
+        return "the %s tokens must state their provenance" % name
+    if channel not in TOKEN_PROVENANCE:
+        return "the %s provenance %r is not a documented provenance" % (name, channel)
+    if count is None:
+        return ""
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return "the %s tokens must be a number that is not negative" % name
+    return ""
+
+
+def usage_event_problem(body: Any) -> str:
+    """Tell what is wrong with a usage event, or nothing.
+
+    The rules are the rules of the production ingestion: the body is a
+    closed set of fields, the identity of the attempt is mandatory, and a
+    report that breaks a rule is refused before anything is stored.
+    """
+    if body is None:
+        return "the usage event has no body"
+    if not isinstance(body, dict):
+        return "the usage event is not an object"
+    unknown = sorted(set(body) - USAGE_FIELDS)
+    if unknown:
+        return "the usage event has an unknown field %r" % unknown[0]
+    request_id = body.get("request_id")
+    if not isinstance(request_id, str) or not request_id.strip():
+        return "the usage event has no request id"
+    attempt = body.get("attempt")
+    if isinstance(attempt, bool) or not isinstance(attempt, int):
+        return "the attempt of the usage event is not a number"
+    if attempt < 1:
+        return "the attempt of the usage event must be 1 or more"
+    for field in ("provider", "source"):
+        value = body.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return "the usage event has no %s" % field
+    for name in ("input", "output"):
+        problem = token_problem(name, body)
+        if problem:
+            return problem
+    return ""
 
 
 @dataclass
@@ -58,19 +190,8 @@ class ControlBody:
     usage_status: Optional[int] = None
 
 
-@dataclass
-class ConsumeBody:
-    """The body of the consumption of a decision."""
-
-    session_id: str = ""
-
-
-@dataclass
-class AdmitBody:
-    """The body of the admission of an attempt."""
-
-    session_id: str = ""
-    attempt_id: str = ""
+class TruncatedStream(Exception):
+    """The stream of the upstream stops in the middle of the answer."""
 
 
 class StubState:
@@ -114,6 +235,8 @@ class StubState:
         self.open_streams = 0
         self.held = 0
         self.usage: List[Dict[str, Any]] = []
+        self.usage_conflicts = 0
+        self.usage_duplicates = 0
         self.usage_status = 0
         self.behavior = {
             "a": {"status": 0, "mode": "ok", "delay": 0},
@@ -178,6 +301,8 @@ class StubState:
             "open_streams": self.open_streams,
             "held": self.held,
             "usage": copy.deepcopy(self.usage),
+            "usage_conflicts": self.usage_conflicts,
+            "usage_duplicates": self.usage_duplicates,
             "usage_status": self.usage_status,
             "behavior": copy.deepcopy(self.behavior),
         }
@@ -327,14 +452,38 @@ class StubState:
         })
         return True
 
-    def record_usage(self, event: Dict[str, Any]) -> int:
-        """Record a usage event, unless the controller refuses it."""
+    def record_usage(self, event: Any) -> Tuple[int, Dict[str, Any]]:
+        """Record a usage event, once per attempt of a request.
+
+        The double keeps the contract of the Controller of the deployment:
+        the identity of an attempt is the request and the number of the
+        attempt, and a repeated delivery of that identity is not a second
+        observation. A repeated delivery of the same identity with another
+        content is a conflict and is refused.
+
+        An event that is not an event is refused before the store is
+        touched, and a refusal of the Controller does not record the event:
+        the gateway has to keep it and deliver it again later.
+        """
+        problem = usage_event_problem(event)
+        if problem:
+            return 400, {"error": problem}
         usage_status = self.usage_status
-        if not usage_status:
-            self.usage.append(event)
-        # A refusal of the controller does not record the event: the gateway
-        # has to keep it and deliver it again later.
-        return usage_status or 202
+        if usage_status:
+            return usage_status, {"ok": True}
+        identity = usage_identity(event)
+        for known in self.usage:
+            if usage_identity(known) != identity:
+                continue
+            if known == event:
+                # The same event, delivered again: one observation.
+                self.usage_duplicates += 1
+                return 202, {"ok": True, "duplicate": True}
+            # The same identity, another content: a conflict.
+            self.usage_conflicts += 1
+            return 409, {"error": "usage event id already reported with different content"}
+        self.usage.append(copy.deepcopy(event))
+        return 202, {"ok": True}
 
     def set_usage_status(self, status: int) -> None:
         self.usage_status = int(status or 0)
@@ -372,25 +521,32 @@ class StubState:
         call["stream_open"] = True
         return token
 
-    def finish_stream(self, token: int, call: Dict[str, Any], completed: bool) -> None:
-        """Close a stream. A stream that was cut is a disconnect.
+    def finish_stream(self, token: int, call: Dict[str, Any], outcome: str) -> None:
+        """Close a stream and say how it ended.
 
         A stream of the case before a reset does not touch the counters of
         the case after it: the state of a new case is not the state of the
         streams that ended in the middle of it.
+
+        The outcome is "completed" for an answer that arrived whole,
+        "disconnected" for a caller that went away and "truncated" for an
+        answer that stopped in the middle: a truncated answer is neither a
+        complete answer nor a caller that walked away.
         """
         generation = self._streams.pop(token, None)
         if generation is None:
             return
         if generation == self._generation:
-            if completed:
+            if outcome == "completed":
                 self.complete += 1
                 call["lifecycle"] = "completed"
                 call["stream_finished"] = True
-            else:
+            elif outcome == "disconnected":
                 self.disconnects += 1
                 call["lifecycle"] = "disconnected"
                 call["stream_disconnected"] = True
+            else:
+                call["lifecycle"] = "truncated"
             call["stream_open"] = False
             self.open_streams -= 1
         if not self._streams and self._idle is not None:
@@ -462,8 +618,8 @@ async def control(data: JSONBody[ControlBody], state: State) -> Response:
 
 
 @get("/v1/alias/decisions/{decision_id:str}")
-async def read_decision(decision_id: FromPath[str], session_id: FromQuery[str],
-                        state: State) -> Response:
+async def read_decision(decision_id: FromPath[str], state: State,
+                        session_id: FromQuery[str] = "") -> Response:
     """The decision of the controller for a session."""
     stub = state.stub
     stub.record_controller_read(decision_id, session_id)
@@ -472,23 +628,29 @@ async def read_decision(decision_id: FromPath[str], session_id: FromQuery[str],
 
 
 @post("/v1/alias/decisions/{decision_id:str}/consume", status_code=200)
-async def consume_decision(data: JSONBody[ConsumeBody], decision_id: FromPath[str],
-                           state: State) -> Response:
+async def consume_decision(decision_id: FromPath[str], state: State,
+                           data: JSONBody[Optional[Dict[str, Any]]] = None) -> Response:
     """Consume a decision, exactly once."""
     stub = state.stub
-    status, doc = stub.consume(decision_id, str(data.session_id or ""))
+    session = data.get("session_id", "") if isinstance(data, dict) else ""
+    if not isinstance(session, str):
+        # A session that is not a string is not a session: the decision is
+        # not consumed and the caller is told that it is not found.
+        session = ""
+    status, doc = stub.consume(decision_id, session)
     return Response(content=doc, status_code=status)
 
 
 @post("/v1/alias/decisions/{decision_id:str}/admit", status_code=200)
-async def admit_decision(request: Request, data: JSONBody[AdmitBody], decision_id: FromPath[str],
-                         state: State) -> Response:
+async def admit_decision(request: Request, decision_id: FromPath[str], state: State,
+                         data: JSONBody[Optional[Dict[str, Any]]] = None) -> Response:
     """Admit an attempt of a decision the controller knows."""
     stub = state.stub
+    body = data if isinstance(data, dict) else {}
     admitted = stub.admit(
         decision_id,
-        str(data.session_id or ""),
-        str(data.attempt_id or ""),
+        str(body.get("session_id") or ""),
+        str(body.get("attempt_id") or ""),
         request.headers.get("x-quota-request-id", "") or "",
         request.headers.get("x-quota-attempt", "") or "",
     )
@@ -498,11 +660,11 @@ async def admit_decision(request: Request, data: JSONBody[AdmitBody], decision_i
 
 
 @post("/v1/usage", status_code=202)
-async def usage(data: JSONBody[Dict[str, Any]], state: State) -> Response:
+async def usage(state: State, data: JSONBody[Optional[Dict[str, Any]]] = None) -> Response:
     """Record a usage event, unless the controller refuses it."""
     stub = state.stub
-    status = stub.record_usage(data)
-    return Response(content={"ok": True}, status_code=status)
+    status, body = stub.record_usage(data)
+    return Response(content=body, status_code=status)
 
 
 async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
@@ -527,7 +689,10 @@ async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
         "path": request.url.path,
         "model": body.get("model"),
         "stream": bool(body.get("stream")),
-        "auth": (request.headers.get("Authorization", "") or "")[:32],
+        # The credential of the call is compared and forgotten: the state
+        # keeps the answer of the comparison and never the secret.
+        "authorized": authorized_call(request.headers.get("Authorization", "") or "",
+                                      expected_upstream_key()),
         "request_id": identity,
         "quota_request_id": (request.headers.get("x-quota-request-id", "") or "")[:256],
         "quota_attempt": (request.headers.get("x-quota-attempt", "") or "")[:16],
@@ -545,7 +710,7 @@ async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
     if behavior["mode"] == "timeout":
         # A gateway that does not answer: the proof of a bounded wait has to
         # see the failure of the wait and not a hang.
-        await anyio.sleep(behavior.get("delay") or 10)
+        await anyio.sleep(behavior.get("delay") or timeout_delay())
     if behavior["status"]:
         stub.complete_call(call)
         return Response(content={"error": {"type": "stub_error", "message": "stub returned an error"}},
@@ -584,6 +749,7 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
     hold_after = max(1, int(behavior.get("after", 1) or 1))
     token = stub.open_stream(call)
     completed = False
+    truncated = behavior["mode"] in ("stream_error", "partial")
     try:
         for index in range(limit):
             payload = json.dumps({
@@ -604,9 +770,12 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
                     await stub.wait_for_release(instance)
                 finally:
                     stub.leave_barrier(token)
-            await anyio.sleep(0.05)
-        if behavior["mode"] in ("stream_error", "partial"):
-            return
+            await anyio.sleep(stream_delay())
+        if truncated:
+            # The answer of the instance stops in the middle: the response
+            # is cut, so the client sees a stream that began and did not
+            # arrive whole.
+            raise TruncatedStream()
         usage = json.dumps({"id": "stub", "object": "chat.completion.chunk", "created": 1,
                             "model": body.get("model"), "choices": [],
                             "usage": {"prompt_tokens": 1, "completion_tokens": 1,
@@ -615,7 +784,12 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
         yield b"data: [DONE]\n\n"
         completed = True
     finally:
-        stub.finish_stream(token, call, completed)
+        if completed:
+            stub.finish_stream(token, call, "completed")
+        elif truncated:
+            stub.finish_stream(token, call, "truncated")
+        else:
+            stub.finish_stream(token, call, "disconnected")
 
 
 def create_app() -> Litestar:

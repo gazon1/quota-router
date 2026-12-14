@@ -45,14 +45,14 @@ a new HTTP transport/adapter owned by quota-router.
 | Bifrost HTTP tag | `transports/v2.9.0`, commit `0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e` |
 | Bifrost core module | `core/v1.19.0`, commit `9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1` |
 | Bifrost UI | built from the same `transports/v2.9.0` checkout |
-| Go toolchain | `go1.27.4` |
+| Go toolchain | `go1.27.5` |
 | Platform | linux/amd64 |
 | LiteLLM baseline | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` |
 | Codex Router | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, from #156) |
 | Codex CLI | `0.174.0` |
 | Static Bifrost spike image (stream lifecycle build) | local build, manifest list `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` |
 | Node builder base | `node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4` |
-| Go builder base | `golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280` |
+| Go builder base | `golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868` |
 | Runtime base | `alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63` |
 
 The static spike image is a local build; the manifest digest above identifies

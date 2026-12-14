@@ -326,6 +326,13 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		return req, &schemas.LLMPluginShortCircuit{Error: v.err}, nil
 	}
 
+	// The crash point of the proof of the crash matrix: the attempt was
+	// admitted and the reservation of the attempt is not armed yet. A crash
+	// here leaves an attempt that never reached a provider, so the recovery
+	// of the spool drops its reservation instead of reporting an attempt
+	// that did not happen.
+	crashPoint(crashAfterAdmission)
+
 	// The reservation is armed: the attempt is about to reach a provider, and
 	// a crash from here leaves an attempt with an unknown outcome. The arming
 	// is durable, so a gateway that dies after the dispatch still knows that

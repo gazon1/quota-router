@@ -107,7 +107,7 @@ async def run(http: httpx.AsyncClient) -> Dict[str, Any]:
         "issue": 168,
         "bifrost_transports": "transports/v2.9.0 (0b3f2a6bef7a6fe52f31fd7a7bde524d96a9492e)",
         "bifrost_core": "core/v1.19.0 (9a5ee4ced43c6d1b1f7c2629826c67ad09b6a0c1)",
-        "go": "1.27.4",
+        "go": "1.27.5",
         "static_binary_check": STATIC_CHECK,
         "embedded_plugin": True,
         "real_ui": False,

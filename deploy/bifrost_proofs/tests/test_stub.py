@@ -6,11 +6,36 @@ admission carries the identity of the attempt, a provider call is recorded
 with the identity of the dispatch, and the state of the double belongs to
 the run and not to the process.
 """
+import json
+
 import anyio
 import pytest
 
 # The tests of this module are the tests of the event loop of AnyIO.
 pytestmark = pytest.mark.anyio
+
+
+def usage_event(**overrides):
+    """A usage event of the shape the gateway sends."""
+    event = {
+        "request_id": "req-1",
+        "attempt": 1,
+        "attempt_id": "attempt-1",
+        "provider": "commandcode-account-a",
+        "model": "stealth/glyph-cluster:free",
+        "route_source": "controller",
+        "source": "bifrost.quota_decision",
+        "decision_id": "dec-a",
+        "latency_ms": 12,
+        "input_tokens": 11,
+        "input_provenance": "provider_reported",
+        "output_tokens": 7,
+        "output_provenance": "provider_reported",
+        "outcome": "SUCCESS",
+        "stream_state": "complete",
+    }
+    event.update(overrides)
+    return event
 
 
 async def test_the_health_of_the_double_answers(client, stub_server):
@@ -115,15 +140,60 @@ async def test_the_provider_call_is_recorded_with_its_identity(client, stub_serv
 
 
 async def test_the_usage_event_is_recorded_and_can_be_refused(client, stub_server):
-    await client.post(stub_server.url + "/v1/usage", json={"decision_id": "dec-a"})
+    await client.post(stub_server.url + "/v1/usage", json=usage_event())
     state = (await client.get(stub_server.url + "/state")).json()
     assert [event["decision_id"] for event in state["usage"]] == ["dec-a"]
 
     await client.post(stub_server.url + "/control", json={"usage_status": 503})
-    response = await client.post(stub_server.url + "/v1/usage", json={"decision_id": "dec-b"})
+    response = await client.post(stub_server.url + "/v1/usage", json=usage_event(request_id="req-2"))
     assert response.status_code == 503
     state = (await client.get(stub_server.url + "/state")).json()
     assert [event["decision_id"] for event in state["usage"]] == ["dec-a"]
+
+
+async def test_an_event_that_is_not_an_event_is_refused(client, stub_server):
+    """The double stands for the Controller of the deployment.
+
+    The production ingestion refuses a report it cannot identify before it
+    looks at the store, so the double refuses it too and stores nothing.
+    """
+    event = usage_event()
+    del event["request_id"]
+    response = await client.post(stub_server.url + "/v1/usage", json=event)
+    assert response.status_code == 400
+    assert (await client.get(stub_server.url + "/state")).json()["usage"] == []
+
+
+async def test_the_same_event_delivered_twice_is_one_observation(client, stub_server):
+    """A repeated delivery of an attempt is not a second observation."""
+    event = usage_event()
+    first = await client.post(stub_server.url + "/v1/usage", json=event)
+    second = await client.post(stub_server.url + "/v1/usage", json=event)
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert second.json()["duplicate"] is True
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert len(state["usage"]) == 1
+    assert state["usage_duplicates"] == 1
+
+
+async def test_the_same_identity_with_another_content_is_a_conflict(client, stub_server):
+    await client.post(stub_server.url + "/v1/usage", json=usage_event())
+    response = await client.post(stub_server.url + "/v1/usage", json=usage_event(output_tokens=9999))
+    assert response.status_code == 409
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert len(state["usage"]) == 1
+    assert state["usage_conflicts"] == 1
+
+
+async def test_the_state_of_the_double_holds_no_credential(client, stub_server):
+    """The credential of a call is compared and forgotten."""
+    await client.post(stub_server.url + "/a/v1/chat/completions",
+                      json={"model": "m", "messages": []},
+                      headers={"Authorization": "Bearer stub-key"})
+    state = (await client.get(stub_server.url + "/state")).json()
+    assert "stub-key" not in json.dumps(state)
+    assert state["calls"][0]["authorized"] is True
 
 
 async def test_the_state_belongs_to_the_run_and_not_to_the_process(stub_module):
@@ -149,7 +219,7 @@ async def test_the_snapshot_does_not_change_with_the_state(stub):
 
     stub.consume("dec-a", "sess-a")
     stub.register_call({"instance": "a", "model": "m"})
-    stub.record_usage({"decision_id": "dec-a"})
+    stub.record_usage(usage_event())
 
     assert before["consumed"] == {}
     assert before["calls"] == []
@@ -187,7 +257,7 @@ async def test_the_reset_waits_for_the_streams_and_clears_the_state(stub):
 
     async def end_the_stream():
         await anyio.sleep(0.1)
-        stub.finish_stream(token, call, True)
+        stub.finish_stream(token, call, "completed")
 
     async with anyio.create_task_group() as group:
         group.start_soon(end_the_stream)

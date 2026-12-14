@@ -158,6 +158,20 @@ jobs:
           node-version: "22"
       - name: The cross-boundary contract
         run: go test ./deploy/bifrost-spike/ -count=1
+      - name: The harness of the proofs of the image
+        # The proofs of the image share one harness: it bounds the time of
+        # every command and of every request, and it keeps the ports of one
+        # run apart. A harness that does not do that makes the proofs
+        # measure the wrong process, so its own tests run on every change.
+        # The dependencies are the pinned ones of the proofs: the locked
+        # environment of uv carries them all, so there is one manifest of the
+        # proofs and not one per directory.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+          deploy/bifrost_proofs/.venv/bin/python -m unittest discover \
+            -s deploy/bifrost-spike -p "test_*.py"
       - uses: actions/setup-go@v6
         with:
           # The embedded module reads the compiled form of its dependencies

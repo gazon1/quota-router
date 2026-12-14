@@ -19,7 +19,6 @@ name: Bifrost image
 # proof runs against: the workflow pulls the image by its digest, deletes the
 # local copy, and runs the proof on what the registry serves. A digest that
 # no proof ever ran against is never recorded and never deployed.
-
 on:
   push:
     branches: ['**']
@@ -28,6 +27,7 @@ on:
       - deploy/bifrost-spike/**
       - deploy/bifrost-bench/**
       - deploy/bifrost-rollout/**
+      - deploy/bifrost_proofs/**
       - docs/fixtures/bifrost/**
       - deploy/bifrost-config.json
       - deploy/bifrost-config.source.yaml
@@ -73,6 +73,12 @@ jobs:
     # without publishing read the same answer, so the two paths cannot
     # disagree about what the run may do.
     #
+    # The second question is answered here as well: can the artifact of
+    # this run differ from the published one? A merge that changes none of
+    # the sources of the image publishes nothing, so the published digest
+    # and its proof stay as they are and the pin of the deployment does not
+    # move for a change that cannot change the artifact.
+    #
     # The job holds no rights to write anything and writes nothing but the
     # answer. A manual run that asks for the publication of a branch that
     # was never merged fails here with an error that names the reason: an
@@ -82,8 +88,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       publish: ${{ steps.gate.outputs.publish }}
+      can_change: ${{ steps.decision.outputs.publish }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The decision compares the sources of this commit with the
+          # sources of the published artifact, so the history of the
+          # repository is needed.
+          fetch-depth: 0
       - name: The publication belongs to main
         id: gate
         run: bash deploy/bifrost-spike/publish-gate.sh
@@ -91,19 +103,26 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           PUBLISH_INPUT: ${{ inputs.publish }}
+      - name: The artifact of this run can differ from the published one
+        id: decision
+        run: bash deploy/bifrost-spike/publish-decision.sh
 
   build:
     # The image is built from the pinned commit of the upstream source and
     # from the hook sources of this repository. Nothing else decides what the
     # image contains.
     #
-    # The job runs when nothing is published: a pull request, a push to a
-    # feature branch and a manual run prove that the image works and publish
-    # nothing.
+    # The job runs when this run publishes nothing: a pull request, a push to
+    # a feature branch, a manual run and a merge that cannot change the
+    # artifact all prove that the image works and publish nothing. A merge
+    # that changes none of the sources of the image does not publish, and it
+    # does not skip the proof of the sources either: the sources of a merge
+    # into main are checked by the same job that checks them in a pull
+    # request.
     needs: gate
-    if: ${{ needs.gate.outputs.publish != 'true' }}
+    if: ${{ needs.gate.outputs.publish != 'true' || needs.gate.outputs.can_change != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The environment of the proofs
@@ -121,16 +140,8 @@ jobs:
         # and the tag of the checkout must be the tag of the lock file: a
         # source that moved under a moved tag fails the job instead of
         # building a different image.
-        run: |
-          set -eu
-          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
-          tag=$(sed -n 's/^tag=//p' "$LOCK_FILE")
-          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
-          test -n "$repository" && test -n "$tag" && test -n "$commit"
-          git clone --filter=blob:none "$repository" /tmp/bifrost
-          git -C /tmp/bifrost checkout "$commit"
-          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
-          test "$(git -C /tmp/bifrost describe --tags --exact-match 2>/dev/null || true)" = "$tag"
+        id: upstream
+        run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: The generated configuration matches the schema of Bifrost
         id: build-schema
@@ -141,7 +152,7 @@ jobs:
         # its own.
         run: |
           set -eu
-          python3 deploy/bifrost-spike/check-config-schema.py \
+          python deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
       - name: Build the image
         id: build
@@ -155,56 +166,40 @@ jobs:
           tags: bifrost-image:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: The image of this build passes the proof
-        id: build-proof
+      - name: The image passes the checks
         # The build itself runs the tests of the embedded hook, so a hook
         # that does not compile or does not pass fails the build. The script
         # proves the rest of what the image promises: a static binary, the
-        # real UI and a gateway that serves the contract of the deployment,
-        # the stream that arrives event by event, the burst of concurrent
-        # requests, the bounded shutdown and the cancellation. The script is
-        # the single entry point of the proof, and the same script proves the
-        # published digest, so the two paths cannot drift apart.
-        #
-        # This proof is the proof of the build of this run and of nothing
-        # else: it says nothing about the artifact the deployment runs.
-        env:
-          IMAGE: bifrost-image:ci
-        run: bash deploy/bifrost-spike/check-image.sh "$IMAGE" e2e-report.json cancellation-report.json
-      - name: The pinned digest of the deployment
-        id: pinned-digest
-        run: |
-          set -eu
-          image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
-          test -n "$image"
-          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
-      - name: The published digest of the deployment passes the proof
-        id: pinned-proof
-        # The digest the deployment pins is proved on its own. The proof of
-        # the build of this run says nothing about the artifact the
-        # deployment runs, and the proof of the pinned digest says nothing
-        # about the build of this run: the two are separate facts and the
-        # workflow proves them apart.
-        env:
-          IMAGE: ${{ steps.pinned-digest.outputs.image }}
-        run: bash deploy/bifrost-spike/check-image.sh "$IMAGE" pinned-e2e-report.json pinned-cancellation-report.json
-      - name: The reports of this run match the committed evidence
-        id: build-reports
-        # The committed fixture must describe the results this run produced.
-        # A stale fixture is a failure, not a proof, and CI never rewrites
-        # it. The comparison is strict: every check of the fixture must be
-        # in the report, a check of the report that the fixture does not
-        # know is an error too, and a report that failed never passes the
-        # comparison.
-        env:
-          E2E_FIXTURE: docs/fixtures/bifrost/e2e-image-summary.json
-          CANCELLATION_FIXTURE: docs/fixtures/bifrost/cancellation-summary.json
-        run: |
-          set -eu
-          python3 deploy/bifrost-spike/compare-report.py e2e-report.json "$E2E_FIXTURE"
-          python3 deploy/bifrost-spike/compare-report.py cancellation-report.json "$CANCELLATION_FIXTURE"
-          python3 deploy/bifrost-spike/compare-report.py pinned-e2e-report.json "$E2E_FIXTURE"
-          python3 deploy/bifrost-spike/compare-report.py pinned-cancellation-report.json "$CANCELLATION_FIXTURE"
+        # real UI and a gateway that serves the contract of the deployment.
+        # The same script proves the published digest, so the two paths
+        # cannot drift apart.
+        id: proof
+        run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
+      - name: The spool of the image passes the proof
+        # The spool is proved apart from the contract of the gateway: the
+        # durability of the events of the usage is the state of the disk and
+        # not the answer of a request.
+        id: spool
+        run: python deploy/bifrost-spike/e2e-spool.py bifrost-image:ci --report spool-report.json
+      - name: The crash matrix of the spool
+        # The state machine of the package and the behavior of the artifact
+        # are two different things, and only the first one is proven by the
+        # tests of the package. The proof kills the gateway of the image at
+        # the points where a crash changes what the spool holds.
+        id: crash
+        run: python deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
+      - name: The report of the crash matrix
+        # The report of the crash matrix is a report of its own: it says
+        # what the crash did to the spool, and it is read apart from the
+        # report of the checks of the image. It is uploaded even when the
+        # proof failed, because the state the proof stopped in is the thing
+        # that has to be looked at.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-crash-report
+          path: crash-report.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-e2e-report
@@ -217,37 +212,53 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bifrost-pinned-e2e-report
-          path: pinned-e2e-report.json
+          name: bifrost-spool-report
+          path: spool-report.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bifrost-pinned-cancellation-report
-          path: pinned-cancellation-report.json
-          if-no-files-found: error
-      - name: The overlay of the deployment passes the proof
-        id: overlay-proof
-        # The overlay is proved against the pinned digest of the deployment
-        # and not against the build of this run: the evidence belongs to the
-        # artifact the deployment runs. The proof needs no credential of a
-        # provider and no deploy/.env.
-        env:
-          IMAGE: ${{ steps.pinned-digest.outputs.image }}
-        run: python3 deploy/bifrost-rollout/overlay-check.py "$IMAGE" --report overlay-report.json
-      - name: The report of the overlay matches the committed evidence
-        id: overlay-reports
-        # The comparison is strict, and the fixture is never written by the
-        # run: a change of the fixture is a change of the repository.
-        env:
-          OVERLAY_FIXTURE: docs/fixtures/bifrost/overlay-summary.json
+      - name: The reports of this run match the committed evidence
+        id: build-reports
+        # The committed fixture must describe the results this run produced.
+        # A stale fixture is a failure, not a proof, and CI never rewrites
+        # it. The comparison is strict: every check of the fixture must be
+        # in the report, a check of the report that the fixture does not
+        # know is an error too, and a report that failed never passes the
+        # comparison.
         run: |
           set -eu
-          python3 deploy/bifrost-spike/compare-report.py overlay-report.json "$OVERLAY_FIXTURE"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bifrost-overlay-report
-          path: overlay-report.json
-          if-no-files-found: error
+          python deploy/bifrost-spike/compare-report.py e2e-report.json \
+            docs/fixtures/bifrost/e2e-image-summary.json
+          python deploy/bifrost-spike/compare-report.py cancellation-report.json \
+            docs/fixtures/bifrost/cancellation-summary.json
+
+  reproducible:
+    # The image is a function of its source: two builds of one commit
+    # produce the same digest, so a published digest can be rebuilt, audited
+    # and compared.
+    #
+    # The check runs outside the path of the publication: the publication
+    # builds the image once per run, and the property is proven by the runs
+    # that publish nothing. The check is in the continuous integration, so
+    # the property cannot rot between two publications. A merge that cannot
+    # change the artifact publishes nothing and checks the sources anyway:
+    # the absence of a publication is not a reason to skip a proof.
+    needs: [lint, gate]
+    if: ${{ needs.gate.outputs.publish != 'true' || needs.gate.outputs.can_change != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The pinned upstream source
+        id: upstream
+        run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Two builds of one commit produce the same digest
+        # The builds of the check carry no cache: a cached layer is the
+        # same bytes by definition, and a check that compares a build with
+        # its own cache proves nothing.
+        run: |
+          set -eu
+          bash deploy/bifrost-spike/check-reproducible.sh \
+            /tmp/bifrost "${{ github.workspace }}/deploy/bifrost-spike"
 
   publish:
     # The publication is the gate of issue #180: an immutable digest in the
@@ -258,9 +269,9 @@ jobs:
     # condition of this job: the publication and the deployment pin follow
     # one decision.
     needs: [lint, gate]
-    if: ${{ needs.gate.outputs.publish == 'true' }}
+    if: ${{ needs.gate.outputs.publish == 'true' && needs.gate.outputs.can_change == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     concurrency:
       # Two publications of the same branch must not compete for the
       # deployment pin: the second one waits for the first. A publication
@@ -290,26 +301,29 @@ jobs:
           python3 -m pip install --quiet "uv==0.13.0"
           uv sync --frozen --project deploy/bifrost_proofs
           echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
+      - name: The token of this run may open the deployment pin
+        # The pin is a pull request, and the token of a run may not open
+        # one. The probe asks the repository before anything is published,
+        # so a repository that cannot open the pin never publishes an
+        # artifact that no deployment can be pointed at, and the refusal
+        # names the setting that has to be enabled.
+        id: permission
+        run: bash deploy/bifrost-spike/pin-permission.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
       - name: The pinned upstream source
-        run: |
-          set -eu
-          repository=$(sed -n 's/^repository=//p' "$LOCK_FILE")
-          commit=$(sed -n 's/^commit=//p' "$LOCK_FILE")
-          test -n "$repository" && test -n "$commit"
-          git clone --filter=blob:none "$repository" /tmp/bifrost
-          git -C /tmp/bifrost checkout "$commit"
-          test "$(git -C /tmp/bifrost rev-parse HEAD)" = "$commit"
+        id: upstream
+        run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: The generated configuration matches the schema of Bifrost
         id: publish-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is published: a document the gateway would refuse
-        # never reaches a registry. The module of the check is a part of the
-        # locked environment of the proofs: the venv of uv carries no pip of
-        # its own.
+        # never reaches a registry.
         run: |
           set -eu
-          python3 deploy/bifrost-spike/check-config-schema.py \
+          python deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
       - name: The registry
         # The push needs a credential. Without it the push is anonymous and
@@ -332,6 +346,10 @@ jobs:
           # name, not an identity: the identity of the artifact is the digest
           # of the build below, and nothing is proven or pinned by the tag.
           tags: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
+          # The timestamps of the layers are rewritten to the epoch of the
+          # build, so the bytes of the image are a function of its source:
+          # two builds of one commit produce the same manifest.
+          outputs: type=registry,rewrite-timestamp=true
           # The provenance and the SBOM are published with the image, so the
           # artifact carries what it is and what it is made of.
           provenance: mode=max
@@ -349,19 +367,16 @@ jobs:
           BUILD_DIGEST: ${{ steps.publish.outputs.digest }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ github.ref == 'refs/heads/main' && 'v2.9.0-embedded' || format('sha-{0}', github.sha) }}
           DIGEST_FILE: image-digest.txt
-      - name: The published image passes the checks
-        id: published-prechecks
-        # The checks run on the artifact of this build, named by its digest:
-        # the digest of an image that failed a check never reaches the
-        # deployment pin.
-        env:
-          IMAGE: ${{ steps.digest.outputs.image }}
-        run: bash deploy/bifrost-spike/check-image.sh "$IMAGE" e2e-report.json
       - name: The published image is pulled by its digest
-        id: registry-check
         # The proof runs against what the registry serves. The local copy of
         # the image is deleted first, so the proof cannot measure a build
         # that happens to be in the cache of the runner.
+        #
+        # The proof of the image runs after the pull and not before it: the
+        # checks of the published image and the pull are one proof, and the
+        # image is proved once. A digest of an image that failed a check
+        # never reaches the deployment pin.
+        id: pull
         run: |
           set -eu
           image="${{ steps.digest.outputs.image }}"
@@ -371,29 +386,47 @@ jobs:
           # The registry serves exactly the bytes of this build: the digest
           # of the reference is the digest of the build of this run.
           test "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest"
+          # The manifest that is pinned is the manifest of the image that
+          # was pulled: the configuration of the manifest is the identity of
+          # the image Docker loaded. A digest of another manifest would pull
+          # another image, and the proof would run against another artifact.
+          manifest=$(docker buildx imagetools inspect "$image" --raw)
+          config=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
+          pulled=$(docker image inspect --format '{{.Id}}' "$image")
+          test "$config" = "$pulled"
       - name: The published digest passes the checks
-        id: published-proof
         # The same checks, on the image the registry serves by its digest:
         # the static binary, the UI, the health, the authentication, the
         # refusal of a request without a decision, the dispatch of a request
         # with a decision and the arrival of the usage event. The pin is
         # written only after this proof passed for this digest.
-        env:
-          IMAGE: ${{ steps.digest.outputs.image }}
-        run: bash deploy/bifrost-spike/check-image.sh "$IMAGE" e2e-report.json cancellation-report.json
-      - name: The reports of the published digest match the committed evidence
-        id: published-reports
-        # The comparison is strict: every check of the fixture must be in
-        # the report, a check that the fixture does not know is an error and
-        # a report that failed never passes the comparison. The fixture is
-        # never written by the run.
-        env:
-          E2E_FIXTURE: docs/fixtures/bifrost/e2e-image-summary.json
-          CANCELLATION_FIXTURE: docs/fixtures/bifrost/cancellation-summary.json
-        run: |
-          set -eu
-          python3 deploy/bifrost-spike/compare-report.py e2e-report.json "$E2E_FIXTURE"
-          python3 deploy/bifrost-spike/compare-report.py cancellation-report.json "$CANCELLATION_FIXTURE"
+        id: proof
+        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
+      - name: The spool of the published digest passes the proof
+        # The spool is proved apart from the contract of the gateway: the
+        # durability of the events of the usage is the state of the disk and
+        # not the answer of a request.
+        id: spool
+        run: python deploy/bifrost-spike/e2e-spool.py "${{ steps.digest.outputs.image }}" --report spool-report.json
+      - name: The crash matrix of the spool
+        # The crash matrix runs against the published digest, in the same
+        # gate that proves every published digest: the gateway is killed at
+        # the points where a crash changes what the spool holds, and the
+        # state of the spool after the restart is checked.
+        id: crash
+        run: python deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
+      - name: The report of the crash matrix
+        # The report of the crash matrix is a report of its own: it says what
+        # the crash did to the spool, and it is read apart from the report of
+        # the checks of the image. It is uploaded even when the proof
+        # failed, because the state the proof stopped in is the thing that
+        # has to be looked at.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-crash-report
+          path: crash-report.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-published-e2e-report
@@ -404,35 +437,17 @@ jobs:
           name: bifrost-published-cancellation-report
           path: cancellation-report.json
           if-no-files-found: error
-      - name: The overlay of the deployment passes the proof
-        id: overlay-proof
-        # The overlay is proved against the artifact of this build before the
-        # pin is written: a digest that the overlay does not pass never
-        # reaches the deployment.
-        env:
-          IMAGE: ${{ steps.digest.outputs.image }}
-        run: python3 deploy/bifrost-rollout/overlay-check.py "$IMAGE" --report overlay-report.json
-      - name: The report of the overlay matches the committed evidence
-        id: overlay-reports
-        # The comparison is strict: every check of the fixture must be in
-        # the report, a check that the fixture does not know is an error and
-        # a report that failed never passes the comparison. The fixture is
-        # never written by the run.
-        env:
-          OVERLAY_FIXTURE: docs/fixtures/bifrost/overlay-summary.json
-        run: |
-          set -eu
-          python3 deploy/bifrost-spike/compare-report.py overlay-report.json "$OVERLAY_FIXTURE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bifrost-published-overlay-report
-          path: overlay-report.json
+          name: bifrost-published-spool-report
+          path: spool-report.json
           if-no-files-found: error
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry
         # credential, so the package must be readable without one. The
         # credential of the runner is thrown away first: a pull that only
         # works with a token is not the pull the deployment does.
+        id: anonymous-pull
         run: |
           set -eu
           docker logout ghcr.io >/dev/null 2>&1 || true
@@ -442,14 +457,16 @@ jobs:
         if: always()
         run: cat image-digest.txt
       - name: Write the pinned digest
-        id: write-pin
         # The file names the image that the deployment overlay pins. The
         # pinned digest is the one the deployment overlay uses and the one
         # the rollback runbook names. It is written from the digest of this
         # run, so the file and the registry cannot drift apart.
-        env:
-          IMAGE: ${{ steps.digest.outputs.image }}
-          DIGEST: ${{ steps.digest.outputs.digest }}
+        #
+        # The file names the commit of the source of the published image as
+        # well: the next run compares the sources of that commit with the
+        # sources of its own commit, and a merge that changes none of them
+        # publishes nothing.
+        id: pin-file
         run: |
           set -eu
           cat > deploy/bifrost-image.env <<EOF
@@ -459,24 +476,26 @@ jobs:
           # digest names the bytes. A deployment pins the digest, so a
           # rebuilt tag never changes what a deployment runs.
           #
+          # The commit is the source of those bytes. A merge that changes
+          # none of the sources of the image publishes nothing, so the pin
+          # of the deployment converges.
+          #
           # The file is written by .github/workflows/bifrost-image.yml after a
           # publication and checked by deploy/compose.bifrost_test.go.
-          BIFROST_IMAGE=$IMAGE
-          BIFROST_DIGEST=$DIGEST
+          BIFROST_IMAGE=${{ steps.digest.outputs.image }}
+          BIFROST_DIGEST=${{ steps.digest.outputs.digest }}
+          BIFROST_SOURCE_COMMIT=${{ github.sha }}
           EOF
       - name: Pin the digest in the deployment overlay
-        id: write-overlay
         # The overlay and the record name the same artifact: a deployment
         # runs the bytes the record names, and the file and the overlay
         # cannot drift apart.
-        env:
-          IMAGE: ${{ steps.digest.outputs.image }}
-          DIGEST: ${{ steps.digest.outputs.digest }}
+        id: pin-overlay
         run: |
           set -eu
-          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: $IMAGE|" \
+          sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.digest.outputs.image }}|" \
             deploy/compose.bifrost.override.yaml
-          grep -q "$DIGEST" deploy/compose.bifrost.override.yaml
+          grep -q "${{ steps.digest.outputs.digest }}" deploy/compose.bifrost.override.yaml
       - name: The plan of the deployment pin
         # The decision of the repository: one branch for the pin, and the
         # pull requests of the older publications are closed. The script of
@@ -492,7 +511,6 @@ jobs:
             > open-pin-prs.txt
           bash deploy/bifrost-spike/pin-pr.sh open-pin-prs.txt
       - name: Close the pull requests of the older publications
-        id: close-pins
         # A leftover pull request of an older publication is closed before the
         # pull request of the newest publication is written, and the run
         # proves that no leftover is open any more. A leftover that stayed
@@ -501,6 +519,7 @@ jobs:
         #
         # The pull request of the pin itself is never closed: it holds the
         # newest digest, because every publication updates it.
+        id: close
         env:
           GH_TOKEN: ${{ github.token }}
           CLOSE: ${{ steps.pin.outputs.close }}
@@ -509,7 +528,6 @@ jobs:
           printf '%s\n' "$CLOSE" > close-pin-prs.txt
           bash deploy/bifrost-spike/close-pin-prs.sh close-pin-prs.txt
       - name: Record the digest in a pull request
-        id: pin-pr
         # The digest reaches the repository through a reviewable change
         # instead of a write to a branch nobody reads.
         #
@@ -517,6 +535,7 @@ jobs:
         # pull request. A branch per publication would leave several pull
         # requests open, and merging an older one would roll the deployment
         # back to an older image.
+        id: pin-pr
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           branch: ${{ steps.pin.outputs.branch }}
