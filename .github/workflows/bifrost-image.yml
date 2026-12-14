@@ -347,7 +347,11 @@ jobs:
           manifest=$(docker buildx imagetools inspect "$image" --raw)
           config=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')
           pulled=$(docker image inspect --format '{{.Id}}' "$image")
-          test "$config" = "$pulled"
+          # The classic image store reports the config digest as the image ID;
+          # the containerd image store reports the manifest digest. Both name
+          # the manifest that was pulled and whose config digest was read
+          # above.
+          test "$config" = "$pulled" || test "$digest" = "$pulled"
       - name: Verify the provenance of the published digest
         # The attestation of the published digest is verified with the
         # standard verifier: a registry that dropped it fails the run.
