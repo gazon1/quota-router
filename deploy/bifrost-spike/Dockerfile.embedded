@@ -91,8 +91,18 @@ ENV APP_PORT=$ARG_APP_PORT \
     LOG_LEVEL=$ARG_LOG_LEVEL \
     LOG_STYLE=$ARG_LOG_STYLE \
     APP_DIR=$ARG_APP_DIR
+# The entry of the shadow of the new user carries the day of the build: the
+# day is not a part of the source, and an image of another day is another
+# image. The date of the entry is set to the epoch of the build, and the
+# entry is checked afterwards, so that a change of the format of the entry
+# fails the build instead of dating the image again. The check rejects any
+# remaining day-sized field, and not only the one of the account.
 RUN mkdir -p "$APP_DIR/logs" && \
     adduser -D -s /bin/sh appuser && \
+    awk -F: 'BEGIN { OFS = ":" } $1 == "appuser" { $3 = 0; found = 1 } { print } END { if (!found) exit 1 }' /etc/shadow > /tmp/shadow && \
+    cat /tmp/shadow > /etc/shadow && \
+    grep -q '^appuser:!:0:' /etc/shadow && \
+    awk -F: '$1 == "appuser" { for (i = 3; i <= NF; i++) if ($i + 0 > 10000 && $i + 0 < 30000) exit 1 }' /etc/shadow && \
     chown -R appuser:appuser /app && \
     chown -R appuser:0 "$APP_DIR" && \
     { [ "$APP_DIR" = "/app" ] || chmod -R g=rwX "$APP_DIR"; } && \

@@ -64,6 +64,72 @@ digest_of_the_bytes() {
   tar -xOf "$2" "blobs/sha256/$hex" | sha256sum | cut -d' ' -f1
 }
 
+# describe says what differs between the two archives of a failed proof: the
+# layers of the manifest of the image, the file of the layer that differs and
+# the byte of that file where the two differ. A proof that fails has to name
+# the cause, or the cause has to be looked for in the dark.
+describe() {
+  python3 - "$work/first.tar" "$work/second.tar" <<'PY'
+import io
+import json
+import sys
+import tarfile
+
+
+def image_manifest(archive):
+    """The manifest of the image of an archive, and the archive itself."""
+    tf = tarfile.open(archive)
+    index = json.loads(tf.extractfile("index.json").read())
+    manifests = [
+        m
+        for m in index["manifests"]
+        if m.get("mediaType") == "application/vnd.oci.image.manifest.v1+json"
+        and (m.get("platform") or {}).get("architecture") == "amd64"
+    ]
+    if len(manifests) != 1:
+        raise SystemExit("the archive does not hold exactly one image manifest")
+    digest = manifests[0]["digest"].split(":")[1]
+    manifest = json.loads(tf.extractfile("blobs/sha256/" + digest).read())
+    return tf, manifest
+
+
+def files(tf, blob):
+    """The files of a layer of an archive, with their bytes."""
+    inner = tarfile.open(fileobj=io.BytesIO(tf.extractfile("blobs/sha256/" + blob).read()))
+    return {
+        m.name: inner.extractfile(m).read()
+        for m in inner.getmembers()
+        if m.isfile()
+    }
+
+
+first_tf, first = image_manifest(sys.argv[1])
+second_tf, second = image_manifest(sys.argv[2])
+if first["config"]["digest"] != second["config"]["digest"]:
+    print("the configuration of the image differs")
+for left, right in zip(first["layers"], second["layers"]):
+    if left["digest"] == right["digest"]:
+        continue
+    print("the layer", left["digest"], "differs from the layer", right["digest"])
+    a = files(first_tf, left["digest"].split(":")[1])
+    b = files(second_tf, right["digest"].split(":")[1])
+    for name in sorted(set(a) | set(b)):
+        x, y = a.get(name), b.get(name)
+        if x == y:
+            continue
+        if x is None or y is None:
+            print("  the file", name, "is in one of the archives only")
+            continue
+        offset = next(
+            (i for i in range(min(len(x), len(y))) if x[i] != y[i]),
+            min(len(x), len(y)),
+        )
+        print("  the file", name, "differs from the byte", offset, "of", len(x), "and", len(y))
+        print("   first :", x[max(0, offset - 32):offset + 32])
+        print("   second:", y[max(0, offset - 32):offset + 32])
+PY
+}
+
 # The build of the proof is the build of the publication: the same context,
 # the same Dockerfile, the same epoch of the exporter and no cache, so that
 # the two builds cannot share a layer.
@@ -94,6 +160,7 @@ fi
 if [ "$first" != "$second" ]; then
   echo "two builds of one commit produced two digests: $first and $second" >&2
   echo "the image is not a function of its source" >&2
+  describe >&2
   exit 1
 fi
 

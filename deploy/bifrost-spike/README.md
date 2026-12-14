@@ -73,6 +73,30 @@ pin names and the inputs of the commit of the run. Every unknown publishes:
 an unknown published commit, a failed comparison and a missing list. Only a
 proven identity of the inputs publishes nothing.
 
+## The image is a function of its source
+
+`check-reproducible.sh` builds the image twice and compares the digests of
+the two manifests. The property it proves is a property of the environment
+of the runner: two builds of one commit there produce the same manifest. It
+is not a promise that the same commit yields the same bytes on another
+machine in another year, because the packages of the base image come from a
+network index that moves.
+
+What the build keeps out of the bytes of the image is the part this
+repository controls:
+
+- The exporter of the layers rewrites the timestamps of the layers to the
+  epoch of the build, so a layer carries no moment of the build.
+- The binary is built without a stamp of the checkout, so a dirty tree
+  cannot make two builds of one commit differ.
+- The entry of the shadow of the user of the image carries no date of the
+  build: `adduser` writes the day of the build into it, and the build sets
+  the date of the entry to the epoch. Without that, an image built on
+  another day is another image, and the proof fails at midnight.
+
+The proof names the cause when it fails: the layer that differs, the file of
+that layer and the byte of that file where the two builds differ.
+
 ## The delivery of the usage events
 
 The spool of the gateway is a durable queue and the Controller deduplicates
