@@ -44,7 +44,7 @@ cleanup() {
   # The status of the run is kept: a failure of the cleanup must not mask the
   # failure of the build or of the proof.
   status=$?
-  [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null || true
+  if [ -n "$STUB_PID" ]; then kill "$STUB_PID" 2>/dev/null || true; fi
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
   exit $status
@@ -99,7 +99,7 @@ STUB_PID=$!
 "$PYTHON" "$SPIKE/image-check.py" "http://127.0.0.1:$STUB_PORT" --timeout 60
 
 docker run -d --name "$CONTAINER" --network host \
-  -e APP_PORT=$PORT -e APP_DIR=/app/data \
+  -e APP_PORT="$PORT" -e APP_DIR=/app/data \
   -v "$WORK:/app/data" "$IMAGE" >/dev/null
 # The readiness of the gateway is read by the client of the proofs: the
 # script does not carry its own HTTP logic.

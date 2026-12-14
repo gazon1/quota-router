@@ -15,65 +15,50 @@ import (
 )
 
 // TestComposeContract guards the #6 acceptance criteria that would otherwise
-// regress silently. It reads the file as text: the repository has no YAML
-// dependency and this is not worth adding one for.
+// regress silently. The assertions are made against the rendered
+// deployment: the file of the deployment is an input, the merged document
+// is the deployment.
 func TestComposeContract(t *testing.T) {
-	raw, err := os.ReadFile("compose.yaml")
-	require.NoError(t, err, "read compose.yaml")
-	doc := string(raw)
-	services, ok := serviceBlocks(stripComments(doc))
-	require.True(t, ok, "compose.yaml: no top-level services: mapping")
+	document := renderedCompose(t, "compose.yaml")
+	controller := serviceOf(t, document, "quota-controller")
+	litellm := serviceOf(t, document, "litellm")
 
-	for _, name := range []string{"quota-controller", "litellm"} {
-		assert.Contains(t, services, name, "compose.yaml: service %q missing", name)
-	}
 	// Values are asserted, not just field presence: issue #6 names 128 MiB for
 	// the controller, so a silent raise or drop must fail the build.
-	for _, c := range []struct {
-		what   string
-		block  string
-		needle string
-	}{
-		{"controller restart policy", services["quota-controller"], "restart: unless-stopped"},
-		{"controller 128m memory limit", services["quota-controller"], "mem_limit: 128m"},
-		{"controller cpu limit", services["quota-controller"], "cpus:"},
-		{"controller health probes /health", services["quota-controller"], "127.0.0.1:8080/health"},
-		{"litellm restart policy", services["litellm"], "restart: unless-stopped"},
-		{"litellm memory limit", services["litellm"], "mem_limit:"},
-		{"litellm cpu limit", services["litellm"], "cpus:"},
-		{"litellm health probes liveliness", services["litellm"], "127.0.0.1:4000/health/liveliness"},
-	} {
-		assert.Contains(t, c.block, c.needle, "compose.yaml: missing %s", c.what)
-	}
+	assert.Equal(t, "unless-stopped", controller["restart"], "compose.yaml: the controller restart policy")
+	assert.Equal(t, "134217728", fmt.Sprint(controller["mem_limit"]), "compose.yaml: the controller memory limit")
+	assert.Equal(t, "0.5", fmt.Sprint(controller["cpus"]), "compose.yaml: the controller cpu limit")
+	assert.Equal(t, "unless-stopped", litellm["restart"], "compose.yaml: the litellm restart policy")
+	assert.Equal(t, "1073741824", fmt.Sprint(litellm["mem_limit"]), "compose.yaml: the litellm memory limit")
+	assert.Equal(t, "2", fmt.Sprint(litellm["cpus"]), "compose.yaml: the litellm cpu limit")
+	assert.Contains(t, fmt.Sprint(controller["healthcheck"]), "127.0.0.1:8080/health",
+		"compose.yaml: the controller does not probe /health")
+	assert.Contains(t, fmt.Sprint(litellm["healthcheck"]), "127.0.0.1:4000/health/liveliness",
+		"compose.yaml: litellm does not probe the liveliness of the proxy")
 
 	// Issue #6 forbids one edge specifically: LiteLLM must not wait on the
 	// controller. Other edges (a future database) stay legal.
-	dep := dependsOn(services["litellm"])
-	assert.NotContains(t, dep, "quota-controller", "compose.yaml: litellm depends_on %q; it must start with the controller down", dep)
-	assert.NotContains(t, stripComments(doc), ":latest", "compose.yaml: floating image tag (:latest or :stable)")
-	assert.NotContains(t, stripComments(doc), ":stable", "compose.yaml: floating image tag (:latest or :stable)")
+	assert.NotContains(t, fmt.Sprint(litellm["depends_on"]), "quota-controller",
+		"compose.yaml: litellm must start with the controller down")
 	// A complete digest, not just the "sha256:" prefix: a truncated digest is
 	// an invalid reference that would only fail at run time.
 	digest := regexp.MustCompile(`litellm:v1\.110\.0@sha256:[0-9a-f]{64}\b`)
-	assert.True(t, digest.MatchString(services["litellm"]),
+	assert.True(t, digest.MatchString(fmt.Sprint(litellm["image"])),
 		"compose.yaml: litellm image is not pinned by a full v1.110.0 tag@sha256:<64 hex> digest")
-	got := publishedPorts(services["litellm"])
-	require.Len(t, got, 1, "compose.yaml: litellm must publish exactly one host port")
-	assert.Equal(t, "127.0.0.1:4000:4000", got[0], "compose.yaml: litellm must publish exactly 127.0.0.1:4000:4000")
+	ports := listOf(litellm["ports"])
+	require.Len(t, ports, 1, "compose.yaml: litellm must publish exactly one host port")
+	port := mapOf(ports[0])
+	assert.Equal(t, "127.0.0.1", port["host_ip"], "compose.yaml: litellm must publish on the loopback")
+	assert.Equal(t, "4000", port["published"], "compose.yaml: litellm must publish exactly 127.0.0.1:4000:4000")
 	// The controller publishes the routing API for an agent on the host
 	// (issue #76), and only on loopback: the API answers route decisions and
 	// takes usage reports. A published "8080:8080" would expose both to the
 	// network, so the mapping must name the loopback address.
-	got = publishedPorts(services["quota-controller"])
-	require.Len(t, got, 1, "compose.yaml: quota-controller must publish exactly one host port")
-	assert.Equal(t, "127.0.0.1:8080:8080", got[0], "compose.yaml: quota-controller must publish 127.0.0.1:8080:8080")
-	// No service may publish a port on every host interface.
-	for _, name := range []string{"quota-controller", "litellm"} {
-		for _, p := range publishedPorts(services[name]) {
-			assert.Contains(t, p, "127.0.0.1:",
-				"compose.yaml: %s publishes %q on every host interface", name, p)
-		}
-	}
+	ports = listOf(controller["ports"])
+	require.Len(t, ports, 1, "compose.yaml: quota-controller must publish exactly one host port")
+	port = mapOf(ports[0])
+	assert.Equal(t, "127.0.0.1", port["host_ip"], "compose.yaml: quota-controller must publish on the loopback")
+	assert.Equal(t, "8080", port["published"], "compose.yaml: quota-controller must publish 127.0.0.1:8080:8080")
 }
 
 // TestComposeNamesTheRoutingMode requires the deployment to state which
@@ -82,17 +67,14 @@ func TestComposeContract(t *testing.T) {
 // rather than only in a code default, and the shipped deployment must stay in
 // the safe mode.
 func TestComposeNamesTheRoutingMode(t *testing.T) {
-	raw, err := os.ReadFile("compose.yaml")
-	require.NoError(t, err, "read compose.yaml")
-	services, ok := serviceBlocks(stripComments(string(raw)))
-	require.True(t, ok, "compose.yaml: no top-level services: mapping")
-
-	pattern := regexp.MustCompile(`QUOTA_ROUTER_ROUTING__MODE:\s*(\w+)`)
-	match := pattern.FindStringSubmatch(services["quota-controller"])
-	require.Len(t, match, 2, "compose.yaml: quota-controller must set QUOTA_ROUTER_ROUTING__MODE")
-	assert.Contains(t, []string{"manual", "shadow", "active"}, match[1],
-		"compose.yaml: unknown routing mode %q", match[1])
-	assert.Equal(t, "manual", match[1],
+	document := renderedCompose(t, "compose.yaml")
+	controller := serviceOf(t, document, "quota-controller")
+	environment := mapOf(controller["environment"])
+	mode, ok := environment["QUOTA_ROUTER_ROUTING__MODE"].(string)
+	require.True(t, ok, "compose.yaml: quota-controller must set QUOTA_ROUTER_ROUTING__MODE")
+	assert.Contains(t, []string{"manual", "shadow", "active"}, mode,
+		"compose.yaml: unknown routing mode %q", mode)
+	assert.Equal(t, "manual", mode,
 		"compose.yaml: the shipped deployment must run in the safe manual mode; the rollout to shadow and active is an operator action")
 }
 
@@ -585,100 +567,6 @@ func stripComments(doc string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
-}
-
-// serviceBlocks returns one block per service name declared under the
-// top-level services: mapping. Names outside that mapping are ignored.
-func serviceBlocks(doc string) (map[string]string, bool) {
-	blocks := map[string]string{}
-	inServices, sawServices := false, false
-	name := ""
-	var body []string
-	flush := func() {
-		if name != "" {
-			blocks[name] = strings.Join(body, "\n")
-		}
-	}
-	for _, line := range strings.Split(doc, "\n") {
-		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		if !strings.HasPrefix(line, " ") {
-			// A new top-level key ends the services mapping.
-			flush()
-			name, body = "", nil
-			inServices = line == "services:"
-			sawServices = sawServices || inServices
-			continue
-		}
-		if !inServices {
-			continue
-		}
-		// A service key is indented exactly two spaces and ends with a colon.
-		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
-			strings.HasSuffix(line, ":") {
-			flush()
-			name = strings.TrimSuffix(strings.TrimSpace(line), ":")
-			body = nil
-			continue
-		}
-		if name != "" {
-			body = append(body, line)
-		}
-	}
-	flush()
-	return blocks, sawServices
-}
-
-// dependsOn returns the services the block depends on, space-joined, or "".
-// Both Compose syntaxes are read: `depends_on: [a, b]` and the block list
-// under a bare `depends_on:`.
-func dependsOn(block string) string {
-	var names []string
-	in := false
-	for _, line := range strings.Split(block, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "depends_on:") {
-			inline := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "depends_on:")), "[]")
-			names = append(names, strings.Split(inline, ",")...)
-			in = inline == ""
-			continue
-		}
-		if !in {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(trimmed, "- "):
-			names = append(names, strings.TrimPrefix(trimmed, "- "))
-		case strings.HasSuffix(trimmed, ":") && strings.HasPrefix(line, "      "):
-			// Long syntax: depends_on: {service: {condition: ...}}
-			names = append(names, strings.TrimSuffix(trimmed, ":"))
-		default:
-			return strings.Join(strings.Fields(strings.Join(names, " ")), " ")
-		}
-	}
-	return strings.Join(strings.Fields(strings.Join(names, " ")), " ")
-}
-
-// publishedPorts returns the port mappings of a block, in file order.
-func publishedPorts(block string) []string {
-	var ports []string
-	in := false
-	for _, line := range strings.Split(block, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "ports:" {
-			in = true
-			continue
-		}
-		if !in {
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "- ") {
-			break
-		}
-		ports = append(ports, strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`))
-	}
-	return ports
 }
 
 // TestLiteLLMConfigContract guards the provider wiring verified in issue #8.

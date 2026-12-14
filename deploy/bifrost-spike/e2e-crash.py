@@ -9,6 +9,9 @@ spool after the restart:
     usage event: the attempt never reached a provider;
   * a crash after the confirmed arming and before the terminal event leaves
     exactly one ambiguous event and no second provider call;
+  * a crash inside the write of the terminal event - the content of the
+    event is durable and the file does not carry the name of the record yet
+    - leaves exactly one ambiguous event and no second provider call;
   * a crash after the durable write of the event and before the removal of
     the reservation delivers the event exactly once and drops the
     reservation;
@@ -430,9 +433,14 @@ class Proof:
         status = spool.value
         if status["healthy"] is not True:
             return False
-        for field in ("dead_letter", "corrupt", "uncertain", "storage_errors", "recovery_errors"):
+        for field in ("dead_letter", "corrupt", "uncertain", "storage_errors", "recovery_errors", "refused"):
             if status[field] != 0:
                 return False
+        # The code of the state says the same thing as the flag of the
+        # health: a terminal state is the state of a spool that holds
+        # nothing that needs an operator.
+        if status["reason"] != "ok":
+            return False
         if status["pending"] != expected.get("pending", 0):
             return False
         if status["reservations"] != expected.get("reservations", 0):
@@ -632,6 +640,7 @@ class Proof:
 
         self.crash_before_the_dispatch()
         self.crash_after_the_arming()
+        self.crash_during_the_write_of_the_event()
         self.crash_after_the_write_of_the_event()
         self.crash_while_the_controller_is_away()
         return self.recorder.ok
@@ -746,6 +755,65 @@ class Proof:
         self.check("crash after the arming: the provider was not called again",
                    len(calls) == 1, "%d provider calls" % len(calls))
         self.check("crash after the arming: the spool holds no record",
+                   not outcome["terminal"]["records"].value,
+                   ", ".join(outcome["terminal"]["records"].value))
+
+    # A crash inside the write of the terminal event: the content of the
+    # event is durable in its temporary file and the file does not carry the
+    # name of the record yet. The attempt reached the provider and its
+    # outcome is unknown, so the attempt is reported once as ambiguous, the
+    # temporary file is removed by the recovery and the provider is never
+    # called again.
+    def crash_during_the_write_of_the_event(self):
+        decision = "dec-mc5"
+        outcome = self.crash("during-the-write-of-the-event", "during-event-write",
+                             decision, "sess-mc5",
+                             {"events": 1, "pending": 0, "reservations": 0})
+        if outcome is None:
+            return
+        state = outcome["state"]
+        events = outcome["events"]
+        records = outcome["records"]
+        if not records.ok:
+            self.check("crash during the write of the event: the records of the crash are readable",
+                       False, records.describe())
+            return
+        if not state.ok:
+            self.check("crash during the write of the event: the state of the Controller is readable",
+                       False, state.describe())
+            return
+        if not events.ok:
+            self.check("crash during the write of the event: the usage events are readable",
+                       False, events.describe())
+            return
+        # The event was written and never named: the record of the attempt is
+        # still a reservation on the disk, and the temporary file of the
+        # write is there as well.
+        self.check("crash during the write of the event: the event was never named",
+                   not any(name.startswith("event-") for name in records.value),
+                   ", ".join(records.value))
+        self.check("crash during the write of the event: the reservation of the attempt is on the disk",
+                   any(name.startswith("resv-") for name in records.value),
+                   ", ".join(records.value))
+        calls = state.value.get("calls", [])
+        self.check("crash during the write of the event: the provider was called once",
+                   len(calls) == 1, "%d provider calls" % len(calls))
+        self.check("crash during the write of the event: exactly one usage event",
+                   len(events.value) == 1, "%d usage events" % len(events.value))
+        if events.value:
+            self.check("crash during the write of the event: the event is ambiguous",
+                       events.value[0].get("outcome") == "AMBIGUOUS",
+                       "outcome %r" % events.value[0].get("outcome"))
+        self.check("crash during the write of the event: the provider was not called again",
+                   len(calls) == 1, "%d provider calls" % len(calls))
+        spool = outcome["spool"]
+        if not spool.ok:
+            self.check("crash during the write of the event: the status of the spool is readable",
+                       False, spool.describe())
+            return
+        self.check("crash during the write of the event: the reservation was dropped",
+                   spool.value["reservations"] == 0, "reservations %r" % spool.value["reservations"])
+        self.check("crash during the write of the event: the spool holds no record",
                    not outcome["terminal"]["records"].value,
                    ", ".join(outcome["terminal"]["records"].value))
 
