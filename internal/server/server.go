@@ -113,6 +113,9 @@ type Server struct {
 	token string
 	// aliasPublisher is the in-memory publisher for /v1/alias/state (opt-in).
 	aliasPublisher *aliasstate.Publisher
+	// discovery reports the state of the model discovery. It is nil when the
+	// deployment configures no provider with a listing.
+	discovery DiscoveryReader
 }
 
 // MetricsObserver receives the operational events the server records. It is
@@ -141,6 +144,9 @@ type Options struct {
 	Metrics        MetricsObserver
 	AliasPublisher *aliasstate.Publisher
 	BudgetService  *budget.Service
+	// Discovery reports the state of the model discovery. It is optional:
+	// without it the discovery route reports an empty snapshot.
+	Discovery DiscoveryReader
 }
 
 // New creates a server with registered routes.
@@ -221,6 +227,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.routes.SetAliasPublisher(opts.AliasPublisher)
 	}
 	s.budgetService = opts.BudgetService
+	s.discovery = opts.Discovery
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
@@ -230,6 +237,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/consume", s.handleAliasDecisionConsume)
 	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/admit", s.handleAliasDecisionAdmit)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
+	s.mux.HandleFunc("GET /v1/discovery", s.handleDiscovery)
 	s.mux.HandleFunc("POST /v1/route", s.handleSelect)
 	s.mux.HandleFunc("POST /v1/routing/select", s.handleSelect)
 	s.mux.HandleFunc("GET /v1/routing/decisions", s.handleDecisions)
@@ -1178,7 +1186,7 @@ func isAliasDecisionAdmitPath(path string) bool {
 // holds for every response, including the ones the mux would answer itself.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || isAliasDecisionConsumePath(r.URL.Path) || isAliasDecisionAdmitPath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
+	case r.URL.Path == "/health" || r.URL.Path == "/v1/alias/state" || isAliasDecisionPath(r.URL.Path) || isAliasDecisionConsumePath(r.URL.Path) || isAliasDecisionAdmitPath(r.URL.Path) || r.URL.Path == "/v1/status" || r.URL.Path == "/v1/discovery" || r.URL.Path == "/v1/route" || r.URL.Path == "/v1/routing/select" || r.URL.Path == "/v1/routing/decisions" || r.URL.Path == "/v1/routing/shadow/report" || r.URL.Path == "/v1/usage":
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)
 	case isSessionReleasePath(r.URL.Path):
 		s.writeError(w, r, http.StatusMethodNotAllowed, errorCodeMethodNotAllowed, "method not allowed", false)

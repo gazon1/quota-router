@@ -31,6 +31,14 @@ providers:
     # the quota surface: the two are different hosts and pointing one at the
     # other polls nothing or serves nothing.
     inference_base_url: https://api.commandcode.ai/provider
+    # The model listing of the provider. The path is written out because it
+    # is not the same for every provider: this one lists its models under
+    # /provider/v1/models. The listing needs the provider key and nothing
+    # else, so the controller can read it without spending a request.
+    discovery:
+      enabled: true
+      path: /v1/models
+      auth: bearer
     gateway:
       # The family the gateway speaks to the provider.
       base_provider_type: openai
@@ -48,6 +56,31 @@ providers:
         chat_completion_stream: true
         responses: true
         responses_stream: false
+        list_models: true
+
+  minimax:
+    # The quota surface of the provider: the documented Global Token Plan
+    # endpoint, on another host than the inference surface. It is read by the
+    # controller, and it is never the place the requests of the clients go.
+    base_url: https://www.minimax.io/v1
+    # The inference surface: the OpenAI-compatible API of MiniMax.
+    inference_base_url: https://api.minimax.io/v1
+    # The model listing of the provider, at the documented path of the
+    # OpenAI-compatible API.
+    discovery:
+      enabled: true
+      path: /models
+      auth: bearer
+    gateway:
+      # The family the gateway speaks to the provider.
+      base_provider_type: openai
+      # The requests the provider may serve. A request that is not named is
+      # refused, so the provider never receives a request it cannot answer.
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: true
+        responses_stream: true
         list_models: true
 
 routing:

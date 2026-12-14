@@ -11,15 +11,18 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/admin"
 	"github.com/gazon1/quota-router/internal/config"
+	"github.com/gazon1/quota-router/internal/discovery"
 	"github.com/gazon1/quota-router/internal/metrics"
 	"github.com/gazon1/quota-router/internal/poll"
 	"github.com/gazon1/quota-router/internal/provider/commandcode"
+	"github.com/gazon1/quota-router/internal/provider/generic"
 	"github.com/gazon1/quota-router/internal/provider/minimax"
 	"github.com/gazon1/quota-router/internal/server"
 	"github.com/gazon1/quota-router/internal/store"
@@ -36,6 +39,8 @@ func main() {
 		switch os.Args[1] {
 		case "init-config":
 			os.Exit(initConfig(os.Args[2:], os.Stdout, os.Stderr))
+		case "setup":
+			os.Exit(setup(os.Args[2:], os.Stdout, os.Stderr))
 		case "performance":
 			os.Exit(performanceReport(os.Args[2:], os.Stdout, os.Stderr, time.Now().UTC()))
 		case "backup", "verify-backup":
@@ -135,6 +140,12 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	stopPolling := startPoller(ctx, cfg, log, st, targets, obs)
 	defer stopPolling()
 
+	// The model discovery runs beside the controller and is stopped before the
+	// store closes: it writes the last known good listing of every provider,
+	// and a write must not land on a closed database.
+	discoveryService, stopDiscovery := startDiscovery(ctx, cfg, log, st)
+	defer stopDiscovery()
+
 	// The metrics endpoint is a separate listener on a loopback address: it
 	// needs no bearer token, so it must not be reachable from the network the
 	// controller API is on.
@@ -181,6 +192,7 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 		Metrics:        obs,
 		AliasPublisher: aliasPub,
 		BudgetService:  budgetSvc,
+		Discovery:      discoveryService,
 	})
 	defer srv.Close()
 
@@ -255,7 +267,16 @@ func pollingTargets(cfg config.Config) ([]poll.Target, error) {
 			}
 			targets = append(targets, poll.Target{Name: name, Source: a})
 		default:
-			return nil, fmt.Errorf("providers.%s: no quota adapter for this provider", name)
+			// A provider that names no quota surface is a provider this build
+			// has no adapter for: its quota stays unknown and its health stays
+			// unobserved. That is how an operator adds a provider of their
+			// own. A provider that does name a quota surface and has no
+			// adapter is a configuration error instead: the operator expects
+			// that surface to be read, and nothing would read it.
+			if p.BaseURL != "" {
+				return nil, fmt.Errorf("providers.%s: no quota adapter for this provider", name)
+			}
+			targets = append(targets, poll.Target{Name: name, Source: generic.Adapter{Provider: name}})
 		}
 	}
 	return targets, nil
@@ -519,4 +540,80 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, handler htt
 
 	log.Info("shutdown complete")
 	return 0
+}
+
+// startDiscovery builds the model discovery of the providers that declare a
+// model listing and runs it beside the controller.
+//
+// The first refresh runs at startup and is bounded by the request timeout of
+// one attempt, so a provider that does not answer costs one refresh and not
+// the availability of the controller. The returned function stops the
+// discovery and waits for the refreshes in flight, so no write lands on a
+// closed database.
+func startDiscovery(ctx context.Context, cfg config.Config, log *slog.Logger, st *store.Store) (server.DiscoveryReader, func()) {
+	targets := discoveryTargets(cfg)
+	if len(targets) == 0 {
+		log.Info("no provider declares a model listing, discovery is idle")
+		// The nil is an interface value and not a nil pointer in one: a
+		// deployment without a discovery answers an empty snapshot instead
+		// of calling a method on nothing.
+		return nil, func() {}
+	}
+	service := discovery.NewService(st, log, cfg.Catalogue(), discovery.Options{
+		Interval:   cfg.ModelDiscovery.Interval,
+		Attempts:   cfg.ModelDiscovery.Attempts,
+		StaleAfter: cfg.ModelDiscovery.StaleAfter,
+	}, targets)
+	// The listing of the last good refresh is on disk, so it is published
+	// before the first refresh of this run answers: a restart does not start
+	// from nothing, and a provider that is down right after the restart still
+	// shows what it listed last.
+	if err := service.Restore(ctx); err != nil {
+		log.Error("the persisted model discovery could not be read", "error", err)
+	}
+	// The discovery owns a context of its own: the stop function has to end
+	// it even when the process shuts down for another reason than the signal
+	// that ends the parent context.
+	discoveryCtx, cancelDiscovery := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.Run(discoveryCtx)
+	}()
+	log.Info("model discovery started", "providers", len(targets), "interval", cfg.ModelDiscovery.Interval)
+	// The stop ends the context of the discovery and waits for it: Run
+	// returns when every provider loop finished, so no write lands on a
+	// closed database.
+	return service, func() {
+		cancelDiscovery()
+		<-done
+	}
+}
+
+// discoveryTargets builds one fetcher per provider that declares a model
+// listing. A provider without one is never asked for a listing: it keeps its
+// explicit local model entries.
+func discoveryTargets(cfg config.Config) []discovery.Target {
+	names := make([]string, 0, len(cfg.Providers))
+	for name := range cfg.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var targets []discovery.Target
+	for _, name := range names {
+		p := cfg.Providers[name]
+		if !p.IsEnabled() || !p.Discovery.Enabled {
+			continue
+		}
+		targets = append(targets, discovery.Target{
+			Provider: name,
+			Fetcher: &discovery.Fetcher{
+				URL:     strings.TrimSuffix(p.InferenceBaseURL, "/") + p.Discovery.Path,
+				Key:     p.APIKey,
+				Timeout: cfg.ModelDiscovery.RequestTimeout,
+			},
+		})
+	}
+	return targets
 }

@@ -36,7 +36,7 @@ func newValidator() *validator.Validate {
 	mustRegisterValidation(v, "sqlite_path", validateSQLitePath)
 	mustRegisterValidation(v, "model_id", validateModelID)
 	mustRegisterValidation(v, "alias_name", validatePlainName)
-	mustRegisterValidation(v, "provider_id", validatePlainName)
+	mustRegisterValidation(v, "provider_id", validateProviderID)
 	mustRegisterValidation(v, "iana_timezone", validateIANATimezone)
 	mustRegisterValidation(v, "weekday", validateWeekday)
 	mustRegisterValidation(v, "clock_hhmm", validateClockHHMM)
@@ -92,6 +92,16 @@ func validateModelID(fl validator.FieldLevel) bool {
 func validatePlainName(fl validator.FieldLevel) bool {
 	name := fl.Field().String()
 	return name != "" && !strings.ContainsAny(name, "/ \t")
+}
+
+// validateProviderID checks a provider id against the contract of the
+// environment encoding: the id is a segment of the name of the variable
+// that holds the credential of the provider, and the loader folds the name
+// to lower case and decodes the reserved escape in it. An id that the
+// environment cannot address is refused, so no deployment carries a
+// provider whose credential can never be set.
+func validateProviderID(fl validator.FieldLevel) bool {
+	return ValidProviderID(fl.Field().String())
 }
 
 func validateIANATimezone(fl validator.FieldLevel) bool {

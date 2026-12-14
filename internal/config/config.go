@@ -48,16 +48,24 @@ type Config struct {
 	// An empty provider entry is not refused here: a provider that documents
 	// no quota API has nothing to configure. A provider that does need a URL
 	// or a credential is refused at startup, by its own adapter.
-	Providers     map[string]Provider `koanf:"providers" validate:"dive,keys,required"`
-	Budgets       Budgets             `koanf:"budgets"`
-	Polling       Polling             `koanf:"polling"`
-	Routing       Routing             `koanf:"routing"`
-	Performance   Performance         `koanf:"performance"`
-	Shadow        Shadow              `koanf:"shadow"`
-	SQLite        SQLite              `koanf:"sqlite"`
-	Auth          Auth                `koanf:"auth"`
-	Observability Observability       `koanf:"observability"`
-	Admin         Admin               `koanf:"admin"`
+	// The id of a provider is a name of a single word that the environment
+	// can address: the id is a segment of the name of the variable that holds
+	// its credential, and the encoding of that segment refuses everything
+	// but lowercase letters, digits and a hyphen. An id that the environment
+	// cannot address is refused here, before the services start.
+	Providers map[string]Provider `koanf:"providers" validate:"dive,keys,provider_id"`
+	Budgets   Budgets             `koanf:"budgets"`
+	Polling   Polling             `koanf:"polling"`
+	// ModelDiscovery configures the refresh of the model catalogue from the
+	// providers that document a model listing.
+	ModelDiscovery ModelDiscovery `koanf:"model_discovery"`
+	Routing        Routing        `koanf:"routing"`
+	Performance    Performance    `koanf:"performance"`
+	Shadow         Shadow         `koanf:"shadow"`
+	SQLite         SQLite         `koanf:"sqlite"`
+	Auth           Auth           `koanf:"auth"`
+	Observability  Observability  `koanf:"observability"`
+	Admin          Admin          `koanf:"admin"`
 }
 
 // Budgets configures the local daily request caps: how many requests this
@@ -133,9 +141,45 @@ type Provider struct {
 	// of the provider for the Bifrost projection: the base provider type and
 	// the requests the provider is allowed to serve.
 	Gateway Gateway `koanf:"gateway"`
+	// Discovery describes the model listing of the provider. It is empty when
+	// the provider documents no listing: such a provider keeps its explicit
+	// local model definitions and is never asked for a list.
+	Discovery ProviderDiscovery `koanf:"discovery"`
 	// Enabled reports whether the provider is polled and exposed. Absent
 	// means enabled, for backward compatibility.
 	Enabled *bool `koanf:"enabled"`
+}
+
+// ProviderDiscovery is the model-discovery contract of one provider: where its
+// listing is and how the listing is authenticated. It is part of the provider
+// definition, so the listing of a provider is described next to the endpoints
+// of the same provider and not in a second registry.
+type ProviderDiscovery struct {
+	// Enabled reports whether the controller asks this provider for its model
+	// listing. Absent means disabled: a provider that documents no listing
+	// keeps its explicit local model entries.
+	Enabled bool `koanf:"enabled"`
+	// Path is the path of the listing, appended to the inference base URL of
+	// the provider. It is written out because the two documented listings sit
+	// at different paths and guessing one of them would ask the wrong URL.
+	Path string `koanf:"path" validate:"omitempty,startswith=/"`
+	// Auth is the authentication shape of the listing. Only the bearer shape
+	// is supported: it is the shape both built-in providers document.
+	Auth string `koanf:"auth" validate:"omitempty,oneof=bearer"`
+}
+
+// ModelDiscovery configures the refresh of the model catalogue.
+type ModelDiscovery struct {
+	// Interval is the normal cadence between two refreshes of one provider.
+	Interval time.Duration `koanf:"interval" validate:"gt=0"`
+	// RequestTimeout bounds one request to a provider.
+	RequestTimeout time.Duration `koanf:"request_timeout" validate:"gt=0"`
+	// StaleAfter is how long a discovery result stays fresh. A result older
+	// than this is reported as stale and is not acted on.
+	StaleAfter time.Duration `koanf:"stale_after" validate:"gt=0"`
+	// Attempts bounds one refresh, the first attempt included. A provider that
+	// stays down is retried at the normal cadence instead of in a tight loop.
+	Attempts int `koanf:"attempts" validate:"omitempty,gte=1"`
 }
 
 // Gateway is the shape of one provider for a gateway that fronts it.
@@ -243,6 +287,15 @@ func Default() Config {
 		// names another zone. No cap is configured, so nothing is limited.
 		Budgets: Budgets{Timezone: "UTC", Providers: map[string]Budget{}, Models: map[string]Budget{}},
 		Polling: Polling{Interval: 30 * time.Second, RequestTimeout: 10 * time.Second},
+		// Discovery is off until a provider declares a listing, and then it
+		// runs on its own slow cadence: a model list changes rarely, and a
+		// refresh must never be in the path of a request.
+		ModelDiscovery: ModelDiscovery{
+			Interval:       6 * time.Hour,
+			RequestTimeout: 15 * time.Second,
+			StaleAfter:     24 * time.Hour,
+			Attempts:       3,
+		},
 		Routing: Routing{
 			// Manual is the safe default: the controller makes no automatic
 			// selection until an operator names a mode. A fresh installation and
@@ -571,6 +624,60 @@ func decodeEnvHyphens(name string) []string {
 		segments[i] = strings.ReplaceAll(s, envHyphenEscape, "-")
 	}
 	return segments
+}
+
+// EnvProviderAPIKeyName returns the name of the environment variable that
+// carries the API key of the provider with the given id.
+//
+// The name is the one the loader reads: the id of the provider is a segment
+// of the configuration path, and a hyphen inside a segment is written with
+// the escape the loader decodes. A provider named foo-bar is therefore
+// addressed by QUOTA_ROUTER_PROVIDERS__FOO_H_BAR__API_KEY, and a provider
+// named commandcode by QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY.
+//
+// The escape is reserved, the same way it is for the names the loader reads:
+// an id that contains "_h_" is out of reach of the environment and can only
+// be set in a configuration file.
+func EnvProviderAPIKeyName(provider string) string {
+	segment := strings.ToUpper(encodeEnvHyphens(provider))
+	return EnvPrefix + "PROVIDERS" + EnvDelim + segment + EnvDelim + "API_KEY"
+}
+
+// ValidProviderID reports whether the id of a provider is one the
+// environment can address.
+//
+// The id of a provider is a segment of the name of the variable that holds
+// its credential. The loader folds every environment name to lower case and
+// decodes the reserved escape in it, so an id may hold lowercase letters,
+// digits and a hyphen and nothing else: an uppercase letter would be folded
+// away, and the escape itself is reserved, because it always decodes into a
+// hyphen. An id outside of this set can only be set in a configuration file,
+// and a provider whose credential cannot be set from the environment is a
+// deployment that cannot be bootstrapped.
+func ValidProviderID(id string) bool {
+	if id == "" {
+		return false
+	}
+	if strings.Contains(id, envHyphenEscape) {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9':
+		case r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// encodeEnvHyphens replaces every hyphen of a name segment with the escape
+// the loader decodes back into a hyphen. It is the counterpart of
+// decodeEnvHyphens: both spell one segment the same way.
+func encodeEnvHyphens(name string) string {
+	return strings.ReplaceAll(name, "-", envHyphenEscape)
 }
 
 // envSet reports whether the variable that addresses a configuration path is

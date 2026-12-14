@@ -64,6 +64,133 @@ Engine, do not rely on the binding: keep the host off untrusted networks or add 
 host firewall rule that drops inbound `tcp/4000` and `tcp/8080` — the second
 one carries the routing API, so it must not stay open.
 
+## Bootstrap
+
+One command prepares a deployment (issue
+[gazon1/quota-router#224](https://github.com/gazon1/quota-router/issues/224)).
+It runs from the repository root, because it reads the canonical source of the
+gateway configuration:
+
+```sh
+go run ./cmd/quota-controller setup
+```
+
+The command does four things, and each of them is safe to repeat:
+
+1. **It provisions the internal credentials.** `QUOTA_ROUTER_AUTH__TOKEN`
+   (the bearer token of the Controller API) and `BIFROST_VIRTUAL_KEY` (the
+   virtual key of the gateway) are generated on the machine — 32 random bytes
+   each — and written to `deploy/.env`, which is created `0600`. An existing
+   value is never overwritten: a rerun keeps it, and a rotated credential stays
+   rotated. The values are never printed.
+2. **It checks that the secrets file cannot be committed.** The file is
+   refused when `git check-ignore` says Git would track it. A credential in a
+   tracked file is a credential in the history of the repository. The check
+   runs on every run, not only on the run that generates a value: a file that
+   already holds both credentials is refused as well. A file outside a
+   repository is fine — there is no history to leak into — but a Git that
+   cannot answer inside a repository is an error, not a pass: the setup stops
+   instead of writing a credential into a file it could not prove to be safe.
+   The file is also checked against symlinks and against the permissions it
+   has: a symlink is refused, and an existing file that is readable by others
+   is narrowed to `0600`. The file is written atomically — the new content is
+   prepared in a temporary file of the same directory and put in place with a
+   rename — so a write that fails leaves the credentials that were there
+   alone. Two setup runs at the same time are refused: the second one finds
+   the lock of the first one.
+3. **It reports the missing provider credentials by name** — the key of every
+   account instance of the generated configuration
+   (`COMMANDCODE_API_KEY_A`) and the key of every provider of the canonical
+   configuration (`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY`,
+   `QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY`) — without echoing a value.
+   The list is derived from the configuration, so a provider the operator
+   adds is reported like a built-in one. The command fails when one is
+   missing: a deployment with a missing credential is not ready.
+   `--allow-missing` reports them and succeeds, for a deployment that is
+   prepared in two steps. The id of a provider is a segment of the name of
+   that variable, so it holds lowercase letters, digits and a hyphen and
+   nothing else; a provider whose id the environment cannot address is
+   refused before the report, because the report would name a variable that
+   can never be set. See
+   [docs/provider-catalogue.md](./provider-catalogue.md#the-id-of-a-provider).
+4. **It generates the gateway configuration** from the canonical source
+   (`deploy/bifrost-config.source.yaml` → `deploy/bifrost-config.json`).
+   `--check` compares the committed file with the projection instead of
+   writing it, which is what the CI does. The generated configuration is the
+   only thing `--check` writes nothing for: the credentials of the deployment
+   are still provisioned, because they are the state of the deployment and
+   not its generated output.
+
+The credentials of the providers are not generated: only the operator has
+them. Add them to `deploy/.env` and run the command again.
+
+### A fresh install
+
+```sh
+git clone https://github.com/gazon1/quota-router.git
+cd quota-router
+go run ./cmd/quota-controller setup          # provisions the internal credentials
+$EDITOR deploy/.env                           # set the provider credentials
+go run ./cmd/quota-controller setup          # reports nothing missing
+cd deploy && docker compose up -d --build --wait
+```
+
+### A rerun
+
+A rerun changes nothing: the internal credentials are kept, the provider
+credentials are reported again, and the generated configuration is rewritten
+with the same bytes. The setup never rotates a credential and never destroys
+the state of the gateway.
+
+### The smoke check
+
+With the deployment running, the command verifies both authentications:
+
+```sh
+go run ./cmd/quota-controller setup --smoke
+```
+
+It asks the Controller for its status with the provisioned token (and expects
+a wrong token to be refused), and asks the gateway for a chat completion with
+and without the provisioned virtual key (and expects the request without the
+key to be refused). The request it sends carries a fixed `ping` message and
+no traffic of a client. The check is fail-closed: a deployment that refuses the
+credential it was provisioned with is not ready, and the command says which of
+the two refused. A gateway that has no model in the scope of its virtual key
+fails the check as well: a check that did not verify the virtual key verified
+half of the deployment, and half a check that reports success is not a check.
+
+The check uses the credential the deployment really uses: a value that is set
+in the environment wins over the value of the secrets file, the same way the
+configuration is loaded (`defaults → file → environment`). A credential that
+is in neither of them fails the check: an authentication the check has no
+credential for is not verified.
+
+### Rotating a credential
+
+The setup never rotates anything. To rotate, edit the value in
+`deploy/.env` yourself and restart the services:
+
+- `QUOTA_ROUTER_AUTH__TOKEN` is read by the Controller and by the LiteLLM
+  plugin, so both sides change together. The clients that call the API need
+  the new value.
+- `BIFROST_VIRTUAL_KEY` is the key the gateway is reached with. The clients
+  of the gateway need the new value.
+
+### Backup and restore
+
+The database is backed up with `quota-controller backup` and restored with
+`deploy/restore.sh`; see [Backup and recovery](#backup-and-recovery). The
+secrets file is not part of that backup: it holds the credentials, so keep it
+with the backup of the host, or keep the credentials in a secret store and
+write them into `deploy/.env` after a restore.
+
+### Teardown
+
+`docker compose down -v` removes the containers and the database volume. The
+secrets file stays on the host: delete `deploy/.env` by hand when the
+credentials should go with it.
+
 ## Setup
 
 The commands run from the `deploy/` directory of a checkout. Docker Compose
