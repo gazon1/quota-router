@@ -68,6 +68,8 @@ UPSTREAM_KEY = "stub-key"
 DECISION = "dec-real"
 SESSION = "sess-real"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
+SECOND_INSTANCE = "commandcode-account-b"
+SECOND_MODEL = "other-model:free"
 
 # The wait of the proof. The state of the spool is written by the background
 # cycle of the gateway, so the proof waits for the state and never for a
@@ -350,9 +352,19 @@ class Proof:
         plugin = document["plugins"][0]
         plugin["config"]["controller_url"] = "http://127.0.0.1:%d" % stub_port
         plugin["config"]["usage_url"] = "http://127.0.0.1:%d/v1/usage" % stub_port
-        for instance in document["providers"].values():
-            instance["network_config"]["base_url"] = "http://127.0.0.1:%d/a" % stub_port
+        for name, instance in document["providers"].items():
+            path = "/b" if name.endswith("-account-b") else "/a"
+            instance["network_config"]["base_url"] = "http://127.0.0.1:%d%s" % (stub_port, path)
             instance["network_config"]["allow_private_network"] = True
+        # A second real provider instance exists in the gateway, but the
+        # virtual key deliberately does not name it. The isolation checks
+        # below prove that the key cannot reach it or an unlisted model.
+        second = json.loads(json.dumps(document["providers"]["commandcode-account-a"]))
+        second["keys"][0]["name"] = SECOND_INSTANCE
+        second["keys"][0]["value"] = "env.COMMANDCODE_API_KEY_B"
+        second["keys"][0]["models"] = [SECOND_MODEL]
+        second["network_config"]["base_url"] = "http://127.0.0.1:%d/b" % stub_port
+        document["providers"][SECOND_INSTANCE] = second
         path = os.path.join(self.work, "config.json")
         with open(path, "w") as handle:
             json.dump(document, handle, indent=2)
@@ -378,6 +390,7 @@ class Proof:
             "-e", "BIFROST_VIRTUAL_KEY=%s" % VIRTUAL_KEY,
             "-e", "QUOTA_ROUTER_TOKEN=%s" % CONTROLLER_TOKEN,
             "-e", "COMMANDCODE_API_KEY_A=%s" % UPSTREAM_KEY,
+            "-e", "COMMANDCODE_API_KEY_B=%s" % UPSTREAM_KEY,
             "-v", "%s:/app/data" % self.work,
             self.image,
         ]
@@ -523,6 +536,29 @@ class Proof:
             "model": MODEL, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8,
         })
         self.check("gateway: a caller without the key is refused", status == 401, "status %d" % status)
+
+        # The virtual key is scoped to the one provider instance and the
+        # models of that instance. The gateway has a second real instance,
+        # and the plugin can select another model of the first one. Both
+        # decisions are refused by governance before a provider is called.
+        for name, decision, session in (
+            ("an unlisted provider instance", "dec-scope-provider", "sess-scope-provider"),
+            ("an unlisted model of the listed instance", "dec-scope-model", "sess-scope-model"),
+        ):
+            if not self.control("/reset", {}):
+                return False
+            status, _body, error = self.client.request("POST", gateway + "/v1/chat/completions", {
+                "model": MODEL, "messages": [{"role": "user", "content": "scope probe"}], "max_tokens": 8,
+            }, {"x-bf-vk": VIRTUAL_KEY, "x-qr-did": decision, "x-qr-sid": session})
+            state = self.controller_state()
+            if not state.ok:
+                self.check("controller: the state of the Controller is readable", False, state.describe())
+                return False
+            calls = state.value["calls"]
+            self.check("gateway: the virtual key refuses %s" % name,
+                       error is None and 400 <= status < 500, error or "status %d" % status)
+            self.check("gateway: a virtual-key refusal of %s calls no provider" % name,
+                       len(calls) == 0, "%d provider calls" % len(calls))
 
         if not self.control("/reset", {}):
             return False
@@ -675,6 +711,7 @@ class Proof:
             # observation or overwriting the first one.
             conflict = dict(delivered.value[0])
             conflict["output_tokens"] = 9999
+            conflict["output_provenance"] = conflict.get("output_provenance") or "agent_reported"
             status, _body, error = self.client.request("POST", self.stub_url("/v1/usage"), conflict)
             self.check("controller: a reused identity with another content is refused",
                        error is None and status == 409,

@@ -15,6 +15,9 @@
             "allowed_models": [
               "stealth/glyph-cluster:free"
             ],
+            "key_ids": [
+              "*"
+            ],
             "provider": "commandcode-account-a"
           }
         ],

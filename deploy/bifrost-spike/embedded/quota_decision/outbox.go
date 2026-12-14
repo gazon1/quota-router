@@ -2128,6 +2128,26 @@ func (o *usageOutbox) metricsText(state outboxStatus) string {
 	return b.String()
 }
 
+// failStatus makes a failed status publication visible to the health check:
+// the old files are withdrawn and the marker names the failure. Every failure
+// after the state is sampled takes this path, including a failed directory
+// flush after both files were written.
+func (o *usageOutbox) failStatus(cause error, detail string) error {
+	o.mu.Lock()
+	o.storageErrors++
+	o.lastError = detail
+	o.mu.Unlock()
+	for _, name := range []string{statusName, metricsName} {
+		if removeErr := o.fs.remove(filepath.Join(o.dir, name)); removeErr != nil && !os.IsNotExist(removeErr) {
+			o.noteStorageError(fmt.Sprintf("usage outbox stale %s could not be removed: %v", name, removeErr))
+		}
+	}
+	if markerErr := o.writeEvent(statusErrorName, []byte(cause.Error())); markerErr != nil {
+		fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be written: %v\n", markerErr)
+	}
+	return cause
+}
+
 // writeStatus records the state of the spool in the status file of the
 // directory. The file is the evidence a health check reads: a backlog that
 // grows is a gateway that is losing its usage events, and a dead letter is a
@@ -2146,26 +2166,7 @@ func (o *usageOutbox) writeStatus() error {
 	// file that is flushed and renamed. A health check that reads a half
 	// written file must not see a state that was never one.
 	if err := o.writeEvent(statusName, payload); err != nil {
-		o.mu.Lock()
-		o.storageErrors++
-		o.lastError = err.Error()
-		o.mu.Unlock()
-		// Do not leave an older healthy status looking current. The marker is
-		// the second signal; the stale status is removed even if the marker
-		// itself cannot be written.
-		if removeErr := o.fs.remove(filepath.Join(o.dir, statusName)); removeErr != nil && !os.IsNotExist(removeErr) {
-			o.noteStorageError(fmt.Sprintf("usage outbox stale status could not be removed: %v", removeErr))
-		}
-		if removeErr := o.fs.remove(filepath.Join(o.dir, metricsName)); removeErr != nil && !os.IsNotExist(removeErr) {
-			o.noteStorageError(fmt.Sprintf("usage outbox stale metrics could not be removed: %v", removeErr))
-		}
-		// The marker is written the same way, so the health check sees a
-		// half written marker as no marker at all, and the freshness of the
-		// status file carries the rest of the truth.
-		if markerErr := o.writeEvent(statusErrorName, []byte(err.Error())); markerErr != nil {
-			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be written: %v\n", markerErr)
-		}
-		return err
+		return o.failStatus(err, err.Error())
 	}
 	if err := o.fs.remove(filepath.Join(o.dir, statusErrorName)); err != nil && !os.IsNotExist(err) {
 		o.mu.Lock()
@@ -2175,27 +2176,10 @@ func (o *usageOutbox) writeStatus() error {
 		return err
 	}
 	if err := o.writeEvent(metricsName, []byte(o.metricsText(state))); err != nil {
-		o.mu.Lock()
-		o.storageErrors++
-		o.lastError = fmt.Sprintf("usage outbox metrics could not be written: %v", err)
-		o.mu.Unlock()
-		if removeErr := o.fs.remove(filepath.Join(o.dir, statusName)); removeErr != nil && !os.IsNotExist(removeErr) {
-			o.noteStorageError(fmt.Sprintf("usage outbox stale status could not be removed: %v", removeErr))
-		}
-		if removeErr := o.fs.remove(filepath.Join(o.dir, metricsName)); removeErr != nil && !os.IsNotExist(removeErr) {
-			o.noteStorageError(fmt.Sprintf("usage outbox stale metrics could not be removed: %v", removeErr))
-		}
-		if markerErr := o.writeEvent(statusErrorName, []byte(err.Error())); markerErr != nil {
-			fmt.Fprintf(os.Stderr, "quota-decision: usage outbox status marker could not be written: %v\n", markerErr)
-		}
-		return err
+		return o.failStatus(err, fmt.Sprintf("usage outbox metrics could not be written: %v", err))
 	}
 	if err := o.fs.syncDir(o.dir); err != nil {
-		o.mu.Lock()
-		o.storageErrors++
-		o.lastError = fmt.Sprintf("usage outbox directory %s could not be flushed after status: %v", o.dir, err)
-		o.mu.Unlock()
-		return err
+		return o.failStatus(err, fmt.Sprintf("usage outbox directory %s could not be flushed after status: %v", o.dir, err))
 	}
 	return nil
 }

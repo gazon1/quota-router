@@ -171,6 +171,10 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 		providerConfigs = append(providerConfigs, map[string]any{
 			"provider":       name,
 			"allowed_models": models,
+			// The provider config scopes the key to one instance and its
+			// models. All keys of that instance are eligible; the instance
+			// itself remains the outer boundary.
+			"key_ids": []string{"*"},
 		})
 	}
 

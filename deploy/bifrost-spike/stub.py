@@ -64,6 +64,7 @@ STREAM_DELAY = 0.05
 # The instances of the upstream and their default behaviour.
 INSTANCES = ("a", "b")
 DEFAULT_BEHAVIOR = {"status": 0, "mode": "ok"}
+SECOND_MODEL = "other-model:free"
 
 # The credential the upstream double expects. The gateway of the run calls
 # the upstream with this key, and the double compares the credential of a call
@@ -136,6 +137,12 @@ def decision_for(decision_id: str, session_id: str) -> Tuple[int, Dict[str, Any]
         return 200, doc
     if decision_id == "dec-real" and session_id == "sess-real":
         doc["chosen_deployment"] = "commandcode-account-a/stealth/glyph-cluster:free"
+        return 200, doc
+    if decision_id == "dec-scope-provider" and session_id == "sess-scope-provider":
+        doc["chosen_deployment"] = "commandcode-account-b/" + SECOND_MODEL
+        return 200, doc
+    if decision_id == "dec-scope-model" and session_id == "sess-scope-model":
+        doc["chosen_deployment"] = "commandcode-account-a/" + SECOND_MODEL
         return 200, doc
     if decision_id == "dec-expired" and session_id == "sess-a":
         doc["observed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1200))
