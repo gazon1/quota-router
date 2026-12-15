@@ -1046,7 +1046,11 @@ class SecretInArgumentsTest(unittest.TestCase):
                 process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.end_the_groups(process.pid)
-                process.kill()
+                # The launcher may have ended between the timeout and the kill.
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
                 try:
                     process.wait(timeout=30)
                 except subprocess.TimeoutExpired:
@@ -1140,6 +1144,33 @@ class SecretInArgumentsTest(unittest.TestCase):
                 running(child),
                 "the child %d of the launcher is still running" % child,
             )
+
+    def test_stop_tolerates_a_launcher_that_ends_before_kill(self):
+        class FinishedDuringCleanup:
+            def __init__(self):
+                self.pid = 999999
+                self.stdout = None
+                self.stderr = None
+                self.wait_count = 0
+
+            def poll(self):
+                return None
+
+            def send_signal(self, signal):
+                pass
+
+            def wait(self, timeout=None):
+                self.wait_count += 1
+                if self.wait_count == 1:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+                return 143
+
+            def kill(self):
+                raise ProcessLookupError(10, "No such process")
+
+        process = FinishedDuringCleanup()
+        self.stop(process)
+        self.assertEqual(process.wait_count, 2)
 
 
 if __name__ == "__main__":
