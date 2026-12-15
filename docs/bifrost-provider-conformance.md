@@ -98,11 +98,11 @@ It runs the gateway image with the generated configuration of the deployment
 and gives every provider instance of the catalogue its own upstream double,
 with its own path and its own credential.
 
-The run of the catalogue of this repository is **82 checks**: 4 checks of the
+The run of the catalogue of this repository is **83 checks**: 4 checks of the
 configuration of the run, 20 checks for every provider/model combination, 17
 checks for every provider instance, 2 checks for an instance the catalogue
-does not name, the health check of the gateway and the check of the redaction
-of the report.
+does not name, the health check of the gateway, the cleanup of the run and the
+check of the redaction of the report.
 
 ### The cases of one provider/model combination
 
@@ -156,7 +156,7 @@ that leaves one call behind — the call of the attempt that consumed it.
 | Every provider instance has its own upstream identity | No two instances share a path or a credential. |
 | Every provider/model combination is named once | No pair is proved twice, and none is left out. |
 | An instance the catalogue does not name is refused | An unknown instance is always rejected, and it calls no provider. |
-| The run leaves nothing behind | The containers and the network of the run are removed. A cleanup that fails is a failed run: the report is `failed` and the exit code of the proof is not zero. The verdict of the cleanup is a check of the run, and it is computed after the cleanup, not before it. |
+| The run leaves nothing behind | The containers, the network and the temporary work directory of the run are removed. Cleanup runs after success, failure and cancellation, and it also cleans resources whose create command failed or timed out. An absent resource is not an error; a real removal or verification error is. The cleanup verdict is always one check of the run, and a cleanup failure makes the report `failed` and the exit code non-zero. |
 | The report holds no credential | The evidence of the run carries no secret: the virtual key, the token of the Controller and the credential of every instance are not in it. |
 
 Run it against the image of the deployment:

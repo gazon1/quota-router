@@ -32,6 +32,7 @@
     "managed path: every dispatch was served": true,
     "managed path: no call carried a fallback": true,
     "managed path: the provider was called once per dispatch": true,
+    "managed path: the run leaves nothing behind": true,
     "no bypass: a Responses request without a decision calls no provider": true,
     "no bypass: a Responses request without a decision is refused": true,
     "no bypass: a request without a decision calls no provider": true,
