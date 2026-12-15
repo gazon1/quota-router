@@ -80,6 +80,82 @@ STUB_IMAGE = docker.STUB_IMAGE
 ALIAS = "free-coding"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 
+# The words of a credential in the name of a variable, of a field or of a
+# query parameter. The name of a credential is a compound name: a real
+# variable is COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY, GH_TOKEN or
+# AWS_SECRET_ACCESS_KEY, and a signed URL carries X-Amz-Signature. A word
+# boundary is therefore not the boundary of a credential name: an
+# underscore is a word character, so \b never matches before the API_KEY of
+# COMMANDCODE_API_KEY, and the name is looked for as a whole instead.
+#
+# The words are the segments of a name: a name that carries one of them
+# names a credential. A word of a segment is bounded by a character that is
+# not a letter and not a digit, so the AUTH of an author is not a
+# credential, and the underscore of a compound name is a boundary. A name
+# that ends with a credential word is a credential name too, even when it is
+# written as one word: the rule is generous on purpose, because a secret
+# must never be published because of a spelling.
+CREDENTIAL_WORD = (
+    r"API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?ACCESS[_-]?KEY|PRIVATE[_-]?KEY|"
+    r"AUTHORIZATION|PASSWORD|PASSWD|PASS[_-]?WORD|PASSPHRASE|CREDENTIALS?|"
+    r"TOKEN|SECRET|SIGNATURE|AUTH|PWD|KEY|SIG|PAT"
+)
+
+# A word that is bounded on both sides: the word of a segment of a name.
+CREDENTIAL_WORD_SEGMENT = (
+    r"(?<![A-Za-z0-9])(?:" + CREDENTIAL_WORD + r")(?![A-Za-z0-9])"
+)
+
+# A word at the end of a name, even when it is written as one word:
+# MYTOKEN and GITHUBTOKEN are credentials too.
+CREDENTIAL_WORD_TAIL = (
+    r"(?:" + CREDENTIAL_WORD + r")(?![A-Za-z0-9])"
+)
+
+# The schemes of an Authorization header. The scheme names the kind of the
+# credential and not the credential itself, so it stays visible.
+CREDENTIAL_SCHEMES = frozenset({
+    "bearer", "basic", "digest", "negotiate", "apikey", "token",
+})
+
+# The budget of the start of the project: the attempts of the pull share
+# it, so a failure that is not transient does not spend the time of the run
+# three times over. The attempts of the pull are bounded by it, and the
+# diagnostics that follow are not: the evidence of a failure is worth more
+# than the time that is left.
+START_BUDGET = 30 * 60
+
+# The time of one attempt of the pull. It is bounded by the budget that is
+# left, so it is the upper bound and not the time of every attempt.
+ATTEMPT_TIMEOUT = 900.0
+
+# The least time an attempt is given. An attempt that cannot be given a
+# minute is not started: it would fail on the clock and not on the registry.
+MIN_ATTEMPT_BUDGET = 60.0
+
+# The shape of the name of a credential: the name of a variable of the
+# environment, of a field of a document or of a parameter of a URL. The name
+# may be hyphenated, as the parameters of a signed URL are, and it is read
+# as a whole, so the name of a compound name is the compound name.
+CREDENTIAL_NAME = (
+    r"[A-Za-z0-9_.-]*(?:"
+    + CREDENTIAL_WORD_SEGMENT + r"|" + CREDENTIAL_WORD_TAIL + r")"
+    r"[A-Za-z0-9_.-]*"
+)
+
+
+def is_credential_name(name: str) -> bool:
+    """Whether the name of a field, of a variable or of a parameter names a
+    credential.
+
+    The name is read as a whole and split on the separators of a compound
+    name, so COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY and X-Amz-Signature
+    are recognized, and a word that only ends with a credential word
+    (MYTOKEN) is recognized as well.
+    """
+    return bool(re.search(CREDENTIAL_WORD_SEGMENT, name, re.IGNORECASE)
+                or re.search(CREDENTIAL_WORD_TAIL, name, re.IGNORECASE))
+
 
 def parse_published_ports(document: Any, allow_dynamic: bool = False) -> List[Dict[str, Any]]:
     """Validate the normalized Compose view of every published port.
@@ -148,6 +224,25 @@ def classify_baseline(status: int, body: bytes) -> str:
     return "unknown"
 
 
+def combined_output(result: "process.Result") -> str:
+    """Both streams of a command, labelled, so a registry error in stderr is
+    not hidden by a non-empty stdout.
+
+    process.Result.output returns stdout when both streams are set, which would
+    drop a failure reason Docker Compose writes to stderr. This keeps both
+    streams without changing process.Result for the rest of the proofs. Empty
+    streams yield the other one; when the two are identical the text is not
+    duplicated.
+    """
+    stdout = (getattr(result, "stdout", "") or "").strip()
+    stderr = (getattr(result, "stderr", "") or "").strip()
+    if stdout and stderr:
+        if stdout == stderr:
+            return stdout
+        return stdout + "\n---- stderr ----\n" + stderr
+    return stdout or stderr or ""
+
+
 class Proof:
     """The run of the proof of the overlay."""
 
@@ -175,8 +270,13 @@ class Proof:
     # The verdict of the proof. Every condition of the gate is a check, and
     # a check that does not hold fails the report and the run.
     def check(self, name: str, ok: Any, detail: Any) -> bool:
-        self.checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:200]})
-        print("%-58s %s %s" % (name, "ok" if ok else "FAILED", str(detail)[:120]), flush=True)
+        # The detail of a check is written to the log of the run and to the
+        # report of the proof, so it is redacted like any other answer of a
+        # command: a check that carries the answer of Docker must not
+        # publish a credential of the environment of the run.
+        text = Proof.redact(str(detail))
+        self.checks.append({"check": name, "ok": bool(ok), "detail": text[:200]})
+        print("%-58s %s %s" % (name, "ok" if ok else "FAILED", text[:120]), flush=True)
         return bool(ok)
 
     def compose(self, *args: Any) -> List[str]:
@@ -214,9 +314,183 @@ class Proof:
                           timeout: float = 600.0) -> process.Result:
         result = await process.run(self.compose(*args), env=self.environment(), timeout=timeout)
         if check and not result.ok:
+            detail = Proof.redact(combined_output(result))[:400]
             raise RuntimeError("docker compose %s failed: %s" % (
-                " ".join(str(arg) for arg in args), result.output[:400]))
+                " ".join(str(arg) for arg in args), detail))
         return result
+
+    @staticmethod
+    def redact(text: str) -> str:
+        """Remove the credentials from a registry answer before logging it.
+
+        A pull failure can carry a short-lived signed blob URL or a token query
+        parameter. The report stores no credential, so the diagnostic log does
+        not either. The host, path, status and error class stay visible, which
+        is what distinguishes auth, rate limit, network and disk.
+
+        The name of a credential is a compound name, and it is matched as a
+        whole: the name of a variable of the environment, of a field of a
+        document or of a parameter of a URL is looked for in the text, and
+        the value that follows it is removed. A word boundary is not used:
+        an underscore is a word character, so a boundary is absent before
+        the API_KEY of COMMANDCODE_API_KEY, and the credential of a compound
+        name would survive the redaction.
+        """
+        if not text:
+            return ""
+        redacted = text
+        # 1. Credentials in URL userinfo: scheme://user:password@host keeps the
+        #    scheme, user, host and path, but the password is removed.
+        redacted = re.sub(
+            r'(?i)([a-z][a-z0-9+.-]*://[^:/@\s"\']+):([^@/\s"\']*)@',
+            r"\1:<redacted>@", redacted)
+        # 2. Authorization / Proxy-Authorization header, inline or at line
+        #    start, including a quoted JSON field and Bearer/Basic/token
+        #    credentials: keep the name and scheme, redact the credential.
+        redacted = re.sub(
+            r'(?i)((?:proxy-)?authorization"?\s*:\s*"?\s*'
+            r'(?:bearer|basic|token|digest|negotiate|apikey)?\s*)'
+            r'[^\s"\',;}&\]]+',
+            r"\1<redacted>", redacted)
+        # 3. A credential that is written as a token after the word that names
+        #    it: Bearer, Basic, Digest or Negotiate.
+        redacted = re.sub(
+            r'(?i)\b(bearer|basic|digest|negotiate)\s+([A-Za-z0-9._~+/=\-]{8,})',
+            r"\1 <redacted>", redacted)
+        # 4. The tokens that are recognized by their own shape: the access key
+        #    id of AWS, the tokens of GitHub.
+        redacted = re.sub(
+            r'\b(?:AKIA|ASIA|ABIA|ACCA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[A-Z0-9]{16}\b',
+            "<redacted>", redacted)
+        redacted = re.sub(r'\bgh[pousr]_[A-Za-z0-9]{16,}\b', "<redacted>", redacted)
+        redacted = re.sub(r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', "<redacted>", redacted)
+        # 5. The fields of a document, the variables of the environment and the
+        #    parameters of a URL that carry a credential.
+        redacted = Proof.redact_fields(redacted)
+        return redacted
+
+    @staticmethod
+    def redact_fields(text: str) -> str:
+        """Remove the value of every field whose name names a credential.
+
+        The name is matched as a whole and read with is_credential_name, so
+        a compound name (COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY,
+        AWS_ACCESS_KEY_ID, X-Amz-Signature) is recognized and an ordinary
+        name is not touched.
+        """
+
+        def quoted_field(match: "re.Match[str]") -> str:
+            # "NAME": "value", 'NAME': 'value'
+            if not is_credential_name(match.group(2)):
+                return match.group(0)
+            return (match.group(1) + match.group(2) + match.group(3)
+                    + match.group(4) + "<redacted>" + match.group(4))
+
+        def quoted_value(match: "re.Match[str]") -> str:
+            # NAME="value", NAME='value'
+            if not is_credential_name(match.group(1)):
+                return match.group(0)
+            return (match.group(1) + match.group(2) + match.group(3)
+                    + "<redacted>" + match.group(3))
+
+        def bare_field(match: "re.Match[str]") -> str:
+            # NAME=value, NAME: value, ?NAME=value
+            if not is_credential_name(match.group(1)):
+                return match.group(0)
+            # The scheme of a header is not a credential: the rule of the
+            # header has already redacted the credential that follows it.
+            if match.group(3).lower() in CREDENTIAL_SCHEMES:
+                return match.group(0)
+            return match.group(1) + match.group(2) + "<redacted>"
+
+        redacted = re.sub(
+            r'(["\'])(' + CREDENTIAL_NAME + r')(["\']\s*[:=]\s*)(["\'])(.*?)\4',
+            quoted_field, text, flags=re.IGNORECASE)
+        redacted = re.sub(
+            r'(' + CREDENTIAL_NAME + r')(\s*=\s*)(["\'])(.*?)\3',
+            quoted_value, redacted, flags=re.IGNORECASE)
+        redacted = re.sub(
+            r'(' + CREDENTIAL_NAME + r')(\s*[:=]\s*)([^\s"\',;}&\]\[<>]+)',
+            bare_field, redacted, flags=re.IGNORECASE)
+        return redacted
+
+    async def start_project(self) -> None:
+        """Bring the overlay project up, retrying a transient registry pull.
+
+        The only image the run fetches from a registry is the pinned LiteLLM
+        image; a hosted runner pull can fail on a transient network, rate
+        limit or registry answer (issue #239). `up -d` is declarative and
+        idempotent, so it is safe to run again. A persistent failure prints
+        the full redacted compose answer and the runner state: the truncated
+        output used to end at the image reference and hid the actual registry
+        error. The pin is never changed and a final failure still fails the
+        proof, so an image that cannot be pulled is never promoted.
+
+        The whole operation has one budget: the attempts of the pull share
+        it, so a failure that is not transient (a wrong authorization, a
+        wrong configuration, a Docker daemon that is not there) does not
+        spend the time of the run three times over. The budget is thirty
+        minutes; every attempt is bounded by the time that is left, a delay
+        never reaches past the budget, and an attempt that cannot be given
+        a minute is not started at all. When the budget is spent the
+        diagnostics run and the proof fails: the evidence of the failure is
+        worth more than the time that is left.
+
+        The cancellation of the run is not a failure of the pull: it is
+        never caught, never retried and never reported as a failure of the
+        Compose.
+        """
+        attempts = 3
+        tries = 0
+        result: Optional[process.Result] = None
+        deadline = time.monotonic() + START_BUDGET
+        for attempt in range(1, attempts + 1):
+            remaining = deadline - time.monotonic()
+            if remaining < MIN_ATTEMPT_BUDGET:
+                # The budget is spent: a new attempt would fail on the
+                # clock and not on the registry.
+                break
+            tries += 1
+            result = await self.compose_run("up", "-d", check=False,
+                                           timeout=min(ATTEMPT_TIMEOUT, remaining))
+            if result.ok:
+                return
+            if attempt < attempts:
+                delay = min(10 * attempt, max(0.0, deadline - time.monotonic()))
+                if delay <= 0:
+                    break
+                await anyio.sleep(delay)
+        output = self.redact(combined_output(result) if result is not None else "")
+        print("overlay: docker compose up -d failed after %d of %d attempts "
+              "(budget %ds)" % (tries, attempts, START_BUDGET), flush=True)
+        print("---- compose output (full, redacted) ----", flush=True)
+        print(output[-6000:], flush=True)
+        await self.dump_pull_diagnostics()
+        raise RuntimeError("docker compose up -d failed: %s" % output[-1000:])
+
+    async def dump_pull_diagnostics(self) -> None:
+        """Log the runner state that tells auth, rate limit, disk and network apart.
+
+        Best effort and never raises: the failure the proof reports is the
+        compose failure, not a diagnostic that could not run.
+        """
+        diagnostics = [
+            ("disk", ["df", "-h"]),
+            ("docker", ["docker", "info", "--format",
+                        "{{.ServerVersion}} driver={{.Driver}}"]),
+            ("resolved images", self.compose("config", "--images")),
+        ]
+        for label, argv in diagnostics:
+            try:
+                result = await process.run(argv, env=self.environment(), timeout=60)
+                print("---- %s ----" % label, flush=True)
+                print(self.redact(combined_output(result)[-2000:]), flush=True)
+            except Exception as error:  # noqa: BLE001 - diagnostics must not mask the failure
+                # Type name only: str(error) could carry a command's output, and
+                # a best-effort diagnostic must neither leak a secret nor
+                # replace the original compose error that start_project raises.
+                print("diagnostic %s failed: %s (skipped)"
+                      % (label, type(error).__name__), flush=True)
 
     async def published_binding(self, service: str, container_port: int) -> Dict[str, Any]:
         """The host IP and port Docker assigned to a published service port."""
@@ -237,7 +511,8 @@ class Proof:
                    else self.deployment_compose("config", "--format", "json"))
         result = await process.run(command, env=self.environment(), timeout=120)
         if not result.ok:
-            raise RuntimeError("docker compose config failed: %s" % result.output[:300])
+            raise RuntimeError("docker compose config failed: %s"
+                               % Proof.redact(result.output)[:300])
         try:
             document = json.loads(result.stdout)
         except ValueError as error:
@@ -321,7 +596,8 @@ class Proof:
              "ls /data/usage-outbox 2>/dev/null | grep -E '^(event|dead|resv|corrupt)-' | sort"],
             timeout=60)
         if result.returncode not in (0, 1):
-            raise RuntimeError("the volume of the gateway cannot be read: %s" % result.output[:300])
+            raise RuntimeError("the volume of the gateway cannot be read: %s"
+                               % Proof.redact(result.output)[:300])
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
     async def volume_events(self) -> List[Dict[str, Any]]:
@@ -347,7 +623,8 @@ print(json.dumps(events))
              STUB_IMAGE, "python3", "-c", script],
             timeout=60)
         if not result.ok:
-            raise RuntimeError("the usage events of the volume cannot be read: %s" % result.output[:300])
+            raise RuntimeError("the usage events of the volume cannot be read: %s"
+                               % Proof.redact(result.output)[:300])
         try:
             return json.loads(result.stdout)
         except ValueError as error:
@@ -453,6 +730,10 @@ services:
       - %s:/etc/quota-router/config.yaml:ro
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      # The Controller reads the quota of a provider that names a quota
+      # surface and refuses to start when the credential of that provider is
+      # missing. The committed configuration enables CommandCode and MiniMax,
+      # so the run of the proof gives both of them the key of the proof.
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
       QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: "overlay-proof-key"
   litellm:
@@ -653,9 +934,9 @@ services:
             result = await process.run(self.compose("down", "-v", "--remove-orphans"),
                                        env=self.environment(), timeout=180)
             if not result.ok:
-                errors.append("compose down: " + result.output[:200])
+                errors.append("compose down: " + Proof.redact(result.output)[:200])
         except Exception as error:  # noqa: BLE001 - the cleanup reports the failure
-            errors.append("compose down failed: %s" % error)
+            errors.append("compose down failed: %s" % Proof.redact(str(error)))
 
         label = "label=com.docker.compose.project=%s" % self.project
         inventory = {
@@ -742,9 +1023,10 @@ services:
         self.write_files()
         built = await docker.build_stub_image()
         if not built.ok:
-            raise RuntimeError("the image of the upstream double is not built: %s" % built.output)
+            raise RuntimeError("the image of the upstream double is not built: %s"
+                               % Proof.redact(built.output)[:300])
         await self.compose_run("build", "quota-controller")
-        await self.compose_run("up", "-d")
+        await self.start_project()
         ports = await self.read_ports()
         self.check("overlay: the run publishes the ports of the host",
                    all(ports.values()), "%s" % ports)

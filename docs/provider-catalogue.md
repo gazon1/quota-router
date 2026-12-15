@@ -105,6 +105,17 @@ setup refuses it before it reports a missing credential: a report that named
 a variable the environment cannot set would send the operator after a
 credential that does not exist.
 
+The same id contract guards the keys of `budgets.providers`: a budget cap is
+keyed by the canonical provider id, so a key such as `FooBar`, `a_h_b`,
+`foo/bar` or `foo bar` is refused at startup and the error names
+`budgets.providers.<key>`. Such a key cannot be addressed by an environment
+variable (upper case folds away, the reserved `_h_` escape decodes to a
+hyphen, and `/` or whitespace cannot be part of a variable name), so it is a
+configuration-file key and the message names the budget field and the rename,
+not the credential variable. To upgrade, rename the key to the provider's
+canonical id — the matching key under `providers`; the cap value is unchanged.
+See [the deployment upgrade notes](./deployment.md#upgrading).
+
 A provider of your own may declare a model listing as well:
 
 ```yaml
