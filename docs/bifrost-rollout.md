@@ -32,7 +32,7 @@ The overlay adds one service, `bifrost`, and mounts a generated configuration:
 
 | Part | Where it comes from | Who owns it |
 |---|---|---|
-| The image | the `BIFROST_IMAGE` line of `deploy/bifrost-image.env`: a tag and a digest, e.g. `ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:4bc5dcc…` | the publication workflow of #180 |
+| The image | the `BIFROST_IMAGE` line of `deploy/bifrost-image.env`: a tag and a digest, e.g. `ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc…` | the publication workflow of #180 |
 | The configuration | `deploy/bifrost-config.json`, generated from `deploy/bifrost-config.source.yaml` | the canonical catalogue of Go (#157) |
 | The spool of the usage events | the volume `bifrost-data`, `/app/data/usage-outbox` | the gateway; the Controller stays the owner of the quota truth |
 | The decision | `GET /v1/alias/decisions/{id}` on the Controller | Go |
@@ -394,6 +394,7 @@ test of the overlay asserts it, so the fault cannot come back unnoticed.
 
 | Date | Digest | Source | What it proves |
 |---|---|---|---|
+| 2026-12-15 | `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` | the published image of the merge commit `59e9842` (`ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded`) | the artifact the overlay pins; the publish job proved the image, spool, crash matrix, overlay, conformance and managed path against the digest, verified its provenance and SBOM, and pulled it anonymously |
 | 2026-12-12 | `sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109` | the published image of the branch `180-181-182` (`ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299`) | the artifact the overlay pins; it was pulled by its digest without a credential and carries its provenance and its SBOM |
 | 2026-12-12 | `sha256:1d97c6bc23c15da0b1a8a1cf983b05b3cfa8082fbbabd455b13714d10817b5a9` | an earlier publication of the same branch | the publication itself; superseded by the digest above |
 | 2026-12-12 | `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` | a local build | the stream-lifecycle classification; not a published artifact |
