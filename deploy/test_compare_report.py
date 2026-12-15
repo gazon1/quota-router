@@ -556,5 +556,179 @@ class TheFailedCheckTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
 
 
+class TheInputShapeTest(unittest.TestCase):
+    """A malformed input is refused, never read as an empty summary."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.report_path = os.path.join(self.directory.name, "report.json")
+        self.fixture_path = os.path.join(self.directory.name, "fixture.json")
+        with open(self.report_path, "w", encoding="utf-8") as handle:
+            json.dump(REPORT, handle)
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump(FIXTURE, handle)
+
+    def run_tool(self, *arguments):
+        return subprocess.run(
+            [sys.executable, COMPARE] + list(arguments),
+            capture_output=True,
+            text=True,
+        )
+
+    def write(self, path, document):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+
+    def refuse_with_reason(self, run, reason):
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn(reason, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
+    def test_a_fixture_that_is_not_an_object_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump([], handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the summary is not a JSON object")
+
+    def test_a_missing_report_is_refused(self):
+        missing = os.path.join(self.directory.name, "missing.json")
+        run = self.run_tool("--diff", missing, self.fixture_path)
+        self.refuse_with_reason(run, "is missing or is not a document")
+
+    def test_a_report_that_is_not_an_object_is_refused_in_diff(self):
+        with open(self.report_path, "w", encoding="utf-8") as handle:
+            json.dump([], handle)
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "is not a JSON object")
+
+    def test_a_missing_fixture_is_refused(self):
+        missing = os.path.join(self.directory.name, "missing.json")
+        run = self.run_tool(self.report_path, missing)
+        self.refuse_with_reason(run, "is missing or is not a document")
+
+    def test_an_invalid_fixture_json_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "is missing or is not a document")
+
+    def test_a_fixture_with_an_invalid_summary_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"summary": "not an object"}, handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the summary is not a JSON object")
+
+    def test_a_fixture_with_invalid_checks_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"checks": "the checks", "status": "passed"}, handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the checks of the summary are not a JSON object")
+
+    def test_an_empty_fixture_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"checks": {}, "status": "passed"}, handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the summary holds no check")
+
+    def test_a_fixture_with_a_non_boolean_verdict_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"checks": {"a check": "yes"}, "status": "passed"}, handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "is not a boolean")
+
+    def test_a_fixture_with_a_non_string_status_is_refused(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"checks": {"a check": True}, "status": 1}, handle)
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the status of the summary is not a string")
+
+    def test_a_report_without_a_summary_is_refused_in_diff(self):
+        document = {"status": "passed"}
+        self.write(self.report_path, document)
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the report holds no summary that is a JSON object")
+
+    def test_a_report_with_an_invalid_summary_is_refused_in_diff(self):
+        document = {"status": "passed", "summary": "passed"}
+        self.write(self.report_path, document)
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the summary is not a JSON object")
+
+    def test_a_report_with_invalid_checks_is_refused_in_diff(self):
+        document = {"status": "passed", "summary": {"status": "passed", "checks": "no"}}
+        self.write(self.report_path, document)
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the checks of the summary are not a JSON object")
+
+    def test_an_invalid_report_json_is_refused_in_diff(self):
+        with open(self.report_path, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "is missing or is not a document")
+
+    def test_a_fixture_with_an_invalid_summary_is_refused_in_diff(self):
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump({"summary": []}, handle)
+        run = self.run_tool("--diff", self.report_path, self.fixture_path)
+        self.refuse_with_reason(run, "the summary is not a JSON object")
+
+    def test_check_summary_rejects_a_non_string_check_name(self):
+        spec = importlib.util.spec_from_file_location("compare_report", COMPARE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaises(ValueError) as raised:
+            module.check_summary({"checks": {1: True}, "status": "passed"})
+        self.assertIn("the name of a check is not a string", str(raised.exception))
+
+
+class TheAtomicWriteFailuresTest(unittest.TestCase):
+    """Every filesystem step that fails cleans the temporary file."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.fixture_path = os.path.join(self.directory.name, "fixture.json")
+        with open(self.fixture_path, "w", encoding="utf-8") as handle:
+            json.dump(FIXTURE, handle)
+
+    def the_module(self):
+        spec = importlib.util.spec_from_file_location("compare_report", COMPARE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def assert_clean(self, before):
+        with open(self.fixture_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertEqual(os.listdir(self.directory.name), ["fixture.json"])
+
+    def test_a_failed_fsync_leaves_the_fixture_and_removes_the_temporary_file(self):
+        with open(self.fixture_path, "rb") as handle:
+            before = handle.read()
+        module = self.the_module()
+
+        def fail(*_):
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(module.os, "fsync", fail):
+            with self.assertRaises(OSError):
+                module.write_fixture(self.fixture_path, FIXTURE)
+        self.assert_clean(before)
+
+    def test_a_failed_chmod_leaves_the_fixture_and_removes_the_temporary_file(self):
+        with open(self.fixture_path, "rb") as handle:
+            before = handle.read()
+        module = self.the_module()
+
+        def fail(*_):
+            raise OSError(1, "Operation not permitted")
+
+        with mock.patch.object(module.os, "chmod", fail):
+            with self.assertRaises(OSError):
+                module.write_fixture(self.fixture_path, FIXTURE)
+        self.assert_clean(before)
+
+
 if __name__ == "__main__":
     unittest.main()

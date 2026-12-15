@@ -67,21 +67,54 @@ def load(path):
         return None
 
 
-def summary_of(document):
-    """The summary of a report: the fixture describes the summary.
+def summary_of(document, require_summary=False):
+    """The summary of a report or of a fixture.
 
     A document that is not an object, and a summary that is not an object,
-    have no summary: None says so, so the caller can refuse the document
-    instead of guessing what it holds.
+    is an error: no document is allowed to become an empty summary.
+
+    A fixture is itself a summary. A report has to name its summary.
     """
     if not isinstance(document, dict):
-        return None
-    summary = document.get("summary")
-    if summary is None:
-        return document
+        raise ValueError("the summary is not a JSON object")
+    if "summary" in document:
+        summary = document["summary"]
+        if not isinstance(summary, dict):
+            raise ValueError("the summary is not a JSON object")
+        return summary
+    if require_summary:
+        raise ValueError("the report holds no summary that is a JSON object")
+    return document
+
+
+def validate_summary_shape(summary):
+    """Check the shape of a summary without judging the verdicts of checks."""
     if not isinstance(summary, dict):
-        return None
-    return summary
+        raise ValueError("the summary is not a JSON object")
+    unknown = sorted(name for name in summary if name not in FIXTURE_FIELDS)
+    if unknown:
+        raise ValueError(
+            "the summary holds fields the fixture does not know: %s" % ", ".join(unknown)
+        )
+    missing = [name for name in REQUIRED_FIXTURE_FIELDS if name not in summary]
+    if missing:
+        raise ValueError("the summary holds no %s" % " and no ".join(missing))
+    checks = summary["checks"]
+    if not isinstance(checks, dict):
+        raise ValueError("the checks of the summary are not a JSON object")
+    if not checks:
+        raise ValueError("the summary holds no check")
+    for name, verdict in checks.items():
+        if not isinstance(name, str):
+            raise ValueError("the name of a check is not a string: %r" % (name,))
+        if not isinstance(verdict, bool):
+            raise ValueError(
+                "the verdict of the check %r is not a boolean: %r" % (name, verdict)
+            )
+    if not isinstance(summary["status"], str):
+        raise ValueError("the status of the summary is not a string: %r" % (summary["status"],))
+    if "verdict" in summary and not isinstance(summary["verdict"], str):
+        raise ValueError("the verdict of the summary is not a string: %r" % (summary["verdict"],))
 
 
 def failed_checks(checks):
@@ -105,28 +138,12 @@ def check_summary(summary):
     hold that shape describes no proof, and a fixture written from it would
     be a document that looks like a contract and is not one.
     """
-    if not isinstance(summary, dict):
-        raise ValueError("the summary is not a JSON object")
-    unknown = sorted(name for name in summary if name not in FIXTURE_FIELDS)
-    if unknown:
-        raise ValueError(
-            "the summary holds fields the fixture does not know: %s" % ", ".join(unknown)
-        )
-    missing = [name for name in REQUIRED_FIXTURE_FIELDS if name not in summary]
-    if missing:
-        raise ValueError("the summary holds no %s" % " and no ".join(missing))
+    validate_summary_shape(summary)
     checks = summary["checks"]
-    if not isinstance(checks, dict):
-        raise ValueError("the checks of the summary are not a JSON object")
-    if not checks:
-        raise ValueError("the summary holds no check")
-    for name, verdict in checks.items():
-        if not isinstance(name, str):
-            raise ValueError("the name of a check is not a string: %r" % (name,))
-        if not isinstance(verdict, bool):
-            raise ValueError(
-                "the verdict of the check %r is not a boolean: %r" % (name, verdict)
-            )
+    if summary["status"] != "passed":
+        raise ValueError(
+            "the status of the summary is not 'passed': %r" % (summary["status"],)
+        )
     failed = failed_checks(checks)
     if failed:
         # The fixture is the contract of a proof that passed: a check that
@@ -136,10 +153,6 @@ def check_summary(summary):
         raise ValueError(
             "the checks of the summary did not pass: %s" % ", ".join(failed)
         )
-    if not isinstance(summary["status"], str):
-        raise ValueError("the status of the summary is not a string: %r" % (summary["status"],))
-    if "verdict" in summary and not isinstance(summary["verdict"], str):
-        raise ValueError("the verdict of the summary is not a string: %r" % (summary["verdict"],))
 
 
 def same_file(first, second):
@@ -200,17 +213,15 @@ def render(report):
     A summary with a field the fixture does not know is refused: a field
     that is dropped silently is a field nobody looked at.
     """
-    summary = summary_of(report)
-    if summary is None:
-        raise ValueError("the report holds no summary that is a JSON object")
+    summary = summary_of(report, require_summary=True)
     check_summary(summary)
     return {name: summary[name] for name in FIXTURE_FIELDS if name in summary}
 
 
 def difference(expected, actual):
     """The lines that tell the two summaries apart."""
-    expected_checks = expected.get("checks") or {}
-    actual_checks = actual.get("checks") or {}
+    expected_checks = expected["checks"]
+    actual_checks = actual["checks"]
     lines = []
     for name in sorted(actual_checks):
         if name not in expected_checks:
@@ -247,25 +258,44 @@ def main():
     if not isinstance(report, dict):
         print("the report %s is not a JSON object" % report_path, file=sys.stderr)
         return 1
-    fixture = load(fixture_path)
-    if fixture is None and not (mode == "write" and not os.path.exists(fixture_path)):
-        print("the fixture %s is missing or is not a document" % fixture_path, file=sys.stderr)
+    try:
+        summary = summary_of(report, require_summary=True)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
         return 1
-    if fixture is None:
-        # The fixture is written for the first time: everything of the new
-        # one is added.
-        fixture = {}
-    summary = summary_of(report)
-    if summary is None:
-        print("the summary of the report %s is not a JSON object" % report_path,
-              file=sys.stderr)
-        return 1
-
+    fixture = None
+    fixture_summary = None
+    if not os.path.lexists(fixture_path):
+        if mode != "write":
+            print("the fixture %s is missing or is not a document" % fixture_path,
+                  file=sys.stderr)
+            return 1
+    else:
+        fixture = load(fixture_path)
+        if fixture is None:
+            print("the fixture %s is missing or is not a document" % fixture_path,
+                  file=sys.stderr)
+            return 1
+        try:
+            fixture_summary = summary_of(fixture)
+            check_summary(fixture_summary)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if mode == "diff":
-        lines = difference(summary_of(fixture) or {}, summary)
+        try:
+            validate_summary_shape(summary)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        if fixture_summary is None:
+            print("the fixture %s is missing or is not a document" % fixture_path,
+                  file=sys.stderr)
+            return 1
+        lines = difference(fixture_summary, summary)
         if not lines:
             print("the fixture %s and the report %s are the same: %d checks"
-                  % (fixture_path, report_path, len(summary.get("checks") or {})))
+                  % (fixture_path, report_path, len(summary["checks"])))
             return 0
         print("the fixture %s and the report %s differ:" % (fixture_path, report_path))
         for line in lines:
@@ -294,7 +324,11 @@ def main():
             print("the summary of the report %s is not a passed proof: status %r"
                   % (report_path, rendered.get("status")), file=sys.stderr)
             return 1
-        lines = difference(summary_of(fixture) or {}, rendered)
+        existing_summary = (
+            {"checks": {}, "status": "passed"}
+            if fixture_summary is None else fixture_summary
+        )
+        lines = difference(existing_summary, rendered)
         try:
             write_fixture(fixture_path, rendered)
         except OSError as error:
@@ -303,7 +337,7 @@ def main():
                   file=sys.stderr)
             return 1
         print("the fixture %s was written from the report %s: %d checks"
-              % (fixture_path, report_path, len(rendered.get("checks") or {})))
+              % (fixture_path, report_path, len(rendered["checks"])))
         for line in lines:
             print(line)
         if not lines:
@@ -314,12 +348,17 @@ def main():
         print("the report %s is not a passed proof: status %r"
               % (report_path, report.get("status")), file=sys.stderr)
         return 1
+    try:
+        validate_summary_shape(summary)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     # The fixture is the summary of the report of a reviewed run, and the
     # report is the whole document: both are read as a summary, so a
     # fixture that holds a whole report is read as well.
-    expected_summary = summary_of(fixture) or {}
-    checks = summary.get("checks") or {}
-    expected = expected_summary.get("checks") or {}
+    expected_summary = fixture_summary
+    checks = summary["checks"]
+    expected = expected_summary["checks"]
     problems = []
     for name, verdict in expected_summary.items():
         if name == "checks":
