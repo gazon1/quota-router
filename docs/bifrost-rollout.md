@@ -337,6 +337,14 @@ changed. A change of the implementation that leaves the set of the checks
 alone does not change the fixture - the fixture describes the contract, not
 the implementation.
 
+**The contract is checked before the run.** The preflight of the proofs
+(`deploy/bifrost-spike/preflight.py`) reads every committed fixture with the
+contract of `deploy/bifrost-spike/compare-report.py` and builds the report of
+every proof through the code of the proof itself. A fixture that lost its
+status, a report that lost a check and a summary that grew a field the
+fixture does not know fail in seconds and without Docker, before the image is
+built and before a provider is called.
+
 **What has to be proven first.** The new fixture is written from the report
 of a run that passed, and the difference between the committed fixture and
 that report must be read before the fixture is accepted: every added,

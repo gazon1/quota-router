@@ -122,7 +122,7 @@ check the fixture does not know is a failure too.
 | Streaming remains incremental and cancellation closes the owned upstream request where supported | **PASS** (gateway) / **NOT RUN** (live provider) | The conformance proof proves that the answer of the stream arrives event by event and that the terminal event reaches the client, and the managed-path proof proves it on the managed path as well. The **cancellation** of a managed dispatch closes the upstream request the gateway owns, and the cancellation of a request of a provider that is busy is proved apart (`docs/fixtures/bifrost/cancellation-summary.json`). The cancellation against a live provider is **NOT RUN**. |
 | Unsupported provider/model/adapter features are rejected or explicitly reported unsupported | **PASS** | The catalogue names the capabilities; the conformance proof proves that a request the provider does not serve never reaches it in that form, and that the structured output of both models is unsupported. |
 | Logs/evidence contain no prompts, transcripts, reasoning, tool payloads, credentials, response bodies or plaintext secrets | **PASS** | The report of the managed path holds no credential; the proofs write only identities and verdicts. |
-| Deterministic CI covers concurrency, correlation, no-bypass, admission, retries, streaming and cancellation | **PASS** | The workflow `.github/workflows/bifrost-image.yml` runs the managed-path proof, the conformance proof, the spool proof, the crash matrix and the overlay proof, in the build job and in the publish job. |
+| Deterministic CI covers concurrency, correlation, no-bypass, admission, retries, streaming and cancellation | **PASS** | The workflow `.github/workflows/bifrost-image.yml` runs the managed-path proof, the conformance proof, the spool proof, the crash matrix and the overlay proof, one job per proof domain and once more in the publish job against the published digest. |
 | Final report gives GO/NO-GO with exact per-model and operational limitations | **PASS** | This page. The per-model surface is in [docs/bifrost-provider-conformance.md](./bifrost-provider-conformance.md). |
 
 ## The release gates
@@ -186,12 +186,13 @@ pin and the overlay name the proved artifact.
 
 ```sh
 uv sync --frozen --project deploy/bifrost_proofs
-deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-e2e/managed-path.py \
-  "$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)" \
-  --report managed-path-report.json
-python deploy/bifrost-spike/compare-report.py managed-path-report.json \
-  docs/fixtures/bifrost/managed-path-summary.json
+bash deploy/run-bifrost-ci.sh managed-path
 ```
+
+The script is the shared entry point of the proofs of the image: it runs the
+proof of the managed path, writes the report of the run and compares it with
+the committed fixture `docs/fixtures/bifrost/managed-path-summary.json`, and
+it is the same command the CI job of the domain runs.
 
 The proof builds the Controller from the sources of the commit, so it measures
 this commit and not a binary of the machine it runs on. It needs Docker and

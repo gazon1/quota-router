@@ -36,7 +36,6 @@ import time
 
 STATE = os.environ["STUB_STATE"]
 DB = os.path.join(STATE, "db.sqlite")
-COUNTER = os.path.join(STATE, "calls")
 LOG = os.environ.get("STUB_LOG")
 
 arguments = sys.argv[1:]
@@ -45,24 +44,34 @@ if LOG:
         handle.write(" ".join(arguments) + "\\n")
 
 
-def count():
-    if not os.path.exists(COUNTER):
+def count(name="calls"):
+    path = os.path.join(STATE, name)
+    if not os.path.exists(path):
         return 0
-    with open(COUNTER, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         return int(handle.read().strip() or "0")
 
 
-def bump():
+def bump(name="calls"):
     # The value is read before the file is opened for writing: opening it
     # truncates it, and a count read afterwards would always be zero.
-    value = count() + 1
-    with open(COUNTER, "w", encoding="utf-8") as handle:
+    value = count(name) + 1
+    with open(os.path.join(STATE, name), "w", encoding="utf-8") as handle:
         handle.write(str(value))
 
 
 if arguments[0] == "inspect":
     # The ownership check reads the compose labels of the container id itself.
     container = arguments[-1]
+    bump("inspects")
+    delay = os.environ.get("STUB_INSPECT_DELAY")
+    # The delay can start at a given inspection: a wait whose last
+    # inspection is cut short by its deadline needs a fast inspection first
+    # and a slow one after it, and the speed of the machine must not decide
+    # whether the test is about the deadline.
+    from_inspection = int(os.environ.get("STUB_INSPECT_DELAY_FROM", "0") or "0")
+    if delay and count("inspects") >= from_inspection:
+        time.sleep(float(delay))
     print(json.dumps([{
         "Id": os.environ.get("STUB_INSPECT_ID", container),
         "Config": {"Labels": {
@@ -82,7 +91,12 @@ if arguments[0] == "exec":
             time.sleep(300)
         bump()
         delay = os.environ.get("STUB_BACKUP_DELAY")
-        if delay:
+        # The delay can start at a given backup: a wait whose last snapshot
+        # is cut short by its deadline needs a fast snapshot first and a
+        # slow one after it, and the speed of the machine must not decide
+        # whether the test is about the deadline.
+        from_snapshot = int(os.environ.get("STUB_BACKUP_DELAY_FROM", "0") or "0")
+        if delay and count() >= from_snapshot:
             # A snapshot that takes most of the time the wait has.
             time.sleep(float(delay))
         after = os.environ.get("STUB_INSERT_AFTER")
@@ -294,6 +308,38 @@ class ControllerDbTest(unittest.TestCase):
     def test_the_wait_reports_a_snapshot_that_failed(self):
         run = self.run_helper(
             *self.await_arguments("--decision", self.row["decision_id"]), corrupt=True
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not readable", run.stderr)
+
+    def test_the_wait_reports_the_reason_of_a_snapshot_that_the_deadline_cut_short(self):
+        # Every command of a snapshot gets the time that is left until the
+        # deadline, so the last snapshot of a wait is cut short when the
+        # machine is slow. The cut says that the wait ran out of time and
+        # not why the row was not there, so it must not replace the reason
+        # of a snapshot that failed on its own.
+        run = self.run_helper(
+            *self.await_arguments("--decision", self.row["decision_id"], timeout=6),
+            corrupt=True,
+            # The first snapshot is fast and fails on its own, the second
+            # one hangs and is cut short by the deadline: the wait has to
+            # say both, and the reason of the first one must not be lost.
+            extra={"STUB_BACKUP_DELAY": "10", "STUB_BACKUP_DELAY_FROM": "2"},
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not readable", run.stderr)
+
+    def test_the_wait_reports_the_reason_of_a_snapshot_whose_inspection_was_cut_short(self):
+        # The inspection of the container is the first call of a snapshot,
+        # and it gets the time that is left as well: an inspection that the
+        # deadline cut short says nothing about the database and must not
+        # replace the reason of a snapshot that failed on its own.
+        run = self.run_helper(
+            *self.await_arguments("--decision", self.row["decision_id"], timeout=6),
+            corrupt=True,
+            # The first inspection is fast and the copy that follows it is
+            # not readable, the second inspection hangs and is cut short.
+            extra={"STUB_INSPECT_DELAY": "10", "STUB_INSPECT_DELAY_FROM": "2"},
         )
         self.assertEqual(run.returncode, 1)
         self.assertIn("not readable", run.stderr)

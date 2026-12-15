@@ -54,6 +54,7 @@ sys.path.insert(0, DEPLOY)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import failure as failure_output  # noqa: E402
 from bifrost_proofs.identity import (  # noqa: E402
     provider_identities,
     provider_calls,
@@ -74,6 +75,66 @@ CONTROLLER_TOKEN = "conformance-controller-token"
 STATUS_UNKNOWN_DECISION = 404
 STATUS_CONSUMED_DECISION = 403
 STATUS_NO_KEY = 401
+
+# The checks of one provider instance: the identity of its credential, the
+# requests it refuses and the double of another instance.
+INSTANCE_CHECKS = (
+    "the instance has exactly one key",
+    "a request no provider serves is refused",
+    "a request no provider serves calls no provider",
+    "a request no provider serves produces no usage event",
+    "a request without a decision is refused",
+    "a request without a decision calls no provider",
+    "a foreign decision is refused",
+    "a foreign decision calls no provider",
+    "a consumed decision is refused",
+    "a consumed decision calls no provider",
+    "an expired decision is refused",
+    "an expired decision calls no provider",
+    "a malformed decision is refused",
+    "a malformed decision calls no provider",
+    "a caller without the virtual key is refused",
+    "a caller without the virtual key calls no provider",
+    "the double of another instance refuses the credential of this one",
+)
+
+# The checks of one provider/model combination: the identity of the
+# upstream, the answers of the provider and the accounting of the attempt.
+PAIR_CHECKS = (
+    "the attempt has one provider call",
+    "the attempt has one usage event",
+    "the attempt has one admission",
+    "the attempt identities agree",
+    "the usage event names the decision",
+    "the usage event names the instance and the model",
+    "the non-streaming request is served",
+    "the request reached the double of its own instance",
+    "the upstream path is the one of the instance",
+    "the upstream model is the model of the pair",
+    "the upstream call carried the key of its own account",
+    "the upstream call carried no fallback",
+    "the decision was consumed once",
+    "the streaming request is served",
+    "the answer of the stream arrives event by event",
+    "the terminal event of the stream reaches the client",
+    "the tool call of the provider reaches the client",
+    "the id, the name and the arguments of the tool survive",
+    "the request the provider does not serve never reaches it in that form",
+    "the request the provider does not serve is served through a form it serves",
+)
+
+# The checks of the run that do not belong to one instance or to one pair.
+GLOBAL_CHECKS = (
+    "config: the catalogue has more than one provider instance",
+    "config: every provider instance serves a model",
+    "config: every provider instance has its own upstream identity",
+    "config: every provider/model combination is named once",
+    "gateway: the health check answers",
+    "redaction: the report holds no credential",
+    "conformance: the run leaves nothing behind",
+    "an instance the catalogue does not name is refused",
+    "an instance the catalogue does not name calls no provider",
+)
 
 
 def read_json(path: str) -> Any:
@@ -403,7 +464,9 @@ class Proof:
 
         built = await docker.build_stub_image()
         if not built.ok:
-            self.check("double: the upstream double is built", False, built.output[:200])
+            self.check("double: the upstream double is built", False,
+                       failure_output.failure("conformance", "docker build of the double",
+                                                 built, reproduce="bash deploy/run-bifrost-ci.sh conformance"))
             return False
         # The credential of every instance is the credential of its own
         # double: the gateway holds the key of the account, and the double
@@ -422,7 +485,9 @@ class Proof:
         self.network_attempted = True
         network = await docker.run(["docker", "network", "create", self.network], timeout=60)
         if not network.ok:
-            self.check("double: the network starts", False, network.output[:200])
+            self.check("double: the network starts", False,
+                       failure_output.failure("conformance", "docker network create",
+                                                 network, reproduce="bash deploy/run-bifrost-ci.sh conformance"))
             return False
         self.network_started = True
 
@@ -438,7 +503,9 @@ class Proof:
             docker.STUB_IMAGE,
         ], timeout=180)
         if not stub.ok:
-            self.check("double: the upstream double starts", False, stub.output[:200])
+            self.check("double: the upstream double starts", False,
+                       failure_output.failure("conformance", "docker run of the double",
+                                                 stub, reproduce="bash deploy/run-bifrost-ci.sh conformance"))
             return False
         self.stub_started = True
         self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
@@ -462,7 +529,9 @@ class Proof:
             self.image,
         ], timeout=180)
         if not started.ok:
-            self.check("gateway: the container starts", False, started.output[:200])
+            self.check("gateway: the container starts", False,
+                       failure_output.failure("conformance", "docker run of the gateway",
+                                                 started, reproduce="bash deploy/run-bifrost-ci.sh conformance"))
             return False
         self.gateway_started = True
 
@@ -952,6 +1021,33 @@ class Proof:
         with open(self.report_path, "w") as handle:
             json.dump(report, handle, indent=2, sort_keys=True)
         return report
+
+
+def expected_checks(config_path: Optional[str] = None) -> List[str]:
+    """The names of the checks of a run of the proof that passed.
+
+    The list is the contract of the proof: the preflight builds the report
+    of the proof with it and compares that report with the committed
+    fixture, so a proof that lost a check is found before the first image
+    is built and without Docker. A run that failed holds more names: the
+    diagnostics of the failure are not part of the contract.
+
+    The names of the checks of an instance and of a pair are the names of
+    the catalogue of the deployment: the proof proves every instance and
+    every provider/model combination of it, and the checks of one instance
+    say nothing about the checks of another one.
+    """
+    document = read_json(config_path or CONFIG)
+    if not isinstance(document, dict) or not isinstance(document.get("providers"), dict):
+        raise RuntimeError("the generated configuration of the deployment cannot be read")
+    names = list(GLOBAL_CHECKS)
+    for name in sorted(document["providers"]):
+        instance = document["providers"][name]
+        names.extend("%s: %s" % (name, check) for check in INSTANCE_CHECKS)
+        for model in Proof.models_of(instance.get("keys") or []):
+            label = "%s/%s" % (name, model)
+            names.extend("%s: %s" % (label, check) for check in PAIR_CHECKS)
+    return names
 
 
 async def run(proof: Proof) -> bool:

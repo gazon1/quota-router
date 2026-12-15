@@ -525,7 +525,12 @@ The proxy posts the usage report in the background, so the row of a request can
 arrive after the request itself is over. A reader that looks once would call
 that a failure, so the matrix waits for the row — bounded, and with a
 diagnostic when it gives up: how many snapshots it took, how many rows the
-last one held and whether the last snapshot failed at all.
+last one held and why a snapshot failed. The reason of the wait is the reason
+of a snapshot that failed on its own: every snapshot gets the time that is
+left until the deadline, so on a slow machine the last snapshot is cut short
+and says that a command did not answer in the sliver of time that was left.
+Such a snapshot says nothing about the database, so it is reported beside the
+reason and never replaces it.
 
 The wait is for **this** request, not for the database. The row of a run the
 launcher drove is identified by the decision that routed it

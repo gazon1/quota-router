@@ -575,6 +575,106 @@ published artifact. The job that publishes owns the permissions it needs
 external action is pinned to a full commit SHA and the workflow is checked by
 `actionlint`.
 
+### The race of the cancellation proof (#257)
+
+The proof of the cancellation failed intermittently on the three checks of the
+usage and of the admission of `cancelled_after_the_first_event`, and the
+mechanism is an ordering, not a fault of the gateway.
+
+The answer of the provider and the event of its usage are two different
+moments. The gateway writes the event of the usage **after** the answer of
+the provider, and its outbox delivers the event to the Controller **after
+that**. The proof read the state of the Controller right after the last
+client of the load was done: the answers of the clients were there, and the
+events of their usage were not.
+
+The state that was read too early held no usage event of the load, and the
+proof failed on `every load request produced one successful usage event` and
+on `every load attempt was admitted once and matches its usage identity`. In
+the other direction, the events of the *previous* case of the proof are
+delivered late: they arrive after the reset between the cases, and the
+decision of the case that is running knows nothing about them. The check
+`no usage event belongs to an unknown decision` failed on an event that was
+correct and that arrived too late.
+
+The proof waits now for the terminal state of the case instead of reading the
+state at a moment it does not measure: the events of the decision of the
+case and of the decisions of its load are all delivered, all `SUCCESS`, one
+admission per load decision and no event of another case. The wait is
+bounded, and a run that does not settle fails with `the usage events of the
+run were not delivered`.
+
+No check was removed, weakened or turned into a warning, and the committed
+fixture of the cancellation is unchanged. A stress loop of twenty runs of the
+proof against the published digest passes.
+
+### The proof domains of the CI (#250, #251, #252, #253, #254, #255, #256, #257)
+
+The image is proved by one job per proof domain, and the name of the job is
+the name of the domain that failed:
+
+| Job | What it proves |
+| --- | --- |
+| `freshness` | The branch of the run is not behind its base |
+| `contract` | The reports of the proofs and the committed fixtures agree |
+| `image` | The image of the run is built once and shared as an artifact |
+| `image-check` | The promises of the gateway and the proof of the cancellation |
+| `spool` | The durability of the events of the usage on the disk |
+| `crash` | The crash matrix of the spool |
+| `conformance` | The conformance of every provider of the catalogue |
+| `managed-path` | The path of a managed request |
+| `overlay` | The deployment overlay of the image |
+| `reports` | The reports of the run match the committed fixtures |
+
+The contract is checked before the image is built: the preflight
+(`deploy/bifrost-spike/preflight.py`) builds the reports through the code of
+the proofs themselves and reads them with the contract of
+`deploy/bifrost-spike/compare-report.py`, so a report that lost its status
+or a fixture that lost a check fails in seconds and not after a build of the
+image and a proof of a provider. The same preflight runs in the cheap
+`bifrost-contract` job of the continuous integration.
+
+Every proof of the run is one command of one script:
+[`deploy/run-bifrost-ci.sh`](../deploy/run-bifrost-ci.sh). The workflow and
+the operator run the same command, in the same locked environment, with the
+same report paths and with the same comparison with the committed fixtures.
+The script prints every command it runs, stops at the first failure and
+names the step and the exit code of the failure:
+
+```
+bash deploy/run-bifrost-ci.sh conformance
+bash deploy/run-bifrost-ci.sh managed-path
+bash deploy/run-bifrost-ci.sh overlay
+bash deploy/run-bifrost-ci.sh reports
+bash deploy/run-bifrost-ci.sh all
+```
+
+The image of the run is `BIFROST_IMAGE`, the directory of the reports is
+`REPORT_DIR` and the python of the proofs is `PYTHON`; the pinned image of
+`deploy/bifrost-image.env` and the locked environment of
+`deploy/bifrost_proofs` are the defaults.
+
+A failed proof logs the complete redacted output of the command, and the
+report of the proof keeps a bounded detail of it. The redaction of the
+credentials is the rule of `deploy/bifrost_proofs/failure.py` and it is
+mandatory in the logs, in the reports and in the annotations of the run. The
+redaction reads the output once and does not backtrack on it, so the log of a
+failed Docker command is redacted in milliseconds and the proof answers while
+the operator waits.
+
+Every report of a run is uploaded even when the proof failed
+(`if: always()`), and the summary of the run names every domain, its
+verdict, the check that failed, the artifact of the report, the commit and
+the merge that were tested and the command that reproduces the proof.
+
+A pull request has one authoritative result: a new run cancels the older run
+of the same pull request, and the run proves that the tested merge ref
+contains the current base of the branch. **A rerun of an old run is not
+evidence**: when `main` has moved, the branch has to be updated from
+`main` and a fresh run has to prove it. The guard of the freshness fails
+the run with the message `update the branch from main` instead of showing a
+failure of a state of the repository that nobody runs any more.
+
 ### The measurement (#181)
 
 [`deploy/bifrost-bench`](../deploy/bifrost-bench) drives both gateways with the
