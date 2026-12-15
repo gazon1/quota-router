@@ -730,5 +730,22 @@ class TheAtomicWriteFailuresTest(unittest.TestCase):
         self.assert_clean(before)
 
 
+class CommittedFixturesTest(unittest.TestCase):
+    """Every committed summary fixture holds the contract the CI checks."""
+
+    def test_every_summary_fixture_holds_the_fixture_contract(self):
+        spec = importlib.util.spec_from_file_location("compare_report", COMPARE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        names = sorted(name for name in os.listdir(FIXTURES)
+                       if name.endswith("-summary.json"))
+        self.assertTrue(names)
+        for name in names:
+            with self.subTest(fixture=name):
+                with open(os.path.join(FIXTURES, name), encoding="utf-8") as handle:
+                    document = json.load(handle)
+                module.check_summary(module.summary_of(document))
+
+
 if __name__ == "__main__":
     unittest.main()
