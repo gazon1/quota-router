@@ -176,7 +176,7 @@ func TestDynamicHookRequestReachesTheGatewayPlugin(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),
@@ -296,7 +296,7 @@ func TestRequestWithoutDecisionIsRefusedBeforeDispatch(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),
@@ -358,7 +358,7 @@ func TestTheGatewayDispatchesOnlyTheRequestsThatCarryADecision(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),
@@ -477,7 +477,7 @@ func TestTheGatewayReportsABrokenConnectionAsAmbiguous(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -627,7 +627,7 @@ func TestTheLookupOfTheDecisionDoesNotWriteAUsageEvent(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: usage.URL, AllowUnauthenticatedUsage: true,
 		},
@@ -710,7 +710,7 @@ func TestAdmissionFailureBlocksDispatch(t *testing.T) {
 
 			plugin := &Plugin{
 				cfg: Config{
-					ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+					ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 					DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader,
 					TimeoutSeconds: 0.05,
 				},
@@ -781,7 +781,7 @@ func TestRepeatedHookUsesOneAdmission(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),
@@ -1102,7 +1102,7 @@ func newGatewayWithSpool(t *testing.T, spool string, controllerURL string, usage
 	plugin, err := Init(map[string]any{
 		"controller_url":              controllerURL,
 		"controller_token":            "token",
-		"provider_prefix":             "openai",
+		"provider_instances":          []string{"openai"},
 		"usage_url":                   usageURL,
 		"allow_unauthenticated_usage": true,
 		"usage_outbox_path":           spool,
@@ -1300,7 +1300,7 @@ func TestLostAdmissionResponseStaysCharged(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader,
 			TimeoutSeconds: 0.05,
 		},
@@ -1413,7 +1413,7 @@ func TestAnArmingFailureAfterAdmissionLeavesTheAdmittedAttemptCharged(t *testing
 	}
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -1525,7 +1525,7 @@ func TestConcurrentAdmissionThroughHook(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: controller.Client(),

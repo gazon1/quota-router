@@ -8,11 +8,28 @@ providers and answers the routing decisions. There is no
 `depends_on` edge between them — LiteLLM starts and serves on its own, and keeps
 serving when the Controller is stopped.
 
+The **target managed gateway is Bifrost**, and it is an **opt-in overlay**
+that adds a third container beside these two
+([deploy/compose.bifrost.override.yaml](../deploy/compose.bifrost.override.yaml)).
+LiteLLM
+stays the **baseline and the rollback target**: the overlay changes no
+routing mode and no traffic of its own, and a request that is not pointed at
+the gateway goes to LiteLLM exactly as before. The controller owns the route,
+the quota, the freshness, the budgets, the leases and the audit in both
+deployments; the gateway executes the decision the controller made. The
+runbook is [bifrost-rollout.md](./bifrost-rollout.md), the activation gates
+and the decision tree are [bifrost-activation.md](./bifrost-activation.md),
+and the verdict of the managed path is
+[bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md).
+
 ## Files
 
 | Path | Purpose |
 |---|---|
 | `compose.yaml` | Compose stack: `litellm`, `quota-controller` |
+| `compose.bifrost.override.yaml` | The **opt-in** overlay of the Bifrost gateway; the target managed gateway. It adds one service and changes nothing else. See [bifrost-rollout.md](./bifrost-rollout.md) |
+| `bifrost-config.source.yaml` | The canonical catalogue of the controller, in the shape the Bifrost projection reads |
+| `bifrost-config.json` | The **generated** configuration of the gateway; a projection of the catalogue, never edited by hand |
 | `Dockerfile.controller` | Builds the controller (static Go binary on Alpine, non-root) |
 | `litellm-config.yaml` | LiteLLM model list and master key |
 | `custom_callbacks.py` | LiteLLM callback shim: reports the proxy's attempts to `/v1/usage` (issue #69) |
@@ -552,6 +569,26 @@ A migration failure is fatal at startup and is not retried in-process: the
 controller logs `database migration failed` and exits. The database is left as
 it was, so the backup is the way back.
 
+### Budget provider keys
+
+The provider id contract — lowercase letters, digits and hyphens, with no
+reserved `_h_` escape — also applies to the keys of `budgets.providers`,
+because they name the same canonical providers as the `providers` map. A
+budget key spelled `FooBar`, `a_h_b`, `foo/bar` or `foo bar` that an earlier
+release accepted is now refused at startup:
+
+```text
+budgets.providers.<key> must be a provider id of lowercase letters, digits and hyphens ...
+```
+
+To upgrade, rename the key in `budgets.providers` to the canonical id of the
+provider — the same spelling as its `providers.<id>` entry; for a built-in
+provider, see [the provider catalogue](./provider-catalogue.md#the-id-of-a-provider).
+The daily cap itself does not change. A key that fails this contract cannot be
+set from an environment variable, so it lives in the configuration file and
+the error names the budget field to edit rather than an environment variable.
+See [daily-request-budgets.md](./daily-request-budgets.md).
+
 ### LiteLLM
 
 LiteLLM is pinned by tag **and** digest:
@@ -680,8 +717,8 @@ readiness — have their own matrix in
   `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
   `/v1/sessions/{id}/release`); the stack exercises the full local contract.
   The proxy does not call the controller and is not meant to: a client asks the
-  controller for a route and then calls the proxy itself, so the controller
-  stays outside the streaming path
+  controller for a route and then calls the gateway or the proxy itself, so
+  the controller stays outside the streaming path
   ([docs/agent-integration.md](./agent-integration.md)). What is left for the
   operator is running such a client and pointing it at the routing API and at
   the proxy.
@@ -697,3 +734,11 @@ readiness — have their own matrix in
   quota were known. See
   [docs/commandcode-quota-adapter.md](./commandcode-quota-adapter.md) and
   [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
+- The **Bifrost gateway** is an opt-in overlay and it is **not
+  production-ready yet**: the verdict of the managed path is a NO-GO with two
+  gates still open, and the gates of the activation are in
+  [bifrost-activation.md](./bifrost-activation.md) and the verdict in
+  [bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md). The
+  supported state of a deployment today is the base Compose file, with the
+  routing mode `manual` and LiteLLM serving the traffic. That is a supported
+  state, not a fault.

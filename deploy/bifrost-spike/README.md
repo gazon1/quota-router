@@ -38,6 +38,8 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `config.stub.example.json` | Two one-key provider instances for the local proof |
 | `config.commandcode.example.json` | Two instance-qualified CommandCode provider entries |
 | `probe.py` | Multi-instance, retry, fallback and decision-consumption matrix |
+| `../bifrost-conformance/` | The conformance of **every** provider of the catalogue: one double and one credential per instance |
+| `../bifrost-e2e/` | The proof of the managed path: the reference hook, the real Controller, the gateway and the provider |
 | `../bifrost_proofs/` | The locked environment of the proofs: HTTPX, httpx-sse, Litestar, Uvicorn, AnyIO and pytest |
 | `run-spike.sh` | Builds the static image and runs the proof |
 | `codex-router-hook.mjs` | Reference per-dispatch Codex Router hook |

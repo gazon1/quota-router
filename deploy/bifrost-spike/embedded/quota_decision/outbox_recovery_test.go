@@ -499,7 +499,7 @@ func TestTheGatewayReservesTheAttemptBeforeTheDispatch(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -544,7 +544,7 @@ func TestARefusedAdmissionLeavesNoReservation(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -589,7 +589,7 @@ func TestAFullSpoolRefusesTheRequestBeforeTheDispatch(t *testing.T) {
 	}
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "stub-account-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},

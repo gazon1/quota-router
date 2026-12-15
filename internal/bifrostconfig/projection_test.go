@@ -110,7 +110,11 @@ func TestGenerateScopesTheVirtualKeyToTheProjectedInstances(t *testing.T) {
 			},
 		},
 	)
-	document, err := Generate(cfg, DefaultOptions())
+	// The gateway serves the providers it names: the entry of another
+	// provider belongs to another gateway and is not projected.
+	opts := DefaultOptions()
+	opts.ProviderIDs = []string{"commandcode"}
+	document, err := Generate(cfg, opts)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -139,6 +143,62 @@ func TestGenerateScopesTheVirtualKeyToTheProjectedInstances(t *testing.T) {
 	}
 	if key["allow_all_providers"] != false {
 		t.Fatalf("allow_all_providers = %v, want deny-by-default", key["allow_all_providers"])
+	}
+}
+
+// Two providers are two instances with two keys and two environments. The
+// gateway of the deployment serves Command Code and MiniMax, and neither of
+// them may borrow the credential of the other.
+func TestGenerateProjectsEveryProviderOfTheCatalogue(t *testing.T) {
+	on := true
+	cfg := catalogueWith(
+		map[string]config.Provider{
+			"commandcode": providerOf("https://api.commandcode.ai/provider"),
+			"minimax":     providerOf("https://api.minimax.io/v1"),
+		},
+		map[string]config.Model{
+			"free-coding": {
+				Model:      "commandcode/stealth/glyph-cluster:free",
+				Deployment: "commandcode-account-a/stealth/glyph-cluster:free",
+				Enabled:    &on,
+			},
+			"fast": {
+				Model:      "minimax/MiniMax-M2.7",
+				Deployment: "minimax-account-a/MiniMax-M2.7",
+				Enabled:    &on,
+			},
+		},
+	)
+	document, err := Generate(cfg, DefaultOptions())
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	providers, _ := document["providers"].(map[string]any)
+	for name, wantKey := range map[string]string{
+		"commandcode-account-a": "env.COMMANDCODE_API_KEY_A",
+		"minimax-account-a":     "env.MINIMAX_API_KEY_A",
+	} {
+		instance, ok := providers[name].(map[string]any)
+		if !ok {
+			t.Fatalf("providers = %v, want the instance %s", providers, name)
+		}
+		keys, _ := instance["keys"].([]any)
+		if len(keys) != 1 {
+			t.Fatalf("the keys of %s = %v, want exactly one key per instance", name, keys)
+		}
+		key, _ := keys[0].(map[string]any)
+		if key["value"] != wantKey {
+			t.Fatalf("the key of %s = %v, want %s", name, key["value"], wantKey)
+		}
+	}
+	// The gateway names the instances it manages one by one, so the decision
+	// of the Controller cannot name a provider the deployment does not serve.
+	plugins, _ := document["plugins"].([]any)
+	plugin, _ := plugins[0].(map[string]any)
+	config, _ := plugin["config"].(map[string]any)
+	instances, _ := config["provider_instances"].([]string)
+	if strings.Join(instances, ",") != "commandcode-account-a,minimax-account-a" {
+		t.Fatalf("the managed instances = %v, want the instances of the catalogue", instances)
 	}
 }
 

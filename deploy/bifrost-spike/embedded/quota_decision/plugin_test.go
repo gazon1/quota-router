@@ -61,7 +61,7 @@ func TestFetchDecisionValidation(t *testing.T) {
 			}))
 			defer srv.Close()
 			p := &Plugin{
-				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+				cfg:    Config{ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"}, DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 				client: srv.Client(),
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -96,7 +96,7 @@ func TestFetchRejectsAnyFutureTimestamp(t *testing.T) {
 			}))
 			defer srv.Close()
 			p := &Plugin{
-				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+				cfg:    Config{ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"}, DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 				client: srv.Client(),
 				clock:  func() time.Time { return now },
 			}
@@ -109,13 +109,27 @@ func TestFetchRejectsAnyFutureTimestamp(t *testing.T) {
 	}
 }
 
-func TestInitRequiresControllerAndPrefix(t *testing.T) {
-	if _, err := Init(map[string]any{"controller_url": "", "provider_prefix": "x", "allow_unauthenticated_controller": true}); err == nil {
+func TestInitRequiresControllerURL(t *testing.T) {
+	if _, err := Init(map[string]any{"controller_url": "", "provider_instances": []any{"x"}, "allow_unauthenticated_controller": true}); err == nil {
 		t.Fatal("Init accepted an empty controller_url")
 	}
-	if _, err := Init(map[string]any{"controller_url": "http://127.0.0.1:1", "provider_prefix": "", "allow_unauthenticated_controller": true}); err == nil {
-		t.Fatal("Init accepted an empty provider_prefix")
+}
+
+// An empty list of instances is a deployment that manages no provider: every
+// decision is refused and the gateway serves nothing. It is a state an
+// operator can reach on purpose, so the plugin starts.
+func TestInitAcceptsADeploymentWithoutAManagedInstance(t *testing.T) {
+	plugin, err := Init(withDurableUsage(t, map[string]any{
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{},
+		"allow_unauthenticated_controller": true,
+	}))
+	if err != nil {
+		t.Fatalf("Init rejected a deployment without a managed instance: %v", err)
 	}
+	if got := plugin.(*Plugin).cfg.ProviderInstances; len(got) != 0 {
+		t.Fatalf("provider instances = %v, want none", got)
+	}
+	_ = plugin.Cleanup()
 }
 
 func withDurableUsage(t *testing.T, cfg map[string]any) map[string]any {
@@ -129,7 +143,7 @@ func withDurableUsage(t *testing.T, cfg map[string]any) map[string]any {
 func TestInitRequiresDurableUsagePathAndURL(t *testing.T) {
 	base := func() map[string]any {
 		return map[string]any{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true,
 		}
 	}
@@ -147,7 +161,7 @@ func TestInitRequiresDurableUsagePathAndURL(t *testing.T) {
 func TestInitRequiresPositiveOutboxBounds(t *testing.T) {
 	base := func() map[string]any {
 		return withDurableUsage(t, map[string]any{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true,
 		})
 	}
@@ -206,7 +220,7 @@ func TestInitFailsWhenTheInitialStatusCannotBeWritten(t *testing.T) {
 		t.Fatalf("create status directory: %v", err)
 	}
 	_, err := Init(map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 		"allow_unauthenticated_controller": true,
 		"usage_url":                        "http://127.0.0.1:1/v1/usage", "allow_unauthenticated_usage": true,
 		"usage_outbox_path": dir,
@@ -219,25 +233,25 @@ func TestInitFailsWhenTheInitialStatusCannotBeWritten(t *testing.T) {
 func TestInitEnvSecrets(t *testing.T) {
 	t.Setenv("MISSING_TOKEN", "")
 	_, err := Init(map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.MISSING_TOKEN",
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"}, "controller_token": "env.MISSING_TOKEN",
 	})
 	if err == nil {
 		t.Fatal("Init accepted an empty controller env token")
 	}
 	t.Setenv("MISSING_TOKEN", "token")
 	if _, err := Init(withDurableUsage(t, map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.MISSING_TOKEN",
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"}, "controller_token": "env.MISSING_TOKEN",
 	})); err != nil {
 		t.Fatalf("Init rejected a set controller env token: %v", err)
 	}
 	if _, err := Init(map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "allow_unauthenticated_controller": true,
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"}, "allow_unauthenticated_controller": true,
 		"usage_url": "http://127.0.0.1:1/v1/usage", "usage_token": "env.MISSING_TOKEN2",
 	}); err == nil {
 		t.Fatal("Init accepted an empty usage env token")
 	}
 	if _, err := Init(withDurableUsage(t, map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "allow_unauthenticated_controller": true,
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"}, "allow_unauthenticated_controller": true,
 		"usage_url": "http://127.0.0.1:1/v1/usage", "allow_unauthenticated_usage": true,
 	})); err != nil {
 		t.Fatalf("Init rejected explicit unauthenticated usage mode: %v", err)
@@ -250,7 +264,7 @@ func TestInitEnvSecrets(t *testing.T) {
 func TestInitRejectsAnUnboundedTimeout(t *testing.T) {
 	base := func() map[string]any {
 		return map[string]any{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true,
 		}
 	}
@@ -288,7 +302,7 @@ func TestInitRejectsAnUnboundedTimeout(t *testing.T) {
 func TestInitRejectsATimeoutThatRoundsToZero(t *testing.T) {
 	for _, value := range []float64{1e-12, 1e-10, 0.5e-9} {
 		_, err := Init(map[string]any{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true, "timeout_seconds": value,
 		})
 		if err == nil {
@@ -301,15 +315,15 @@ func TestInitRejectsATimeoutThatRoundsToZero(t *testing.T) {
 func TestInitAlwaysBuildsAClientWithAPositiveTimeout(t *testing.T) {
 	cases := []map[string]any{
 		{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true,
 		},
 		{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true, "timeout_seconds": 1.0,
 		},
 		{
-			"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+			"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 			"allow_unauthenticated_controller": true, "timeout_seconds": 0.001,
 		},
 	}
@@ -331,14 +345,14 @@ func TestInitAlwaysBuildsAClientWithAPositiveTimeout(t *testing.T) {
 func TestInitResolvesTheSecretsOfTheEnvironment(t *testing.T) {
 	t.Setenv("QUOTA_TOKEN", "   ")
 	if _, err := Init(map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-", "controller_token": "env.QUOTA_TOKEN",
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"}, "controller_token": "env.QUOTA_TOKEN",
 	}); err == nil {
 		t.Fatal("Init accepted a blank controller env token")
 	}
 	t.Setenv("QUOTA_TOKEN", "secret")
 	t.Setenv("QUOTA_USAGE_TOKEN", "usage-secret")
 	plugin, err := Init(withDurableUsage(t, map[string]any{
-		"controller_url": "http://127.0.0.1:1", "provider_prefix": "stub-account-",
+		"controller_url": "http://127.0.0.1:1", "provider_instances": []any{"stub-account-a"},
 		"controller_token": "env.QUOTA_TOKEN", "usage_url": "http://127.0.0.1:1/v1/usage", "usage_token": "env.QUOTA_USAGE_TOKEN",
 	}))
 	if err != nil {
@@ -374,7 +388,7 @@ func TestPreRequestHookReadsConfiguredHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := &Plugin{
-		cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+		cfg:    Config{ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"}, DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 		client: srv.Client(),
 	}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -466,7 +480,7 @@ func TestFetchRejectsAnEmptyDeploymentAndAForeignSession(t *testing.T) {
 			}))
 			defer srv.Close()
 			p := &Plugin{
-				cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+				cfg:    Config{ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"}, DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 				client: srv.Client(),
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -498,7 +512,7 @@ func TestPreLLMHookRefusesARequestThatIsNotBoundToTheDecision(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := &Plugin{
-		cfg:    Config{ControllerURL: srv.URL, ProviderPrefix: "stub-account-", DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
+		cfg:    Config{ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"}, DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5},
 		client: srv.Client(),
 	}
 

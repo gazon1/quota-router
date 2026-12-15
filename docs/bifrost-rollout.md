@@ -12,6 +12,13 @@ This is the operator's runbook for the Bifrost gateway. It describes what the
 deployment is, how traffic moves to it, how it comes back, and what to look at
 when it misbehaves.
 
+**Bifrost is not production-ready yet.** The gates that have to pass before
+the traffic moves, and the decision tree of a fresh install, an upgrade and a
+rollback, are in [bifrost-activation.md](./bifrost-activation.md). The
+verdict of the managed path, with the gates that are still open, is in
+[bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md). This
+page is the how; those two pages are the whether.
+
 ## What the deployment is
 
 The gateway is an **overlay**, not a replacement:
@@ -25,7 +32,7 @@ The overlay adds one service, `bifrost`, and mounts a generated configuration:
 
 | Part | Where it comes from | Who owns it |
 |---|---|---|
-| The image | `ghcr.io/gazon1/quota-router-bifrost:sha-<commit>@sha256:...` in `deploy/bifrost-image.env` | the publication workflow of #180 |
+| The image | the `BIFROST_IMAGE` line of `deploy/bifrost-image.env`: a tag and a digest, e.g. `ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc…` | the publication workflow of #180 |
 | The configuration | `deploy/bifrost-config.json`, generated from `deploy/bifrost-config.source.yaml` | the canonical catalogue of Go (#157) |
 | The spool of the usage events | the volume `bifrost-data`, `/app/data/usage-outbox` | the gateway; the Controller stays the owner of the quota truth |
 | The decision | `GET /v1/alias/decisions/{id}` on the Controller | Go |
@@ -44,6 +51,22 @@ go run ./cmd/bifrost-config \
 `--check` compares the committed file with the projection of the source and
 fails when they differ. The CI runs exactly that check, so a hand-edited
 gateway configuration cannot reach a deployment.
+
+The overlay reads three credentials from the environment of Compose, and
+Compose reads them from `deploy/.env`:
+
+| Variable | What it is |
+|---|---|
+| `BIFROST_VIRTUAL_KEY` | the key the inference endpoint of the gateway is authenticated with |
+| `COMMANDCODE_API_KEY_A` | the key of the Command Code instance of the catalogue |
+| `MINIMAX_API_KEY_A` | the key of the MiniMax instance of the catalogue |
+
+They are the keys of the **gateway**, not the keys of LiteLLM: LiteLLM reads
+`COMMAND_CODE_API_KEY` and `MINIMAX_TOKEN_PLAN_KEY`. One instance is one
+account and one key, so the names of the gateway carry the suffix `_A`. The
+placeholders are in [deploy/.env.example](../deploy/.env.example); a gateway
+without a virtual key refuses every request, and a refusal of an
+unauthenticated request must not look like a refusal of an authenticated one.
 
 ## The rules that are not negotiable
 
@@ -111,6 +134,19 @@ gateway configuration cannot reach a deployment.
     reach the gateway and talk to its port. The proof of the overlay
     measures both at runtime: the binding of the port, and the refusal of a
     request from a second container of the network without the key.
+12. **Every provider of the catalogue is proved on its own.** A success of
+    Command Code says nothing about MiniMax, and the other way round. The
+    conformance of every instance is a separate proof with a separate double
+    and a separate credential
+    ([docs/bifrost-provider-conformance.md](./bifrost-provider-conformance.md)),
+    and a provider-capacity-blocked benchmark is **BLOCKED**, never a PASS of
+    the gateway.
+13. **The decision is request-scoped and single use.** Every managed dispatch
+    carries its own decision of the controller, the decision is consumed
+    before the dispatch, and a request without a decision — or with a
+    consumed, foreign or expired one — is refused before any provider is
+    called. There is no direct provider route, no raw deployment id and no
+    alternate path around the gateway.
 
 ## The canary
 
@@ -172,6 +208,14 @@ Alert when `usage_outbox_dead_letter > 0`, `usage_outbox_corrupt > 0`,
 
 The rollback has two levels, and both are cheap because the gateway is an
 overlay:
+
+Both levels are the **gateway rollback**. It is not the **routing rollback**:
+the routing rollback moves the controller to `routing.mode: manual` and is a
+separate operation with a separate owner
+([docs/routing-modes.md](./routing-modes.md#rolling-back)). Stopping the
+gateway does not change the routing mode, and moving the mode does not stop
+the gateway. Both together are in
+[docs/bifrost-activation.md](./bifrost-activation.md#6-does-something-need-to-go-back).
 
 **Level 1 - stop the gateway.** The Codex Router path goes back to LiteLLM
 without a change of the deployment:
@@ -359,13 +403,14 @@ binary from the image against the Docker volume:
 ```sh
 docker run --rm --entrypoint /app/outbox-admin \
   -v quota-router_bifrost-data:/data \
-  ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded \
+  "$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)" \
   list --dir /data/usage-outbox
 ```
 
-Replace the image reference and volume name with the values of the
-deployment. The same invocation works for `export` and `archive` by
-changing the subcommand and its flags.
+The image reference is the **pinned digest** of the deployment, read from
+`deploy/bifrost-image.env`, and the volume name is the one Compose created
+(`<project>_<volume>`, here `quota-router_bifrost-data`). The same invocation
+works for `export` and `archive` by changing the subcommand and its flags.
 
 `list` reports names, kinds, sizes, request/attempt identities and dead-letter
 reasons without payloads. `export` is an explicit diagnostic copy. `archive`
@@ -422,6 +467,7 @@ test of the overlay asserts it, so the fault cannot come back unnoticed.
 
 | Date | Digest | Source | What it proves |
 |---|---|---|---|
+| 2026-12-15 | `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` | the published image of the merge commit `59e9842` (`ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded`) | the artifact the overlay pins; the publish job proved the image, spool, crash matrix, overlay, conformance and managed path against the digest, verified its provenance and SBOM, and pulled it anonymously |
 | 2026-12-12 | `sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109` | the published image of the branch `180-181-182` (`ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299`) | the artifact the overlay pins; it was pulled by its digest without a credential and carries its provenance and its SBOM |
 | 2026-12-12 | `sha256:1d97c6bc23c15da0b1a8a1cf983b05b3cfa8082fbbabd455b13714d10817b5a9` | an earlier publication of the same branch | the publication itself; superseded by the digest above |
 | 2026-12-12 | `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` | a local build | the stream-lifecycle classification; not a published artifact |

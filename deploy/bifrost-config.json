@@ -19,6 +19,15 @@
               "*"
             ],
             "provider": "commandcode-account-a"
+          },
+          {
+            "allowed_models": [
+              "MiniMax-M2.7"
+            ],
+            "key_ids": [
+              "*"
+            ],
+            "provider": "minimax-account-a"
           }
         ],
         "value": "env.BIFROST_VIRTUAL_KEY"
@@ -31,7 +40,10 @@
         "controller_token": "env.QUOTA_ROUTER_TOKEN",
         "controller_url": "http://quota-controller:8080",
         "decision_header": "x-qr-did",
-        "provider_prefix": "commandcode-account-",
+        "provider_instances": [
+          "commandcode-account-a",
+          "minimax-account-a"
+        ],
         "session_header": "x-qr-sid",
         "timeout_seconds": 5,
         "usage_delivery_timeout_seconds": 30,
@@ -70,6 +82,33 @@
       ],
       "network_config": {
         "base_url": "https://api.commandcode.ai/provider",
+        "default_request_timeout_in_seconds": 120,
+        "max_retries": 0
+      }
+    },
+    "minimax-account-a": {
+      "custom_provider_config": {
+        "allowed_requests": {
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "list_models": true,
+          "responses": false,
+          "responses_stream": false
+        },
+        "base_provider_type": "openai"
+      },
+      "keys": [
+        {
+          "models": [
+            "MiniMax-M2.7"
+          ],
+          "name": "minimax-account-a",
+          "value": "env.MINIMAX_API_KEY_A",
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.minimax.io",
         "default_request_timeout_in_seconds": 120,
         "max_retries": 0
       }

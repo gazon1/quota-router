@@ -40,7 +40,7 @@ func TestBifrostConfigIsAProjectionOfCanonicalCatalogue(t *testing.T) {
 	var bifrost struct {
 		Plugins []struct {
 			Config struct {
-				ProviderPrefix string `json:"provider_prefix"`
+				ProviderInstances []string `json:"provider_instances"`
 			} `json:"config"`
 		} `json:"plugins"`
 		Providers map[string]struct {
@@ -51,8 +51,9 @@ func TestBifrostConfigIsAProjectionOfCanonicalCatalogue(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, &bifrost))
 	require.NotEmpty(t, bifrost.Plugins)
-	prefix := bifrost.Plugins[0].Config.ProviderPrefix
-	require.Equal(t, "commandcode-account-", prefix)
+	instances := bifrost.Plugins[0].Config.ProviderInstances
+	require.Contains(t, instances, "commandcode-account-a")
+	require.Contains(t, instances, "commandcode-account-b")
 
 	enabled := 0
 	for alias, entry := range canonical.LiteLLM.ModelAliases {

@@ -26,6 +26,8 @@ on:
     paths:
       - deploy/bifrost-spike/**
       - deploy/bifrost-bench/**
+      - deploy/bifrost-conformance/**
+      - deploy/bifrost-e2e/**
       - deploy/bifrost-rollout/**
       - deploy/bifrost_proofs/**
       - docs/fixtures/bifrost/**
@@ -223,6 +225,59 @@ jobs:
         with:
           name: bifrost-spool-report
           path: spool-report.json
+          if-no-files-found: error
+      - name: The conformance of every provider of the catalogue
+        # The gateway serves Command Code and MiniMax, and one provider
+        # passing says nothing about the other one. The proof gives every
+        # instance of the catalogue its own double, with its own path and its
+        # own credential, and measures the identity of the upstream, the
+        # answer, the tool call, the refused request, the decision and the
+        # accounting - per provider/model combination and per provider
+        # instance. The verdict of the cleanup is a check of the run: a run
+        # that leaves a container behind is a failed run.
+        id: conformance
+        run: |
+          set -eu
+          python deploy/bifrost-conformance/conformance.py bifrost-image:ci \
+            --report conformance-report.json
+          python deploy/bifrost-spike/compare-report.py conformance-report.json \
+            docs/fixtures/bifrost/conformance-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-conformance-report
+          path: conformance-report.json
+          if-no-files-found: error
+      - name: The tools of the managed path
+        # The proof runs the real Controller of this repository: it is built
+        # from the sources of this commit, and the hook of the router is run
+        # with Node. Both tools are pinned, and the proof builds the
+        # Controller itself, so the proof measures this commit and not a
+        # binary of the machine of the runner.
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: The managed path of a request
+        # The path of a managed request is the chain of the hook, the Go
+        # decision, the gateway and the provider. The proof drives the
+        # reference hook of the upstream extension point against the real
+        # Controller, the image of this run and a double of the provider:
+        # every dispatch carries its own decision, reaches the deployment of
+        # that decision and leaves one admission and one usage event in the
+        # ledger of the Controller.
+        id: managed-path
+        run: |
+          set -eu
+          python deploy/bifrost-e2e/managed-path.py bifrost-image:ci \
+            --report managed-path-report.json
+          python deploy/bifrost-spike/compare-report.py managed-path-report.json \
+            docs/fixtures/bifrost/managed-path-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-managed-path-report
+          path: managed-path-report.json
           if-no-files-found: error
       - name: The deployment overlay of the image passes the proof
         # The overlay of the deployment is what a deployment runs: the
@@ -529,6 +584,51 @@ jobs:
         with:
           name: bifrost-published-overlay-report
           path: overlay-report.json
+          if-no-files-found: error
+      - name: The conformance of every provider of the catalogue
+        # The published digest is proved for every provider of the
+        # catalogue, and not only for the one of the deployment of the
+        # spike: a digest that cannot serve the MiniMax request is not a
+        # digest of a managed gateway.
+        id: conformance
+        run: |
+          set -eu
+          python deploy/bifrost-conformance/conformance.py \
+            "${{ steps.digest.outputs.image }}" --report conformance-report.json
+          python deploy/bifrost-spike/compare-report.py conformance-report.json \
+            docs/fixtures/bifrost/conformance-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-conformance-report
+          path: conformance-report.json
+          if-no-files-found: error
+      - name: The tools of the managed path
+        # The proof of the published digest runs the real Controller of this
+        # repository and the hook of the router with Node. Both tools are
+        # pinned, and the proof builds the Controller itself, so the proof
+        # measures this commit and not a binary of the machine of the runner.
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: The managed path of a request
+        # The published digest is proved on the whole path of a managed
+        # request: the hook, the Go decision of the real Controller, the
+        # gateway of this digest and the provider. A digest that serves the
+        # gateway but not the path is not a digest of a managed gateway.
+        id: managed-path
+        run: |
+          set -eu
+          python deploy/bifrost-e2e/managed-path.py \
+            "${{ steps.digest.outputs.image }}" --report managed-path-report.json
+          python deploy/bifrost-spike/compare-report.py managed-path-report.json \
+            docs/fixtures/bifrost/managed-path-summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-published-managed-path-report
+          path: managed-path-report.json
           if-no-files-found: error
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry

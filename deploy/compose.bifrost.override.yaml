@@ -28,7 +28,7 @@ services:
     # names the bytes: a deployment runs the artifact the digest names, even
     # when the tag moves. The digest is the one the publication workflow
     # recorded in deploy/bifrost-image.env.
-    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:4bc5dcce8a96000a8dd4049d89c22e0ce8d13878f0e081edaa055a6c2d64f61d
+    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af
     restart: unless-stopped
     read_only: true
     # The root filesystem of the gateway is read-only, but its SQLite store
@@ -62,6 +62,10 @@ services:
       # The key of the account of the provider instance. One instance is one
       # account and one key.
       COMMANDCODE_API_KEY_A: ${COMMANDCODE_API_KEY_A:-}
+      # The key of the account of the MiniMax instance of the catalogue. The
+      # gateway serves every instance of the catalogue, so every instance
+      # needs its own key.
+      MINIMAX_API_KEY_A: ${MINIMAX_API_KEY_A:-}
       # The virtual key the inference endpoint is authenticated with.
       BIFROST_VIRTUAL_KEY: ${BIFROST_VIRTUAL_KEY:-}
     ports:
