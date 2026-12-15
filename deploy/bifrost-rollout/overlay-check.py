@@ -217,6 +217,68 @@ class Proof:
                 " ".join(str(arg) for arg in args), result.output[:400]))
         return result
 
+    @staticmethod
+    def redact(text: str) -> str:
+        """Remove the obvious credentials from a registry answer before logging it.
+
+        A pull failure can carry a short-lived signed blob URL or a token query
+        parameter. The report stores no credential, so the diagnostic log does
+        not either. The host, path, status and error class stay visible, which
+        is what distinguishes auth, rate limit, network and disk.
+        """
+        pattern = re.compile(
+            r"(?i)(sig|signature|token|access_token|refresh_token|password|"
+            r"secret|authorization|credential|api_key)=([^\s&\"']+)"
+        )
+        return pattern.sub(lambda match: "%s=<redacted>" % match.group(1), text or "")
+
+    async def start_project(self) -> None:
+        """Bring the overlay project up, retrying a transient registry pull.
+
+        The only image the run fetches from a registry is the pinned LiteLLM
+        image; a hosted runner pull can fail on a transient network, rate
+        limit or registry answer (issue #239). `up -d` is declarative and
+        idempotent, so it is safe to run again. A persistent failure prints
+        the full redacted compose answer and the runner state: the truncated
+        output used to end at the image reference and hid the actual registry
+        error. The pin is never changed and a final failure still fails the
+        proof, so an image that cannot be pulled is never promoted.
+        """
+        attempts = 3
+        result: Optional[process.Result] = None
+        for attempt in range(1, attempts + 1):
+            result = await self.compose_run("up", "-d", check=False, timeout=900.0)
+            if result.ok:
+                return
+            if attempt < attempts:
+                await anyio.sleep(10 * attempt)
+        output = self.redact((result.output if result is not None else "") or "")
+        print("overlay: docker compose up -d failed after %d attempts" % attempts, flush=True)
+        print("---- compose output (full, redacted) ----", flush=True)
+        print(output[-6000:], flush=True)
+        await self.dump_pull_diagnostics()
+        raise RuntimeError("docker compose up -d failed: %s" % output[-1000:])
+
+    async def dump_pull_diagnostics(self) -> None:
+        """Log the runner state that tells auth, rate limit, disk and network apart.
+
+        Best effort and never raises: the failure the proof reports is the
+        compose failure, not a diagnostic that could not run.
+        """
+        diagnostics = [
+            ("disk", ["df", "-h"]),
+            ("docker", ["docker", "info", "--format",
+                        "{{.ServerVersion}} driver={{.Driver}}"]),
+            ("resolved images", self.compose("config", "--images")),
+        ]
+        for label, argv in diagnostics:
+            try:
+                result = await process.run(argv, env=self.environment(), timeout=60)
+                print("---- %s ----" % label, flush=True)
+                print(self.redact((result.output or "")[-2000:]), flush=True)
+            except Exception as error:  # noqa: BLE001 - diagnostics must not mask the failure
+                print("diagnostic %s failed: %s" % (label, error), flush=True)
+
     async def published_binding(self, service: str, container_port: int) -> Dict[str, Any]:
         """The host IP and port Docker assigned to a published service port."""
         result = await process.run(self.compose("port", service, str(container_port)),
@@ -742,7 +804,7 @@ services:
         if not built.ok:
             raise RuntimeError("the image of the upstream double is not built: %s" % built.output)
         await self.compose_run("build", "quota-controller")
-        await self.compose_run("up", "-d")
+        await self.start_project()
         ports = await self.read_ports()
         self.check("overlay: the run publishes the ports of the host",
                    all(ports.values()), "%s" % ports)

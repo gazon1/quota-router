@@ -231,6 +231,10 @@ func formatValidationError(fe validator.FieldError) error {
 	case "model_id":
 		return fmt.Errorf("%s must be <provider>/<model>, got %q", path, fe.Value())
 	case "provider_id":
+		// Budget keys share the id rule but are not env vars: name the budget field and the rename, not the credential variable.
+		if strings.HasPrefix(path, "budgets.providers.") {
+			return fmt.Errorf("%s must be a provider id of lowercase letters, digits and hyphens (a-z, 0-9, -), got %q: a budgets.providers key is a canonical provider id, the same identity as a key of providers, and it is not read from the environment; rename the key to the canonical id of the provider. A spelling with uppercase letters, an underscore, a slash or whitespace was accepted before the provider id contract was tightened and is now refused at startup", path, fe.Value())
+		}
 		return fmt.Errorf("%s must be a provider id of lowercase letters, digits and hyphens (a-z, 0-9, -), got %q: the id is a segment of the name of the variable that holds the credential, so it must be addressable from the environment", path, fe.Value())
 	case "alias_name":
 		if strings.TrimSpace(fmt.Sprint(fe.Value())) == "" {

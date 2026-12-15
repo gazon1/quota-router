@@ -96,6 +96,30 @@ budgets:
 	assert.Contains(t, err.Error(), "budgets.providers.nosuchprovider")
 }
 
+// The keys of budgets.providers are the same canonical provider ids as the
+// keys of providers, so the provider id contract applies to them. The
+// message names the budget field the operator edits and not the environment
+// variable contract, because a budget key is never read from the environment.
+func TestBudgetProviderKeyTheContractRefusesIsReportedOnTheBudgetField(t *testing.T) {
+	for _, key := range []string{"FooBar", "a_h_b", "foo/bar", "foo bar"} {
+		config := "providers:\n" +
+			"  minimax:\n" +
+			"    base_url: https://www.minimax.io/v1\n" +
+			"budgets:\n" +
+			"  providers:\n" +
+			"    \"" + key + "\":\n" +
+			"      daily_requests: 10\n"
+		path := writeConfig(t, config)
+		cleanEnv(t)
+		_, err := load(nil, path)
+		require.Error(t, err, "the budget provider key %q must be refused", key)
+		assert.Contains(t, err.Error(), "budgets.providers."+key)
+		assert.Contains(t, err.Error(), "lowercase letters, digits and hyphens")
+		assert.Contains(t, err.Error(), "canonical provider id")
+		assert.NotContains(t, err.Error(), "addressable from the environment")
+	}
+}
+
 func TestBudgetForAnUnknownModelIsRefused(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `

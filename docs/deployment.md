@@ -552,6 +552,26 @@ A migration failure is fatal at startup and is not retried in-process: the
 controller logs `database migration failed` and exits. The database is left as
 it was, so the backup is the way back.
 
+### Budget provider keys
+
+The provider id contract — lowercase letters, digits and hyphens, with no
+reserved `_h_` escape — also applies to the keys of `budgets.providers`,
+because they name the same canonical providers as the `providers` map. A
+budget key spelled `FooBar`, `a_h_b`, `foo/bar` or `foo bar` that an earlier
+release accepted is now refused at startup:
+
+```text
+budgets.providers.<key> must be a provider id of lowercase letters, digits and hyphens ...
+```
+
+To upgrade, rename the key in `budgets.providers` to the canonical id of the
+provider — the same spelling as its `providers.<id>` entry; for a built-in
+provider, see [the provider catalogue](./provider-catalogue.md#the-id-of-a-provider).
+The daily cap itself does not change. A key that fails this contract cannot be
+set from an environment variable, so it lives in the configuration file and
+the error names the budget field to edit rather than an environment variable.
+See [daily-request-budgets.md](./daily-request-budgets.md).
+
 ### LiteLLM
 
 LiteLLM is pinned by tag **and** digest:
