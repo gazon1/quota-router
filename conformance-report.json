@@ -1,0 +1,105 @@
+{
+  "failed": [
+    {
+      "check": "commandcode-account-a/stealth/glyph-cluster:free: the attempt has one usage event",
+      "detail": "0 events"
+    },
+    {
+      "check": "commandcode-account-a: a request no provider serves produces no usage event",
+      "detail": "1 events"
+    },
+    {
+      "check": "commandcode-account-a: a request no provider serves is not admitted",
+      "detail": "1 admissions"
+    },
+    {
+      "check": "minimax-account-a/MiniMax-M2.7: the non-streaming request is served",
+      "detail": "status 403"
+    },
+    {
+      "check": "minimax-account-a/MiniMax-M2.7: the request reached the double of its own instance",
+      "detail": "0 calls, 0 of them its own"
+    },
+    {
+      "check": "minimax-account-a: a consumed decision calls no provider",
+      "detail": "0 calls"
+    }
+  ],
+  "image": "bifrost-image:ci",
+  "pairs": [
+    "commandcode-account-a/stealth/glyph-cluster:free",
+    "minimax-account-a/MiniMax-M2.7"
+  ],
+  "providers": [
+    "commandcode-account-a",
+    "minimax-account-a"
+  ],
+  "status": "failed",
+  "summary": {
+    "checks": {
+      "an instance the catalogue does not name calls no provider": true,
+      "an instance the catalogue does not name is refused": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the answer of the stream arrives event by event": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the attempt has one admission": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the attempt has one provider call": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the attempt has one usage event": false,
+      "commandcode-account-a/stealth/glyph-cluster:free: the attempt identities agree": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the decision was consumed once": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the id, the name and the arguments of the tool survive": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the non-streaming request is served": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the request reached the double of its own instance": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the request the provider does not serve is served through a form it serves": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the request the provider does not serve never reaches it in that form": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the streaming request is served": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the terminal event of the stream reaches the client": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the tool call of the provider reaches the client": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the upstream call carried no fallback": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the upstream call carried the key of its own account": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the upstream model is the model of the pair": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the upstream path is the one of the instance": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the usage event names the decision": true,
+      "commandcode-account-a/stealth/glyph-cluster:free: the usage event names the instance and the model": true,
+      "commandcode-account-a: a caller without the virtual key calls no provider": true,
+      "commandcode-account-a: a caller without the virtual key is refused": true,
+      "commandcode-account-a: a consumed decision calls no provider": true,
+      "commandcode-account-a: a consumed decision is refused": true,
+      "commandcode-account-a: a foreign decision calls no provider": true,
+      "commandcode-account-a: a foreign decision is refused": true,
+      "commandcode-account-a: a malformed decision calls no provider": true,
+      "commandcode-account-a: a malformed decision is refused": true,
+      "commandcode-account-a: a request no provider serves calls no provider": true,
+      "commandcode-account-a: a request no provider serves is not admitted": false,
+      "commandcode-account-a: a request no provider serves is refused": true,
+      "commandcode-account-a: a request no provider serves produces no usage event": false,
+      "commandcode-account-a: a request without a decision calls no provider": true,
+      "commandcode-account-a: a request without a decision is refused": true,
+      "commandcode-account-a: an expired decision calls no provider": true,
+      "commandcode-account-a: an expired decision is refused": true,
+      "commandcode-account-a: the double of another instance refuses the credential of this one": true,
+      "config: every provider instance has its own upstream identity": true,
+      "config: every provider/model combination is named once": true,
+      "config: the catalogue has more than one provider instance": true,
+      "gateway: the health check answers": true,
+      "minimax-account-a/MiniMax-M2.7: the non-streaming request is served": false,
+      "minimax-account-a/MiniMax-M2.7: the request reached the double of its own instance": false,
+      "minimax-account-a: a caller without the virtual key calls no provider": true,
+      "minimax-account-a: a caller without the virtual key is refused": true,
+      "minimax-account-a: a consumed decision calls no provider": false,
+      "minimax-account-a: a consumed decision is refused": true,
+      "minimax-account-a: a foreign decision calls no provider": true,
+      "minimax-account-a: a foreign decision is refused": true,
+      "minimax-account-a: a malformed decision calls no provider": true,
+      "minimax-account-a: a malformed decision is refused": true,
+      "minimax-account-a: a request no provider serves calls no provider": true,
+      "minimax-account-a: a request no provider serves is not admitted": true,
+      "minimax-account-a: a request no provider serves is refused": true,
+      "minimax-account-a: a request no provider serves produces no usage event": true,
+      "minimax-account-a: a request without a decision calls no provider": true,
+      "minimax-account-a: a request without a decision is refused": true,
+      "minimax-account-a: an expired decision calls no provider": true,
+      "minimax-account-a: an expired decision is refused": true,
+      "minimax-account-a: the double of another instance refuses the credential of this one": true,
+      "redaction: the report holds no credential": true
+    }
+  }
+}

@@ -208,6 +208,69 @@ def test_an_instance_without_a_model_is_not_a_pair(conformance, tmp_path):
     assert proof.instances[1]["models"] == []
 
 
+def test_an_instance_with_two_keys_is_rejected(conformance, tmp_path):
+    path = catalogue(tmp_path / "config.json", {
+        "commandcode-account-a": provider(["model"]),
+        "minimax-account-a": provider([]),
+    })
+    with open(path) as handle:
+        document = json.load(handle)
+    document["providers"]["minimax-account-a"]["keys"].append(
+        {"name": "extra", "value": "env.ACCOUNT_KEY_B", "models": ["extra-model"], "weight": 1.0})
+    with open(path, "w") as handle:
+        json.dump(document, handle)
+
+    proof = conformance.Proof("image", str(tmp_path / "report.json"), path)
+    proof.config()
+    checks = {check["check"]: check for check in proof.checks}
+    assert checks["minimax-account-a: the instance has exactly one key"]["ok"] is False
+    assert proof.instances[1]["models"] == []
+    assert all(target["instance"] != "minimax-account-a" for target in proof.targets)
+
+
+def test_check_attempt_accounting_accepts_one_matching_attempt(conformance):
+    proof = conformance.Proof("image", None)
+    state = {
+        "calls": [{"quota_request_id": "req-1", "quota_attempt": 1}],
+        "usage": [{
+            "request_id": "req-1",
+            "attempt": 1,
+            "decision_id": "dec-1",
+            "provider": "instance",
+            "model": "model",
+        }],
+        "admits": [{"request_id": "req-1", "attempt_number": 1}],
+    }
+
+    proof.check_attempt_accounting(state, "label", "dec-1", {"name": "instance"}, "model")
+
+    checks = {check["check"]: check for check in proof.checks}
+    assert checks["label: the attempt has one provider call"]["ok"] is True
+    assert checks["label: the attempt has one usage event"]["ok"] is True
+    assert checks["label: the attempt has one admission"]["ok"] is True
+    assert checks["label: the attempt identities agree"]["ok"] is True
+
+
+def test_check_attempt_accounting_rejects_a_mismatched_identity(conformance):
+    proof = conformance.Proof("image", None)
+    state = {
+        "calls": [{"quota_request_id": "req-1", "quota_attempt": 1}],
+        "usage": [{
+            "request_id": "req-2",
+            "attempt": 1,
+            "decision_id": "dec-1",
+            "provider": "instance",
+            "model": "model",
+        }],
+        "admits": [{"request_id": "req-1", "attempt_number": 1}],
+    }
+
+    proof.check_attempt_accounting(state, "label", "dec-1", {"name": "instance"}, "model")
+
+    checks = {check["check"]: check for check in proof.checks}
+    assert checks["label: the attempt identities agree"]["ok"] is False
+
+
 # The double of the providers.
 
 

@@ -212,3 +212,43 @@ async def test_a_cleanup_process_error_makes_the_run_exit_code_fail(managed_path
     result = await managed_path.run(proof)
 
     assert result == 1
+
+
+def test_check_attempt_accounting_accepts_matching_rows(managed_path):
+    proof = managed_path.Proof("image", None)
+    usage = [{
+        "request_id": "req-1",
+        "attempt": 1,
+        "provider": "instance",
+        "model": "model",
+        "admission_attempt_id": "attempt-1",
+    }]
+    admissions = [{
+        "attempt_id": "attempt-1",
+        "provider": "instance",
+        "model": "model",
+    }]
+
+    proof.check_attempt_accounting(usage, admissions, 1)
+
+    assert checks_by_name(proof)["accounting: usage events and admissions are linked"]["ok"] is True
+
+
+def test_check_attempt_accounting_rejects_unlinked_usage(managed_path):
+    proof = managed_path.Proof("image", None)
+    usage = [{
+        "request_id": "req-1",
+        "attempt": 1,
+        "provider": "instance",
+        "model": "model",
+        "admission_attempt_id": None,
+    }]
+    admissions = [{
+        "attempt_id": "attempt-1",
+        "provider": "instance",
+        "model": "model",
+    }]
+
+    proof.check_attempt_accounting(usage, admissions, 1)
+
+    assert checks_by_name(proof)["accounting: usage events and admissions are linked"]["ok"] is False

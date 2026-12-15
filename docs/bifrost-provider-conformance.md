@@ -113,10 +113,12 @@ does not name and the check of the redaction of the report.
 | The upstream model is the model of the pair | The model of the request is the model of the catalogue, and not the model of another pair. |
 | The upstream call carried the key of its own account | The credential of the account of the instance is the credential of the call. |
 | The upstream call carried no fallback | The gateway did not resolve the request to another provider. |
-| The usage event of the attempt arrives | The attempt leaves one usage event. |
 | The usage event names the instance and the model | The usage event is the event of this pair. |
-| The usage event carries the identity of the attempt | The identity `(request_id, attempt)` is the identity of the attempt. |
-| The attempt was admitted once | One attempt is one admission. |
+| The attempt has one provider call | One attempt is one upstream dispatch. |
+| The attempt has one usage event | One attempt is one usage event. |
+| The attempt has one admission | One attempt is one budget admission. |
+| The attempt identities agree | The call, the usage event and the admission carry the same `(request_id, attempt)` identity. |
+| The usage event names the decision | The usage event is the event of the decision of the attempt. |
 | The decision was consumed once | The decision of the attempt is single use. |
 | The streaming request is served | The stream of the pair is served. |
 | The answer of the stream arrives event by event | The stream of the provider is not buffered into one answer. |

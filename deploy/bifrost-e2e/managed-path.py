@@ -244,6 +244,40 @@ class Proof:
         finally:
             connection.close()
 
+    def check_attempt_accounting(self, usage, admissions, expected_count):
+        """Check that every expected attempt has one admission and one usage."""
+        problems = []
+        if len(usage) != expected_count:
+            problems.append("usage=%d, expected=%d" % (len(usage), expected_count))
+        if len(admissions) != expected_count:
+            problems.append("admissions=%d, expected=%d" % (len(admissions), expected_count))
+        identities = []
+        for row in usage:
+            request_id = row.get("request_id")
+            attempt = row.get("attempt")
+            if (not isinstance(request_id, str) or not request_id or
+                    isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
+                problems.append("invalid identity %r" % ((request_id, attempt),))
+                continue
+            identity = (request_id, attempt)
+            if identity in identities:
+                problems.append("duplicate identity %r" % (identity,))
+            identities.append(identity)
+        admission_ids = [row.get("attempt_id") for row in admissions]
+        linked_ids = [row.get("admission_attempt_id") for row in usage]
+        if set(admission_ids) != set(linked_ids) or len(set(linked_ids)) != len(linked_ids):
+            problems.append("usage and admission attempt links do not match")
+        admissions_by_id = {row.get("attempt_id"): row for row in admissions}
+        for row in usage:
+            admission = admissions_by_id.get(row.get("admission_attempt_id"))
+            if (admission is None or
+                    admission.get("provider") != row.get("provider") or
+                    admission.get("model") != row.get("model")):
+                problems.append("admission does not match usage for %r" % ((row.get("request_id"), row.get("attempt")),))
+        self.check(
+            "accounting: usage events and admissions are linked", not problems,
+            "; ".join(problems[:10]))
+
     async def wait_for_rows(self, table, count, timeout=30.0):
         """The rows of a table, once the spool of the gateway delivered them.
 
@@ -470,9 +504,10 @@ class Proof:
                    len(usage) == dispatches, "%d rows" % len(usage))
         self.check("accounting: the Controller holds one admission per attempt",
                    len(admissions) == dispatches, "%d rows" % len(admissions))
-        used = set(row.get("request_id") for row in usage)
-        self.check("accounting: every usage event has its own request identity",
-                   len(used) == dispatches, "%d identities" % len(used))
+        identities = [(row.get("request_id"), row.get("attempt")) for row in usage]
+        self.check("accounting: every usage event has its own attempt identity",
+                   len(set(identities)) == len(identities), "%d identities" % len(identities))
+        self.check_attempt_accounting(usage, admissions, dispatches)
         self.check("accounting: every usage event names the decision of its dispatch",
                    set(row.get("decision_id") for row in usage) == set(decisions),
                    "%s" % sorted({str(row.get("decision_id")) for row in usage}))
@@ -597,8 +632,10 @@ class Proof:
         admissions = await self.wait_for_rows("budget_admissions", dispatches + 2)
         self.check("cancellation: the cancelled dispatch and the other one are accounted apart",
                    len(usage) == dispatches + 2 and
-                   len(set(row.get("request_id") for row in usage)) == dispatches + 2,
+                   len(set((row.get("request_id"), row.get("attempt")) for row in usage))
+                   == dispatches + 2,
                    "%d rows, %d admissions" % (len(usage), len(admissions)))
+        self.check_attempt_accounting(usage, admissions, dispatches + 2)
         cancel_decision = cancelled.get("decision_id", "")
         alive_decision = alive.get("decision_id", "")
         cancel_rows = [row for row in usage if row.get("decision_id") == cancel_decision]
@@ -618,6 +655,8 @@ class Proof:
         ])
         cycle = cycle_results[0] if cycle_results else {}
         tool = cycle.get("tool") or {}
+        first_decision = cycle.get("decision_id", "")
+        second_decision = cycle.get("continuation_decision_id", "")
         self.check("continuation: the first turn of the cycle was served",
                    cycle.get("first_status") == 200, "%s" % cycle)
         self.check("continuation: the answer of the provider carries the tool call",
@@ -625,6 +664,9 @@ class Proof:
                    "%s" % tool)
         self.check("continuation: the second turn of the cycle was served",
                    cycle.get("status") == 200, "%s" % cycle)
+        self.check("continuation: the two turns of the cycle have their own decisions",
+                   bool(first_decision) and first_decision != second_decision,
+                   "%s, %s" % (first_decision, second_decision))
         state = await self.stub_state()
         calls = state.get("calls") or []
         history = [call for call in calls
@@ -634,10 +676,19 @@ class Proof:
                    "%s" % [call.get("tool_call_ids") for call in calls])
 
         usage = await self.wait_for_rows("usage_records", dispatches + 4)
+        admissions = await self.wait_for_rows("budget_admissions", dispatches + 4)
         self.check("continuation: the two turns of the cycle are accounted apart",
                    len(usage) == dispatches + 4 and
-                   len(set(row.get("request_id") for row in usage)) == dispatches + 4,
+                   len(set((row.get("request_id"), row.get("attempt")) for row in usage))
+                   == dispatches + 4,
                    "%d rows" % len(usage))
+        self.check_attempt_accounting(usage, admissions, dispatches + 4)
+        first_rows = [row for row in usage if row.get("decision_id") == first_decision]
+        second_rows = [row for row in usage if row.get("decision_id") == second_decision]
+        self.check("continuation: each turn of the cycle is accounted once",
+                   len(first_rows) == 1 and len(second_rows) == 1 and
+                   first_rows[0].get("request_id") != second_rows[0].get("request_id"),
+                   "%d, %d rows" % (len(first_rows), len(second_rows)))
 
         # 7. The Responses surface of the managed path: the surface the Codex
         #    Router speaks natively. The dispatch carries its own decision,
@@ -657,12 +708,15 @@ class Proof:
         self.check("responses: the provider was called on the Responses path of the deployment",
                    len(responses_calls) == 1, "%s" % [call.get("path") for call in calls])
         usage = await self.wait_for_rows("usage_records", dispatches + 5)
+        admissions = await self.wait_for_rows("budget_admissions", dispatches + 5)
+        self.check_attempt_accounting(usage, admissions, dispatches + 5)
         responses_rows = [row for row in usage
                           if row.get("decision_id") == response_dispatch.get("decision_id")]
         self.check("responses: the dispatch of the Responses surface is accounted once",
-                   len(responses_rows) == 1 and
-                   len(set(row.get("request_id") for row in usage)) == dispatches + 5,
-                   "%d rows" % len(usage))
+                   len(usage) == dispatches + 5 and
+                   len(set((row.get("request_id"), row.get("attempt")) for row in usage))
+                   == dispatches + 5 and len(responses_rows) == 1,
+                   "%d rows, %d response rows" % (len(usage), len(responses_rows)))
 
         # 8. The evidence of the run holds no secret of the request.
         report = self.write_report()

@@ -56,7 +56,9 @@ from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
 from bifrost_proofs.identity import (  # noqa: E402
     admission_identities,
+    provider_identities,
     provider_calls,
+    usage_identities,
     usage_events,
 )
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
@@ -178,7 +180,12 @@ class Proof:
             instance["network_config"]["base_url"] = "%s/%s" % (stub, path)
             instance["network_config"]["allow_private_network"] = True
             keys = instance.get("keys") or []
-            models = self.models_of(keys)
+            if len(keys) != 1:
+                self.check("%s: the instance has exactly one key" % name,
+                            False, "%d keys" % len(keys))
+                models = []
+            else:
+                models = self.models_of(keys)
             self.instances.append({
                 "name": name,
                 "path": path,
@@ -187,7 +194,7 @@ class Proof:
                 # double refuses a call that carries the key of another one.
                 "credential": "stub-key-%s" % path,
                 "models": models,
-                "key_env": (keys[0].get("value") if keys else "") or "",
+                "key_env": (keys[0].get("value") if len(keys) == 1 else "") or "",
                 "allowed": instance["custom_provider_config"]["allowed_requests"],
             })
             plugin["config"]["provider_instances"].append(name)
@@ -253,16 +260,49 @@ class Proof:
         ready, value = await wait_for(enough, timeout=timeout, interval=0.5)
         return list(value) if ready and value else []
 
+    def check_attempt_accounting(self, state: Dict[str, Any], label: str,
+                                 decision: str, instance: Dict[str, Any],
+                                 model: str) -> None:
+        """Check one provider attempt in the double of the Controller."""
+        calls = provider_identities(state)
+        usage = usage_events(state)
+        admits = admission_identities(state)
+        self.check("%s: the attempt has one provider call" % label,
+                   len(calls) == 1, "%d calls" % len(calls))
+        self.check("%s: the attempt has one usage event" % label,
+                   len(usage) == 1, "%d events" % len(usage))
+        self.check("%s: the attempt has one admission" % label,
+                   len(admits) == 1, "%d admissions" % len(admits))
+        def identity_key(identity):
+            return (identity[0], str(identity[1]))
+
+        usage_identities_list = usage_identities(usage)
+        if len(calls) == len(usage_identities_list) == len(admits) == 1:
+            self.check("%s: the attempt identities agree" % label,
+                       {identity_key(identity) for identity in calls} ==
+                       {identity_key(identity) for identity in usage_identities_list} ==
+                       {identity_key(identity) for identity in admits},
+                       "%s, %s, %s" % (set(calls), set(usage_identities_list), set(admits)))
+            event = usage[0]
+            self.check("%s: the usage event names the decision" % label,
+                       event.get("decision_id") == decision,
+                       "%s" % event.get("decision_id"))
+            self.check("%s: the usage event names the instance and the model" % label,
+                       event.get("provider") == instance["name"] and
+                       event.get("model") == model,
+                       "%s / %s" % (event.get("provider"), event.get("model")))
+
     async def run(self) -> bool:
         document = self.config()
         self.check("config: the catalogue has more than one provider instance",
                    len(self.instances) > 1, "%d instances" % len(self.instances))
         if len(self.instances) < 2:
             return False
-        self.check("config: every provider instance serves a model",
-                   all(instance["models"] for instance in self.instances),
-                   "%s" % [(instance["name"], instance["models"])
-                            for instance in self.instances])
+        if not all(instance["models"] for instance in self.instances):
+            self.check("config: every provider instance serves a model", False,
+                       "%s" % [(instance["name"], instance["models"])
+                                for instance in self.instances])
+            return False
         self.check("config: every provider instance has its own upstream identity",
                    len({instance["path"] for instance in self.instances}) == len(self.instances)
                    and len({instance["credential"] for instance in self.instances}) == len(self.instances),
@@ -400,11 +440,17 @@ class Proof:
                                         headers={"x-bf-vk": VIRTUAL_KEY,
                                                  "x-qr-did": decision,
                                                  "x-qr-sid": session})
-        after = len(provider_calls(await self.stub_state()))
+        state = await self.stub_state()
+        after = len(provider_calls(state))
         self.check("%s: a request no provider serves is refused" % name,
                    response.status_code != 200, "status %d" % response.status_code)
         self.check("%s: a request no provider serves calls no provider" % name,
                    after == before, "%d calls" % after)
+        self.check("%s: a request no provider serves produces no usage event" % name,
+                   len(usage_events(state)) == 0, "%d events" % len(usage_events(state)))
+        self.check("%s: a request no provider serves is not admitted" % name,
+                   len(admission_identities(state)) == 0,
+                   "%d admissions" % len(admission_identities(state)))
 
     async def case_model(self, instance: Dict[str, Any], target: Dict[str, Any]) -> None:
         """The cases of one provider/model combination."""
@@ -451,20 +497,9 @@ class Proof:
         self.check("%s: the upstream call carried no fallback" % label,
                    not call.get("fallbacks"), "%s" % call.get("fallbacks"))
 
-        usage = await self.wait_for_usage(1)
-        self.check("%s: the usage event of the attempt arrives" % label,
-                   len(usage) == 1, "%d events" % len(usage))
-        if usage:
-            event = usage[0]
-            self.check("%s: the usage event names the instance and the model" % label,
-                       event.get("provider") == name and event.get("model") == model,
-                       "%s / %s" % (event.get("provider"), event.get("model")))
-            self.check("%s: the usage event carries the identity of the attempt" % label,
-                       bool(event.get("request_id")) and isinstance(event.get("attempt"), int),
-                       "%s / %s" % (event.get("request_id"), event.get("attempt")))
-        admits = admission_identities(state)
-        self.check("%s: the attempt was admitted once" % label,
-                   len(admits) == 1, "%d admissions" % len(admits))
+        await self.wait_for_usage(1)
+        state = await self.stub_state()
+        self.check_attempt_accounting(state, label, decision, instance, model)
         consumes = state.get("consumes") or []
         self.check("%s: the decision was consumed once" % label,
                    len([c for c in consumes if c.get("id") == decision]) == 1,
@@ -480,9 +515,9 @@ class Proof:
                    events > 1, "%d events" % events)
         self.check("%s: the terminal event of the stream reaches the client" % label,
                    terminal, "terminal event")
-        usage = await self.wait_for_usage(1)
-        self.check("%s: the stream produces one usage event" % label,
-                   len(usage) == 1, "%d events" % len(usage))
+        await self.wait_for_usage(1)
+        state = await self.stub_state()
+        self.check_attempt_accounting(state, label, decision, instance, model)
 
         # 3. The tool call: the id, the name and the arguments survive.
         await self.reset()
@@ -505,6 +540,10 @@ class Proof:
                        tool.get("id") == "call_stub_1" and tool.get("name") == "read_file"
                        and tool.get("arguments") == '{"path":"a.txt"}',
                        "%s" % tool)
+        if response.status_code == 200:
+            await self.wait_for_usage(1)
+            state = await self.stub_state()
+            self.check_attempt_accounting(state, label, decision, instance, model)
 
         # 4. The request the provider does not serve never reaches the
         #    provider in the form the provider cannot answer: the gateway
@@ -536,9 +575,19 @@ class Proof:
                            after == before + 1,
                            "status %d, %d calls, %s" % (response.status_code, after,
                                                        [call.get("path") for call in calls[before:]]))
+                await self.wait_for_usage(1)
+                state = await self.stub_state()
+                self.check_attempt_accounting(state, label, decision, instance, model)
             else:
                 self.check("%s: the refused request calls no provider" % label,
                            after == before, "%d calls" % after)
+                state = await self.stub_state()
+                self.check("%s: the refused request produces no usage event" % label,
+                           len(usage_events(state)) == 0,
+                           "%d events" % len(usage_events(state)))
+                self.check("%s: the refused request is not admitted" % label,
+                           len(admission_identities(state)) == 0,
+                           "%d admissions" % len(admission_identities(state)))
 
     async def case_decisions(self, instance: Dict[str, Any]) -> None:
         """The decisions of one provider instance.
