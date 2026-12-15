@@ -12,12 +12,39 @@ const (
 	CapabilityUnsupported Capability = "unsupported"
 )
 
-// Supported reports whether the capability is explicitly supported.
+// CapabilityUnknownLiteral is the spelling of the unknown state an operator
+// may write in a configuration file. It is the same state as
+// CapabilityUnknown, and the loader maps it onto the runtime one so that a
+// consumer never has to know both spellings.
+const CapabilityUnknownLiteral Capability = "unknown"
+
+// NormalizeCapability maps the configured spelling of a capability onto the
+// runtime one: the literal "unknown" and the absent value are the same
+// state, and nothing else is changed.
+func NormalizeCapability(c Capability) Capability {
+	if c == CapabilityUnknownLiteral {
+		return CapabilityUnknown
+	}
+	return c
+}
+
+// Supported reports whether the capability is explicitly supported. Unknown
+// is not supported: an unverified capability never satisfies a requirement.
 func (c Capability) Supported() bool { return c == CapabilitySupported }
 
-// Capabilities are what a model was verified to support. Each field is
-// tri-state and defaults to CapabilityUnknown, so a model that never claimed a
-// capability is not treated as supporting it.
+// Unsupported reports whether the capability is explicitly unsupported.
+func (c Capability) Unsupported() bool { return c == CapabilityUnsupported }
+
+// Capabilities are what the upstream model was verified to support. Each
+// field is tri-state and defaults to CapabilityUnknown, so a model that never
+// claimed a capability is not treated as supporting it.
+//
+// They are a property of one model, never of the provider that serves it: a
+// model of a provider that supports streaming does not stream because the
+// provider does. They are also a property of the upstream, not of the
+// gateway: an adapter that emulates a transport does not make the upstream
+// support it, so the gateway's own capabilities live in GatewayCapabilities
+// and are read apart from these.
 type Capabilities struct {
 	Streaming        Capability
 	ToolCalling      Capability

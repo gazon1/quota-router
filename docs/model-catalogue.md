@@ -182,6 +182,42 @@ cfg.Candidates(config.Requirements{
 })
 ```
 
+## The entitlement of the account
+
+The catalogue says which model the operator wants to route to. It does not
+say whether the *account* of the provider may use that model: that is a fact
+about the account, and it is declared apart (issue #232).
+
+```yaml
+providers:
+  minimax:
+    entitlement:
+      MiniMax-M2.7: granted
+      MiniMax-M2.1: denied
+```
+
+The key is the upstream model id, so the same upstream model reached through
+two aliases is judged once. The value is `granted`, `denied` or `unknown`.
+
+| Entitlement | Meaning | Effect on the routing |
+|---|---|---|
+| `granted` | the account may use the model | none: the model is a candidate |
+| `denied` | the account may not use the model | the model is not a candidate |
+| `unknown` (declared) | nobody established it | the model is not a candidate: an unknown entitlement is not a permission |
+| `unknown` (a model nobody declared) | nobody declared it | none: the model keeps its place, as in the catalogues that predate the entitlement |
+
+The unknown state is the honest one and it is never a positive authorization
+signal: an entitlement that could not be established is not a permission, so
+an operator who writes `unknown` explicitly keeps the model out of the
+routing candidates. A model nobody declared keeps its place instead, because
+the absence of the field is not a statement about the account: a deployment
+that declares no entitlement at all keeps the behaviour it had before the
+entitlement existed.
+
+The discovery never writes the entitlement and never infers it from a model
+listing: a listing says that a model was seen, not that the account may use
+it. See [model-discovery.md](./model-discovery.md).
+
 ## Verification against LiteLLM
 
 Startup checks every configured id against the model list the proxy itself serves

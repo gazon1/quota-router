@@ -532,6 +532,21 @@ func TestPollingTargetsSkipsDisabledProviders(t *testing.T) {
 	assert.Equal(t, "commandcode", targets[0].Name)
 }
 
+// A provider that declares no quota API is never read for quota: the
+// declaration contradicts the adapter, and the contradiction is a startup
+// error.
+func TestPollingTargetsRefusesAProviderThatDeclaresNoQuotaAPI(t *testing.T) {
+	_, err := pollingTargets(config.Config{Providers: map[string]config.Provider{
+		"minimax": {
+			BaseURL:      "https://www.minimax.io/v1",
+			APIKey:       "sk-cp-test",
+			Capabilities: config.ProviderCapabilities{QuotaAPI: config.CapabilityUnsupported},
+		},
+	}})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "providers.minimax.capabilities.quota_api is unsupported")
+}
+
 // pollState reads the poll bookkeeping through its own connection, so the test
 // sees what was persisted rather than what the controller held.
 func pollState(path, provider string) (attempt, success time.Time, err error) {

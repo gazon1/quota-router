@@ -57,6 +57,14 @@ providers:
       enabled: true
       path: /v1/models
       auth: bearer
+    # What the provider itself documents. The two capabilities are
+    # independent, and they are descriptive metadata: they are not operator
+    # enablement, not entitlement, not quota and not routing authorization.
+    capabilities:
+      # MiniMax serves the model listing above.
+      model_discovery: supported
+      # The Token Plan quota is read from base_url.
+      quota_api: supported
     gateway:
       # MiniMax serves an OpenAI-compatible surface for the chat
       # completions and the model listing, and it documents no Responses
@@ -86,6 +94,12 @@ providers:
       enabled: true
       path: /v1/models
       auth: bearer
+    # CommandCode serves the model listing above and documents no
+    # subscription quota API: the quota of the provider stays UNKNOWN and
+    # the deployment opts into it explicitly below.
+    capabilities:
+      model_discovery: supported
+      quota_api: unsupported
     gateway:
       # The family the gateway speaks to the provider.
       base_provider_type: openai

@@ -219,7 +219,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: shellcheck
         # The version is pinned: a linter that changes with the day is not a
-        # proof. A finding fails the job.
+        # proof. A finding fails the job. The scripts of the deployment
+        # (issue #229) are checked here as well: they are the tools of the
+        # operator, and a defect of one is found by the next person who runs
+        # it by hand.
         run: |
           set -eu
           version=v0.10.0
@@ -228,7 +231,10 @@ jobs:
           /tmp/shellcheck-$version/shellcheck \
             deploy/bifrost-spike/*.sh \
             deploy/bifrost-bench/*.sh \
-            deploy/bifrost-rollout/*.sh
+            deploy/bifrost-rollout/*.sh \
+            deploy/backup-deployment.sh \
+            deploy/restore-deployment.sh \
+            deploy/rehearse-deployment-restore.sh
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -238,6 +244,23 @@ jobs:
         # and a deployment that Compose itself would refuse fails the job
         # instead of the terminal of the operator.
         run: go test ./deploy/ -count=1 -run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'
+
+  deployment-backup:
+    # The backup and the restore of the whole deployment (issue #229) are
+    # procedures of shell scripts and containers: the unit tests of the Go
+    # half cannot prove that the scripts of the operator move the two stores
+    # of the deployment in and out of one archive. The rehearsal runs the
+    # procedure against a deployment of its own, with deterministic data, and
+    # is the release rehearsal of the procedure: the same script is run
+    # before a release.
+    # The rehearsal builds the controller image and pulls the pinned image of
+    # the gateway, so the job needs more time than the one of the unit tests.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The rehearsal of the backup and the restore of the deployment
+        run: sh deploy/rehearse-deployment-restore.sh
 
   codex-router-hook:
     # The Codex Router hook (issue #179) is a public extension point of the

@@ -55,6 +55,96 @@ func TestTheLastGoodDiscoverySurvivesARestart(t *testing.T) {
 // A refresh is one transaction: the state and the models either both land or
 // neither does. A write that fails halfway leaves the last good result
 // alone.
+// A model the provider no longer lists is marked absent and stays in the
+// observed catalogue until the grace passes: one listing that lost a model
+// does not delete its history.
+func TestADisappearedModelWaitsForTheGrace(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at},
+		Entries:     []DiscoveryEntry{{Provider: "p", ModelID: "a", FirstSeenAt: at, LastSeenAt: at}},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+
+	// The provider stops listing the model. The record stays, marked absent.
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at.Add(time.Hour)},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+	entries, err := s.DiscoveryEntries(ctx)
+	require.NoError(t, err)
+	require.Len(t, entries["p"], 1, "the model stays in the observed catalogue during the grace")
+	require.NotNil(t, entries["p"][0].AbsentSince)
+	assert.True(t, at.Add(time.Hour).Equal(*entries["p"][0].AbsentSince))
+
+	// The grace passes: the model leaves the observed catalogue.
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at.Add(48 * time.Hour)},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+	entries, err = s.DiscoveryEntries(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, entries["p"], "the model leaves the observed catalogue when the grace passes")
+}
+
+// A model the provider lists again is not absent any more: the absence is
+// the fact of an observation and it is withdrawn by a later one.
+func TestAModelThatComesBackIsNotAbsent(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at},
+		Entries:     []DiscoveryEntry{{Provider: "p", ModelID: "a", FirstSeenAt: at, LastSeenAt: at}},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at.Add(time.Hour)},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at.Add(2 * time.Hour)},
+		Entries:     []DiscoveryEntry{{Provider: "p", ModelID: "a", FirstSeenAt: at, LastSeenAt: at.Add(2 * time.Hour)}},
+		Established: true,
+		Grace:       24 * time.Hour,
+	}))
+	entries, err := s.DiscoveryEntries(ctx)
+	require.NoError(t, err)
+	require.Len(t, entries["p"], 1)
+	assert.Nil(t, entries["p"][0].AbsentSince, "a model the provider lists again is not absent")
+}
+
+// A refresh without a grace removes the model at once: the grace is a
+// policy of the deployment, and a deployment that sets none keeps the
+// behaviour it had.
+func TestARefreshWithoutAGraceRemovesTheModelAtOnce(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at},
+		Entries:     []DiscoveryEntry{{Provider: "p", ModelID: "a", FirstSeenAt: at, LastSeenAt: at}},
+		Established: true,
+	}))
+	require.NoError(t, s.SaveDiscovery(ctx, DiscoveryRefresh{
+		State:       DiscoveryState{Provider: "p", State: "ok", LastAttemptAt: at.Add(time.Hour)},
+		Established: true,
+	}))
+	entries, err := s.DiscoveryEntries(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, entries["p"], "without a grace the model leaves the observed catalogue at once")
+}
+
 func TestAFailedRefreshCommitsNothing(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openMigrated(t)

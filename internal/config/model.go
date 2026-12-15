@@ -71,9 +71,9 @@ func (m Model) runtime() settings.Model {
 		Enabled:      m.Enabled,
 		ContextLimit: m.ContextLimit,
 		Capabilities: settings.Capabilities{
-			Streaming:        m.Capabilities.Streaming,
-			ToolCalling:      m.Capabilities.ToolCalling,
-			StructuredOutput: m.Capabilities.StructuredOutput,
+			Streaming:        settings.NormalizeCapability(m.Capabilities.Streaming),
+			ToolCalling:      settings.NormalizeCapability(m.Capabilities.ToolCalling),
+			StructuredOutput: settings.NormalizeCapability(m.Capabilities.StructuredOutput),
 		},
 		Tasks: m.Tasks,
 	}

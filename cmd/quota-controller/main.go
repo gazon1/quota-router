@@ -45,6 +45,8 @@ func main() {
 			os.Exit(performanceReport(os.Args[2:], os.Stdout, os.Stderr, time.Now().UTC()))
 		case "backup", "verify-backup":
 			os.Exit(backupCmd(os.Args[1:], os.Stdout, os.Stderr))
+		case "backup-deployment", "verify-deployment-backup", "restore-deployment":
+			os.Exit(deploymentCmd(os.Args[1:], os.Stdout, os.Stderr))
 		case "-h", "--help", "help":
 			fmt.Fprint(os.Stdout, helpText())
 			os.Exit(0)
@@ -241,6 +243,15 @@ func pollingTargets(cfg config.Config) ([]poll.Target, error) {
 		}
 		switch name {
 		case minimax.Provider:
+			// A provider that declares no quota API is never read for
+			// quota. The declaration is the operator's own statement about
+			// the provider, and an adapter that reads a quota surface
+			// anyway contradicts it. The check is a startup error: a
+			// contradiction is a configuration fault, not a runtime
+			// condition.
+			if p.DeclaredQuotaAPI() == config.CapabilityUnsupported {
+				return nil, fmt.Errorf("providers.%s.capabilities.quota_api is unsupported but the controller reads the quota of this provider", name)
+			}
 			if p.APIKey == "" {
 				return nil, fmt.Errorf("providers.%s.api_key is not set", name)
 			}
@@ -560,9 +571,10 @@ func startDiscovery(ctx context.Context, cfg config.Config, log *slog.Logger, st
 		return nil, func() {}
 	}
 	service := discovery.NewService(st, log, cfg.Catalogue(), discovery.Options{
-		Interval:   cfg.ModelDiscovery.Interval,
-		Attempts:   cfg.ModelDiscovery.Attempts,
-		StaleAfter: cfg.ModelDiscovery.StaleAfter,
+		Interval:     cfg.ModelDiscovery.Interval,
+		Attempts:     cfg.ModelDiscovery.Attempts,
+		StaleAfter:   cfg.ModelDiscovery.StaleAfter,
+		MissingGrace: cfg.ModelDiscovery.MissingGrace,
 	}, targets)
 	// The listing of the last good refresh is on disk, so it is published
 	// before the first refresh of this run answers: a restart does not start

@@ -22,6 +22,7 @@ type ModelDiscoveryEntry struct {
 	ModelID     string
 	FirstSeenAt string
 	LastSeenAt  string
+	AbsentSince *string
 }
 
 type ModelDiscoveryState struct {

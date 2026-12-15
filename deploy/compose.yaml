@@ -30,7 +30,12 @@ services:
     # published at all (docs/metrics.md). A container service name does not
     # resolve on the host, so this mapping is the host access path.
     ports:
-      - "127.0.0.1:8080:8080"
+      # The published port of the routing API. The deployment publishes
+      # 127.0.0.1:8080, and the value can be changed for a rehearsal that
+      # runs beside a running deployment: an empty value asks the daemon for
+      # a free port, so the rehearsal never takes the port of the
+      # deployment it rehearses.
+      - "127.0.0.1:${QUOTA_ROUTER_CONTROLLER_PORT-8080}:8080"
     # The controller writes quota snapshots, usage and health to SQLite, so its
     # database must survive a container restart. A named volume, not a bind mount:
     # Compose owns the path and the file stays owned by the container user.

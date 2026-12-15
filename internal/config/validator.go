@@ -35,6 +35,7 @@ func newValidator() *validator.Validate {
 	mustRegisterValidation(v, "http_url", validateHTTPURL)
 	mustRegisterValidation(v, "sqlite_path", validateSQLitePath)
 	mustRegisterValidation(v, "model_id", validateModelID)
+	mustRegisterValidation(v, "model_name", validateModelName)
 	mustRegisterValidation(v, "alias_name", validatePlainName)
 	mustRegisterValidation(v, "provider_id", validateProviderID)
 	mustRegisterValidation(v, "iana_timezone", validateIANATimezone)
@@ -84,6 +85,14 @@ func validateModelID(fl validator.FieldLevel) bool {
 	m := fl.Field().String()
 	provider, name, found := strings.Cut(m, "/")
 	return found && provider != "" && name != ""
+}
+
+// validateModelName checks an upstream model id: the part of a canonical
+// model name that follows the provider. It may hold slashes (a provider
+// names its models in namespaces), but not whitespace and not nothing.
+func validateModelName(fl validator.FieldLevel) bool {
+	name := fl.Field().String()
+	return name != "" && !strings.ContainsAny(name, " \t")
 }
 
 // validatePlainName checks a name that is a single word: an alias and a
