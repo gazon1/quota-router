@@ -101,8 +101,11 @@ class Proof:
         self.gateway = ""
         self.stub_url = ""
         self.stub_port = 0
+        self.network_attempted = False
         self.network_started = False
+        self.stub_attempted = False
         self.stub_started = False
+        self.gateway_attempted = False
         self.gateway_started = False
         self.cleaned = False
         self.http: Optional[httpx.AsyncClient] = None
@@ -123,24 +126,96 @@ class Proof:
         return bool(ok)
 
     async def cleanup(self) -> None:
+        """Remove the resources of this run and report the result.
+
+        Cleanup is a check of the proof, not a best-effort side effect. A
+        resource is attempted as soon as Docker is asked to create it: a
+        failed or timed-out create command may still have left the resource
+        behind. The absence of a resource is not an error, and a Docker
+        command whose result cannot be confirmed is.
+        """
         if self.cleaned:
             return
         self.cleaned = True
-        errors = []
-        for name, started in ((self.container, self.gateway_started),
-                              (self.stub_container, self.stub_started)):
-            if not started:
-                continue
-            result = await docker.run(["docker", "rm", "-f", name], timeout=120)
-            if not result.ok:
-                errors.append("%s: %s" % (name, result.output[:120]))
-        if self.network_started:
-            result = await docker.run(["docker", "network", "rm", self.network], timeout=120)
-            if not result.ok:
-                errors.append("network: %s" % result.output[:120])
-        shutil.rmtree(self.work, ignore_errors=True)
-        if errors:
-            self.check("conformance: the run leaves nothing behind", False, "; ".join(errors))
+        errors: List[str] = []
+
+        async def remove_container(name: str) -> None:
+            removed = None
+            try:
+                removed = await docker.run(["docker", "rm", "-f", name], timeout=120)
+            except Exception as error:  # noqa: BLE001 - the cleanup reports the failure
+                errors.append("%s: removal failed: %s" % (name, error))
+            if removed is not None and not removed.ok:
+                if "no such container" not in removed.output.lower():
+                    errors.append("%s: removal failed: %s"
+                                  % (name, removed.output[:120] or "no output"))
+            try:
+                inventory = await docker.run([
+                    "docker", "ps", "-a",
+                    "--filter", "name=^/%s$" % name,
+                    "--format", "{{.Names}}",
+                ], timeout=60)
+            except Exception as error:  # noqa: BLE001 - the cleanup reports the failure
+                errors.append("%s: cleanup could not be confirmed: %s" % (name, error))
+                return
+            if not inventory.ok:
+                detail = inventory.output[:120] or "no output"
+                errors.append("%s: cleanup could not be confirmed: %s" % (name, detail))
+                return
+            present = {line.strip() for line in inventory.stdout.splitlines() if line.strip()}
+            if name in present:
+                errors.append("%s: still present" % name)
+
+        async def remove_network(name: str) -> None:
+            removed = None
+            try:
+                removed = await docker.run(["docker", "network", "rm", name], timeout=120)
+            except Exception as error:  # noqa: BLE001 - the cleanup reports the failure
+                errors.append("network: removal failed: %s" % error)
+            if removed is not None and not removed.ok:
+                output = removed.output.lower()
+                gone = "no such network" in output or ("network " in output and "not found" in output)
+                if not gone:
+                    errors.append("network: removal failed: %s"
+                                  % (removed.output[:120] or "no output"))
+            try:
+                inventory = await docker.run([
+                    "docker", "network", "ls",
+                    "--filter", "name=^%s$" % name,
+                    "--format", "{{.Names}}",
+                ], timeout=60)
+            except Exception as error:  # noqa: BLE001 - the cleanup reports the failure
+                errors.append("network: cleanup could not be confirmed: %s" % error)
+                return
+            if not inventory.ok:
+                detail = inventory.output[:120] or "no output"
+                errors.append("network: cleanup could not be confirmed: %s" % detail)
+                return
+            present = {line.strip() for line in inventory.stdout.splitlines() if line.strip()}
+            if name in present:
+                errors.append("network: still present")
+
+        try:
+            for name, attempted, started in (
+                    (self.container, self.gateway_attempted, self.gateway_started),
+                    (self.stub_container, self.stub_attempted, self.stub_started)):
+                if attempted or started:
+                    await remove_container(name)
+            if self.network_attempted or self.network_started:
+                await remove_network(self.network)
+            try:
+                shutil.rmtree(self.work)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append("work directory: %s" % error)
+            if os.path.exists(self.work):
+                errors.append("the work directory is still present")
+        except Exception as error:  # noqa: BLE001 - the cleanup never masks the proof
+            errors.append("cleanup failed: %s" % error)
+        finally:
+            self.check("conformance: the run leaves nothing behind", not errors,
+                       "; ".join(errors) if errors else "all resources of the run are gone")
 
     async def published_port(self, container: str, container_port: int) -> int:
         """The loopback port Docker assigned to a published container port."""
@@ -344,12 +419,14 @@ class Proof:
         # the catalogue.
         env += ["-e", "STUB_INSTANCES=%s" % ",".join(instance["path"]
                                                         for instance in self.instances)]
+        self.network_attempted = True
         network = await docker.run(["docker", "network", "create", self.network], timeout=60)
         if not network.ok:
             self.check("double: the network starts", False, network.output[:200])
             return False
         self.network_started = True
 
+        self.stub_attempted = True
         stub = await docker.run([
             "docker", "run", "-d", "--name", self.stub_container,
             "--network", self.network, "--network-alias", "stub",
@@ -371,6 +448,7 @@ class Proof:
             return False
 
         os.chmod(self.work, 0o777)
+        self.gateway_attempted = True
         started = await docker.run([
             "docker", "run", "-d", "--name", self.container,
             "--network", self.network,
@@ -891,7 +969,7 @@ async def run(proof: Proof) -> bool:
     finally:
         with anyio.CancelScope(shield=True):
             await proof.cleanup()
-        await proof.http.aclose()
+            await proof.http.aclose()
     return all(check["ok"] for check in proof.checks)
 
 

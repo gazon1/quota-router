@@ -100,6 +100,7 @@ async def test_a_run_that_ends_and_a_cleanup_that_ends_passes(conformance, tmp_p
     report = proof.write_report()
     assert report["status"] == "passed"
     assert report["failed"] == []
+    assert report["summary"]["checks"]["conformance: the run leaves nothing behind"] is True
 
 
 def test_the_exit_code_of_a_failed_run_is_not_zero(conformance, tmp_path, monkeypatch):

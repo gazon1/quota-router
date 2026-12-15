@@ -43,6 +43,7 @@
     "config: every provider instance serves a model": true,
     "config: every provider/model combination is named once": true,
     "config: the catalogue has more than one provider instance": true,
+    "conformance: the run leaves nothing behind": true,
     "gateway: the health check answers": true,
     "minimax-account-a/MiniMax-M2.7: the answer of the stream arrives event by event": true,
     "minimax-account-a/MiniMax-M2.7: the attempt has one admission": true,

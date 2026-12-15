@@ -25,7 +25,12 @@ def managed_path():
 class FakeDockerResult:
     def __init__(self, ok):
         self.ok = ok
-        self.output = "" if ok else "docker failed"
+        self.stdout = ""
+        self.stderr = "" if ok else "docker failed"
+
+    @property
+    def output(self):
+        return (self.stdout or self.stderr or "").strip()
 
 
 class FakeDockerRunner:
@@ -197,7 +202,10 @@ async def test_cleanup_is_not_repeated(managed_path):
     assert process.terminated is True
     assert process.killed is False
     assert process.wait_timeouts == [15]
-    assert len(proof.checks) == 1
+    assert len(proof.checks) == 2
+    checks = checks_by_name(proof)
+    assert checks[PROCESS_CHECK]["ok"] is True
+    assert checks[LEFT_BEHIND_CHECK]["ok"] is True
 
 
 @pytest.mark.anyio

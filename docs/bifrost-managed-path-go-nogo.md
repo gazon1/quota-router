@@ -13,8 +13,8 @@ from this repository at all:
 
 | | Verdict | Why |
 |---|---|---|
-| The managed path (hook → Go decision → gateway → provider) | **PASS** | 46 deterministic checks, in CI, against the image of the run and the published digest. The publish job proved the pinned digest and the deployment pin records it. |
-| The per-provider conformance of the catalogue | **PASS** | 82 deterministic checks, in CI: one set per provider/model combination, one set per provider instance, and the checks of the run itself. |
+| The managed path (hook → Go decision → gateway → provider) | **PASS** | 47 deterministic checks, in CI, against the image of the run and the published digest. The publish job proved the pinned digest and the deployment pin records it. |
+| The per-provider conformance of the catalogue | **PASS** | 83 deterministic checks, in CI: one set per provider/model combination, one set per provider instance, and the checks of the run itself. |
 | The released upstream Codex Router hook (#186) | **BLOCKED** | No release carries the hook: it is not on the `main` branch of the router and not in any of its tags. The hook of this repository is the reference implementation, not a release. |
 | The exact published Bifrost image | **PASS** | The pinned digest `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` carries the current plugin (`provider_instances`) and the publish job proved the conformance and managed path against that digest. |
 | A live provider run | **NOT RUN** | It needs a credential of the account and spends the quota of the account. A run blocked by the capacity of a free tier is **BLOCKED**, never a PASS. |
@@ -87,7 +87,7 @@ The conformance proof of the catalogue is the second half of the evidence of
 the managed path: it proves that the gateway dispatches to the deployment the
 decision names, with the model and the credential of the catalogue, and that
 the decisions it refuses never reach a provider. The run of this repository
-is 82 checks: one set per provider/model combination (the dispatch, the
+is 83 checks: one set per provider/model combination (the dispatch, the
 upstream path, the upstream model, the credential, the absence of a fallback,
 the stream and its terminal event, the tool call, the request the provider
 does not serve, and the per-attempt call, admission, usage and identity
@@ -96,8 +96,8 @@ that produces no usage event, the missing, the foreign, the consumed, the
 expired and the malformed decision, the caller without the virtual key, and
 the credential of another instance), and the checks of the run itself (the
 configuration of the run, the identity of the upstream of every instance, the
-unknown instance, the health check of the gateway and the redaction of the
-report).
+unknown instance, the health check of the gateway, the cleanup of the run and
+the redaction of the report).
 
 The report of the run is compared with the committed fixture
 [docs/fixtures/bifrost/managed-path-summary.json](./fixtures/bifrost/managed-path-summary.json).
