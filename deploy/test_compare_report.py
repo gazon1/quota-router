@@ -14,9 +14,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMPARE = os.path.join(REPO, "deploy", "bifrost-spike", "compare-report.py")
+FIXTURES = os.path.join(REPO, "docs", "fixtures", "bifrost")
 
 REPORT = {
     "status": "passed",
@@ -411,19 +413,147 @@ class TheTemporaryFileTest(unittest.TestCase):
 
     def test_the_temporary_file_is_removed_when_the_replace_fails(self):
         module = self.the_module()
+        original = module.os.replace
 
         def fail(temporary, path):
             raise OSError(28, "No space left on device")
 
-        module.os.replace = fail
-        with self.assertRaises(OSError):
-            module.write_fixture(self.fixture_path, FIXTURE)
+        # The patch is scoped: the module holds the os of the interpreter,
+        # so a patch that is not undone would leave the os.replace of every
+        # test that follows broken.
+        with mock.patch.object(module.os, "replace", fail):
+            with self.assertRaises(OSError):
+                module.write_fixture(self.fixture_path, FIXTURE)
+        self.assertIs(module.os.replace, original)
         self.assertEqual(
             sorted(os.listdir(self.directory.name)),
             ["fixture.json"],
         )
         with open(self.fixture_path, "rb") as handle:
             self.assertEqual(handle.read(), self.before)
+
+    def test_the_replace_of_the_process_is_restored_after_the_test(self):
+        # The state of the interpreter is the state of every test that runs
+        # after this one, so the test that breaks the os of the process has
+        # to give it back.
+        original = os.replace
+        module = self.the_module()
+
+        def fail(temporary, path):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(module.os, "replace", fail):
+            with self.assertRaises(OSError):
+                module.write_fixture(self.fixture_path, FIXTURE)
+        self.assertIs(os.replace, original)
+
+
+class TheFailedCheckTest(unittest.TestCase):
+    """A fixture describes a proof that passed, so every check of it is true."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.report_path = os.path.join(self.directory.name, "report.json")
+        self.fixture_path = os.path.join(self.directory.name, "fixture.json")
+        self.write(self.fixture_path, FIXTURE)
+        with open(self.fixture_path, "rb") as handle:
+            self.before = handle.read()
+
+    def write(self, path, document):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+
+    def run_tool(self, *arguments):
+        return subprocess.run(
+            [sys.executable, COMPARE] + list(arguments),
+            capture_output=True,
+            text=True,
+        )
+
+    def report_with(self, checks):
+        document = json.loads(json.dumps(REPORT))
+        document["summary"]["checks"] = checks
+        self.write(self.report_path, document)
+        return document
+
+    def fixture_bytes(self):
+        with open(self.fixture_path, "rb") as handle:
+            return handle.read()
+
+    def test_a_write_refuses_a_report_with_a_failed_check(self):
+        self.report_with({"the gateway answers": False,
+                          "the request without a key is refused": True})
+        run = self.run_tool("--write", self.report_path, self.fixture_path)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("did not pass", run.stderr)
+        self.assertIn("the gateway answers", run.stderr)
+
+    def test_a_refused_write_leaves_the_fixture_as_it_was(self):
+        self.report_with({"the gateway answers": False,
+                          "the request without a key is refused": True})
+        run = self.run_tool("--write", self.report_path, self.fixture_path)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(self.fixture_bytes(), self.before)
+
+    def test_a_refused_write_leaves_no_temporary_file(self):
+        self.report_with({"the gateway answers": False,
+                          "the request without a key is refused": True})
+        run = self.run_tool("--write", self.report_path, self.fixture_path)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(
+            sorted(os.listdir(self.directory.name)),
+            ["fixture.json", "report.json"],
+        )
+
+    def test_the_comparison_refuses_a_report_and_a_fixture_with_a_failed_check(self):
+        # The report and the fixture hold the same failed check: the
+        # comparison has nothing to complain about, and the check that did
+        # not pass is the reason the run failed.
+        failed = {"the gateway answers": False,
+                  "the request without a key is refused": True}
+        self.report_with(failed)
+        self.write(self.fixture_path, {"checks": failed, "status": "passed"})
+        run = self.run_tool(self.report_path, self.fixture_path)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("did not pass", run.stderr)
+        self.assertIn("the gateway answers", run.stderr)
+
+    def test_the_failed_checks_are_named_one_by_one(self):
+        failed = {"the gateway answers": False,
+                  "the request without a key is refused": False}
+        self.report_with(failed)
+        run = self.run_tool("--write", self.report_path, self.fixture_path)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("the gateway answers", run.stderr)
+        self.assertIn("the request without a key is refused", run.stderr)
+
+    def test_the_committed_fixtures_hold_no_failed_check(self):
+        # The contract of a proof is a proof that passed: every check of the
+        # committed fixtures is true, and the comparison of a report that
+        # holds them passes.
+        for name in ("e2e-image-summary.json", "cancellation-summary.json",
+                     "overlay-summary.json"):
+            with self.subTest(fixture=name):
+                path = os.path.join(FIXTURES, name)
+                with open(path, encoding="utf-8") as handle:
+                    fixture = json.load(handle)
+                checks = fixture["checks"]
+                self.assertTrue(checks)
+                self.assertEqual(
+                    [check for check, verdict in checks.items() if verdict is not True],
+                    [],
+                    "a committed fixture holds a check that did not pass",
+                )
+                report = {"status": "passed",
+                          "summary": {"status": fixture["status"],
+                                       "checks": checks}}
+                if "verdict" in fixture:
+                    report["summary"]["verdict"] = fixture["verdict"]
+                self.write(self.report_path, report)
+                self.write(self.fixture_path, fixture)
+                run = self.run_tool(self.report_path, self.fixture_path)
+                self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

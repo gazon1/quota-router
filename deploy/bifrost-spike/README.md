@@ -26,7 +26,7 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `test_freshness.py` | The tests of the freshness of the spool and of the cleanup of the proofs |
 | `permission-answer.py` | Reads the answer of the permission probe, and nothing else |
 | `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
-| `compare-report.py` | The comparison of the report of a proof with the committed fixture, and the two commands that show and write the difference. The write is atomic, and it refuses a report that is not a passed proof or a fixture that is the report itself |
+| `compare-report.py` | The comparison of the report of a proof with the committed fixture, and the two commands that show and write the difference. The write is atomic, and it refuses a report that is not a passed proof, a report with a check that did not pass, or a fixture that is the report itself |
 | `check-reproducible.sh` | Two builds of one commit produce the same digest |
 | `checkout-upstream.sh` | The checkout of the pinned upstream source of the image |
 | `publish-gate.sh` | May this run publish? Only a merge into `main` publishes |

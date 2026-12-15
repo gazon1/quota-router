@@ -30,6 +30,12 @@ whose summary holds the contract of a fixture can be written, the fixture is
 replaced in one step (a write that fails leaves the old fixture as it was),
 and the report is never written over itself.
 
+The fixture describes a proof that passed, so every check of it is true. A
+report with a check that did not pass is refused by the write, and the
+comparison refuses it too: a fixture and a report that hold the same failed
+check are not a proof of anything, and a fixture that holds it is a contract
+of a failure.
+
 Usage:
   compare-report.py <report.json> <fixture.json>
   compare-report.py --diff <report.json> <fixture.json>
@@ -78,6 +84,18 @@ def summary_of(document):
     return summary
 
 
+def failed_checks(checks):
+    """The names of the checks that did not pass.
+
+    The names are sorted, so the message that names them is the same every
+    time, and only a verdict that is the boolean false counts: a verdict that
+    is not a boolean at all is a shape the summary check refuses.
+    """
+    if not isinstance(checks, dict):
+        return []
+    return sorted(name for name, verdict in checks.items() if verdict is False)
+
+
 def check_summary(summary):
     """The summary is the contract of a fixture: check it before it is used.
 
@@ -109,6 +127,15 @@ def check_summary(summary):
             raise ValueError(
                 "the verdict of the check %r is not a boolean: %r" % (name, verdict)
             )
+    failed = failed_checks(checks)
+    if failed:
+        # The fixture is the contract of a proof that passed: a check that
+        # did not pass describes a failure, and a failure written as a
+        # contract turns the proof of a run into the promise of the next
+        # one.
+        raise ValueError(
+            "the checks of the summary did not pass: %s" % ", ".join(failed)
+        )
     if not isinstance(summary["status"], str):
         raise ValueError("the status of the summary is not a string: %r" % (summary["status"],))
     if "verdict" in summary and not isinstance(summary["verdict"], str):
@@ -316,6 +343,20 @@ def main():
             print("the report does not match the fixture: " + problem, file=sys.stderr)
         print("run 'python %s --diff %s %s' to see the difference"
               % (sys.argv[0], report_path, fixture_path), file=sys.stderr)
+        return 1
+    # The report and the fixture hold the same verdicts, so the comparison
+    # says nothing: the check that did not pass is the reason the run
+    # failed, and a fixture that holds it is a contract of a failure. The
+    # comparison refuses it instead of accepting it twice.
+    failed = failed_checks(checks)
+    failed_fixture = failed_checks(expected)
+    if failed or failed_fixture:
+        for name in failed:
+            print("the report does not match the fixture: the check did not pass: %s"
+                  % name, file=sys.stderr)
+        for name in failed_fixture:
+            print("the report does not match the fixture: the fixture holds a check "
+                  "that did not pass: %s" % name, file=sys.stderr)
         return 1
     print("the report %s matches the fixture %s: %d checks"
           % (report_path, fixture_path, len(checks)))

@@ -325,6 +325,12 @@ cannot become a change of the repository:
   fixture can be written - the checks are a mapping of a name to a boolean
   verdict, the status says the proof passed, and the verdict is the name of
   the gate;
+* every check of the summary has to be true. A fixture describes a proof
+  that passed, so a check that did not pass is a failure, and a failure
+  written as a contract is a promise of the next run that the proof will
+  fail. The write refuses such a report and names the check that did not
+  pass, and the comparison refuses it too: a fixture and a report that hold
+  the same failed check are not a proof of anything;
 * the fixture is replaced in one step, so a write that fails leaves the old
   fixture as it was: a fixture is never half written;
 * the report is never written over itself, not by its own name and not
