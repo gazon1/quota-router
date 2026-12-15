@@ -371,8 +371,8 @@ def compare_code(compare, tmp_path, checks, fixture_checks):
     report = tmp_path / "report.json"
     fixture = tmp_path / "fixture.json"
     report.write_text(json.dumps({"status": "passed",
-                                   "summary": {"checks": checks}}))
-    fixture.write_text(json.dumps({"checks": fixture_checks}))
+                                   "summary": {"status": "passed", "checks": checks}}))
+    fixture.write_text(json.dumps({"status": "passed", "checks": fixture_checks}))
     old = sys.argv
     sys.argv = ["compare-report.py", str(report), str(fixture)]
     try:
