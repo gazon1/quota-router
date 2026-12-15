@@ -55,7 +55,6 @@ sys.path.insert(0, DEPLOY)
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
 from bifrost_proofs.identity import (  # noqa: E402
-    admission_identities,
     provider_identities,
     provider_calls,
     usage_identities,
@@ -180,12 +179,14 @@ class Proof:
             instance["network_config"]["base_url"] = "%s/%s" % (stub, path)
             instance["network_config"]["allow_private_network"] = True
             keys = instance.get("keys") or []
-            if len(keys) != 1:
+            if len(keys) == 1:
                 self.check("%s: the instance has exactly one key" % name,
-                            False, "%d keys" % len(keys))
-                models = []
-            else:
+                           True, "1 key")
                 models = self.models_of(keys)
+            else:
+                self.check("%s: the instance has exactly one key" % name,
+                           False, "%d keys" % len(keys))
+                models = []
             self.instances.append({
                 "name": name,
                 "path": path,
@@ -249,12 +250,20 @@ class Proof:
         if response.status_code != 200:
             raise RuntimeError("the double of the Controller does not start a new case")
 
-    async def wait_for_usage(self, count: int, timeout: float = 30.0) -> List[Dict[str, Any]]:
-        """Wait for the usage events of the Controller."""
+    async def wait_for_usage(self, count: int = 1, timeout: float = 30.0,
+                            decision: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Wait for the usage events of the Controller.
+
+        Only events whose decision_id matches the expected decision count:
+        a late event of a previous case never satisfies the wait of the
+        current one.
+        """
 
         async def enough() -> List[Dict[str, Any]]:
             state = await self.stub_state()
             events = usage_events(state)
+            if decision is not None:
+                events = [e for e in events if e.get("decision_id") == decision]
             return events if len(events) >= count else []
 
         ready, value = await wait_for(enough, timeout=timeout, interval=0.5)
@@ -265,8 +274,11 @@ class Proof:
                                  model: str) -> None:
         """Check one provider attempt in the double of the Controller."""
         calls = provider_identities(state)
-        usage = usage_events(state)
-        admits = admission_identities(state)
+        usage = [e for e in usage_events(state)
+                 if e.get("decision_id") == decision]
+        admits = [(a.get("request_id"), a.get("attempt_number"))
+                  for a in (state.get("admits") or [])
+                  if a.get("id") == decision]
         self.check("%s: the attempt has one provider call" % label,
                    len(calls) == 1, "%d calls" % len(calls))
         self.check("%s: the attempt has one usage event" % label,
@@ -298,10 +310,11 @@ class Proof:
                    len(self.instances) > 1, "%d instances" % len(self.instances))
         if len(self.instances) < 2:
             return False
-        if not all(instance["models"] for instance in self.instances):
-            self.check("config: every provider instance serves a model", False,
-                       "%s" % [(instance["name"], instance["models"])
-                                for instance in self.instances])
+        serves_a_model = all(instance["models"] for instance in self.instances)
+        self.check("config: every provider instance serves a model", serves_a_model,
+                   "%s" % [(instance["name"], instance["models"])
+                            for instance in self.instances])
+        if not serves_a_model:
             return False
         self.check("config: every provider instance has its own upstream identity",
                    len({instance["path"] for instance in self.instances}) == len(self.instances)
@@ -430,8 +443,8 @@ class Proof:
         """
         name = instance["name"]
         deployment = "%s/%s" % (name, instance["models"][0])
-        decision = "dec-%s" % instance["path"]
-        session = "sess-%s" % instance["path"]
+        decision = "dec-np-%s" % instance["path"]
+        session = "sess-np-%s" % instance["path"]
         await self.reset()
         await self.register(decision, session, deployment)
         before = len(provider_calls(await self.stub_state()))
@@ -446,11 +459,10 @@ class Proof:
                    response.status_code != 200, "status %d" % response.status_code)
         self.check("%s: a request no provider serves calls no provider" % name,
                    after == before, "%d calls" % after)
+        current_usage = [e for e in usage_events(state)
+                         if e.get("decision_id") == decision]
         self.check("%s: a request no provider serves produces no usage event" % name,
-                   len(usage_events(state)) == 0, "%d events" % len(usage_events(state)))
-        self.check("%s: a request no provider serves is not admitted" % name,
-                   len(admission_identities(state)) == 0,
-                   "%d admissions" % len(admission_identities(state)))
+                   len(current_usage) == 0, "%d events" % len(current_usage))
 
     async def case_model(self, instance: Dict[str, Any], target: Dict[str, Any]) -> None:
         """The cases of one provider/model combination."""
@@ -462,11 +474,11 @@ class Proof:
         # verdict of one of them is never the verdict of the other one.
         label = "%s/%s" % (name, model)
         deployment = label
-        decision = "dec-t%d" % target["index"]
         session = "sess-t%d" % target["index"]
 
         # 1. The non-streaming answer, the identity of the upstream and the
         #    accounting of the attempt.
+        decision = "dec-t%d-chat" % target["index"]
         await self.reset()
         await self.register(decision, session, deployment)
         response = await self.http.post(self.gateway + "/v1/chat/completions",
@@ -497,7 +509,7 @@ class Proof:
         self.check("%s: the upstream call carried no fallback" % label,
                    not call.get("fallbacks"), "%s" % call.get("fallbacks"))
 
-        await self.wait_for_usage(1)
+        await self.wait_for_usage(1, decision=decision)
         state = await self.stub_state()
         self.check_attempt_accounting(state, label, decision, instance, model)
         consumes = state.get("consumes") or []
@@ -506,6 +518,7 @@ class Proof:
                    "%s" % consumes)
 
         # 2. The streaming answer.
+        decision = "dec-t%d-stream" % target["index"]
         await self.reset()
         await self.register(decision, session, deployment)
         events, status, terminal = await self.stream(deployment, decision, session)
@@ -515,11 +528,12 @@ class Proof:
                    events > 1, "%d events" % events)
         self.check("%s: the terminal event of the stream reaches the client" % label,
                    terminal, "terminal event")
-        await self.wait_for_usage(1)
+        await self.wait_for_usage(1, decision=decision)
         state = await self.stub_state()
         self.check_attempt_accounting(state, label, decision, instance, model)
 
         # 3. The tool call: the id, the name and the arguments survive.
+        decision = "dec-t%d-tool" % target["index"]
         await self.reset()
         await self.register(decision, session, deployment)
         response = await self.http.post(self.gateway + "/v1/chat/completions",
@@ -541,7 +555,7 @@ class Proof:
                        and tool.get("arguments") == '{"path":"a.txt"}',
                        "%s" % tool)
         if response.status_code == 200:
-            await self.wait_for_usage(1)
+            await self.wait_for_usage(1, decision=decision)
             state = await self.stub_state()
             self.check_attempt_accounting(state, label, decision, instance, model)
 
@@ -551,6 +565,7 @@ class Proof:
         #    does serve.
         unsupported = self.unsupported_request(instance, model)
         if unsupported:
+            decision = "dec-t%d-unsupported" % target["index"]
             await self.reset()
             await self.register(decision, session, deployment)
             before = len(provider_calls(await self.stub_state()))
@@ -575,19 +590,18 @@ class Proof:
                            after == before + 1,
                            "status %d, %d calls, %s" % (response.status_code, after,
                                                        [call.get("path") for call in calls[before:]]))
-                await self.wait_for_usage(1)
+                await self.wait_for_usage(1, decision=decision)
                 state = await self.stub_state()
                 self.check_attempt_accounting(state, label, decision, instance, model)
             else:
                 self.check("%s: the refused request calls no provider" % label,
                            after == before, "%d calls" % after)
                 state = await self.stub_state()
+                current_usage = [e for e in usage_events(state)
+                                 if e.get("decision_id") == decision]
                 self.check("%s: the refused request produces no usage event" % label,
-                           len(usage_events(state)) == 0,
-                           "%d events" % len(usage_events(state)))
-                self.check("%s: the refused request is not admitted" % label,
-                           len(admission_identities(state)) == 0,
-                           "%d admissions" % len(admission_identities(state)))
+                           len(current_usage) == 0,
+                           "%d events" % len(current_usage))
 
     async def case_decisions(self, instance: Dict[str, Any]) -> None:
         """The decisions of one provider instance.

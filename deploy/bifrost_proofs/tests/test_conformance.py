@@ -239,7 +239,7 @@ def test_check_attempt_accounting_accepts_one_matching_attempt(conformance):
             "provider": "instance",
             "model": "model",
         }],
-        "admits": [{"request_id": "req-1", "attempt_number": 1}],
+        "admits": [{"id": "dec-1", "request_id": "req-1", "attempt_number": 1}],
     }
 
     proof.check_attempt_accounting(state, "label", "dec-1", {"name": "instance"}, "model")
@@ -262,13 +262,47 @@ def test_check_attempt_accounting_rejects_a_mismatched_identity(conformance):
             "provider": "instance",
             "model": "model",
         }],
-        "admits": [{"request_id": "req-1", "attempt_number": 1}],
+        "admits": [{"id": "dec-1", "request_id": "req-1", "attempt_number": 1}],
     }
 
     proof.check_attempt_accounting(state, "label", "dec-1", {"name": "instance"}, "model")
 
     checks = {check["check"]: check for check in proof.checks}
     assert checks["label: the attempt identities agree"]["ok"] is False
+
+
+def test_check_attempt_accounting_ignores_another_decision(conformance):
+    proof = conformance.Proof("image", None)
+    state = {
+        "calls": [{"quota_request_id": "req-1", "quota_attempt": 1}],
+        "usage": [
+            {
+                "request_id": "req-1",
+                "attempt": 1,
+                "decision_id": "dec-1",
+                "provider": "instance",
+                "model": "model",
+            },
+            {
+                "request_id": "req-old",
+                "attempt": 1,
+                "decision_id": "dec-old",
+                "provider": "instance",
+                "model": "model",
+            },
+        ],
+        "admits": [
+            {"id": "dec-1", "request_id": "req-1", "attempt_number": 1},
+            {"id": "dec-old", "request_id": "req-old", "attempt_number": 1},
+        ],
+    }
+
+    proof.check_attempt_accounting(state, "label", "dec-1", {"name": "instance"}, "model")
+
+    checks = {check["check"]: check for check in proof.checks}
+    assert checks["label: the attempt has one usage event"]["ok"] is True
+    assert checks["label: the attempt has one admission"]["ok"] is True
+    assert checks["label: the attempt identities agree"]["ok"] is True
 
 
 # The double of the providers.

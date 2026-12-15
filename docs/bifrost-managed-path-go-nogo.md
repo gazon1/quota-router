@@ -89,14 +89,16 @@ The conformance proof of the catalogue is the second half of the evidence of
 the managed path: it proves that the gateway dispatches to the deployment the
 decision names, with the model and the credential of the catalogue, and that
 the decisions it refuses never reach a provider. The run of this repository
-is 76 checks: one set per provider/model combination (the dispatch, the
+is 82 checks: one set per provider/model combination (the dispatch, the
 upstream path, the upstream model, the credential, the absence of a fallback,
-the stream and its terminal event, the tool call, the request the provider does
-not serve, the admission and the usage identity), one set per provider
-instance (the missing, the foreign, the consumed, the expired and the
-malformed decision, the caller without the virtual key, and the credential of
-another instance), and the checks of the run itself (the identity of the
-upstream of every instance, the cleanup of the run, and the redaction of the
+the stream and its terminal event, the tool call, the request the provider
+does not serve, and the per-attempt call, admission, usage and identity
+checks), one set per provider instance (the single key, the refused request
+that produces no usage event, the missing, the foreign, the consumed, the
+expired and the malformed decision, the caller without the virtual key, and
+the credential of another instance), and the checks of the run itself (the
+configuration of the run, the identity of the upstream of every instance, the
+unknown instance, the health check of the gateway and the redaction of the
 report).
 
 The report of the run is compared with the committed fixture

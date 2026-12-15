@@ -931,6 +931,14 @@ async def _events(stub: StubState, call: Dict[str, Any], body: Dict[str, Any],
             # is cut, so the client sees a stream that began and did not
             # arrive whole.
             raise TruncatedStream()
+        finish = json.dumps({
+            "id": "stub",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": body.get("model"),
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        })
+        yield ("data: " + finish + "\n\n").encode()
         usage = json.dumps({"id": "stub", "object": "chat.completion.chunk", "created": 1,
                             "model": body.get("model"), "choices": [],
                             "usage": {"prompt_tokens": 1, "completion_tokens": 1,

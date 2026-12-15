@@ -98,10 +98,11 @@ It runs the gateway image with the generated configuration of the deployment
 and gives every provider instance of the catalogue its own upstream double,
 with its own path and its own credential.
 
-The run of the catalogue of this repository is **76 checks**: 4 checks of the
-configuration of the run, 19 checks for every provider/model combination, 15
+The run of the catalogue of this repository is **82 checks**: 4 checks of the
+configuration of the run, 20 checks for every provider/model combination, 17
 checks for every provider instance, 2 checks for an instance the catalogue
-does not name and the check of the redaction of the report.
+does not name, the health check of the gateway and the check of the redaction
+of the report.
 
 ### The cases of one provider/model combination
 
@@ -123,17 +124,17 @@ does not name and the check of the redaction of the report.
 | The streaming request is served | The stream of the pair is served. |
 | The answer of the stream arrives event by event | The stream of the provider is not buffered into one answer. |
 | The terminal event of the stream reaches the client | The stream ends with its terminal event. |
-| The stream produces one usage event | The stream is accounted like every other attempt. |
 | The tool call of the provider reaches the client | The tool call of the provider reaches the client. |
 | The id, the name and the arguments of the tool survive | The tool call of the pair survives the gateway. |
 | The request the provider does not serve never reaches it in that form | The catalogue is the contract: the request the provider does not serve — the Responses request of a provider that serves none, or the stream of the Responses request of a provider that serves no stream of it — never reaches the provider in the form the provider cannot answer. |
-| The request the provider does not serve is served through a form it serves | The gateway either refuses the request, and no provider is called, or serves it through the request the provider does serve. Command Code serves the stream of a Responses request through the chat completion stream of the provider, and MiniMax serves the Responses request through the chat completion of the provider: the run of this repository measures both. |
+| The request the provider does not serve is served through a form it serves | The gateway either refuses the request — no provider is called and no usage event is produced — or serves it through the request the provider does serve. Command Code serves the stream of a Responses request through the chat completion stream of the provider, and MiniMax serves the Responses request through the chat completion of the provider: the run of this repository measures both. |
 
 ### The cases of one provider instance
 
 | The case | What it proves |
 |---|---|
-| A request no provider serves is refused | The embedding is served by no provider of the catalogue, and the request never reaches an upstream. The case does not depend on the definition of the provider. |
+| A request no provider serves is refused | The embedding is served by no provider of the catalogue: the request is refused, never reaches an upstream and produces no usage event. The case does not depend on the definition of the provider. |
+| The instance has exactly one key | One instance is one account and one key. A second key is refused instead of being pooled. |
 | A request without a decision is refused | There is no bypass: the gateway serves nothing without a decision of the Controller. |
 | A foreign decision is refused | The decision of another session is refused: the Controller does not serve it to another session. |
 | A consumed decision is refused | The decision is single use: a replay fails closed. |
