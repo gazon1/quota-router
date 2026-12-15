@@ -358,3 +358,247 @@ async def test_start_project_cancellation_is_not_retried_or_swallowed(
     assert len(up_calls) == 1
     assert sleeps == []
     assert dump_calls == []
+
+
+# ---------------------------------------------------------------------------
+# #239 (P1): the redaction of a compound name of a credential. A name of a
+# credential is not a word of the dictionary of the redaction: it is the
+# whole name of the variable, of the field or of the parameter.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,secret", [
+    ("COMMANDCODE_API_KEY=secret-value", "secret-value"),
+    ("MINIMAX_TOKEN_PLAN_KEY=secret-value", "secret-value"),
+    ("GH_TOKEN=secret-value", "secret-value"),
+    ("GITHUB_TOKEN=secret-value", "secret-value"),
+    ("AWS_ACCESS_KEY_ID=secret-value", "secret-value"),
+    ("AWS_SECRET_ACCESS_KEY=secret-value", "secret-value"),
+    ("LITELLM_MASTER_KEY=secret-value", "secret-value"),
+    ("BIFROST_VIRTUAL_KEY=secret-value", "secret-value"),
+    ("QUOTA_ROUTER_AUTH__TOKEN=secret-value", "secret-value"),
+    ("GOOGLE_APPLICATION_CREDENTIALS=secret-value", "secret-value"),
+    ("MYTOKEN=secret-value", "secret-value"),
+    ("ACCESS_TOKEN=secret-value", "secret-value"),
+    ("REFRESH_TOKEN=secret-value", "secret-value"),
+    ("ID_TOKEN=secret-value", "secret-value"),
+    ("CLIENT_SECRET=secret-value", "secret-value"),
+    ("AWS_SESSION_TOKEN=secret-value", "secret-value"),
+    ("api_key=secret-value", "secret-value"),
+    ("client-secret=secret-value", "secret-value"),
+    ('{"COMMANDCODE_API_KEY": "secret-value"}', "secret-value"),
+    ("COMMANDCODE_API_KEY: secret-value", "secret-value"),
+    ("X-Amz-Signature=secret-value", "secret-value"),
+    ("X-Amz-Credential=secret-value", "secret-value"),
+    ("X-Amz-Security-Token=secret-value", "secret-value"),
+    ("https://ghcr.io/v2/berriai/litellm?token=secret-value", "secret-value"),
+])
+def test_redact_removes_the_credential_of_a_compound_name(overlay, text, secret):
+    redacted = overlay.Proof.redact(text)
+    assert secret not in redacted, redacted
+    assert "<redacted>" in redacted, redacted
+
+
+def test_redact_keeps_the_context_of_a_compound_name(overlay):
+    text = ("Error response from daemon: pull access denied for "
+            "ghcr.io/berriai/litellm:v1.110.0; manifest unknown; HTTP 403; "
+            "COMMANDCODE_API_KEY=secret-value")
+    out = overlay.Proof.redact(text)
+    assert "secret-value" not in out, out
+    for useful in ("ghcr.io", "berriai/litellm", "v1.110.0", "pull access denied",
+                   "manifest unknown", "403", "COMMANDCODE_API_KEY"):
+        assert useful in out, (useful, out)
+
+
+def test_redact_does_not_touch_a_field_that_is_not_a_credential(overlay):
+    text = ('{"model": "MiniMax-M2.7", "deployment": "openai/MiniMax-M2.7", '
+            '"other": 1}')
+    assert overlay.Proof.redact(text) == text
+
+
+def test_redact_keeps_the_shape_of_the_tokens_it_recognizes(overlay):
+    assert "AKIAIOSFODNN7EXAMPLE" not in overlay.Proof.redact(
+        "the access key id AKIAIOSFODNN7EXAMPLE was refused")
+    assert "ghp_0123456789abcdefghij" not in overlay.Proof.redact(
+        "the token ghp_0123456789abcdefghij was refused")
+
+
+def test_the_detail_of_a_check_does_not_publish_a_credential(overlay, capsys):
+    proof = _bare_proof(overlay)
+    proof.checks = []
+    proof.check("a check", False, "COMMANDCODE_API_KEY=secret-value")
+    captured = capsys.readouterr()
+    assert "secret-value" not in (captured.out + captured.err)
+    assert "secret-value" not in proof.checks[0]["detail"]
+
+
+def test_the_failure_of_the_proof_does_not_publish_a_credential(overlay):
+    """The text of an error is redacted where the proof reports it."""
+    proof = _bare_proof(overlay)
+    error = RuntimeError("docker compose config failed: COMMANDCODE_API_KEY=secret-value")
+    detail = overlay.Proof.redact(str(error))
+    assert "secret-value" not in detail
+    assert "COMMANDCODE_API_KEY" in detail
+
+
+# ---------------------------------------------------------------------------
+# #239 (P2): the start of the project has one budget. A failure that is not
+# transient does not spend the time of the run three times over.
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    """The clock of the test: the attempts of the pull spend their timeout."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def spend(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _start_with_a_clock(overlay, monkeypatch, clock, up_calls, sleeps, dump_calls):
+    """The proof of a start whose attempts fail and whose clock is driven."""
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock.spend(seconds)
+
+    async def fake_compose_run(*args, **kwargs):
+        up_calls.append(kwargs)
+        clock.spend(kwargs.get("timeout") or 0.0)
+        return _failed_up(overlay, "Pulling\n", "pull access denied; manifest unknown")
+
+    async def fake_dump():
+        dump_calls.append(1)
+
+    monkeypatch.setattr(overlay.anyio, "sleep", fake_sleep)
+    monkeypatch.setattr(overlay.time, "monotonic", clock.monotonic)
+    return fake_compose_run, fake_dump
+
+
+async def test_the_budget_of_the_start_of_the_project_is_thirty_minutes(overlay):
+    assert overlay.START_BUDGET == 30 * 60
+    assert overlay.ATTEMPT_TIMEOUT <= overlay.START_BUDGET
+    assert overlay.MIN_ATTEMPT_BUDGET < overlay.START_BUDGET
+
+
+async def test_start_project_stops_when_the_budget_is_spent(overlay, monkeypatch):
+    proof = _bare_proof(overlay)
+    clock = _Clock()
+    up_calls, sleeps, dump_calls = [], [], []
+    fake_compose_run, fake_dump = _start_with_a_clock(
+        overlay, monkeypatch, clock, up_calls, sleeps, dump_calls)
+    proof.compose_run = fake_compose_run
+    proof.dump_pull_diagnostics = fake_dump
+
+    with pytest.raises(RuntimeError):
+        await proof.start_project()
+
+    # The budget is spent: a third attempt is not started, the diagnostics
+    # run anyway and the proof fails.
+    assert len(up_calls) == 2
+    assert dump_calls == [1]
+    assert sleeps == [10]
+
+
+async def test_every_attempt_is_bounded_by_the_time_that_is_left(overlay, monkeypatch):
+    proof = _bare_proof(overlay)
+    clock = _Clock()
+    up_calls, sleeps, dump_calls = [], [], []
+    fake_compose_run, fake_dump = _start_with_a_clock(
+        overlay, monkeypatch, clock, up_calls, sleeps, dump_calls)
+    proof.compose_run = fake_compose_run
+    proof.dump_pull_diagnostics = fake_dump
+
+    with pytest.raises(RuntimeError):
+        await proof.start_project()
+
+    # The first attempt may spend the whole timeout of an attempt, the
+    # second one only the time that is left of the budget.
+    assert up_calls[0]["timeout"] == overlay.ATTEMPT_TIMEOUT
+    assert up_calls[1]["timeout"] < overlay.ATTEMPT_TIMEOUT
+    assert up_calls[1]["timeout"] > 0
+
+
+async def test_the_delay_of_the_next_attempt_does_not_pass_the_deadline(
+        overlay, monkeypatch):
+    proof = _bare_proof(overlay)
+    monkeypatch.setattr(overlay, "START_BUDGET", 100.0)
+    clock = _Clock()
+    up_calls, sleeps, dump_calls = [], [], []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock.spend(seconds)
+
+    async def fake_compose_run(*args, **kwargs):
+        up_calls.append(kwargs)
+        # The attempt leaves five seconds of the budget.
+        clock.spend(95.0)
+        return _failed_up(overlay, "Pulling\n", "pull access denied")
+
+    async def fake_dump():
+        dump_calls.append(1)
+
+    monkeypatch.setattr(overlay.anyio, "sleep", fake_sleep)
+    monkeypatch.setattr(overlay.time, "monotonic", clock.monotonic)
+    proof.compose_run = fake_compose_run
+    proof.dump_pull_diagnostics = fake_dump
+
+    with pytest.raises(RuntimeError):
+        await proof.start_project()
+
+    # The delay is cut to the time that is left, and the attempt that could
+    # not be given a minute is not started.
+    assert sleeps == [5]
+    assert len(up_calls) == 1
+    assert dump_calls == [1]
+
+
+async def test_an_attempt_without_a_budget_is_not_started(overlay, monkeypatch):
+    proof = _bare_proof(overlay)
+    monkeypatch.setattr(overlay, "START_BUDGET", 30.0)
+    clock = _Clock()
+    up_calls, sleeps, dump_calls = [], [], []
+    fake_compose_run, fake_dump = _start_with_a_clock(
+        overlay, monkeypatch, clock, up_calls, sleeps, dump_calls)
+    proof.compose_run = fake_compose_run
+    proof.dump_pull_diagnostics = fake_dump
+
+    with pytest.raises(RuntimeError):
+        await proof.start_project()
+
+    # The budget is shorter than the least time an attempt is given: the
+    # pull is not attempted at all, and the diagnostics still run.
+    assert up_calls == []
+    assert dump_calls == [1]
+
+
+@pytest.mark.parametrize("name", [
+    "COMMANDCODE_API_KEY", "MINIMAX_TOKEN_PLAN_KEY", "GH_TOKEN",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "LITELLM_MASTER_KEY",
+    "BIFROST_VIRTUAL_KEY", "QUOTA_ROUTER_AUTH__TOKEN", "X-Amz-Signature",
+    "X-Amz-Security-Token", "GOOGLE_APPLICATION_CREDENTIALS", "MYTOKEN",
+    "token", "sig", "password", "apikey",
+])
+def test_a_compound_name_of_a_credential_is_a_credential_name(overlay, name):
+    assert overlay.is_credential_name(name)
+
+
+@pytest.mark.parametrize("name", [
+    "model", "deployment", "other", "author", "path", "design",
+    "manifest", "registry",
+])
+def test_an_ordinary_name_is_not_a_credential_name(overlay, name):
+    assert not overlay.is_credential_name(name)
+
+
+def test_a_name_that_ends_with_a_credential_word_is_a_credential_name(overlay):
+    # The rule is generous on purpose: a name that ends with a credential
+    # word names a credential, so a secret is never published by a name
+    # that was spelled as one word.
+    assert overlay.is_credential_name("monkey")
+    assert overlay.is_credential_name("MYKEY")
