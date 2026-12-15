@@ -47,5 +47,6 @@
     "responses: the provider was called on the Responses path of the deployment": true,
     "streaming: the answer of the stream arrives event by event": true,
     "streaming: the terminal event of the stream reaches the client": true
-  }
+  },
+  "status": "passed"
 }

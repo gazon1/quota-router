@@ -11,6 +11,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -874,6 +875,11 @@ class SecretInArgumentsTest(unittest.TestCase):
     A process listing shows the arguments of every process of the machine, so
     a token in the arguments of the request would be a token in the open. The
     request is in flight while the machine is looked at.
+
+    The run belongs to the test: the launcher is ended the way it asks to be
+    ended - the soft signal first, so the launcher stops the child it owns
+    and leaves with the code of the signal - and the cleanup of a test that
+    failed before it sent the signal itself leaves nothing running.
     """
 
     TOKEN = "token-that-must-not-be-in-a-command-line"
@@ -881,6 +887,9 @@ class SecretInArgumentsTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
+        # The alias, the port and the directory of a run belong to that run,
+        # so a parallel run does not fight over them.
+        self.alias = "fast-%d" % os.getpid()
         self.mcode = os.path.join(self.directory.name, "mcode")
         with open(self.mcode, "w", encoding="utf-8") as handle:
             handle.write("#!/bin/sh\necho PONG\n")
@@ -894,6 +903,9 @@ class SecretInArgumentsTest(unittest.TestCase):
         self.addCleanup(listener.close)
         self.address = "http://127.0.0.1:%d" % listener.getsockname()[1]
         self.connected = threading.Event()
+        # The connection is held until the test is over: the request stays in
+        # flight while the machine is looked at.
+        self.held = threading.Event()
 
         def accept_and_wait():
             try:
@@ -902,13 +914,22 @@ class SecretInArgumentsTest(unittest.TestCase):
                 return
             self.connected.set()
             with connection:
-                time.sleep(30)
+                self.held.wait(120)
 
         thread = threading.Thread(target=accept_and_wait, daemon=True)
         thread.start()
+        # The cleanups run in the reverse order they were added: the thread
+        # is joined after the hold is released, so it ends and does not keep
+        # the listener or the connection of the run.
+        self.addCleanup(thread.join, 30)
+        self.addCleanup(self.held.set)
 
     def arguments_holding(self, needle):
-        """The processes whose arguments hold the text."""
+        """The processes whose arguments hold the text.
+
+        Every process of the machine is looked at, so the whole tree of the
+        run is covered and not only the child of the launcher.
+        """
         found = []
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -922,7 +943,129 @@ class SecretInArgumentsTest(unittest.TestCase):
                 found.append("/proc/%s/cmdline" % entry)
         return found
 
-    def test_the_token_is_in_no_process_arguments(self):
+    def descendants_of(self, pid):
+        """The processes that descend from the pid.
+
+        The parent of every process of the machine is read from /proc, so
+        the tree of the run is known and not guessed.
+        """
+        parents = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(") ", 1)[-1].split()
+            except OSError:
+                continue
+            if not fields or fields[0] == "Z":
+                continue
+            parents[int(entry)] = int(fields[1])
+        descendants = []
+        frontier = [pid]
+        while frontier:
+            current = frontier.pop()
+            for child, parent in parents.items():
+                if parent == current and child not in descendants:
+                    descendants.append(child)
+                    frontier.append(child)
+        return descendants
+
+    def group_members(self, group):
+        """The processes of the group."""
+        members = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(") ", 1)[-1].split()
+            except OSError:
+                continue
+            if not fields or fields[0] == "Z":
+                continue
+            if int(fields[2]) == group:
+                members.append(int(entry))
+        return members
+
+    def end_the_groups(self, pid):
+        """The groups the descendants of the launcher lead.
+
+        Only a group that holds nothing but the descendants of the launcher
+        is ended, and never the group of this test: a group that holds the
+        test would take the test with it. The soft signal comes first and
+        the kill that cannot be refused ends what is left of it.
+        """
+        ours = os.getpgrp()
+        descendants = self.descendants_of(pid)
+        groups = set()
+        for child in descendants:
+            try:
+                group = os.getpgid(child)
+            except OSError:
+                continue
+            if group <= 1 or group == ours or group == os.getpid():
+                continue
+            members = self.group_members(group)
+            if not members or not all(member in descendants for member in members):
+                # The group holds something that does not descend from the
+                # launcher, so it is not the group of this run.
+                continue
+            groups.add(group)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not any(self.group_members(group) for group in groups):
+                break
+            time.sleep(0.05)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def stop(self, process):
+        """The launcher is ended the way it asks to be ended.
+
+        The soft signal comes first, so the launcher stops the child it
+        owns and leaves with the code of the signal. The kill that cannot
+        be refused is the last resort: it is used only when the launcher
+        did not end, and the groups its descendants lead are ended with it,
+        so a test that failed leaves nothing running.
+
+        The cleanup never raises: an error of the cleanup must not hide the
+        error of the test.
+        """
+        if process.poll() is None:
+            try:
+                process.send_signal(signal.SIGTERM)
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.end_the_groups(process.pid)
+                # The launcher may have ended between the timeout and the kill.
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    sys.stderr.write(
+                        "the launcher %d did not stop after the signal\n" % process.pid
+                    )
+            except OSError as error:
+                sys.stderr.write("the launcher %d was not stopped: %s\n"
+                                 % (process.pid, error))
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+    def start_launcher(self):
+        """The launcher, with a controller that never answers."""
         environment = dict(os.environ)
         environment.update({
             "QUOTA_ROUTER_BASE_URL": self.address,
@@ -931,22 +1074,103 @@ class SecretInArgumentsTest(unittest.TestCase):
             "LITELLM_MASTER_KEY": "master",
             "MCODE_BIN": self.mcode,
             "QUOTA_ROUTER_CONNECT_TIMEOUT": "5",
-            "QUOTA_ROUTER_REQUEST_TIMEOUT": "30",
+            # The request waits longer than the test needs: the request is
+            # in flight while the machine is looked at, and the test ends
+            # the run with a signal.
+            "QUOTA_ROUTER_REQUEST_TIMEOUT": "120",
         })
         process = subprocess.Popen(
-            [LAUNCHER, "--alias", "fast", "--cwd", self.directory.name, "PONG"],
+            [LAUNCHER, "--alias", self.alias, "--cwd", self.directory.name, "PONG"],
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        self.addCleanup(process.kill)
-        self.assertTrue(
-            self.connected.wait(30), "the launcher never asked the controller"
-        )
+        self.addCleanup(self.stop, process)
+        return process
+
+    def test_the_token_is_in_no_process_arguments(self):
+        process = self.start_launcher()
+        # The readiness of the run is observable: the controller has the
+        # connection, so the request that carries the token is in flight.
+        if not self.connected.wait(60):
+            self.fail(
+                "the child never became ready: the launcher never asked the controller"
+            )
         holders = self.arguments_holding(self.TOKEN)
         self.assertEqual(holders, [], "the token is in the arguments of %s" % holders)
-        process.communicate(timeout=60)
+        # The run ends by a signal and not by a clock: the launcher stops the
+        # request it waits for and leaves with the code of the signal.
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            # The launcher did not end: the cleanup ends the child it owns
+            # and the launcher itself, so nothing of the run stays behind.
+            self.stop(process)
+            self.fail("the child never stopped after the signal")
+        # The launcher handled the signal itself: it ends the child it owns
+        # and leaves with the code of the signal, and not with the code of a
+        # kill.
+        self.assertEqual(
+            process.returncode,
+            143,
+            "the launcher did not leave with the code of SIGTERM",
+        )
+
+    def test_the_cleanup_ends_the_launcher_and_its_children(self):
+        """A test that ends before its own signal leaves nothing running.
+
+        The cleanup is what runs when the test failed before it sent the
+        signal itself, so it has to end the launcher and the child the
+        launcher owns, the way the launcher does it.
+        """
+        process = self.start_launcher()
+        if not self.connected.wait(60):
+            self.fail(
+                "the child never became ready: the launcher never asked the controller"
+            )
+        children = self.descendants_of(process.pid)
+        self.assertTrue(children, "the launcher started no child")
+        # The cleanup of a test that ended before it sent the signal.
+        self.stop(process)
+        self.assertEqual(
+            process.returncode,
+            143,
+            "the launcher did not leave with the code of SIGTERM",
+        )
+        for child in children:
+            self.assertFalse(
+                running(child),
+                "the child %d of the launcher is still running" % child,
+            )
+
+    def test_stop_tolerates_a_launcher_that_ends_before_kill(self):
+        class FinishedDuringCleanup:
+            def __init__(self):
+                self.pid = 999999
+                self.stdout = None
+                self.stderr = None
+                self.wait_count = 0
+
+            def poll(self):
+                return None
+
+            def send_signal(self, signal):
+                pass
+
+            def wait(self, timeout=None):
+                self.wait_count += 1
+                if self.wait_count == 1:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+                return 143
+
+            def kill(self):
+                raise ProcessLookupError(10, "No such process")
+
+        process = FinishedDuringCleanup()
+        self.stop(process)
+        self.assertEqual(process.wait_count, 2)
 
 
 if __name__ == "__main__":

@@ -260,3 +260,19 @@ def test_check_attempt_accounting_rejects_unlinked_usage(managed_path):
     proof.check_attempt_accounting(usage, admissions, 1)
 
     assert checks_by_name(proof)["accounting: usage events and admissions are linked"]["ok"] is False
+
+
+def test_the_report_summary_carries_the_status(managed_path):
+    proof = managed_path.Proof("image", None)
+    try:
+        proof.check("managed path: the proof ran to the end", True)
+        report = proof.write_report()
+        assert report["status"] == "passed"
+        assert report["summary"]["status"] == "passed"
+
+        proof.check("managed path: the proof ran to the end", False)
+        report = proof.write_report()
+        assert report["status"] == "failed"
+        assert report["summary"]["status"] == "failed"
+    finally:
+        os.rmdir(proof.work)

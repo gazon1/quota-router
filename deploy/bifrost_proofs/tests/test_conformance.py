@@ -85,6 +85,7 @@ async def test_a_cleanup_that_fails_fails_the_run(conformance, tmp_path):
     assert await conformance.run(proof) is False
     report = proof.write_report()
     assert report["status"] == "failed"
+    assert report["summary"]["status"] == "failed"
     assert report["failed"]
 
 
@@ -99,6 +100,7 @@ async def test_a_run_that_ends_and_a_cleanup_that_ends_passes(conformance, tmp_p
     assert await conformance.run(proof) is True
     report = proof.write_report()
     assert report["status"] == "passed"
+    assert report["summary"]["status"] == "passed"
     assert report["failed"] == []
     assert report["summary"]["checks"]["conformance: the run leaves nothing behind"] is True
 
@@ -117,6 +119,7 @@ def test_the_exit_code_of_a_failed_run_is_not_zero(conformance, tmp_path, monkey
     with open(report) as handle:
         document = json.load(handle)
     assert document["status"] == "failed"
+    assert document["summary"]["status"] == "failed"
     assert document["failed"]
 
 
@@ -134,6 +137,7 @@ def test_the_exit_code_of_a_passed_run_is_zero(conformance, tmp_path, monkeypatc
     with open(report) as handle:
         document = json.load(handle)
     assert document["status"] == "passed"
+    assert document["summary"]["status"] == "passed"
 
 
 # The pairs of the catalogue.
@@ -371,8 +375,8 @@ def compare_code(compare, tmp_path, checks, fixture_checks):
     report = tmp_path / "report.json"
     fixture = tmp_path / "fixture.json"
     report.write_text(json.dumps({"status": "passed",
-                                   "summary": {"checks": checks}}))
-    fixture.write_text(json.dumps({"checks": fixture_checks}))
+                                   "summary": {"status": "passed", "checks": checks}}))
+    fixture.write_text(json.dumps({"status": "passed", "checks": fixture_checks}))
     old = sys.argv
     sys.argv = ["compare-report.py", str(report), str(fixture)]
     try:

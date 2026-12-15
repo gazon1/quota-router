@@ -83,5 +83,6 @@
     "minimax-account-a: the double of another instance refuses the credential of this one": true,
     "minimax-account-a: the instance has exactly one key": true,
     "redaction: the report holds no credential": true
-  }
+  },
+  "status": "passed"
 }

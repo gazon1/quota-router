@@ -934,14 +934,15 @@ class Proof:
         """
         checks = {check["check"]: check["ok"] for check in self.checks}
         failed = [check for check in self.checks if not check["ok"]]
+        status = "failed" if failed else "passed"
         return {
-            "status": "failed" if failed else "passed",
+            "status": status,
             "image": self.image,
             "providers": [instance["name"] for instance in self.instances],
             # The provider/model combinations the run proved, one by one.
             "pairs": ["%s/%s" % (target["instance"], target["model"])
                       for target in self.targets],
-            "summary": {"checks": checks},
+            "summary": {"status": status, "checks": checks},
             "failed": [{"check": check["check"], "detail": check["detail"]} for check in failed],
         }
 

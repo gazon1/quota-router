@@ -314,6 +314,79 @@ The two proofs answer two different questions and neither replaces the other:
 the CI proof proves that the overlay behaves, and the canary proves that the
 real path works with the real provider.
 
+## The fixtures of the proofs
+
+The proofs of the image and of the overlay leave a fixture behind:
+
+| Fixture | The proof it describes |
+|---|---|
+| `docs/fixtures/bifrost/e2e-image-summary.json` | the checks of the image |
+| `docs/fixtures/bifrost/cancellation-summary.json` | the checks of the cancellation |
+| `docs/fixtures/bifrost/overlay-summary.json` | the checks of the overlay of the deployment |
+
+A fixture is the **contract** of a proof: the set of its checks and the
+verdict of each one. The CI compares the report of a run with the fixture in
+both directions - a check of the fixture that the report does not have is a
+failure, and a check of the report that the fixture does not know is a
+failure too - and it never rewrites the fixture. A stale fixture is a
+failure, not a proof.
+
+**When a fixture may change.** Only when the behaviour of the proof changed:
+a check that was added, a check that was removed, or a check whose verdict
+changed. A change of the implementation that leaves the set of the checks
+alone does not change the fixture - the fixture describes the contract, not
+the implementation.
+
+**What has to be proven first.** The new fixture is written from the report
+of a run that passed, and the difference between the committed fixture and
+that report must be read before the fixture is accepted: every added,
+removed and changed check is a change of the behaviour, and a check that
+disappeared without a word in the commit is a proof that lost something.
+
+**The procedure.** The report of a run is the artifact of the CI job (and of
+a local run of the proof), and the two commands of
+`deploy/bifrost-spike/compare-report.py` make the change deliberate:
+
+```sh
+# What changed between the committed fixture and the report of the run.
+python3 deploy/bifrost-spike/compare-report.py --diff \
+  e2e-report.json docs/fixtures/bifrost/e2e-image-summary.json
+
+# The new fixture, written from the report of the run.
+python3 deploy/bifrost-spike/compare-report.py --write \
+  e2e-report.json docs/fixtures/bifrost/e2e-image-summary.json
+```
+
+The written fixture is the summary of the report and nothing else: the
+fields of the report that the summary does not name are the evidence of one
+run, and a summary with a field the fixture does not know is refused rather
+than written with the field dropped.
+
+The write is deliberate in three more ways, so a mistake of the command
+cannot become a change of the repository:
+
+* only a report that passed and whose summary holds the contract of a
+  fixture can be written - the checks are a mapping of a name to a boolean
+  verdict, the status says the proof passed, and the verdict is the name of
+  the gate;
+* every check of the summary has to be true. A fixture describes a proof
+  that passed, so a check that did not pass is a failure, and a failure
+  written as a contract is a promise of the next run that the proof will
+  fail. The write refuses such a report and names the check that did not
+  pass, and the comparison refuses it too: a fixture and a report that hold
+  the same failed check are not a proof of anything;
+* the fixture is replaced in one step, so a write that fails leaves the old
+  fixture as it was: a fixture is never half written;
+* the report is never written over itself, not by its own name and not
+  through a link or a hard link: the report is the evidence of the run and
+  the fixture is its contract, and one file cannot be both.
+
+**What the commit says.** The commit of a fixture states the change of the
+behaviour, not the change of the bytes: which check was added, which check
+was removed, which verdict changed and why the proof of that behaviour is
+true now. A commit that only says "the fixture was refreshed" is not
+reviewed, and the CI of the next run will say so again.
+
 ## Operator recovery
 
 The embedded module also builds `cmd/outbox-admin`:

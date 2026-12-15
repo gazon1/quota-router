@@ -9,6 +9,13 @@ its own and is waited for - and a signal takes it with it.
 These tests drive the harness library the way the matrix drives it: a script
 that starts a child, is interrupted, and has to restore the controller and end
 every process it started - the child and the child's own children.
+
+What the harness owns: every child it starts, until the child is gone. What
+it ends: the whole process group the child leads, so a tool call the child
+started goes with it. What a cancel of the harness does: the child does not
+get the signal for free - it leads a group of its own, so a signal that
+reaches the harness does not reach the child - and the harness ends the group
+itself before it restores the controller.
 """
 import os
 import signal
@@ -230,12 +237,109 @@ class HarnessChildTest(unittest.TestCase):
         return process
 
     def stop(self, process):
+        """The run ends, and nothing of it stays behind.
+
+        The soft signal comes first: the script handles it and ends the
+        children it owns, so the group of every child is ended the way the
+        harness ends it. The kill that cannot be refused is the last resort,
+        and the groups the children lead are ended with it - a child leads a
+        group of its own, so a kill of the script alone leaves it running.
+
+        The group of this test is never signalled: a group that holds the
+        test would take the test with it.
+        """
+        groups = self.groups_below(process.pid)
         if process.poll() is None:
-            process.kill()
-            process.wait(timeout=30)
+            try:
+                process.terminate()
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=30)
+        for group in groups:
+            self.end_the_group(group)
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
+
+    def descendants_of(self, pid):
+        """The processes that descend from the pid.
+
+        The parent of every process of the machine is read from /proc, so
+        the tree of the run is known and not guessed.
+        """
+        parents = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(") ", 1)[-1].split()
+            except OSError:
+                continue
+            if not fields or fields[0] == "Z":
+                continue
+            parents[int(entry)] = int(fields[1])
+        descendants = []
+        frontier = [pid]
+        while frontier:
+            current = frontier.pop()
+            for child, parent in parents.items():
+                if parent == current and child not in descendants:
+                    descendants.append(child)
+                    frontier.append(child)
+        return descendants
+
+    def groups_below(self, pid):
+        """The groups the processes below the pid lead.
+
+        The group of this test is not one of them: the test is not a child
+        of the run and its group is not the run's to end.
+        """
+        ours = os.getpgrp()
+        groups = set()
+        for child in self.descendants_of(pid):
+            try:
+                group = os.getpgid(child)
+            except OSError:
+                continue
+            if group <= 1 or group == ours:
+                continue
+            groups.add(group)
+        return groups
+
+    def members_of(self, group):
+        """The processes of the group that still run."""
+        members = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(") ", 1)[-1].split()
+            except OSError:
+                continue
+            if not fields or fields[0] == "Z":
+                continue
+            if int(fields[2]) == group:
+                members.append(int(entry))
+        return members
+
+    def end_the_group(self, group):
+        """The group is ended: the soft signal first, the kill that cannot
+        be refused after it."""
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.members_of(group):
+            time.sleep(0.05)
+        if self.members_of(group):
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except OSError:
+                pass
 
     def wait_for(self, path, seconds=15):
         """The content of a file the script writes, or None."""
@@ -249,14 +353,51 @@ class HarnessChildTest(unittest.TestCase):
             time.sleep(0.1)
         return None
 
+    def wait_for_own_group(self, pid, seconds=15):
+        """The group of a child, once it leads one of its own.
+
+        The child sets the group when it starts, so a child that is still on
+        its way is still on the group of the harness.
+        """
+        deadline = time.monotonic() + seconds
+        while True:
+            group = group_of(pid)
+            if group == pid or time.monotonic() >= deadline:
+                return group
+            time.sleep(0.05)
+
     def test_the_child_leads_a_process_group_of_its_own(self):
         # The group of a child that shares the group of the harness would take
         # the harness with it when it is killed.
         process = self.start()
         child = self.wait_for(self.child_file)
         self.assertIsNotNone(child, "the script never named its child")
-        self.assertNotEqual(group_of(int(child)), group_of(process.pid))
-        self.assertEqual(group_of(int(child)), int(child))
+        pid = int(child)
+        # The child sets its own group when it starts, so a child that is
+        # still on its way is on the group of the harness. The test waits for
+        # the group instead of reading it in that race.
+        group = self.wait_for_own_group(pid)
+        self.assertEqual(group, pid, "the child does not lead a group of its own")
+        self.assertNotEqual(group, group_of(process.pid))
+
+    def test_the_cleanup_leaves_no_process_behind(self):
+        # The child of the harness leads a group of its own, and the tool
+        # call it started is in that group: a cleanup that ends the script
+        # alone leaves both of them running, and the next run of the suite
+        # meets them.
+        process = self.start()
+        child = self.wait_for(self.child_file)
+        self.assertIsNotNone(child, "the script never named its child")
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the child never named its own child")
+        self.stop(process)
+        deadline = time.monotonic() + 10
+        while running(int(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(running(int(child)), "the child outlived the cleanup")
+        self.assertFalse(
+            running(int(grandchild)), "the child's child outlived the cleanup"
+        )
 
     def test_an_interrupt_reaches_the_child(self):
         # A background command ignores SIGINT while job control is off, so the
@@ -264,6 +405,13 @@ class HarnessChildTest(unittest.TestCase):
         process = self.start()
         child = self.wait_for(self.child_file)
         self.assertIsNotNone(child, "the script never named its child")
+        # The interrupt is sent to a child that runs. A child of a background
+        # job ignores the interrupt until it has taken the default signal
+        # itself, and the child takes it when it starts - so an interrupt
+        # that arrives before that is discarded and the test would measure
+        # the race instead of the child.
+        grandchild = self.wait_for(self.grandchild_file)
+        self.assertIsNotNone(grandchild, "the child never named its own child")
         os.kill(int(child), signal.SIGINT)
         try:
             process.wait(timeout=30)
