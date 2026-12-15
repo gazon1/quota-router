@@ -729,7 +729,12 @@ services:
       - %s:/etc/quota-router/config.yaml:ro
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
+      # The Controller reads the quota of a provider that names a quota
+      # surface and refuses to start when the credential of that provider is
+      # missing. The committed configuration enables CommandCode and MiniMax,
+      # so the run of the proof gives both of them the key of the proof.
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
+      QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: "overlay-proof-key"
   litellm:
     ports: !override
       - "127.0.0.1::%d"
