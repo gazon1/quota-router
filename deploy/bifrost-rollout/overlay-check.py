@@ -299,6 +299,7 @@ class Proof:
         environment.update({
             "BIFROST_VIRTUAL_KEY": self.virtual_key,
             "COMMANDCODE_API_KEY_A": "overlay-proof-key",
+            "MINIMAX_API_KEY_A": "overlay-proof-key",
             "QUOTA_ROUTER_AUTH__TOKEN": self.token,
             "LITELLM_MASTER_KEY": self.master_key,
             "COMMAND_CODE_API_KEY": "overlay-proof-key",

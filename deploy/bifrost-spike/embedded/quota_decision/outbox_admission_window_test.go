@@ -85,7 +85,7 @@ func TestTheCrashBetweenTheAdmissionAndTheArmingChargesOnceAndReportsNothing(t *
 	}
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -140,7 +140,7 @@ func TestTheCrashBetweenTheAdmissionAndTheArmingChargesOnceAndReportsNothing(t *
 	}
 	restarted := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "openai",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"openai"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},

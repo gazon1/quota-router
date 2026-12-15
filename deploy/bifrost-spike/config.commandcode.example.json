@@ -10,7 +10,7 @@
       "config": {
         "controller_url": "http://127.0.0.1:8080",
         "controller_token": "env.QUOTA_ROUTER_TOKEN",
-        "provider_prefix": "commandcode-account-",
+        "provider_instances": ["commandcode-account-a", "commandcode-account-b"],
         "timeout_seconds": 5,
         "usage_delivery_timeout_seconds": 30,
         "usage_url": "http://127.0.0.1:8080/v1/usage",

@@ -115,7 +115,11 @@ providers:
     # clients of the gateway send their requests. The generated Bifrost
     # configuration reads it from here, so the gateway does not carry a
     # second, editable copy of the provider.
-    inference_base_url: https://api.minimax.io/v1
+    # The gateway appends the path of the request to this base URL, so it
+    # stops before the version: the chat completion of MiniMax is served at
+    # https://api.minimax.io/v1/chat/completions and the listing at
+    # https://api.minimax.io/v1/models.
+    inference_base_url: https://api.minimax.io
     # The model listing of the provider: the documented path of the
     # OpenAI-compatible API, read with the provider key. The controller
     # refreshes the catalogue from it and reports the models the provider
@@ -123,7 +127,7 @@ providers:
     # the catalogue below. See docs/model-discovery.md.
     discovery:
       enabled: true
-      path: /models
+      path: /v1/models
       auth: bearer
     # The shape of the provider for a gateway that fronts it: the family it
     # speaks and the requests it may serve. A request that is not named is
@@ -133,8 +137,13 @@ providers:
       allowed_requests:
         chat_completion: true
         chat_completion_stream: true
-        responses: true
-        responses_stream: true
+        # MiniMax documents an OpenAI-compatible surface for the chat
+        # completions and the model listing, and the support of the
+        # Responses surface is unverified. A Responses request is therefore
+        # translated into the chat completion the provider does serve, and
+        # it never reaches the provider in a form it cannot answer.
+        responses: false
+        responses_stream: false
         list_models: true
     # api_key: set QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY to the Token Plan
     # subscription key (sk-cp-...), the same credential litellm uses.

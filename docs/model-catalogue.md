@@ -234,9 +234,12 @@ it does. The MiniMax measurements are reproducible through
 
 ## Limitations
 
-- **No runtime discovery.** Neither provider `/models` nor LiteLLM is consulted to
-  learn ids; the list is configuration, and verification only rejects entries the
-  proxy does not serve.
+- **The discovery is optional and per provider.** A provider with a documented
+  model-list API may have its catalogue verified against it
+  ([docs/model-discovery.md](./model-discovery.md), #226); a provider without one
+  keeps the ids the catalogue names, and the catalogue is then the source of truth
+  (#228). A discovered id is not routable until an operator puts it in the
+  catalogue: the discovery reports, the operator decides.
 - **Verification is opt-in.** With `litellm.api_key` unset an unknown alias is
   caught at request time, not at startup.
 - **Not wired in the compose stack yet.** The controller container reaches the

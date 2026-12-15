@@ -24,6 +24,10 @@ const (
 	outcomeAmbiguous              = "AMBIGUOUS"
 	outcomeCancelled              = "CANCELLED"
 	outcomeFailedBeforeFirstToken = "FAILED_BEFORE_FIRST_TOKEN"
+
+	// unsupportedOperationCode is the Bifrost error code of the
+	// allowed-requests gate, which refuses a request before dispatch.
+	unsupportedOperationCode = "unsupported_operation"
 )
 
 // setDispatchIdentityHeaders publishes the trusted identity of one dispatch
@@ -72,6 +76,10 @@ const (
 func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	v, _ := ctx.Value(resolvedKey{}).(*resolved)
 	if v == nil || v.provider == "" || !v.admitted {
+		return
+	}
+	if notDispatched(bifrostErr) {
+		p.releaseReservation(ctx)
 		return
 	}
 
@@ -152,6 +160,17 @@ func (p *Plugin) reportUsage(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	v.usage.record(attemptNo, false, false)
 	ctx.SetValue(usageDeliveryKey{}, usageDelivery{})
 	p.kickFlusher()
+}
+
+// notDispatched reports whether Bifrost refused the attempt before it could
+// reach a provider: the allowed-requests gate returns unsupported_operation
+// without an HTTP status, so no upstream call happened and there is no usage
+// to report.
+func notDispatched(err *schemas.BifrostError) bool {
+	if err == nil || err.StatusCode != nil || err.Error == nil || err.Error.Code == nil {
+		return false
+	}
+	return *err.Error.Code == unsupportedOperationCode
 }
 
 // classify says how an attempt ended.

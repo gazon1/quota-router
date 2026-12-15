@@ -62,6 +62,10 @@ services:
       # The key of the account of the provider instance. One instance is one
       # account and one key.
       COMMANDCODE_API_KEY_A: ${COMMANDCODE_API_KEY_A:-}
+      # The key of the account of the MiniMax instance of the catalogue. The
+      # gateway serves every instance of the catalogue, so every instance
+      # needs its own key.
+      MINIMAX_API_KEY_A: ${MINIMAX_API_KEY_A:-}
       # The virtual key the inference endpoint is authenticated with.
       BIFROST_VIRTUAL_KEY: ${BIFROST_VIRTUAL_KEY:-}
     ports:
