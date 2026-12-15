@@ -148,7 +148,7 @@ func pluginFor(t *testing.T, controller *fakeController) *Plugin {
 	t.Cleanup(srv.Close)
 	return &Plugin{
 		cfg: Config{
-			ControllerURL: srv.URL, ProviderPrefix: "stub-account-",
+			ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: srv.Client(),
@@ -276,7 +276,7 @@ func TestALostConnectionIsRefusedAsAmbiguous(t *testing.T) {
 	defer srv.Close()
 	p := &Plugin{
 		cfg: Config{
-			ControllerURL: srv.URL, ProviderPrefix: "stub-account-",
+			ControllerURL: srv.URL, ProviderInstances: []string{"stub-account-a", "stub-account-b"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 		},
 		client: srv.Client(),

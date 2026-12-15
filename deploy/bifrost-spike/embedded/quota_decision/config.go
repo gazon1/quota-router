@@ -40,12 +40,16 @@ const (
 // Config is the configuration of the plugin. It is the same document the
 // gateway reads for every plugin, so the fields carry their json names.
 type Config struct {
-	ControllerURL   string  `json:"controller_url"`
-	ControllerToken string  `json:"controller_token"`
-	ProviderPrefix  string  `json:"provider_prefix"`
-	DecisionHeader  string  `json:"decision_header"`
-	SessionHeader   string  `json:"session_header"`
-	TimeoutSeconds  float64 `json:"timeout_seconds"`
+	ControllerURL   string `json:"controller_url"`
+	ControllerToken string `json:"controller_token"`
+	// ProviderInstances are the provider instances the deployment manages,
+	// one name per instance: the instance names the deployment identity
+	// of the account, so the check of the decision is an exact one and not
+	// a guess on the name of the provider.
+	ProviderInstances []string `json:"provider_instances"`
+	DecisionHeader    string   `json:"decision_header"`
+	SessionHeader     string   `json:"session_header"`
+	TimeoutSeconds    float64  `json:"timeout_seconds"`
 	// UsageDeliveryTimeoutSeconds is the budget of the whole delivery of one
 	// usage event, the retries included. The attempts share this budget, so
 	// the wait of the callback does not grow with the number of the attempts.
@@ -80,7 +84,6 @@ type Config struct {
 func Init(raw any) (schemas.BasePlugin, error) {
 	cfg := Config{
 		ControllerURL:           "http://127.0.0.1:8080",
-		ProviderPrefix:          "commandcode-account-",
 		DecisionHeader:          defaultDecisionHeader,
 		SessionHeader:           defaultSessionHeader,
 		TimeoutSeconds:          defaultTimeout.Seconds(),
@@ -98,16 +101,23 @@ func Init(raw any) (schemas.BasePlugin, error) {
 		}
 	}
 	cfg.ControllerURL = strings.TrimRight(strings.TrimSpace(cfg.ControllerURL), "/")
-	cfg.ProviderPrefix = strings.TrimSpace(cfg.ProviderPrefix)
+	instances := make([]string, 0, len(cfg.ProviderInstances))
+	for _, name := range cfg.ProviderInstances {
+		if name = strings.TrimSpace(name); name != "" {
+			instances = append(instances, name)
+		}
+	}
+	cfg.ProviderInstances = instances
 	cfg.UsageOutboxPath = strings.TrimSpace(cfg.UsageOutboxPath)
 	cfg.DecisionHeader = strings.ToLower(strings.TrimSpace(cfg.DecisionHeader))
 	cfg.SessionHeader = strings.ToLower(strings.TrimSpace(cfg.SessionHeader))
 	if cfg.ControllerURL == "" {
 		return nil, fmt.Errorf("controller_url is required")
 	}
-	if cfg.ProviderPrefix == "" {
-		return nil, fmt.Errorf("provider_prefix is required")
-	}
+	// An empty list of instances is a deployment that manages no provider:
+	// every decision is refused, and the gateway serves nothing. It is not
+	// a configuration error, because a gateway that serves nothing is a
+	// state an operator can reach on purpose.
 	if cfg.DecisionHeader == "" {
 		cfg.DecisionHeader = defaultDecisionHeader
 	}

@@ -185,7 +185,9 @@ class RoutesTest(unittest.TestCase):
     def test_the_control_refuses_an_unknown_instance(self):
         answer = self.client.post("/control", json={"instance": "c"})
         self.assertEqual(400, answer.status_code)
-        self.assertEqual("instance must be a or b", answer.json()["error"])
+        # The double names the instances of its run: the number of the
+        # instances is not a property of the double.
+        self.assertEqual("instance must be one of a, b", answer.json()["error"])
 
     def test_the_control_refuses_a_status_that_is_not_a_number(self):
         answer = self.client.post("/control", json={"instance": "a", "status": "many"})

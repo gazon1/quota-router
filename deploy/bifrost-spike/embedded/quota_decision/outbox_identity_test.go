@@ -94,7 +94,7 @@ func TestTheOutboxKeepsTwoAttemptsOfOneRequestApart(t *testing.T) {
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "commandcode-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"commandcode-account-a"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -164,7 +164,7 @@ func TestTheRedeliveryAfterTheRestartCarriesTheSameIdentity(t *testing.T) {
 	}
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "commandcode-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"commandcode-account-a"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -283,7 +283,7 @@ func TestAnEventWithoutTheAdmissionOfItsReservationIsNotCommitted(t *testing.T) 
 
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "commandcode-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"commandcode-account-a"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},
@@ -362,7 +362,7 @@ func TestTheConflictOfOneAttemptDoesNotDeliverAnotherOne(t *testing.T) {
 	}
 	plugin := &Plugin{
 		cfg: Config{
-			ControllerURL: controller.URL, ControllerToken: "token", ProviderPrefix: "commandcode-",
+			ControllerURL: controller.URL, ControllerToken: "token", ProviderInstances: []string{"commandcode-account-a"},
 			DecisionHeader: defaultDecisionHeader, SessionHeader: defaultSessionHeader, TimeoutSeconds: 5,
 			UsageURL: controller.URL + "/v1/usage", AllowUnauthenticatedUsage: true,
 		},

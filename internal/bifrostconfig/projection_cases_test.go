@@ -229,7 +229,7 @@ func TestTheCommittedConfigurationHasTheShapeBifrostExpects(t *testing.T) {
 	}
 	pluginConfig, _ := plugin["config"].(map[string]any)
 	for _, field := range []string{
-		"controller_url", "controller_token", "provider_prefix", "decision_header", "session_header",
+		"controller_url", "controller_token", "provider_instances", "decision_header", "session_header",
 		"usage_url", "usage_token", "usage_outbox_path", "usage_outbox_max_events", "usage_outbox_max_bytes",
 	} {
 		if _, present := pluginConfig[field]; !present {

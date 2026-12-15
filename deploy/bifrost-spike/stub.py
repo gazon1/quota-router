@@ -7,10 +7,12 @@ application and is reached through the application state, and the streams
 that a proof holds at a barrier wait on an AnyIO event instead of a thread
 of their own.
 
-Every upstream instance has its own path (/a, /b), credential and recorded
-call list. The controller returns instance-qualified deployment identities.
-Only routing metadata and call counts are recorded; prompts are never
-stored.
+Every upstream instance has its own path, credential and recorded call list.
+The instances of a run are named in the environment of the run
+(STUB_INSTANCES), so a proof of three providers serves three instances and a
+proof of two serves two: the double is not bound to two providers. The
+controller returns instance-qualified deployment identities. Only routing
+metadata and call counts are recorded; prompts are never stored.
 
 The double is also the barrier of the proofs that need a stream to be in
 flight at a known moment: an instance in the mode "hold" keeps its streams
@@ -46,6 +48,10 @@ HOLD_TIMEOUT = 300
 # credential of a call with it: the state of the double keeps the answer of
 # the comparison and never the secret that answers it.
 UPSTREAM_KEY = "stub-key"
+# The upstream instances of the run. The names are the first segment of the
+# path of the double of an instance, and every instance has its own name,
+# its own path and its own credential.
+DEFAULT_INSTANCES = ("a", "b")
 # The wait of the timeout mode and the pause between two chunks of a stream
 # are read from the environment of the run, so a test shortens them without
 # waiting for the whole of them.
@@ -82,8 +88,29 @@ def stream_delay() -> float:
         return STREAM_DELAY
 
 
-def expected_upstream_key() -> str:
-    """The credential the upstream double expects of a call."""
+def instances() -> List[str]:
+    """The names of the upstream instances of this run.
+
+    The names come from the environment of the run, so the double serves as
+    many instances as the proof needs: the number of the providers of a
+    catalogue is not a property of the double.
+    """
+    raw = os.environ.get("STUB_INSTANCES", "")
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    return names or list(DEFAULT_INSTANCES)
+
+
+def expected_upstream_key(instance: str = "") -> str:
+    """The credential the upstream double expects of a call.
+
+    Every instance has its own credential: a proof of two providers needs
+    two keys, and a call of one provider with the key of the other is a
+    call of the wrong account.
+    """
+    if instance:
+        specific = os.environ.get("STUB_UPSTREAM_KEY_%s" % instance.upper())
+        if specific:
+            return specific
     return os.environ.get("STUB_UPSTREAM_KEY", UPSTREAM_KEY)
 
 
@@ -118,6 +145,36 @@ def usage_identity(body: Any) -> Tuple[Optional[str], Optional[int]]:
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
         return (None, None)
     return (request_id.strip(), attempt)
+
+
+def tool_call_ids(body: Any) -> List[str]:
+    """The ids of the tool calls of the history of a request.
+
+    The identity of a tool is metadata and the content of a message is
+    not: the state of the double keeps the ids of the tool calls and
+    never a message.
+    """
+    ids: List[str] = []
+    if not isinstance(body, dict):
+        return ids
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and isinstance(call.get("id"), str):
+                ids.append(call["id"])
+    return ids
+
+
+def tool_results(body: Any) -> int:
+    """The number of the results of the tools of the history of a request."""
+    if not isinstance(body, dict):
+        return 0
+    count = 0
+    for message in body.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "tool":
+            count += 1
+    return count
 
 
 def token_problem(name: str, body: Dict[str, Any]) -> str:
@@ -179,11 +236,19 @@ class ControlBody:
     """The body of the control of the double."""
 
     instance: Optional[str] = None
+    decision: Optional[str] = None
+    deployment: Optional[str] = None
+    session: Optional[str] = None
     status: int = 0
     mode: str = "ok"
     after: int = 1
     delay: Optional[int] = None
     usage_status: Optional[int] = None
+    # The stamp of a decision the proof registers: an old one is an expired
+    # decision, and a malformed one is a document the gateway cannot trust.
+    observed_at: Optional[str] = None
+    max_age_seconds: Optional[int] = None
+    malformed: Optional[bool] = None
 
 
 class TruncatedStream(Exception):
@@ -211,7 +276,8 @@ class StubState:
     """
 
     def __init__(self) -> None:
-        self._holds = {"a": False, "b": False}
+        self._instances = instances()
+        self._holds = {name: False for name in self._instances}
         self._hold_events: Dict[str, anyio.Event] = {}
         self._generation = 0
         # The streams that are open now: the token of the stream and the
@@ -238,14 +304,14 @@ class StubState:
         self.usage_conflicts = 0
         self.usage_duplicates = 0
         self.usage_status = 0
-        self.behavior = {
-            "a": {"status": 0, "mode": "ok", "delay": 0},
-            "b": {"status": 0, "mode": "ok", "delay": 0},
-        }
+        self.behavior = {name: {"status": 0, "mode": "ok", "delay": 0}
+                         for name in self._instances}
+        # The decisions a proof registered for its own cases.
+        self.decisions: Dict[str, Dict[str, str]] = {}
         # The barrier of the case before is not the barrier of this one:
         # a stream of the new case does not wait at a barrier that the
         # case before held.
-        self._holds = {"a": False, "b": False}
+        self._holds = {name: False for name in self._instances}
         self._hold_events = {}
 
     def unfinished_calls(self) -> List[Dict[str, Any]]:
@@ -361,6 +427,24 @@ class StubState:
         if self._streams.get(token) == self._generation:
             self.held -= 1
 
+    def set_decision(self, decision_id: str, session_id: str, deployment: str,
+                     observed_at: str = "", max_age_seconds: int = 0,
+                     malformed: bool = False) -> None:
+        """Register the decision of a proof.
+
+        A proof that serves several providers needs a decision per
+        provider instance, and the decision names the deployment the
+        request is bound to. The decision is bound to the session that
+        registered it, like every other decision of the Controller.
+        """
+        self.decisions[decision_id] = {
+            "session": session_id,
+            "deployment": deployment,
+            "observed_at": observed_at,
+            "max_age_seconds": int(max_age_seconds or 0),
+            "malformed": bool(malformed),
+        }
+
     # The decision of the controller. A decision of the family of the proof
     # is a decision of its own, so a concurrency proof can send many
     # dispatches at once without sharing one decision between them.
@@ -375,6 +459,23 @@ class StubState:
             "decision_id": decision_id,
             "session_id": session_id,
         }
+        registered = self.decisions.get(decision_id)
+        if registered is not None:
+            if registered["session"] != session_id:
+                return 404, {"error": "not found"}
+            doc["chosen_deployment"] = registered["deployment"]
+            if registered.get("observed_at"):
+                # A decision that is already old when the gateway reads it:
+                # the stamp of the document is the moment the Controller
+                # issued it.
+                doc["observed_at"] = registered["observed_at"]
+            if registered.get("max_age_seconds"):
+                doc["max_age_seconds"] = int(registered["max_age_seconds"])
+            if registered.get("malformed"):
+                # A document of a state the gateway does not trust: the
+                # version of the document is not the supported one.
+                doc["version"] = 0
+            return 200, doc
         if decision_id == "dec-a" and session_id == "sess-a":
             return 200, doc
         if decision_id == "dec-b" and session_id == "sess-b":
@@ -495,6 +596,10 @@ class StubState:
     def set_behavior(self, instance: str, behavior: Dict[str, Any]) -> None:
         self.behavior[instance] = behavior
 
+    def instance_names(self) -> List[str]:
+        """The names of the upstream instances of this run."""
+        return list(self._instances)
+
     def behavior_of(self, instance: str) -> Dict[str, Any]:
         return dict(self.behavior.get(instance, {"status": 0, "mode": "ok", "delay": 0}))
 
@@ -600,9 +705,18 @@ async def control(data: JSONBody[ControlBody], state: State) -> Response:
     if data.usage_status is not None:
         stub.set_usage_status(int(data.usage_status or 0))
         return Response(content={"ok": True, "usage_status": data.usage_status})
+    if data.decision:
+        if not data.deployment:
+            return Response(content={"error": "a decision needs a deployment"}, status_code=400)
+        stub.set_decision(data.decision, data.session or "", data.deployment,
+                          observed_at=data.observed_at or "",
+                          max_age_seconds=int(data.max_age_seconds or 0),
+                          malformed=bool(data.malformed))
+        return Response(content={"ok": True, "decision": data.decision})
     instance = data.instance
-    if instance not in ("a", "b"):
-        return Response(content={"error": "instance must be a or b"}, status_code=400)
+    if instance not in stub.instance_names():
+        return Response(content={"error": "instance must be one of %s"
+                                  % ", ".join(stub.instance_names())}, status_code=400)
     behavior = {
         "status": int(data.status or 0),
         "mode": data.mode or "ok",
@@ -676,7 +790,11 @@ async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
     cannot be told apart from a call that never happened.
     """
     stub = state.stub
-    instance = request.url.path.split("/")[1] if request.url.path.startswith(("/a/", "/b/")) else ""
+    # The instance is the first segment of the path of the call: the double
+    # serves one path per instance, and the path is the identity of the
+    # instance the call reached.
+    segments = request.url.path.split("/")
+    instance = segments[1] if len(segments) > 2 else ""
     body = data
     identity = ""
     for name in IDENTITY_HEADERS:
@@ -692,12 +810,17 @@ async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
         # The credential of the call is compared and forgotten: the state
         # keeps the answer of the comparison and never the secret.
         "authorized": authorized_call(request.headers.get("Authorization", "") or "",
-                                      expected_upstream_key()),
+                                      expected_upstream_key(instance)),
         "request_id": identity,
         "quota_request_id": (request.headers.get("x-quota-request-id", "") or "")[:256],
         "quota_attempt": (request.headers.get("x-quota-attempt", "") or "")[:16],
         "header_names": sorted(name.lower() for name in request.headers.keys()),
         "fallbacks": body.get("fallbacks"),
+        # The tool calls of the history of the request and the results of
+        # the tools: the identity of a tool is metadata, and the content of
+        # a message is never stored.
+        "tool_call_ids": tool_call_ids(body),
+        "tool_results": tool_results(body),
         "lifecycle": "registered",
         "stream_opened": False,
         "stream_open": False,
@@ -721,6 +844,38 @@ async def provider_call(request: Request, data: JSONBody[Dict[str, Any]],
                       media_type="text/event-stream", status_code=200)
 
     stub.complete_call(call)
+    if request.url.path.endswith("/responses"):
+        # The Responses surface of the provider: the answer of the double is
+        # the shape of the Responses API, so a gateway that speaks it can be
+        # proved against it.
+        return Response(content={
+            "id": "resp_stub",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": body.get("model"),
+            "output": [{"id": "msg_stub", "type": "message", "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "pong"}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }, status_code=200)
+    if body.get("tools"):
+        # The tool call of the double: the identity of the tool and its
+        # arguments are the payload a proof measures, so they are fixed and
+        # they never carry a prompt.
+        return Response(content={
+            "id": "stub",
+            "object": "chat.completion",
+            "created": 1,
+            "model": body.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": None,
+                                                   "tool_calls": [{"id": "call_stub_1",
+                                                                   "type": "function",
+                                                                   "function": {"name": "read_file",
+                                                                                "arguments": "{\"path\":\"a.txt\"}"}}]},
+                         "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }, status_code=200)
     return Response(content={
         "id": "stub",
         "object": "chat.completion",
@@ -799,8 +954,7 @@ def create_app() -> Litestar:
     instance of the application and is reached through the application
     state and the dependency of the routes.
     """
-    return Litestar(
-        route_handlers=[
+    handlers = [
             health,
             read_state,
             reset,
@@ -810,9 +964,13 @@ def create_app() -> Litestar:
             consume_decision,
             admit_decision,
             usage,
-            post("/a/{path:path}")(provider_call),
-            post("/b/{path:path}")(provider_call),
-        ],
+    ]
+    # One route per upstream instance of the run: the double serves the
+    # instances the proof names, and not a fixed pair of them.
+    for name in instances():
+        handlers.append(post("/%s/{path:path}" % name)(provider_call))
+    return Litestar(
+        route_handlers=handlers,
         state=State({"stub": StubState()}),
     )
 

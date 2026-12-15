@@ -240,6 +240,9 @@ func TestSetupAcceptsAProviderCredentialFromTheEnvironment(t *testing.T) {
 	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY", "provider-key")
 	t.Setenv("QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY", "provider-key")
 	t.Setenv("COMMANDCODE_API_KEY_A", "account-key")
+	// The catalogue of the deployment names a MiniMax instance, and the
+	// gateway reads the key of the account of that instance.
+	t.Setenv("MINIMAX_API_KEY_A", "account-key")
 	var stdout, stderr bytes.Buffer
 
 	code := setup([]string{"--secrets", secrets, "--source", canonicalSource(t), "--out", out}, &stdout, &stderr)

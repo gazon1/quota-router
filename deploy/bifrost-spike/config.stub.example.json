@@ -9,7 +9,7 @@
       "enabled": true,
       "config": {
         "controller_url": "http://127.0.0.1:19090",
-        "provider_prefix": "stub-account-",
+        "provider_instances": ["stub-account-a", "stub-account-b"],
         "timeout_seconds": 5,
         "usage_delivery_timeout_seconds": 30,
         "usage_url": "http://127.0.0.1:19090/v1/usage",
