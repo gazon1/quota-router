@@ -7,28 +7,26 @@ Date: **2026-12-15**
 
 ## The verdict
 
-**NO-GO for production activation.** The managed path itself is proved and
-passes every deterministic check of this repository, but two release gates of
-the issue are not met, and one of them cannot be met from this repository at
-all:
+**NO-GO for production activation.** The managed path and the published image
+are proved, but one release gate of the issue is not met and cannot be met
+from this repository at all:
 
 | | Verdict | Why |
 |---|---|---|
-| The managed path (hook → Go decision → gateway → provider) | **PASS** | 42 deterministic checks, in CI, against the image of the run. The published digest is proved by the publish job of the workflow, and it is **BLOCKED** until the digest is republished. |
-| The per-provider conformance of the catalogue | **PASS** | 76 deterministic checks, in CI: one set per provider/model combination, one set per provider instance, and the checks of the run itself. |
+| The managed path (hook → Go decision → gateway → provider) | **PASS** | 46 deterministic checks, in CI, against the image of the run and the published digest. The publish job proved the pinned digest and the deployment pin records it. |
+| The per-provider conformance of the catalogue | **PASS** | 82 deterministic checks, in CI: one set per provider/model combination, one set per provider instance, and the checks of the run itself. |
 | The released upstream Codex Router hook (#186) | **BLOCKED** | No release carries the hook: it is not on the `main` branch of the router and not in any of its tags. The hook of this repository is the reference implementation, not a release. |
-| The exact published Bifrost image | **BLOCKED** | The pinned digest still carries the old plugin (`provider_prefix`). The new plugin (`provider_instances`) is proved against the image of the run; the published digest has to be republished before it is proved again. |
+| The exact published Bifrost image | **PASS** | The pinned digest `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` carries the current plugin (`provider_instances`) and the publish job proved the conformance and managed path against that digest. |
 | A live provider run | **NOT RUN** | It needs a credential of the account and spends the quota of the account. A run blocked by the capacity of a free tier is **BLOCKED**, never a PASS. |
 
-The path is ready for the release to be finished. The release is not ready to
-be declared: the hook is not released, and the digest that the deployment
-pins is not the digest this repository proves.
+The path and the published image are ready. The release is not ready to be
+declared: the released hook is not available yet.
 
 **The issue stays open.** The release gates of the issue are part of the
-issue, and they are not met: the proof of this repository is the evidence of
-the path, not the evidence of the release. The issue is closed when the
-released hook carries the decision of the Controller and when the published
-digest of the deployment is proved against that digest.
+issue, and they are not all met: the proof of this repository is the evidence
+of the path, not the evidence of the released hook. The issue is closed when
+the released hook carries the decision of the Controller; the published
+digest of the deployment is already proved against that digest.
 
 ## What is proved, and how
 
@@ -112,7 +110,7 @@ check the fixture does not know is a failure too.
 |---|---|---|
 | Exact component revisions/digests, models, fixtures and reproduction commands are checked in | **PASS** | `deploy/bifrost-spike/bifrost-source.lock` pins the upstream commit; `deploy/bifrost-image.env` pins the digest; the fixture is the report of the run; the command is a step of the CI job. |
 | Upstream Codex Router hook is released and CI uses it (#186) | **BLOCKED** | No release carries the hook: it is on a branch of the router and in no tag, and the revision that CI pins does not have it. The proof runs the reference hook of this repository. See the section below. |
-| Exact published Bifrost image is used; no local-only image or moving tag | **BLOCKED** | The published digest of the pin carries the old plugin. The publish job of the workflow proves the digest of this run once it is published; until then the proof of the published digest runs against the old plugin, which refuses the new configuration. |
+| Exact published Bifrost image is used; no local-only image or moving tag | **PASS** | `deploy/bifrost-image.env` and `deploy/compose.bifrost.override.yaml` pin `ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af`, published from the merge commit `59e9842`. The publish job proved the image, spool, crash matrix, overlay, conformance and managed path against that digest, verified provenance and SBOM, and pulled it anonymously. |
 | Every managed dispatch has one request-scoped Go decision and reaches the selected deployment | **PASS** | The managed-path proof, 10 dispatches: 6 concurrent over 4 sessions, a cancellation pair and a continuation cycle, and one dispatch over the Responses surface. |
 | Missing, expired, malformed, replayed, consumed, foreign or mismatched decisions fail closed with zero provider calls | **PASS** (partial) | Missing, replayed and consumed are proved by the managed-path proof; foreign, expired and malformed are proved by the conformance proof per provider instance: every one of them is refused before any provider is called. **Mismatched** (a decision whose identity does not match the request) is covered by the unit suite of the plugin (`deploy/bifrost-spike/embedded/quota_decision`), not by the end-to-end proof. |
 | No direct provider, raw deployment ID, Responses-native or alternate route bypass exists | **PASS** | A request without a decision is refused and calls no provider; the deployment identity is not routable without a decision. The **Responses-native** surface is not a bypass: a Responses request without a decision is refused and calls no provider, and a Responses request with a decision is served, reaches the Responses path of the deployment and is accounted once - it goes through the same plugin and the same decision. |
@@ -127,7 +125,7 @@ check the fixture does not know is a failure too.
 | Deterministic CI covers concurrency, correlation, no-bypass, admission, retries, streaming and cancellation | **PASS** | The workflow `.github/workflows/bifrost-image.yml` runs the managed-path proof, the conformance proof, the spool proof, the crash matrix and the overlay proof, in the build job and in the publish job. |
 | Final report gives GO/NO-GO with exact per-model and operational limitations | **PASS** | This page. The per-model surface is in [docs/bifrost-provider-conformance.md](./bifrost-provider-conformance.md). |
 
-## The blocked gates
+## The release gates
 
 ### The released upstream hook (#186)
 
@@ -153,18 +151,16 @@ gate and not a merge.
 
 ### The published digest
 
-The deployment pins a digest of the registry. The plugin of that digest is the
-one of the tree before #195: it names the managed instances with a **prefix**
-(`provider_prefix`) instead of with the exact instance names
-(`provider_instances`). The new configuration of the catalogue is refused by
-the old plugin, because the old plugin reads a key the new document does not
-carry.
+The deployment pins
+`ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af`,
+the image published from the merge commit `59e9842`. The image carries the
+current plugin (`provider_instances`), its provenance and its SBOM.
 
-The publish job of the workflow publishes the image of the commit, proves the
-managed path against **the digest of this run** and writes the pin from that
-digest. Until that run happens, the pinned digest is the old one and the
-managed path against the pinned digest is unproven. A local image is never
-release evidence: the proof in CI is the proof of the digest.
+The publish job of the workflow proved **the digest of this run**: the image
+and cancellation proofs, the spool, the crash matrix, the deployment overlay,
+the conformance proof and the managed path. It then pulled the digest without
+a credential and wrote the pin from that digest. The pin PR is merged, so the
+pin and the overlay name the proved artifact.
 
 ## The limitations
 
