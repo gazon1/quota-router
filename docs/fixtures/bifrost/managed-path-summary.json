@@ -18,6 +18,7 @@
     "continuation: the history of the cycle carries the tool call and its result": true,
     "continuation: the second turn of the cycle was served": true,
     "continuation: the two turns of the cycle are accounted apart": true,
+    "controller: the process of the Controller finished": true,
     "controller: the real Controller answers": true,
     "gateway: the health check answers": true,
     "managed path: every call carried the key of the account": true,

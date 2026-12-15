@@ -157,11 +157,31 @@ class Proof:
             if not result.ok:
                 errors.append("network: %s" % result.output[:120])
         if self.controller_process is not None:
-            self.controller_process.terminate()
-            try:
-                self.controller_process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.controller_process.kill()
+            process = self.controller_process
+            confirmed = process.poll() is not None
+            process_error = None
+            if not confirmed:
+                process.terminate()
+                try:
+                    process.wait(timeout=15)
+                    confirmed = process.poll() is not None
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=15)
+                        confirmed = process.poll() is not None
+                    except subprocess.TimeoutExpired:
+                        process_error = (
+                            "controller process: it did not finish "
+                            "within 15 seconds after kill")
+            if not confirmed:
+                if process_error is None:
+                    process_error = "controller process: it did not finish"
+                errors.append(process_error)
+            self.check(
+                "controller: the process of the Controller finished", confirmed,
+                "poll() confirmed the process of the Controller"
+                if confirmed else (process_error or "the process did not finish"))
         shutil.rmtree(self.work, ignore_errors=True)
         if errors:
             self.check("managed path: the run leaves nothing behind", False, "; ".join(errors))
