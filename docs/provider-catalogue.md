@@ -14,14 +14,28 @@ in [config.example.yaml](../config.example.yaml):
 | Provider | Inference | Quota | Model listing |
 |---|---|---|---|
 | Command Code | `https://api.commandcode.ai/provider` | none documented | `GET https://api.commandcode.ai/provider/v1/models` |
-| MiniMax Token Plan | `https://api.minimax.io/v1` | `GET https://www.minimax.io/v1/token_plan/remains` | `GET https://api.minimax.io/v1/models` |
+| MiniMax Token Plan | `https://api.minimax.io` | `GET https://www.minimax.io/v1/token_plan/remains` | `GET https://api.minimax.io/v1/models` |
 
 Both speak the OpenAI-compatible protocol, both authenticate with a bearer
-token, and both serve chat completions, streaming chat completions, responses
-and a model listing. Command Code does not serve the native Responses stream:
-its stream corrupts the tool echo of a real Codex CLI request, so the gateway
-adapts the upstream Chat Completions stream instead. The definition says so,
-and the gateway refuses a request the provider may not serve.
+token, and both serve chat completions, streaming chat completions and a model
+listing. The definition says which requests a provider may serve, and the
+gateway refuses a request the provider may not serve.
+
+Command Code serves the native Responses surface, but not the native Responses
+stream: its stream corrupts the tool echo of a real Codex CLI request, so the
+gateway adapts the upstream Chat Completions stream instead. MiniMax serves no
+Responses surface that was measured - the support of the Responses surface of
+MiniMax is unverified ([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md)),
+and the documented OpenAI-compatible surface is the chat completion and the
+model listing ([docs/minimax-api-verification.md](./minimax-api-verification.md)) -
+so a Responses request of a client is translated into the chat completion the
+provider does serve, and it never reaches the provider in a form it cannot
+answer.
+
+The inference endpoint of a provider stops before the version of its API:
+the gateway appends the path of the request to it, so the chat completion of
+MiniMax is served at `https://api.minimax.io/v1/chat/completions` and its
+listing at `https://api.minimax.io/v1/models`.
 
 Command Code documents no subscription quota API. Its definition therefore
 names no quota surface, and the quota of the provider stays

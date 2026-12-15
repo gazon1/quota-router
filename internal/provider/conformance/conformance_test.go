@@ -43,6 +43,11 @@ type builtin struct {
 	// Responses stream. Command Code does not: its stream corrupts the tool
 	// echo of a real Codex CLI request.
 	responsesStream bool
+	// responses reports whether the provider serves the native Responses
+	// surface. MiniMax does not: the support of the Responses surface of
+	// MiniMax is unverified, so the request is translated into the chat
+	// completion the provider documents instead.
+	responses bool
 }
 
 // builtins are the providers the repository ships a definition for, with the
@@ -56,17 +61,19 @@ var builtins = []builtin{
 		// Command Code documents no subscription quota API, so there is no
 		// quota surface to name: the quota of the provider stays unobserved.
 		quotaURL:        "",
+		responses:       true,
 		responsesStream: false,
 	},
 	{
 		provider:         "minimax",
-		inferenceBaseURL: "https://api.minimax.io/v1",
-		listingPath:      "/models",
+		inferenceBaseURL: "https://api.minimax.io",
+		listingPath:      "/v1/models",
 		listingURL:       "https://api.minimax.io/v1/models",
 		// The Token Plan quota lives on another host than the inference, which
 		// is why the definition names both.
 		quotaURL:        "https://www.minimax.io/v1/token_plan/remains",
-		responsesStream: true,
+		responses:       false,
+		responsesStream: false,
 	},
 }
 
@@ -108,7 +115,7 @@ func TestTheDefinitionsNameTheSupportedRequests(t *testing.T) {
 		assert.Equal(t, "openai", provider.Gateway.BaseProviderType, "provider %q speaks another protocol", want.provider)
 		assert.True(t, provider.Gateway.AllowedRequests["chat_completion"], "provider %q may not serve a chat completion", want.provider)
 		assert.True(t, provider.Gateway.AllowedRequests["chat_completion_stream"], "provider %q may not serve a streaming chat completion", want.provider)
-		assert.True(t, provider.Gateway.AllowedRequests["responses"], "provider %q may not serve a response", want.provider)
+		assert.Equal(t, want.responses, provider.Gateway.AllowedRequests["responses"], "provider %q serves another set of responses", want.provider)
 		assert.True(t, provider.Gateway.AllowedRequests["list_models"], "provider %q may not serve a model listing", want.provider)
 		assert.Equal(t, want.responsesStream, provider.Gateway.AllowedRequests["responses_stream"], "provider %q serves another set of requests", want.provider)
 	}

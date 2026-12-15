@@ -210,6 +210,15 @@ measure how a provider that was not selected would have performed: the
 suggestion is counterfactual metadata. See
 [shadow-routing.md](./shadow-routing.md).
 
+**A shadow `PASS` does not authorize the production activation of the
+gateway.** It is evidence about the *policy*, collected under the *routing*
+contract. The activation of the Bifrost path is gated by the release checks
+of [bifrost-activation.md](./bifrost-activation.md), and the verdict of the
+managed path is in
+[bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md). The two
+are independent: the policy can be right while the gateway is not ready, and
+the gateway can be ready while the policy has no evidence.
+
 ### 3. Active (policy routes the traffic)
 
 ```yaml
@@ -250,6 +259,14 @@ Only after all of the following hold:
 
 Rollback is a configuration edit and a restart. It deletes nothing.
 
+This is the **routing rollback**, and it is not the same operation as the
+**gateway rollback**. The routing rollback moves the controller back to
+`manual`; the gateway rollback stops the Bifrost gateway so the traffic goes
+back to LiteLLM. They are separate operations, they have separate owners, and
+neither one does the other: stopping the gateway does not change the routing
+mode, and moving the mode to `manual` does not stop the gateway. Both are in
+[bifrost-activation.md](./bifrost-activation.md#6-does-something-need-to-go-back).
+
 In the Compose deployment the mode lives in `deploy/compose.yaml`:
 
 ```yaml
@@ -280,7 +297,8 @@ report still reads the evidence that was collected.
 ## Session affinity and in-flight turns
 
 A mode change does not switch a model in the middle of a turn. The controller
-answers a route request; the agent calls LiteLLM directly. The controller is
+answers a route request; the agent calls the gateway directly — LiteLLM on the
+baseline path, the Bifrost gateway on the managed path. The controller is
 not in the streaming path, so nothing it decides can interrupt bytes that are
 already being streamed.
 

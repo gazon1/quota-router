@@ -36,6 +36,28 @@ Shadow mode is not a dry run: the policy decision is the live route the agent
 receives, and the evaluation records the hypothetical selection beside it. The
 evaluation never changes that alias.
 
+**What a `PASS` proves, and what it does not.** A `PASS` proves that the
+policy that ran under the configuration that runs now selected the route the
+traffic actually used, over a window that is long enough, correlated enough
+and free of holes. It does **not** prove:
+
+- that a **suggested but unselected** provider would have performed the same
+  way — it was never called, so its latency, its errors and its tokens are
+  unknown and are never estimated;
+- that the **gateway** is ready for production traffic. The readiness of the
+  report is about the routing policy; the readiness of the Bifrost gateway is
+  gated by the release checks in
+  [bifrost-activation.md](./bifrost-activation.md);
+- that the **evidence is complete across restarts**. The counters of the
+  writer are process-local, so a window that predates the running process
+  cannot be certified complete — the gate says so instead of guessing;
+- that the **configuration is the one that will run tomorrow**. The
+  fingerprint is the check: after a material change the window has to start
+  again.
+
+A `PASS` is evidence for a review. It is not an authorization, and it does
+not switch the mode.
+
 Both thresholds are validated at startup: a duration of zero or less, or a
 sample count of zero or less, is a startup error. The defaults are
 conservative on purpose — a day of traffic and a hundred correlated

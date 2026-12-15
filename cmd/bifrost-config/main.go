@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gazon1/quota-router/internal/bifrostconfig"
 	"github.com/gazon1/quota-router/internal/config"
@@ -23,7 +24,7 @@ func main() {
 		configPath = flag.String("config", "", "path of the canonical controller configuration (default: the configuration the controller reads)")
 		out        = flag.String("out", "", "path of the generated Bifrost configuration")
 		check      = flag.Bool("check", false, "compare the generated configuration with the file at --out instead of writing it")
-		prefix     = flag.String("provider-prefix", bifrostconfig.DefaultOptions().ProviderPrefix, "prefix of the provider instances the gateway serves")
+		providers  = flag.String("providers", "", "comma-separated providers the gateway serves (every provider of the catalogue when empty)")
 		controller = flag.String("controller-url", bifrostconfig.DefaultOptions().ControllerURL, "base URL of the Controller")
 		usageURL   = flag.String("usage-url", bifrostconfig.DefaultOptions().UsageURL, "usage endpoint of the Controller")
 		tokenEnv   = flag.String("token-env", bifrostconfig.DefaultOptions().TokenEnv, "environment variable that holds the token of the Controller")
@@ -48,7 +49,7 @@ func main() {
 		fatal(err)
 	}
 	document, err := bifrostconfig.Generate(cfg, bifrostconfig.Options{
-		ProviderPrefix:        *prefix,
+		ProviderIDs:           splitProviders(*providers),
 		ControllerURL:         *controller,
 		UsageURL:              *usageURL,
 		TokenEnv:              *tokenEnv,
@@ -83,6 +84,19 @@ func main() {
 		fatal(err)
 	}
 	fmt.Printf("wrote %s\n", *out)
+}
+
+// splitProviders reads the comma-separated list of the providers the gateway
+// serves. An empty list is the list of every provider of the catalogue.
+func splitProviders(value string) []string {
+	var out []string
+	for _, name := range strings.Split(value, ",") {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func fatal(err error) {

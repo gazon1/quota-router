@@ -147,6 +147,19 @@ func (p *Plugin) Cleanup() error {
 	return p.cleanupErr
 }
 
+// manages reports whether a provider instance is one of the instances the
+// deployment manages. The decision of the Controller names the instance, and
+// the instance is one of the projected ones or the decision is refused: the
+// gateway never dispatches to a provider the deployment did not name.
+func (p *Plugin) manages(provider schemas.ModelProvider) bool {
+	for _, name := range p.cfg.ProviderInstances {
+		if name == string(provider) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Plugin) now() time.Time {
 	if p.clock != nil {
 		return p.clock()
@@ -197,8 +210,8 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		ctx.SetValue(resolvedKey{}, &resolved{err: deny(err.Error())})
 		return nil
 	}
-	if !strings.HasPrefix(string(provider), p.cfg.ProviderPrefix) {
-		ctx.SetValue(resolvedKey{}, &resolved{err: deny(fmt.Sprintf("decision provider %q is outside the managed provider prefix", provider))})
+	if !p.manages(provider) {
+		ctx.SetValue(resolvedKey{}, &resolved{err: deny(fmt.Sprintf("decision provider %q is not a managed provider instance", provider))})
 		return nil
 	}
 	// The decision is consumed before the dispatch. The answer of the

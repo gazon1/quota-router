@@ -13,6 +13,17 @@ Minimal Go quota controller bootstrap.
   routes traffic. A fresh checkout builds and runs without either: the
   controller starts on defaults with no provider configured.
 
+The **target managed gateway is Bifrost**, and LiteLLM is the **baseline and
+the rollback target**. The base Compose file still runs LiteLLM beside the
+controller; the Bifrost gateway is an **opt-in overlay** that adds one
+service ([docs/bifrost-rollout.md](./docs/bifrost-rollout.md)). The
+controller owns the route, the quota, the freshness, the budgets, the leases
+and the audit; the gateway executes the decision the controller made and is
+not a second routing or quota owner. Nothing in this repository turns the
+Bifrost traffic on by itself: the routing mode is `manual` in a fresh
+install, and the activation gates are in
+[docs/bifrost-activation.md](./docs/bifrost-activation.md).
+
 ## Build
 
 ```sh
@@ -104,9 +115,19 @@ Three details worth knowing before using the model:
 [internal/config](./internal/config) holds the configured model catalogue:
 `litellm.model_aliases` maps a routing alias to the model LiteLLM serves under
 that name, with the verification status of its context limit, streaming, tool and
-structured-output capabilities, and the task classes it suits. Nothing is
-discovered at runtime — model ids are configuration, and with
+structured-output capabilities, and the task classes it suits. Model ids are
+configuration: the catalogue is the source of truth, and with
 `litellm.api_key` set, startup rejects an alias `GET /v1/models` does not serve.
+
+Runtime discovery is not a property of the installation; it is a property of
+the **provider**. A provider with a documented model-list API may have its
+catalogue reconciled against it
+([#226](https://github.com/gazon1/quota-router/issues/226)); a provider
+without one keeps its explicit local entries
+([#228](https://github.com/gazon1/quota-router/issues/228)). Both providers of
+the catalogue serve a model listing upstream today, and neither of them is
+allowed to make an unverified id routable: an alias nobody measured keeps the
+conservative capability status of the catalogue.
 
 Capabilities are tri-state and **only an explicit `supported` satisfies a
 request**, so a model nobody measured is never selected for a job it cannot prove
@@ -127,9 +148,20 @@ The typed configuration is the only source of a provider or model identity.
 `litellm.model_aliases` names every model, the provider id is the prefix of
 its model name and the upstream model id is the rest; the client alias, the
 LiteLLM model name and the LiteLLM deployment identity are three different
-names for the same model and are kept apart. Nothing is discovered at runtime
-and no second catalogue exists — the proxy `model_list` is a projection of the
-Go catalogue, checked by a deterministic parity test.
+names for the same model and are kept apart. No second catalogue exists — the
+proxy `model_list` is a projection of the Go catalogue, checked by a
+deterministic parity test.
+
+There is **one authoritative file per deployment mode**, and they are not two
+editable registries:
+
+| The deployment mode | The authoritative file | What it is |
+|---|---|---|
+| The LiteLLM baseline (and the rollback target) | `config.yaml` / `config.example.yaml`, the typed configuration of the controller | the catalogue the controller routes with and the proxy `model_list` is projected from |
+| The Bifrost overlay | `deploy/bifrost-config.source.yaml`, projected into `deploy/bifrost-config.json` by `go run ./cmd/bifrost-config` | the same catalogue, projected for the gateway; the file is **generated**, and CI fails when it differs from the projection |
+
+The Go catalogue is the source of both. The Bifrost configuration is a
+projection of it, never a second place to edit a model.
 
 [docs/canonical-registry.md](./docs/canonical-registry.md) has the identity
 table, the disabled-state rules, what fails at startup and where the boundary
@@ -202,6 +234,15 @@ that gap:
   `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`: one usage
   row per request MCode makes, with the decision relayed from the
   `x-quota-router-decision-id` header the launcher sets.
+
+The launcher writes a **usage correlation** header, not an enforcement
+contract: it lets the usage row of the attempt name the decision that led to
+it. It does not make the LiteLLM path enforce the decision, and it does not
+make the launcher compatible with the enforced Bifrost path — the gateway
+that enforces a decision reads the identity of the decision from its own
+headers and refuses a request that carries none. The compatibility of the
+launcher with the enforced path is a separate finding
+([#196](https://github.com/gazon1/quota-router/issues/196)).
 
 The measured capabilities, the acceptance matrix, the verdict and the runbook:
 [docs/mcode-byok-verification.md](./docs/mcode-byok-verification.md).
@@ -678,6 +719,27 @@ the per-request override, the activation checklist and the rollback.
 [docs/deployment.md](./docs/deployment.md#bootstrap) has the bootstrap in
 detail: the fresh install, the rerun, the smoke check, the rotation, the
 backup and the teardown.
+
+### The Bifrost overlay (opt-in)
+
+```sh
+cd deploy
+docker compose -f compose.yaml -f compose.bifrost.override.yaml up -d
+```
+
+The overlay adds the Bifrost gateway beside the baseline: the image pinned by
+digest, the generated configuration mounted read-only, the loopback binding
+and the virtual key of the inference endpoint. It changes no routing mode and
+no traffic of its own — a request reaches it only when the Codex Router is
+pointed at it explicitly, and the controller still owns the choice of the
+account. The runbook is
+[docs/bifrost-rollout.md](./docs/bifrost-rollout.md); the gates that have to
+pass before the traffic moves, and the decision tree of a fresh install, are
+in [docs/bifrost-activation.md](./docs/bifrost-activation.md).
+
+**Bifrost is not production-ready yet.** The verdict of the managed path, with
+the gates that are still open, is
+[docs/bifrost-managed-path-go-nogo.md](./docs/bifrost-managed-path-go-nogo.md).
 
 ## Smoke test
 

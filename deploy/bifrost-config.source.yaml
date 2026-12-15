@@ -15,6 +15,15 @@ server:
 litellm:
   base_url: http://litellm:4000
   model_aliases:
+    # The MiniMax Token Plan model of the deployment. The deployment
+    # identity names the provider instance the gateway dispatches to.
+    fast:
+      model: minimax/MiniMax-M2.7
+      deployment: minimax-account-a/MiniMax-M2.7
+      capabilities:
+        streaming: supported
+        tool_calling: supported
+        structured_output: unsupported
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       deployment: commandcode-account-a/stealth/glyph-cluster:free
@@ -23,6 +32,44 @@ litellm:
         tool_calling: supported
 
 providers:
+  minimax:
+    # The quota surface of the provider: the Token Plan quota is read from
+    # www.minimax.io and the inference of the requests is served by
+    # api.minimax.io. The two are different hosts, and pointing one at the
+    # other polls nothing or serves nothing.
+    #
+    # The credential is the Token Plan key of the account. It is not in this
+    # file: QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY carries it, and the
+    # gateway reads the same credential as MINIMAX_API_KEY_A.
+    base_url: https://www.minimax.io/v1
+    # The inference surface of the MiniMax Token Plan. It is not the quota
+    # surface: the quota of the provider is read from www.minimax.io and the
+    # inference of the requests is served by api.minimax.io.
+    # The gateway appends the path of the request to the base URL, so the
+    # base URL stops before the version: the chat completion of MiniMax is
+    # served at https://api.minimax.io/v1/chat/completions.
+    inference_base_url: https://api.minimax.io
+    # The model listing of the provider. The path is written out because it
+    # is not the same for every provider: this one lists its models under
+    # /v1/models. The listing needs the provider key and nothing else, so
+    # the controller can read it without spending a request.
+    discovery:
+      enabled: true
+      path: /v1/models
+      auth: bearer
+    gateway:
+      # MiniMax serves an OpenAI-compatible surface for the chat
+      # completions and the model listing, and it documents no Responses
+      # surface. A Responses request is therefore translated into the chat
+      # completion the provider does serve, and it never reaches the
+      # provider in a form it cannot answer.
+      base_provider_type: openai
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: false
+        responses_stream: false
+        list_models: true
   commandcode:
     # The quota surface of the provider. CommandCode documents no quota API,
     # so there is none and the quota of the provider stays unobserved.
@@ -56,31 +103,6 @@ providers:
         chat_completion_stream: true
         responses: true
         responses_stream: false
-        list_models: true
-
-  minimax:
-    # The quota surface of the provider: the documented Global Token Plan
-    # endpoint, on another host than the inference surface. It is read by the
-    # controller, and it is never the place the requests of the clients go.
-    base_url: https://www.minimax.io/v1
-    # The inference surface: the OpenAI-compatible API of MiniMax.
-    inference_base_url: https://api.minimax.io/v1
-    # The model listing of the provider, at the documented path of the
-    # OpenAI-compatible API.
-    discovery:
-      enabled: true
-      path: /models
-      auth: bearer
-    gateway:
-      # The family the gateway speaks to the provider.
-      base_provider_type: openai
-      # The requests the provider may serve. A request that is not named is
-      # refused, so the provider never receives a request it cannot answer.
-      allowed_requests:
-        chat_completion: true
-        chat_completion_stream: true
-        responses: true
-        responses_stream: true
         list_models: true
 
 routing:

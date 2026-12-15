@@ -25,10 +25,11 @@ const accountMarker = "-account-"
 // Options are the deployment specific settings of the projection. They are
 // the addresses and the names of the deployment, not the catalogue.
 type Options struct {
-	// ProviderPrefix is the prefix of the provider instances the Bifrost path
-	// serves. A catalogue entry whose deployment identity does not start with
-	// it belongs to another gateway and is not projected.
-	ProviderPrefix string
+	// ProviderIDs names the providers whose instances the Bifrost path
+	// serves. A catalogue entry of another provider belongs to another
+	// gateway and is not projected. Empty serves every provider of the
+	// catalogue.
+	ProviderIDs []string
 	// ControllerURL is the base URL of the Controller the gateway asks for a
 	// decision.
 	ControllerURL string
@@ -51,7 +52,7 @@ type Options struct {
 // Controller and the gateway on the compose network of the project.
 func DefaultOptions() Options {
 	return Options{
-		ProviderPrefix:        "commandcode-account-",
+		ProviderIDs:           nil,
 		ControllerURL:         "http://quota-controller:8080",
 		UsageURL:              "http://quota-controller:8080/v1/usage",
 		TokenEnv:              "QUOTA_ROUTER_TOKEN",
@@ -59,6 +60,22 @@ func DefaultOptions() Options {
 		OutboxPath:            "/app/data/usage-outbox",
 		RequestTimeoutSeconds: 120,
 	}
+}
+
+// serves reports whether the projection serves the instances of a provider.
+// An empty list serves every provider of the catalogue: the catalogue of a
+// deployment is the deployment, and a filter is only needed when one
+// catalogue serves several gateways.
+func (o Options) serves(provider string) bool {
+	if len(o.ProviderIDs) == 0 {
+		return true
+	}
+	for _, id := range o.ProviderIDs {
+		if id == provider {
+			return true
+		}
+	}
+	return false
 }
 
 // instance is one provider instance of the projection: one account, one key
@@ -80,9 +97,6 @@ type instance struct {
 // that cannot be projected is an error: a configuration that is wrong in a
 // way nobody notices is worse than one that is refused.
 func Generate(cfg config.Config, opts Options) (map[string]any, error) {
-	if opts.ProviderPrefix == "" {
-		return nil, fmt.Errorf("provider prefix is required")
-	}
 	cat := cfg.Catalogue()
 	instances := map[string]*instance{}
 
@@ -99,13 +113,13 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 		if !ok || instanceName == "" || gatewayModel == "" {
 			return nil, fmt.Errorf("alias %q: deployment identity %q must be <instance>/<model>", alias, deployment)
 		}
-		if !strings.HasPrefix(instanceName, opts.ProviderPrefix) {
+		identity := model.Identity()
+		if !opts.serves(identity.Provider) {
 			// The entry belongs to another gateway. It is not projected and
 			// it is not an error: the same catalogue serves several
 			// gateways.
 			continue
 		}
-		identity := model.Identity()
 		provider, account, ok := strings.Cut(instanceName, accountMarker)
 		if !ok || provider == "" || account == "" {
 			return nil, fmt.Errorf("alias %q: deployment identity %q does not name an account of a provider instance", alias, deployment)
@@ -148,7 +162,7 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 	}
 
 	if len(instances) == 0 {
-		return nil, fmt.Errorf("the catalogue has no enabled entry for a provider instance of the prefix %q", opts.ProviderPrefix)
+		return nil, fmt.Errorf("the catalogue has no enabled entry for a provider instance of %v", opts.ProviderIDs)
 	}
 
 	// The scope of the virtual key is derived from the catalogue: one
@@ -241,9 +255,12 @@ func Generate(cfg config.Config, opts Options) (map[string]any, error) {
 			"name":    "quota-decision",
 			"enabled": true,
 			"config": map[string]any{
-				"controller_url":                 opts.ControllerURL,
-				"controller_token":               "env." + opts.TokenEnv,
-				"provider_prefix":                opts.ProviderPrefix,
+				"controller_url":   opts.ControllerURL,
+				"controller_token": "env." + opts.TokenEnv,
+				// The managed instances are named one by one: the gateway
+				// dispatches to them and to nothing else, and the list is
+				// the projection of the catalogue that produced them.
+				"provider_instances":             instanceNames,
 				"timeout_seconds":                5,
 				"decision_header":                "x-qr-did",
 				"session_header":                 "x-qr-sid",

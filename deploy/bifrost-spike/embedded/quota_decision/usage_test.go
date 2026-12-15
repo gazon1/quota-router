@@ -32,6 +32,57 @@ func usageContext() *schemas.BifrostContext {
 	return ctx
 }
 
+func TestAPreDispatchUnsupportedOperationIsNotReported(t *testing.T) {
+	var calls atomic.Int32
+	plugin, _ := newUsagePlugin(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	outbox, err := openUsageOutbox(t.TempDir(), 10, 1<<20)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	reservation, err := outbox.reserve(usageEvent{
+		RequestID: "req-1", Attempt: 1, AttemptID: "attempt-1",
+		DecisionID: "dec-a", Provider: "stub-account-a", Model: "anything",
+	})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := outbox.arm(reservation); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	plugin.outbox = outbox
+	ctx := usageContext()
+	v, _ := ctx.Value(resolvedKey{}).(*resolved)
+	v.reservation = reservation
+	_, _, _ = plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{
+		Error: &schemas.ErrorField{
+			Code:    strPtr(unsupportedOperationCode),
+			Message: "embeddings is not supported",
+		},
+	})
+	if calls.Load() != 0 {
+		t.Fatalf("usage requests = %d, want no request for an attempt that never reached a provider", calls.Load())
+	}
+	state := outbox.status()
+	if state.Reservations != 0 || state.Pending != 0 {
+		t.Fatalf("state = %+v, want the reservation released and no usage event", state)
+	}
+	if v.reservation != "" {
+		t.Fatalf("reservation = %q, want it released", v.reservation)
+	}
+	if notDispatched(&schemas.BifrostError{
+		StatusCode: intPtr(http.StatusBadRequest),
+		Error: &schemas.ErrorField{
+			Code:    strPtr(unsupportedOperationCode),
+			Message: "the provider answered unsupported_operation",
+		},
+	}) {
+		t.Fatal("an upstream error with an HTTP status is not a pre-dispatch refusal")
+	}
+}
+
 func chatUsageResponse() *schemas.BifrostResponse {
 	return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Usage: &schemas.BifrostLLMUsage{PromptTokens: 7, CompletionTokens: 3}}}
 }

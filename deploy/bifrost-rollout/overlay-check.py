@@ -199,6 +199,7 @@ class Proof:
         environment.update({
             "BIFROST_VIRTUAL_KEY": self.virtual_key,
             "COMMANDCODE_API_KEY_A": "overlay-proof-key",
+            "MINIMAX_API_KEY_A": "overlay-proof-key",
             "QUOTA_ROUTER_AUTH__TOKEN": self.token,
             "LITELLM_MASTER_KEY": self.master_key,
             "COMMAND_CODE_API_KEY": "overlay-proof-key",
@@ -453,6 +454,7 @@ services:
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
+      QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: "overlay-proof-key"
   litellm:
     ports: !override
       - "127.0.0.1::%d"

@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/config"
 	"github.com/gazon1/quota-router/internal/server"
 	"github.com/gazon1/quota-router/internal/settings"
@@ -62,7 +63,20 @@ func main() {
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		provider: {Priority: 1, Models: map[string]int{"free-coding": 1}},
 	}
-	srv := server.New(nil, server.Options{Config: cfg, AuthToken: token, Store: st, Usage: st})
+	// The daily request budget of the account is capped, so the admission of
+	// every attempt is a row of the ledger and not a decision without a
+	// record. The cap is the local budget of the installation, not the quota
+	// of the provider.
+	daily := 100
+	cfg.Budgets.Providers = map[string]config.Budget{provider: {DailyRequests: &daily}}
+	// The budget service owns the admission of an attempt against the daily
+	// request cap. The gateway asks the Controller for it before every
+	// dispatch, so a proof of the managed path needs the real one.
+	budgetSvc, err := budget.NewService(cfg.BudgetPolicy(), st)
+	if err != nil {
+		fatal("budget service", err)
+	}
+	srv := server.New(nil, server.Options{Config: cfg, AuthToken: token, Store: st, Usage: st, BudgetService: budgetSvc})
 	defer srv.Close()
 
 	httpServer := &http.Server{Addr: addr, Handler: srv.Handler()}

@@ -19,7 +19,7 @@ var builtInProviders = map[string]struct {
 	listingPath string
 }{
 	"commandcode": {inferenceBaseURL: "https://api.commandcode.ai/provider", listingPath: "/v1/models"},
-	"minimax":     {inferenceBaseURL: "https://api.minimax.io/v1", listingPath: "/models"},
+	"minimax":     {inferenceBaseURL: "https://api.minimax.io", listingPath: "/v1/models"},
 }
 
 // canonicalSource is the canonical configuration of the deployment. It is the
