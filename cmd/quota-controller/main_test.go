@@ -413,7 +413,11 @@ func TestRunPollsConfiguredProvider(t *testing.T) {
 	addr := freeAddr(t)
 	t.Setenv("QUOTA_ROUTER_SQLITE__PATH", path)
 	t.Setenv("QUOTA_ROUTER_SERVER__ADDR", addr)
-	t.Setenv("QUOTA_ROUTER_POLLING__INTERVAL", "50ms")
+	// The test proves the first poll, which runs at startup. The interval is
+	// long on purpose: a short one lets a second cycle land before the
+	// shutdown reaches the poller, and the count of the snapshots would be a
+	// race with the speed of the machine instead of a property of the code.
+	t.Setenv("QUOTA_ROUTER_POLLING__INTERVAL", "1h")
 	t.Setenv("QUOTA_ROUTER_POLLING__REQUEST_TIMEOUT", "20ms")
 	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", quota.URL+"/v1")
 	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY", "sk-cp-test-key")

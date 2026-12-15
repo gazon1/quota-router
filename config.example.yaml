@@ -110,6 +110,32 @@ providers:
   # host silently polls nothing.
   minimax:
     base_url: https://www.minimax.io/v1
+    # The inference surface of the provider. It is not the quota surface of
+    # base_url: base_url is where the quota is read, this is where the
+    # clients of the gateway send their requests. The generated Bifrost
+    # configuration reads it from here, so the gateway does not carry a
+    # second, editable copy of the provider.
+    inference_base_url: https://api.minimax.io/v1
+    # The model listing of the provider: the documented path of the
+    # OpenAI-compatible API, read with the provider key. The controller
+    # refreshes the catalogue from it and reports the models the provider
+    # lists; a discovered model is not routable until an operator puts it in
+    # the catalogue below. See docs/model-discovery.md.
+    discovery:
+      enabled: true
+      path: /models
+      auth: bearer
+    # The shape of the provider for a gateway that fronts it: the family it
+    # speaks and the requests it may serve. A request that is not named is
+    # refused before it reaches the provider.
+    gateway:
+      base_provider_type: openai
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: true
+        responses_stream: true
+        list_models: true
     # api_key: set QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY to the Token Plan
     # subscription key (sk-cp-...), the same credential litellm uses.
   # A provider that documents no quota API is listed without a base_url and
@@ -123,7 +149,30 @@ providers:
   # does not answer is excluded from routing. Without the credential nothing is
   # probed, the health stays unknown, and the provider is excluded as well.
   # The quota verdict is UNKNOWN either way - a probe never produces a quota.
-  # commandcode: {}
+  commandcode:
+    # The health surface of the provider: the documented model listing, which
+    # needs no inference and no balance. It is also the listing the model
+    # discovery reads.
+    base_url: https://api.commandcode.ai/v1
+    inference_base_url: https://api.commandcode.ai/provider
+    discovery:
+      enabled: true
+      path: /v1/models
+      auth: bearer
+    # The measured configuration of CommandCode serves chat completions and
+    # responses, but not the native responses stream: its stream corrupts the
+    # tool echo of a real Codex CLI request, and the gateway uses its own
+    # responses-to-chat adapter for that route instead.
+    gateway:
+      base_provider_type: openai
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+        responses: true
+        responses_stream: false
+        list_models: true
+    # api_key: set QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY to the
+    # Command Code Provider API key, the same credential litellm uses.
 
   # A provider that a gateway fronts also names the two things the gateway
   # needs and the Controller does not: where the inference requests go, and
@@ -186,6 +235,21 @@ providers:
 polling:
   interval: 30s
   request_timeout: 10s
+
+# The model discovery: the refresh of the catalogue from the providers that
+# document a model listing. It runs beside the controller, never in the path
+# of a request, and a provider that stops answering keeps the listing of its
+# last good refresh. See docs/model-discovery.md.
+model_discovery:
+  # How often one provider is asked for its listing.
+  interval: 6h
+  # The timeout of one request to a provider.
+  request_timeout: 15s
+  # How long a listing stays fresh. A listing older than this is reported as
+  # stale and is not acted on.
+  stale_after: 24h
+  # How many attempts one refresh gets, the first one included.
+  attempts: 3
 
 routing:
   # The routing mode is one setting, not a set of booleans (#29):

@@ -335,6 +335,7 @@ func TestDecisionCandidateMigrationDownDropsTheCandidateSet(t *testing.T) {
 		"0016_routing_decision_admission_claim.sql",
 		"0017_usage_admission_attempt.sql",
 		"0018_usage_admission_attempt_unique.sql",
+		"0019_model_discovery.sql",
 	} {
 		apply(t, dir, f, readMigration(t, f))
 	}

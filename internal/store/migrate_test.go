@@ -45,7 +45,8 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0015_routing_decision_consumptions.sql", readMigration(t, "0015_routing_decision_consumptions.sql"))
 	apply(t, mig, "0016_routing_decision_admission_claim.sql", readMigration(t, "0016_routing_decision_admission_claim.sql"))
 	apply(t, mig, "0017_usage_admission_attempt.sql", readMigration(t, "0017_usage_admission_attempt.sql"))
-	apply(t, mig, "0019_broken.sql", `
+	apply(t, mig, "0018_usage_admission_attempt_unique.sql", readMigration(t, "0018_usage_admission_attempt_unique.sql"))
+	apply(t, mig, "0020_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -64,14 +65,14 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 19 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 20 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(18), v, "version after a failed migration")
+	assert.Equal(t, int64(19), v, "version after a failed migration")
 }
 
 // Upgrading from a pre-cycle-id schema must keep the observations a controller
@@ -280,11 +281,11 @@ func TestMigration0013RollsBackAndKeepsTheDecisions(t *testing.T) {
 	// decision history is not touched by them.
 	last, err := provider.Down(ctx)
 	require.NoError(t, err, "roll back the last migration")
-	assert.EqualValues(t, 18, last.Source.Version, "the rollback did not undo migration 18")
+	assert.EqualValues(t, 19, last.Source.Version, "the rollback did not undo migration 19")
 
 	last, err = provider.Down(ctx)
 	require.NoError(t, err, "roll back the last migration")
-	assert.EqualValues(t, 17, last.Source.Version, "the rollback did not undo migration 17")
+	assert.EqualValues(t, 18, last.Source.Version, "the rollback did not undo migration 18")
 
 	// The rollback drops the deployment column and nothing else. It rolls back
 	// to the version before migration 13, so the migrations above it stay
@@ -393,6 +394,56 @@ func readMigration(t *testing.T, name string) string {
 	b, err := fs.ReadFile(migrationsFS, "migrations/"+name)
 	require.NoError(t, err, "read %s", name)
 	return string(b)
+}
+
+// TestMigration0019RollsBackAndReapplies asserts the rollback path of the
+// model discovery: the two tables go away with the migration and come back
+// whole, and the data of the other tables survives the rollback and the
+// upgrade.
+func TestMigration0019RollsBackAndReapplies(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	// A migration run on a database that carries the schema already is a
+	// no-op: the version does not move and the data stays.
+	require.NoError(t, s.Migrate(ctx), "migrate an already migrated database")
+	version, err := s.Version(ctx)
+	require.NoError(t, err, "Version")
+	assert.Equal(t, int64(19), version)
+
+	// The data of the tables the migration does not touch survives the
+	// rollback and the upgrade.
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO quota_snapshots (provider, state, unknown_reason, source, confidence, observed_at, error)
+		 VALUES ('minimax', 'AVAILABLE', NULL, 'test', 'reported', ?, NULL)`, ts(at))
+	require.NoError(t, err, "insert a snapshot")
+
+	_, err = provider.DownTo(ctx, 18)
+	require.NoError(t, err, "roll back the discovery migration")
+	for _, table := range []string{"model_discovery_state", "model_discovery_entry"} {
+		var tables int
+		require.NoError(t, s.db.QueryRow(
+			"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&tables),
+			"table check")
+		assert.Equal(t, 0, tables, "%s survives the rollback", table)
+	}
+	var snapshots int
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_snapshots").Scan(&snapshots), "count the snapshots")
+	assert.Equal(t, 1, snapshots, "the data of the other tables must survive the rollback")
+
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "apply the migration again")
+	for _, table := range []string{"model_discovery_state", "model_discovery_entry"} {
+		var tables int
+		require.NoError(t, s.db.QueryRow(
+			"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&tables),
+			"table check")
+		assert.Equal(t, 1, tables, "%s did not come back whole", table)
+	}
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_snapshots").Scan(&snapshots), "count the snapshots")
+	assert.Equal(t, 1, snapshots, "the data of the other tables must survive the upgrade")
 }
 
 func apply(t *testing.T, dir, name, body string) {

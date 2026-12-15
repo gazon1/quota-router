@@ -32,6 +32,7 @@ func (c Config) validate() error {
 	errs = append(errs, validateRoutingCatalogue(c)...)
 	errs = append(errs, validateDeploymentIdentity(c)...)
 	errs = append(errs, validateUnknownQuotaOptIn(c)...)
+	errs = append(errs, validateProviderMetadata(c)...)
 	errs = append(errs, validateStoragePathSeparation(c)...)
 	errs = append(errs, validateBudgets(c)...)
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
@@ -39,6 +40,47 @@ func (c Config) validate() error {
 		return fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
 	}
 	return nil
+}
+
+// validateProviderMetadata refuses a provider definition that contradicts
+// itself. The catalogue is the one place a provider is described, so a
+// definition that names a gateway shape without an inference endpoint, or a
+// discovery listing without the endpoint it is appended to, would produce a
+// deployment that looks configured and cannot work.
+func validateProviderMetadata(c Config) []error {
+	var errs []error
+	for _, name := range sortedProviders(c.Providers) {
+		p := c.Providers[name]
+		if len(p.Gateway.AllowedRequests) > 0 && p.InferenceBaseURL == "" {
+			errs = append(errs, fmt.Errorf("providers.%s.inference_base_url is required when gateway.allowed_requests names the requests the provider serves", name))
+		}
+		if p.Discovery.Enabled {
+			if p.InferenceBaseURL == "" {
+				errs = append(errs, fmt.Errorf("providers.%s.inference_base_url is required when discovery is enabled: the listing is appended to it", name))
+			}
+			if p.Discovery.Path == "" {
+				errs = append(errs, fmt.Errorf("providers.%s.discovery.path is required when discovery is enabled", name))
+			}
+			if p.Discovery.Auth == "" {
+				errs = append(errs, fmt.Errorf("providers.%s.discovery.auth is required when discovery is enabled", name))
+			}
+		}
+		if !p.Discovery.Enabled && (p.Discovery.Path != "" || p.Discovery.Auth != "") {
+			errs = append(errs, fmt.Errorf("providers.%s.discovery describes a listing but discovery is disabled", name))
+		}
+	}
+	return errs
+}
+
+// sortedProviders returns the provider names in a stable order, so a report
+// about several providers always reads the same way.
+func sortedProviders(providers map[string]Provider) []string {
+	names := make([]string, 0, len(providers))
+	for name := range providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // validateStoragePathSeparation refuses a revision file that resolves to the
@@ -189,7 +231,7 @@ func formatValidationError(fe validator.FieldError) error {
 	case "model_id":
 		return fmt.Errorf("%s must be <provider>/<model>, got %q", path, fe.Value())
 	case "provider_id":
-		return fmt.Errorf("%s must be a provider id without a slash or whitespace", path)
+		return fmt.Errorf("%s must be a provider id of lowercase letters, digits and hyphens (a-z, 0-9, -), got %q: the id is a segment of the name of the variable that holds the credential, so it must be addressable from the environment", path, fe.Value())
 	case "alias_name":
 		if strings.TrimSpace(fmt.Sprint(fe.Value())) == "" {
 			if strings.HasPrefix(path, "litellm.model_aliases") {
