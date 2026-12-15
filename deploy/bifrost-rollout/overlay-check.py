@@ -148,6 +148,25 @@ def classify_baseline(status: int, body: bytes) -> str:
     return "unknown"
 
 
+def combined_output(result: "process.Result") -> str:
+    """Both streams of a command, labelled, so a registry error in stderr is
+    not hidden by a non-empty stdout.
+
+    process.Result.output returns stdout when both streams are set, which would
+    drop a failure reason Docker Compose writes to stderr. This keeps both
+    streams without changing process.Result for the rest of the proofs. Empty
+    streams yield the other one; when the two are identical the text is not
+    duplicated.
+    """
+    stdout = (getattr(result, "stdout", "") or "").strip()
+    stderr = (getattr(result, "stderr", "") or "").strip()
+    if stdout and stderr:
+        if stdout == stderr:
+            return stdout
+        return stdout + "\n---- stderr ----\n" + stderr
+    return stdout or stderr or ""
+
+
 class Proof:
     """The run of the proof of the overlay."""
 
@@ -213,8 +232,9 @@ class Proof:
                           timeout: float = 600.0) -> process.Result:
         result = await process.run(self.compose(*args), env=self.environment(), timeout=timeout)
         if check and not result.ok:
+            detail = Proof.redact(combined_output(result))[:400]
             raise RuntimeError("docker compose %s failed: %s" % (
-                " ".join(str(arg) for arg in args), result.output[:400]))
+                " ".join(str(arg) for arg in args), detail))
         return result
 
     @staticmethod
@@ -226,11 +246,38 @@ class Proof:
         not either. The host, path, status and error class stay visible, which
         is what distinguishes auth, rate limit, network and disk.
         """
-        pattern = re.compile(
-            r"(?i)(sig|signature|token|access_token|refresh_token|password|"
-            r"secret|authorization|credential|api_key)=([^\s&\"']+)"
+        if not text:
+            return ""
+        credential_keys = (
+            r"password|passwd|pwd|token|access_token|refresh_token|id_token|"
+            r"secret|client_secret|authorization|credential|api[_-]?key|sig|signature"
         )
-        return pattern.sub(lambda match: "%s=<redacted>" % match.group(1), text or "")
+        redacted = text
+        # 1. Credentials in URL userinfo: scheme://user:password@host keeps the
+        #    scheme, user, host and path, but the password is removed.
+        redacted = re.sub(
+            r'(?i)([a-z][a-z0-9+.-]*://[^:/@\s"\']+):([^@/\s"\']*)@',
+            r"\1:<redacted>@", redacted)
+        # 2. Authorization / Proxy-Authorization header, inline or at line
+        #    start, including a quoted JSON field and Bearer/Basic/token
+        #    credentials: keep the name and scheme, redact the credential.
+        redacted = re.sub(
+            r'(?i)((?:proxy-)?authorization"?\s*:\s*"?\s*'
+            r'(?:bearer|basic|token|digest|negotiate|apikey)?\s*)'
+            r'[^\s"\',;}&\]]+',
+            r"\1<redacted>", redacted)
+        # 3. Quoted credential fields in JSON / YAML / shell:
+        #    "key": "value", key: 'value', key="value".
+        redacted = re.sub(
+            r'(?i)("?(?:' + credential_keys + r')"?\s*[:=]\s*)(["\'])(.*?)\2',
+            lambda m: m.group(1) + m.group(2) + "<redacted>" + m.group(2),
+            redacted)
+        # 4. Bare / unquoted credential fields: query params, env-style and
+        #    unquoted YAML, e.g. token=... or sig=... .
+        redacted = re.sub(
+            r'(?i)\b(' + credential_keys + r')(\s*[:=]\s*)([^\s"\',;}&\]\[]+)',
+            r"\1\2<redacted>", redacted)
+        return redacted
 
     async def start_project(self) -> None:
         """Bring the overlay project up, retrying a transient registry pull.
@@ -252,7 +299,7 @@ class Proof:
                 return
             if attempt < attempts:
                 await anyio.sleep(10 * attempt)
-        output = self.redact((result.output if result is not None else "") or "")
+        output = self.redact(combined_output(result) if result is not None else "")
         print("overlay: docker compose up -d failed after %d attempts" % attempts, flush=True)
         print("---- compose output (full, redacted) ----", flush=True)
         print(output[-6000:], flush=True)
@@ -275,9 +322,13 @@ class Proof:
             try:
                 result = await process.run(argv, env=self.environment(), timeout=60)
                 print("---- %s ----" % label, flush=True)
-                print(self.redact((result.output or "")[-2000:]), flush=True)
+                print(self.redact(combined_output(result)[-2000:]), flush=True)
             except Exception as error:  # noqa: BLE001 - diagnostics must not mask the failure
-                print("diagnostic %s failed: %s" % (label, error), flush=True)
+                # Type name only: str(error) could carry a command's output, and
+                # a best-effort diagnostic must neither leak a secret nor
+                # replace the original compose error that start_project raises.
+                print("diagnostic %s failed: %s (skipped)"
+                      % (label, type(error).__name__), flush=True)
 
     async def published_binding(self, service: str, container_port: int) -> Dict[str, Any]:
         """The host IP and port Docker assigned to a published service port."""
