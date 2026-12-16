@@ -41,6 +41,7 @@ sys.path.insert(0, BENCH)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import failure as failure_output  # noqa: E402
 from bifrost_proofs import stub as stub_proofs  # noqa: E402
 from bifrost_proofs.signals import stop_on_signals  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
@@ -254,6 +255,82 @@ class Proof:
                  and len(consumes) == 1)
         return state if ready else None
 
+    async def settled_state(self, decision: str) -> Optional[Dict[str, Any]]:
+        """The state of the double when every event of the case was delivered.
+
+        The usage event of a request is written by the gateway after the
+        answer of the provider and delivered to the Controller by its
+        outbox after that: the client of the request and the event of its
+        usage are two different moments, and the second one is later. The
+        proof therefore waits for the events of the run instead of reading
+        the state right after the last client of the load is done: a state
+        that is read too early does not hold the events of the load, and
+        the proof would fail a run that passed.
+
+        The state has to be exact. The events of the case are the event of
+        its decision and the events of the decisions of its load, and
+        nothing else: an event of another case is a delivery that outlived
+        its case, and the proof waits for the state to be complete instead
+        of counting an event of another case into this one.
+
+        The state has to be consistent as well. A count of the events is
+        not a state: a decision that was admitted twice and a decision
+        that was not admitted at all are the same number of admissions,
+        and the report of the proof refuses the pair. The predicate is
+        therefore the one of the report: every decision of the case is
+        reported once, admitted once and consumed once, the admission
+        and the usage event of a decision carry the identity of the same
+        attempt, and the load ends with the outcome SUCCESS.
+        """
+        state = await self.stub_state()
+        expected = {decision}
+        expected.update(LOAD_DECISION % index for index in range(1, self.load + 1))
+        usage = self.by_decision(state.get("usage") or [], "decision_id")
+        admissions = self.by_decision(state.get("admits") or [], "id")
+        consumptions = self.by_decision(state.get("consumes") or [], "id")
+        # The decisions of the run are exactly the decisions of the case:
+        # a decision that is not one of them is a decision of another case
+        # or a decision that does not exist.
+        if set(usage) != expected or set(admissions) != expected:
+            return None
+        if set(consumptions) != expected:
+            return None
+        for name in sorted(expected):
+            events = usage[name]
+            admits = admissions[name]
+            spends = consumptions[name]
+            # One decision is reported once, admitted once and consumed
+            # once: a second admission or a second consumption means that
+            # the decision was paid for twice.
+            if len(events) != 1 or len(admits) != 1 or len(spends) != 1:
+                return None
+            event = events[0]
+            admission = admits[0]
+            if spends[0].get("status") != 200:
+                return None
+            # The usage event belongs to the attempt that was admitted: the
+            # identity of the attempt is the same on both sides.
+            if (event.get("attempt_id") != admission.get("attempt")
+                    or (event.get("request_id"), str(event.get("attempt")))
+                    != (admission.get("request_id"), admission.get("attempt_number"))):
+                return None
+            if name == decision:
+                # The decision of the case is the cancelled one: it is
+                # reported as a cancellation.
+                if event.get("outcome") != "CANCELLED":
+                    return None
+            elif event.get("outcome") != "SUCCESS":
+                return None
+        return state
+
+    @staticmethod
+    def by_decision(records: List[Dict[str, Any]], field: str) -> Dict[str, List[Dict[str, Any]]]:
+        """The records of the run, grouped by the decision they belong to."""
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for record in records:
+            grouped.setdefault(str(record.get(field) or ""), []).append(record)
+        return grouped
+
     async def load_request(self, index: int, results: List[Dict[str, Any]]) -> None:
         """One request of the load of the case.
 
@@ -329,18 +406,28 @@ class Proof:
         await self.control({"instance": "b", "mode": "ok"})
         results.sort(key=lambda entry: entry["index"])
         await self.write_measurement("load-%s.json" % mode, results)
-        await self.write_measurement("state-%s.json" % mode, await self.stub_state())
+        # The state of the run is read when the events of the run were
+        # delivered, and not when the clients of the load are done: the
+        # usage events are delivered after the answers of the clients.
+        settled, state = await wait_for(
+            lambda: self.settled_state(decision), timeout=60, interval=0.5)
+        if not settled:
+            self.failures.append("%s: the usage events of the run were not delivered"
+                                 % mode)
+        await self.write_measurement("state-%s.json" % mode,
+                                     state or await self.stub_state())
 
     async def prepare(self) -> bool:
         """The resources of the run: the image, the network and the containers."""
         built = await docker.build_stub_image()
         if not built.ok:
-            print("the image of the upstream double is not built: %s" % built.output,
-                  file=sys.stderr)
+            print(failure_output.failure("cancellation", "docker build of the double", built,
+                                 reproduce="bash deploy/run-bifrost-ci.sh image-check"), file=sys.stderr)
             return False
         network = await docker.run(["docker", "network", "create", self.network], timeout=60)
         if not network.ok:
-            print("the network of the run is not created: %s" % network.output, file=sys.stderr)
+            print(failure_output.failure("cancellation", "docker network create", network,
+                                 reproduce="bash deploy/run-bifrost-ci.sh image-check"), file=sys.stderr)
             return False
         self.network_started = True
         stub = await docker.run([
@@ -353,7 +440,8 @@ class Proof:
             docker.STUB_IMAGE,
         ], timeout=180)
         if not stub.ok:
-            print("the upstream double does not start: %s" % stub.output, file=sys.stderr)
+            print(failure_output.failure("cancellation", "docker run of the double", stub,
+                                 reproduce="bash deploy/run-bifrost-ci.sh image-check"), file=sys.stderr)
             return False
         self.stub_started = True
         self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
@@ -384,7 +472,8 @@ class Proof:
             self.image,
         ], timeout=180)
         if not gateway.ok:
-            print("the gateway of the run does not start: %s" % gateway.output, file=sys.stderr)
+            print(failure_output.failure("cancellation", "docker run of the gateway", gateway,
+                                 reproduce="bash deploy/run-bifrost-ci.sh image-check"), file=sys.stderr)
             return False
         self.gateway_started = True
         os.chmod(self.work, 0o777)

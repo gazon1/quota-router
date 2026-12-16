@@ -184,6 +184,13 @@ jobs:
           uv sync --frozen --project deploy/bifrost_proofs
           deploy/bifrost_proofs/.venv/bin/python -m unittest discover \
             -s deploy/bifrost-spike -p "test_*.py"
+      - name: The reports of the proofs and the fixtures agree
+        # The contract of a report of a proof and of the committed fixture
+        # of that proof is checked here, in seconds and without Docker
+        # (issue #250): a report that lost its status or a fixture that
+        # lost a check is found here and not after the build of the image
+        # and the proof of a provider.
+        run: deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/preflight.py
       - uses: actions/setup-go@v6
         with:
           # The embedded module reads the compiled form of its dependencies
@@ -226,6 +233,7 @@ jobs:
           curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/$version/shellcheck-$version.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
           tar -xJf /tmp/shellcheck.tar.xz -C /tmp
           /tmp/shellcheck-$version/shellcheck \
+            deploy/*.sh \
             deploy/bifrost-spike/*.sh \
             deploy/bifrost-bench/*.sh \
             deploy/bifrost-rollout/*.sh

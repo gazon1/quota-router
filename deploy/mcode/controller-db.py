@@ -95,8 +95,16 @@ def verify_container(container, deadline=None):
         return False, (
             "the container %s is not a container id, so its database is not read" % container
         )
-    entry = helper.inspect_container(container, timeout=remaining(deadline))
+    left = remaining(deadline)
+    entry = helper.inspect_container(container, timeout=left)
     if entry is None:
+        if expired(deadline):
+            # The inspection was given the time that was left and did not
+            # answer in it: the deadline cut it short. The reason says so,
+            # so that it is not read as a container that is not ours.
+            return False, "the inspection command did not answer within %s" % (
+                describe_timeout(left),
+            )
         return False, (
             "the container %s could not be examined, so its database is not read" % container
         )
@@ -158,6 +166,29 @@ def remaining(deadline):
         return None
     left = deadline - time.monotonic()
     return left if left > 0 else 0.0
+
+
+def expired(deadline):
+    """Whether the deadline is behind us.
+
+    A call that was given the time that was left and did not answer in it
+    ends behind the deadline: that is what tells a call that ran out of
+    time from a call that failed for another reason.
+    """
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def cut_short(reason):
+    """Whether the deadline cut this snapshot short.
+
+    Every command of a snapshot gets the time that is left until the
+    deadline, and the last snapshot of a wait is therefore cut short when
+    the machine is slow: the call of the daemon does not answer in the
+    sliver of time that is left, and the snapshot says that the wait ran
+    out of time. Such a snapshot says nothing about the database, so its
+    reason is not the reason of the wait.
+    """
+    return "the deadline expired" in reason or "did not answer within" in reason
 
 
 def describe_timeout(timeout):
@@ -331,11 +362,18 @@ def await_row(container, db, out, filters, timeout, interval, controller_bin):
     The timeout is one deadline for the whole wait: every snapshot gets the
     time that is left, and the wait stops when the deadline is reached instead
     of starting a snapshot that has no time to run in.
+
+    The reason of the wait is the reason of a snapshot that failed on its
+    own. The last snapshot of a wait is often cut short by the deadline, and
+    its reason says that the wait ran out of time and not why the row was
+    not there: the cut is reported beside the reason, and it never replaces
+    it.
     """
     deadline = time.monotonic() + timeout
     snapshots = 0
     last_count = 0
     last_reason = ""
+    cut_reason = ""
     while True:
         left = remaining(deadline)
         if left is not None and left <= 0:
@@ -346,12 +384,19 @@ def await_row(container, db, out, filters, timeout, interval, controller_bin):
             count = count_rows(out, filters)
             if count is None:
                 last_reason = "the snapshot could not be read"
+                cut_reason = ""
             else:
                 last_count = count
                 if count > 0:
                     return count, ""
         else:
-            last_reason = reason
+            if cut_short(reason):
+                # The deadline cut this snapshot short. The reason of an
+                # earlier snapshot is the reason of the wait, so it is kept.
+                cut_reason = reason
+            else:
+                last_reason = reason
+                cut_reason = ""
         left = remaining(deadline)
         if left is not None and left <= 0:
             break
@@ -361,7 +406,9 @@ def await_row(container, db, out, filters, timeout, interval, controller_bin):
     )
     diagnostics += " (the last snapshot held %d row(s)" % (last_count,)
     if last_reason:
-        diagnostics += "; the last snapshot failed: %s" % (last_reason,)
+        diagnostics += "; a snapshot failed: %s" % (last_reason,)
+    if cut_reason:
+        diagnostics += "; the last snapshot was cut short by the deadline: %s" % (cut_reason,)
     diagnostics += ")"
     return 0, diagnostics
 

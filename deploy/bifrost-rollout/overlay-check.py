@@ -49,8 +49,10 @@ sys.path.insert(0, DEPLOY)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import failure as failure_output  # noqa: E402
 from bifrost_proofs import process  # noqa: E402
 from bifrost_proofs import stub as stub_proofs  # noqa: E402
+from bifrost_proofs.failure import combined_output, is_credential_name  # noqa: E402
 from bifrost_proofs.signals import stop_on_signals  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
@@ -80,44 +82,6 @@ STUB_IMAGE = docker.STUB_IMAGE
 ALIAS = "free-coding"
 MODEL = "commandcode-account-a/stealth/glyph-cluster:free"
 
-# The words of a credential in the name of a variable, of a field or of a
-# query parameter. The name of a credential is a compound name: a real
-# variable is COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY, GH_TOKEN or
-# AWS_SECRET_ACCESS_KEY, and a signed URL carries X-Amz-Signature. A word
-# boundary is therefore not the boundary of a credential name: an
-# underscore is a word character, so \b never matches before the API_KEY of
-# COMMANDCODE_API_KEY, and the name is looked for as a whole instead.
-#
-# The words are the segments of a name: a name that carries one of them
-# names a credential. A word of a segment is bounded by a character that is
-# not a letter and not a digit, so the AUTH of an author is not a
-# credential, and the underscore of a compound name is a boundary. A name
-# that ends with a credential word is a credential name too, even when it is
-# written as one word: the rule is generous on purpose, because a secret
-# must never be published because of a spelling.
-CREDENTIAL_WORD = (
-    r"API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?ACCESS[_-]?KEY|PRIVATE[_-]?KEY|"
-    r"AUTHORIZATION|PASSWORD|PASSWD|PASS[_-]?WORD|PASSPHRASE|CREDENTIALS?|"
-    r"TOKEN|SECRET|SIGNATURE|AUTH|PWD|KEY|SIG|PAT"
-)
-
-# A word that is bounded on both sides: the word of a segment of a name.
-CREDENTIAL_WORD_SEGMENT = (
-    r"(?<![A-Za-z0-9])(?:" + CREDENTIAL_WORD + r")(?![A-Za-z0-9])"
-)
-
-# A word at the end of a name, even when it is written as one word:
-# MYTOKEN and GITHUBTOKEN are credentials too.
-CREDENTIAL_WORD_TAIL = (
-    r"(?:" + CREDENTIAL_WORD + r")(?![A-Za-z0-9])"
-)
-
-# The schemes of an Authorization header. The scheme names the kind of the
-# credential and not the credential itself, so it stays visible.
-CREDENTIAL_SCHEMES = frozenset({
-    "bearer", "basic", "digest", "negotiate", "apikey", "token",
-})
-
 # The budget of the start of the project: the attempts of the pull share
 # it, so a failure that is not transient does not spend the time of the run
 # three times over. The attempts of the pull are bounded by it, and the
@@ -133,28 +97,81 @@ ATTEMPT_TIMEOUT = 900.0
 # minute is not started: it would fail on the clock and not on the registry.
 MIN_ATTEMPT_BUDGET = 60.0
 
-# The shape of the name of a credential: the name of a variable of the
-# environment, of a field of a document or of a parameter of a URL. The name
-# may be hyphenated, as the parameters of a signed URL are, and it is read
-# as a whole, so the name of a compound name is the compound name.
-CREDENTIAL_NAME = (
-    r"[A-Za-z0-9_.-]*(?:"
-    + CREDENTIAL_WORD_SEGMENT + r"|" + CREDENTIAL_WORD_TAIL + r")"
-    r"[A-Za-z0-9_.-]*"
+# The labels of the deployment whose published ports the proof inspects:
+# the deployment itself, the Controller of the rollback and the gateway of
+# the rollback. Every label is inspected on its own.
+PORT_LABELS = ("overlay", "rollback controller", "rollback gateway")
+
+# The checks of the ports of a deployment, with the label of the deployment
+# they belong to.
+PORT_CHECKS = (
+    "%s: every published service port was inspected",
+    "%s: every runtime published port is on loopback",
+    "%s: runtime bindings match the resolved Compose configuration",
+)
+
+# The checks of a run of the proof that passed. The list is the contract of
+# the proof: the preflight builds the report of the proof with it and
+# compares that report with the committed fixture, so a proof that lost a
+# check is found before the first image is built and without Docker. A run
+# that failed holds more names: the diagnostics of the failure are not part
+# of the contract.
+EXPECTED_CHECKS = (
+    "overlay: the run publishes the ports of the host",
+    "overlay: Docker bound every published port to the loopback",
+    "overlay: the controller becomes healthy",
+    "overlay: the gateway becomes healthy",
+    "overlay: the baseline becomes healthy",
+    "overlay: the health check of the gateway is healthy",
+    "overlay: the spool of the usage events is healthy",
+    "overlay: the spool of the usage events is empty",
+    "overlay: the authentication probe starts from an empty provider",
+    "overlay: a caller without the virtual key is refused",
+    "overlay: the refused request calls no provider",
+    "overlay: a container of the network without the key is refused",
+    "overlay: the refused request of the container calls no provider",
+    "overlay: the managed request starts from an empty provider",
+    "overlay: the controller publishes a decision",
+    "overlay: the managed request is served",
+    "overlay: the managed request reached the provider once",
+    "overlay: the managed request reached the intended provider instance",
+    "overlay: the provider carries a request identity",
+    "overlay: the usage event reaches the controller",
+    "overlay: the usage event carries the attempt",
+    "overlay: the usage event carries the same request identity",
+    "overlay: the spool drains after the managed request",
+    "overlay: the deployment publishes its ports",
+    "overlay: every published port of the deployment is bound to the loopback",
+    "rollback: the provider starts from an empty state",
+    "rollback: the provider is made slow before the request",
+    "rollback: the provider carries a request identity",
+    "rollback: the request worker finished before the state is read",
+    "rollback: the dispatched request was served",
+    "rollback: the stopped Controller accepted no usage event",
+    "rollback: the expected event is on the volume",
+    "rollback: the volume event carries the provider identity",
+    "rollback: the gateway is gone after the stop",
+    "rollback: Docker republished the controller on loopback",
+    "rollback: the controller answers after the stop",
+    "rollback: the baseline answers after the stop",
+    "rollback: the baseline answers the request of the alias",
+    "rollback: exactly the expected event survives the stop",
+    "rollback: the surviving event keeps its full identity",
+    "rollback: Docker republished the gateway on loopback",
+    "rollback: the gateway starts again",
+    "rollback: the recovered event is delivered exactly once",
+    "rollback: the recovered spool event is removed",
+    "rollback: the spool drains after the recovery",
 )
 
 
-def is_credential_name(name: str) -> bool:
-    """Whether the name of a field, of a variable or of a parameter names a
-    credential.
-
-    The name is read as a whole and split on the separators of a compound
-    name, so COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY and X-Amz-Signature
-    are recognized, and a word that only ends with a credential word
-    (MYTOKEN) is recognized as well.
-    """
-    return bool(re.search(CREDENTIAL_WORD_SEGMENT, name, re.IGNORECASE)
-                or re.search(CREDENTIAL_WORD_TAIL, name, re.IGNORECASE))
+def expected_checks() -> List[str]:
+    """The names of the checks of a run of the proof that passed."""
+    names = list(EXPECTED_CHECKS)
+    for label in PORT_LABELS:
+        for check in PORT_CHECKS:
+            names.append(check % label)
+    return names
 
 
 def parse_published_ports(document: Any, allow_dynamic: bool = False) -> List[Dict[str, Any]]:
@@ -222,25 +239,6 @@ def classify_baseline(status: int, body: bytes) -> str:
     if "routing-plugin filtering" in message:
         return "refused_by_the_routing_contract"
     return "unknown"
-
-
-def combined_output(result: "process.Result") -> str:
-    """Both streams of a command, labelled, so a registry error in stderr is
-    not hidden by a non-empty stdout.
-
-    process.Result.output returns stdout when both streams are set, which would
-    drop a failure reason Docker Compose writes to stderr. This keeps both
-    streams without changing process.Result for the rest of the proofs. Empty
-    streams yield the other one; when the two are identical the text is not
-    duplicated.
-    """
-    stdout = (getattr(result, "stdout", "") or "").strip()
-    stderr = (getattr(result, "stderr", "") or "").strip()
-    if stdout and stderr:
-        if stdout == stderr:
-            return stdout
-        return stdout + "\n---- stderr ----\n" + stderr
-    return stdout or stderr or ""
 
 
 class Proof:
@@ -314,105 +312,20 @@ class Proof:
                           timeout: float = 600.0) -> process.Result:
         result = await process.run(self.compose(*args), env=self.environment(), timeout=timeout)
         if check and not result.ok:
-            detail = Proof.redact(combined_output(result))[:400]
+            detail = failure_output.failure(
+                "overlay", "docker compose %s" % " ".join(str(arg) for arg in args),
+                result, reproduce="bash deploy/run-bifrost-ci.sh overlay")
             raise RuntimeError("docker compose %s failed: %s" % (
                 " ".join(str(arg) for arg in args), detail))
         return result
 
     @staticmethod
     def redact(text: str) -> str:
-        """Remove the credentials from a registry answer before logging it.
-
-        A pull failure can carry a short-lived signed blob URL or a token query
-        parameter. The report stores no credential, so the diagnostic log does
-        not either. The host, path, status and error class stay visible, which
-        is what distinguishes auth, rate limit, network and disk.
-
-        The name of a credential is a compound name, and it is matched as a
-        whole: the name of a variable of the environment, of a field of a
-        document or of a parameter of a URL is looked for in the text, and
-        the value that follows it is removed. A word boundary is not used:
-        an underscore is a word character, so a boundary is absent before
-        the API_KEY of COMMANDCODE_API_KEY, and the credential of a compound
-        name would survive the redaction.
+        """The credentials of an answer of a command are removed before it is
+        logged or reported: the rules are the ones of the shared module of
+        the proofs, so every proof redacts the same way.
         """
-        if not text:
-            return ""
-        redacted = text
-        # 1. Credentials in URL userinfo: scheme://user:password@host keeps the
-        #    scheme, user, host and path, but the password is removed.
-        redacted = re.sub(
-            r'(?i)([a-z][a-z0-9+.-]*://[^:/@\s"\']+):([^@/\s"\']*)@',
-            r"\1:<redacted>@", redacted)
-        # 2. Authorization / Proxy-Authorization header, inline or at line
-        #    start, including a quoted JSON field and Bearer/Basic/token
-        #    credentials: keep the name and scheme, redact the credential.
-        redacted = re.sub(
-            r'(?i)((?:proxy-)?authorization"?\s*:\s*"?\s*'
-            r'(?:bearer|basic|token|digest|negotiate|apikey)?\s*)'
-            r'[^\s"\',;}&\]]+',
-            r"\1<redacted>", redacted)
-        # 3. A credential that is written as a token after the word that names
-        #    it: Bearer, Basic, Digest or Negotiate.
-        redacted = re.sub(
-            r'(?i)\b(bearer|basic|digest|negotiate)\s+([A-Za-z0-9._~+/=\-]{8,})',
-            r"\1 <redacted>", redacted)
-        # 4. The tokens that are recognized by their own shape: the access key
-        #    id of AWS, the tokens of GitHub.
-        redacted = re.sub(
-            r'\b(?:AKIA|ASIA|ABIA|ACCA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[A-Z0-9]{16}\b',
-            "<redacted>", redacted)
-        redacted = re.sub(r'\bgh[pousr]_[A-Za-z0-9]{16,}\b', "<redacted>", redacted)
-        redacted = re.sub(r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', "<redacted>", redacted)
-        # 5. The fields of a document, the variables of the environment and the
-        #    parameters of a URL that carry a credential.
-        redacted = Proof.redact_fields(redacted)
-        return redacted
-
-    @staticmethod
-    def redact_fields(text: str) -> str:
-        """Remove the value of every field whose name names a credential.
-
-        The name is matched as a whole and read with is_credential_name, so
-        a compound name (COMMANDCODE_API_KEY, MINIMAX_TOKEN_PLAN_KEY,
-        AWS_ACCESS_KEY_ID, X-Amz-Signature) is recognized and an ordinary
-        name is not touched.
-        """
-
-        def quoted_field(match: "re.Match[str]") -> str:
-            # "NAME": "value", 'NAME': 'value'
-            if not is_credential_name(match.group(2)):
-                return match.group(0)
-            return (match.group(1) + match.group(2) + match.group(3)
-                    + match.group(4) + "<redacted>" + match.group(4))
-
-        def quoted_value(match: "re.Match[str]") -> str:
-            # NAME="value", NAME='value'
-            if not is_credential_name(match.group(1)):
-                return match.group(0)
-            return (match.group(1) + match.group(2) + match.group(3)
-                    + "<redacted>" + match.group(3))
-
-        def bare_field(match: "re.Match[str]") -> str:
-            # NAME=value, NAME: value, ?NAME=value
-            if not is_credential_name(match.group(1)):
-                return match.group(0)
-            # The scheme of a header is not a credential: the rule of the
-            # header has already redacted the credential that follows it.
-            if match.group(3).lower() in CREDENTIAL_SCHEMES:
-                return match.group(0)
-            return match.group(1) + match.group(2) + "<redacted>"
-
-        redacted = re.sub(
-            r'(["\'])(' + CREDENTIAL_NAME + r')(["\']\s*[:=]\s*)(["\'])(.*?)\4',
-            quoted_field, text, flags=re.IGNORECASE)
-        redacted = re.sub(
-            r'(' + CREDENTIAL_NAME + r')(\s*=\s*)(["\'])(.*?)\3',
-            quoted_value, redacted, flags=re.IGNORECASE)
-        redacted = re.sub(
-            r'(' + CREDENTIAL_NAME + r')(\s*[:=]\s*)([^\s"\',;}&\]\[<>]+)',
-            bare_field, redacted, flags=re.IGNORECASE)
-        return redacted
+        return failure_output.redact(text)
 
     async def start_project(self) -> None:
         """Bring the overlay project up, retrying a transient registry pull.

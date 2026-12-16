@@ -88,7 +88,7 @@ func TestTheListOfTheInputsHoldsEveryInputOfTheBuild(t *testing.T) {
 	// and it proves that the checkout is the pinned one. A change of it can
 	// change the source that is built, so the list has to hold it.
 	document := readImageWorkflow(t)
-	for _, name := range []string{"build", "reproducible", "publish"} {
+	for _, name := range []string{"image", "reproducible", "publish"} {
 		job, ok := document.Jobs[name]
 		require.True(t, ok, "the workflow has no %s job", name)
 		found := false
@@ -111,7 +111,7 @@ func TestTheListOfTheInputsHoldsEveryInputOfTheBuild(t *testing.T) {
 
 	// The parameters of the build live in the workflow: the file of the
 	// build and the context of the hook sources are named there.
-	for _, name := range []string{"build", "publish"} {
+	for _, name := range []string{"image", "publish"} {
 		job, ok := document.Jobs[name]
 		require.True(t, ok, "the workflow has no %s job", name)
 		for _, step := range job.Steps {

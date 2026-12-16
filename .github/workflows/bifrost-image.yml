@@ -21,7 +21,11 @@ name: Bifrost image
 # no proof ever ran against is never recorded and never deployed.
 on:
   push:
-    branches: ['**']
+    # Only a merge into main runs the workflow on a push (issue #256): the
+    # push of a feature branch is proved by the run of its pull request, and
+    # two runs of one commit compete for the same required check and may
+    # disagree about it.
+    branches: ['main']
   pull_request:
     paths:
       - deploy/bifrost-spike/**
@@ -30,9 +34,24 @@ on:
       - deploy/bifrost-e2e/**
       - deploy/bifrost-rollout/**
       - deploy/bifrost_proofs/**
+      # The entry point of the proofs of the image is an input of the run:
+      # a change of it changes what every proof of the run does.
+      - deploy/run-bifrost-ci.sh
       - docs/fixtures/bifrost/**
       - deploy/bifrost-config.json
       - deploy/bifrost-config.source.yaml
+      # The pin of the deployment is an input of the proof of the overlay:
+      # a change of the pinned image changes what the proof measures, and
+      # the proof of the overlay is a gate of the run.
+      - deploy/bifrost-image.env
+      # The deployment that the proof of the overlay composes is an input of
+      # the proof as well: the compose files, the configuration of the proxy
+      # and the shim of the usage are what the proof brings up.
+      - deploy/compose.yaml
+      - deploy/compose.bifrost.override.yaml
+      - deploy/litellm-config.yaml
+      - deploy/custom_callbacks.py
+      - deploy/litellm-alias-slice/plugin/**
       # The configuration of the gateway is generated: the generator and the
       # catalogue it projects are the inputs of the document, so a change of
       # them has to run the check of the image like a change of the document
@@ -52,6 +71,17 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  # One commit of a pull request has one authoritative result (issue #256):
+  # a new run cancels the older run of the same pull request, so a stale run
+  # cannot compete with the run of the current head of the branch.
+  #
+  # A run of main is never cancelled: the publication it may do is not a
+  # side effect of a run that may be interrupted, and the pin of the
+  # deployment waits for it.
+  group: bifrost-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE_NAME: quota-router-bifrost
@@ -109,37 +139,75 @@ jobs:
         id: decision
         run: bash deploy/bifrost-spike/publish-decision.sh
 
-  build:
+  freshness:
+    # The branch of this run is proved against the base of the run, and a
+    # proof of a base that moved is no proof of the branch (issue #256).
+    #
+    # A pull request is proved by a merge ref: the head of the branch and
+    # the head of the base, merged. The merge ref of a rerun of an old run
+    # is the old one, and the base has moved since it was made: the run
+    # proves then a state of the repository that nobody runs any more.
+    #
+    # The guard fetches the base and proves that the tested merge ref
+    # contains it. A merge ref that does not contain the current base is
+    # stale, and the run says so and asks for a fresh run: a rerun of an
+    # old run is not evidence.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The guard fetches the base of the pull request itself, and it
+          # needs the history to compare the base with the merge ref.
+          fetch-depth: 0
+      - name: The branch of this run is not behind its base
+        run: bash deploy/bifrost-spike/check-freshness.sh
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+
+  contract:
+    # The contract of the reports and of the fixtures is checked before
+    # anything expensive runs (issues #250 and #253): a report that lost its
+    # status or a fixture that lost a check is found in seconds, and not
+    # after a build of the image and a proof of a provider.
+    #
+    # The check builds the reports through the code of the proofs
+    # themselves and reads them with the contract of compare-report.py, so
+    # the CI and the operator read one schema of a report and not two.
+    needs: [lint, freshness]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        # The preflight imports the proofs of the image, and the proofs
+        # measure with the libraries of the locked environment.
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The reports of the proofs and the fixtures agree
+        run: deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/preflight.py
+
+  image:
     # The image is built from the pinned commit of the upstream source and
     # from the hook sources of this repository. Nothing else decides what the
     # image contains.
     #
-    # The job runs when this run publishes nothing: a pull request, a push to
-    # a feature branch, a manual run and a merge that cannot change the
-    # artifact all prove that the image works and publish nothing. A merge
-    # that changes none of the sources of the image does not publish, and it
-    # does not skip the proof of the sources either: the sources of a merge
-    # into main are checked by the same job that checks them in a pull
-    # request.
-    needs: gate
+    # The job runs when this run publishes nothing: a pull request, a manual
+    # run and a merge that cannot change the artifact all prove that the
+    # image works and publish nothing.
+    #
+    # The image is built once per run and the proofs of the domains below
+    # share it: the bytes of the image are an artifact of the run, so no
+    # proof can measure another build than the one of the run.
+    needs: [gate, contract]
     if: ${{ needs.gate.outputs.publish != 'true' || needs.gate.outputs.can_change != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: The environment of the proofs
-        # The proofs of the gateway are HTTPX clients, a Litestar and Uvicorn
-        # double of the provider and AnyIO task groups. The versions are
-        # locked in deploy/bifrost_proofs/uv.lock and installed with uv, so
-        # every run of a proof measures the same libraries.
-        #
-        # The environment of the proofs is not on the PATH of the run yet:
-        # the check of the schema of the configuration needs a python with
-        # a pip of its own, and the venv of uv carries none.
-        run: |
-          set -eu
-          python3 -m pip install --quiet "uv==0.13.0"
-          uv sync --frozen --project deploy/bifrost_proofs
       - name: The pinned upstream source
         # The lock file names a tag and a commit. The checkout is the commit,
         # and the tag of the checkout must be the tag of the lock file: a
@@ -149,22 +217,16 @@ jobs:
         run: bash deploy/bifrost-spike/checkout-upstream.sh /tmp/bifrost
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: The generated configuration matches the schema of Bifrost
-        id: build-schema
+        id: image-schema
         # The schema of the pinned upstream commit is the contract of the
         # gateway that is built: a document the gateway would refuse never
         # reaches a deployment. The check runs with the python of the
-        # system, which carries a pip of its own, and the module of the
-        # check is the version of the lock file of the proofs.
+        # system, which carries a pip of its own.
         run: |
           set -eu
           python3 -m pip install --quiet "jsonschema==4.26.0"
           python3 deploy/bifrost-spike/check-config-schema.py \
             deploy/bifrost-config.json /tmp/bifrost/transports/config.schema.json
-      - name: The proofs run in the locked environment
-        # The venv of the proofs is on the PATH of the run from here on: the
-        # check of the schema above ran with the python of the system, and
-        # the proofs below run with the python of the locked environment.
-        run: echo "$PWD/deploy/bifrost_proofs/.venv/bin" >> "$GITHUB_PATH"
       - name: Build the image
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -177,152 +239,443 @@ jobs:
           tags: bifrost-image:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: The image passes the checks
-        # The build itself runs the tests of the embedded hook, so a hook
-        # that does not compile or does not pass fails the build. The script
-        # proves the rest of what the image promises: a static binary, the
-        # real UI and a gateway that serves the contract of the deployment.
-        # The same script proves the published digest, so the two paths
-        # cannot drift apart.
+      - name: The image of the run is an artifact of the run
+        # The proofs of the domains below run on the bytes of this build:
+        # the image is saved and given to them as an artifact, so no proof
+        # measures another build than the one of the run.
+        run: |
+          set -euo pipefail
+          docker save bifrost-image:ci | gzip -1 > bifrost-image.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-image
+          path: bifrost-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  image-check:
+    # The checks of the image and the proof of the cancellation are one
+    # domain: the promises of the gateway (a static binary, the real UI,
+    # the contract of the deployment, the stream that reaches the client
+    # event by event) and the promise of the cancellation (a caller that
+    # goes away leaves no open request and is reported once).
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
+      - name: The checks of the image and the proof of the cancellation
         id: proof
-        run: bash deploy/bifrost-spike/check-image.sh bifrost-image:ci e2e-report.json
+        run: |
+          set -eu
+          bash deploy/run-bifrost-ci.sh image-check
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
+      - name: The report of the proof
+        # The report is uploaded even when the proof failed: the state the
+        # proof stopped in is the thing that has to be looked at.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-image-check-report
+          path: |
+            e2e-report.json
+            cancellation-report.json
+          if-no-files-found: warn
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -u
+          python=deploy/bifrost_proofs/.venv/bin/python
+          status=0
+          # The checks of the image and the proof of the cancellation are two
+          # reports of this job, and each of them has its own section: a
+          # cancellation that failed is not hidden by an image check that
+          # passed. Both of them are written, even when the first one failed.
+          "$python" deploy/bifrost-spike/summary.py \
+            --domain image \
+            --report e2e-report.json \
+            --artifact bifrost-image-check-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh image-check" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          "$python" deploy/bifrost-spike/summary.py \
+            --domain cancellation \
+            --report cancellation-report.json \
+            --artifact bifrost-image-check-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh image-check" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          exit "$status"
+
+  spool:
+    # The spool is proved apart from the contract of the gateway: the
+    # durability of the events of the usage is the state of the disk and not
+    # the answer of a request.
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
       - name: The spool of the image passes the proof
-        # The spool is proved apart from the contract of the gateway: the
-        # durability of the events of the usage is the state of the disk and
-        # not the answer of a request.
         id: spool
-        run: python deploy/bifrost-spike/e2e-spool.py bifrost-image:ci --report spool-report.json
+        run: |
+          set -eu
+          bash deploy/run-bifrost-ci.sh spool
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
+      - name: The report of the proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bifrost-spool-report
+          path: spool-report.json
+          if-no-files-found: warn
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -eu
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain spool \
+            --report spool-report.json \
+            --artifact bifrost-spool-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh spool" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
+
+  crash:
+    # The state machine of the package and the behavior of the artifact are
+    # two different things, and only the first one is proven by the tests of
+    # the package. The proof kills the gateway of the image at the points
+    # where a crash changes what the spool holds.
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
       - name: The crash matrix of the spool
-        # The state machine of the package and the behavior of the artifact
-        # are two different things, and only the first one is proven by the
-        # tests of the package. The proof kills the gateway of the image at
-        # the points where a crash changes what the spool holds.
         id: crash
-        run: python deploy/bifrost-spike/e2e-crash.py bifrost-image:ci --report crash-report.json
+        run: |
+          set -eu
+          bash deploy/run-bifrost-ci.sh crash
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
       - name: The report of the crash matrix
-        # The report of the crash matrix is a report of its own: it says
-        # what the crash did to the spool, and it is read apart from the
-        # report of the checks of the image. It is uploaded even when the
-        # proof failed, because the state the proof stopped in is the thing
-        # that has to be looked at.
+        # The report of the crash matrix is a report of its own: it says what
+        # the crash did to the spool, and it is read apart from the report of
+        # the checks of the image. It is uploaded even when the proof failed,
+        # because the state the proof stopped in is the thing that has to be
+        # looked at.
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-crash-report
           path: crash-report.json
           if-no-files-found: warn
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -eu
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain crash \
+            --report crash-report.json \
+            --artifact bifrost-crash-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh crash" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
+
+  conformance:
+    # The gateway serves Command Code and MiniMax, and one provider passing
+    # says nothing about the other one. The proof gives every instance of
+    # the catalogue its own double, with its own path and its own
+    # credential, and measures the identity of the upstream, the answer, the
+    # tool call, the refused request, the decision and the accounting - per
+    # provider/model combination and per provider instance. The verdict of
+    # the cleanup is a check of the run: a run that leaves a container
+    # behind is a failed run.
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: bifrost-e2e-report
-          path: e2e-report.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bifrost-cancellation-report
-          path: cancellation-report.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bifrost-spool-report
-          path: spool-report.json
-          if-no-files-found: error
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
       - name: The conformance of every provider of the catalogue
-        # The gateway serves Command Code and MiniMax, and one provider
-        # passing says nothing about the other one. The proof gives every
-        # instance of the catalogue its own double, with its own path and its
-        # own credential, and measures the identity of the upstream, the
-        # answer, the tool call, the refused request, the decision and the
-        # accounting - per provider/model combination and per provider
-        # instance. The verdict of the cleanup is a check of the run: a run
-        # that leaves a container behind is a failed run.
         id: conformance
         run: |
           set -eu
-          python deploy/bifrost-conformance/conformance.py bifrost-image:ci \
-            --report conformance-report.json
-          python deploy/bifrost-spike/compare-report.py conformance-report.json \
-            docs/fixtures/bifrost/conformance-summary.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          bash deploy/run-bifrost-ci.sh conformance
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
+      - name: The report of the proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-conformance-report
           path: conformance-report.json
-          if-no-files-found: error
-      - name: The tools of the managed path
-        # The proof runs the real Controller of this repository: it is built
-        # from the sources of this commit, and the hook of the router is run
-        # with Node. Both tools are pinned, and the proof builds the
-        # Controller itself, so the proof measures this commit and not a
-        # binary of the machine of the runner.
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+          if-no-files-found: warn
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -eu
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain conformance \
+            --report conformance-report.json \
+            --artifact bifrost-conformance-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh conformance" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
+
+  managed-path:
+    # The path of a managed request is the chain of the hook, the Go
+    # decision, the gateway and the provider. The proof drives the reference
+    # hook of the upstream extension point against the real Controller, the
+    # image of this run and a double of the provider: every dispatch carries
+    # its own decision, reaches the deployment of that decision and leaves
+    # one admission and one usage event in the ledger of the Controller.
+    #
+    # The proof runs the real Controller of this repository: it is built
+    # from the sources of this commit, and the hook of the router is run
+    # with Node. Both tools are pinned, and the proof builds the Controller
+    # itself, so the proof measures this commit and not a binary of the
+    # machine of the runner.
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
       - name: The managed path of a request
-        # The path of a managed request is the chain of the hook, the Go
-        # decision, the gateway and the provider. The proof drives the
-        # reference hook of the upstream extension point against the real
-        # Controller, the image of this run and a double of the provider:
-        # every dispatch carries its own decision, reaches the deployment of
-        # that decision and leaves one admission and one usage event in the
-        # ledger of the Controller.
         id: managed-path
         run: |
           set -eu
-          python deploy/bifrost-e2e/managed-path.py bifrost-image:ci \
-            --report managed-path-report.json
-          python deploy/bifrost-spike/compare-report.py managed-path-report.json \
-            docs/fixtures/bifrost/managed-path-summary.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          bash deploy/run-bifrost-ci.sh managed-path
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
+      - name: The report of the proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-managed-path-report
           path: managed-path-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -eu
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain managed-path \
+            --report managed-path-report.json \
+            --artifact bifrost-managed-path-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh managed-path" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
+
+  overlay:
+    # The overlay of the deployment is what a deployment runs: the compose
+    # project of the deployment, the published ports on the loopback of the
+    # host, the rollback on the same volume. The proof of the overlay is a
+    # gate of the run and not a script that somebody runs by hand.
+    #
+    # The image of the proof is the image of this run: the artifact of the
+    # tree under test is the artifact the deployment will run. The digest
+    # that the deployment pins is proved by the publish job, before a pin is
+    # written, so that a digest that does not serve the overlay of the
+    # deployment never reaches the pin.
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The image of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image
+      - name: The image is loaded
+        run: |
+          set -euo pipefail
+          gunzip -c bifrost-image.tar.gz | docker load
+          docker image inspect bifrost-image:ci >/dev/null
       - name: The deployment overlay of the image passes the proof
-        # The overlay of the deployment is what a deployment runs: the
-        # compose project of the deployment, the published ports on the
-        # loopback of the host, the rollback on the same volume. The proof
-        # of the overlay is a gate of the run and not a script that somebody
-        # runs by hand.
-        #
-        # The image of the proof is the image of this run: the artifact of
-        # the tree under test is the artifact the deployment will run. The
-        # digest that the deployment pins is proved by the publish job,
-        # before a pin is written, so that a digest that does not serve the
-        # overlay of the deployment never reaches the pin.
-        #
-        # The pin of the deployment must name an artifact: a pin without an
-        # image is a deployment without a gateway, and the run says so
-        # before it spends the time of the proof.
         id: overlay
         run: |
           set -eu
-          pinned=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
-          test -n "$pinned"
-          python deploy/bifrost-rollout/overlay-check.py bifrost-image:ci \
-            --report overlay-report.json
-          python deploy/bifrost-spike/compare-report.py overlay-report.json \
-            docs/fixtures/bifrost/overlay-summary.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          bash deploy/run-bifrost-ci.sh overlay
+        env:
+          BIFROST_IMAGE: bifrost-image:ci
+      - name: The report of the proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bifrost-overlay-report
           path: overlay-report.json
-          if-no-files-found: error
-      - name: The reports of this run match the committed evidence
-        id: build-reports
-        # The committed fixture must describe the results this run produced.
-        # A stale fixture is a failure, not a proof, and CI never rewrites
-        # it. The comparison is strict: every check of the fixture must be
-        # in the report, a check of the report that the fixture does not
-        # know is an error too, and a report that failed never passes the
-        # comparison.
+          if-no-files-found: warn
+      - name: The summary of the proof
+        # The diagnostics of a run never change the verdict of a proof: a
+        # summary that failed does not fail a proof that passed.
+        if: always()
+        continue-on-error: true
         run: |
           set -eu
-          python deploy/bifrost-spike/compare-report.py e2e-report.json \
-            docs/fixtures/bifrost/e2e-image-summary.json
-          python deploy/bifrost-spike/compare-report.py cancellation-report.json \
-            docs/fixtures/bifrost/cancellation-summary.json
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain overlay \
+            --report overlay-report.json \
+            --artifact bifrost-overlay-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh overlay" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
+
+  reports:
+    # The committed fixture must describe the results this run produced. A
+    # stale fixture is a failure, not a proof, and CI never rewrites it. The
+    # comparison is strict: every check of the fixture must be in the
+    # report, a check of the report that the fixture does not know is an
+    # error too, and a report that failed never passes the comparison.
+    #
+    # The reports of the domains above are compared together here, so the
+    # name of the job says that the evidence of the run is wrong and not
+    # that one of the proofs of the run is wrong.
+    needs: [image-check, conformance, managed-path, overlay]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The environment of the proofs
+        run: |
+          set -eu
+          python3 -m pip install --quiet "uv==0.13.0"
+          uv sync --frozen --project deploy/bifrost_proofs
+      - name: The report of the checks of the image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-image-check-report
+          path: reports
+      - name: The report of the conformance
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-conformance-report
+          path: reports
+      - name: The report of the managed path
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-managed-path-report
+          path: reports
+      - name: The report of the overlay
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bifrost-overlay-report
+          path: reports
+      - name: The reports of this run match the committed evidence
+        id: build-reports
+        run: |
+          set -eu
+          bash deploy/run-bifrost-ci.sh reports
+        env:
+          REPORT_DIR: ${{ github.workspace }}/reports
+      - name: The summary of the reports
+        if: always()
+        run: |
+          set -eu
+          deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/summary.py \
+            --domain reports \
+            --report "${{ github.workspace }}/reports/e2e-report.json" \
+            --artifact bifrost-image-check-report \
+            --reproduce "bash deploy/run-bifrost-ci.sh reports" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}"
 
   reproducible:
     # The image is a function of its source: two builds of one commit
@@ -362,7 +715,7 @@ jobs:
     # Only main publishes, and the answer of the gate above is the only
     # condition of this job: the publication and the deployment pin follow
     # one decision.
-    needs: [lint, gate]
+    needs: [lint, gate, contract]
     if: ${{ needs.gate.outputs.publish == 'true' && needs.gate.outputs.can_change == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -526,20 +879,29 @@ jobs:
         # with a decision and the arrival of the usage event. The pin is
         # written only after this proof passed for this digest.
         id: proof
-        run: bash deploy/bifrost-spike/check-image.sh "${{ steps.digest.outputs.image }}" e2e-report.json
+        run: |
+          set -eu
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh image-check
       - name: The spool of the published digest passes the proof
         # The spool is proved apart from the contract of the gateway: the
         # durability of the events of the usage is the state of the disk and
         # not the answer of a request.
         id: spool
-        run: python deploy/bifrost-spike/e2e-spool.py "${{ steps.digest.outputs.image }}" --report spool-report.json
+        run: |
+          set -eu
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh spool
       - name: The crash matrix of the spool
         # The crash matrix runs against the published digest, in the same
         # gate that proves every published digest: the gateway is killed at
         # the points where a crash changes what the spool holds, and the
         # state of the spool after the restart is checked.
         id: crash
-        run: python deploy/bifrost-spike/e2e-crash.py "${{ steps.digest.outputs.image }}" --report crash-report.json
+        run: |
+          set -eu
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh crash
       - name: The report of the crash matrix
         # The report of the crash matrix is a report of its own: it says what
         # the crash did to the spool, and it is read apart from the report of
@@ -553,20 +915,29 @@ jobs:
           path: crash-report.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-e2e-report
           path: e2e-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-cancellation-report
           path: cancellation-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-spool-report
           path: spool-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
       - name: The deployment overlay of the published digest passes the proof
         # The overlay of the deployment is proved against the digest that
         # this run published: the pin of the deployment is written from
@@ -576,15 +947,16 @@ jobs:
         id: overlay
         run: |
           set -eu
-          python deploy/bifrost-rollout/overlay-check.py "${{ steps.digest.outputs.image }}" \
-            --report overlay-report.json
-          python deploy/bifrost-spike/compare-report.py overlay-report.json \
-            docs/fixtures/bifrost/overlay-summary.json
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh overlay
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-overlay-report
           path: overlay-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
       - name: The conformance of every provider of the catalogue
         # The published digest is proved for every provider of the
         # catalogue, and not only for the one of the deployment of the
@@ -593,15 +965,16 @@ jobs:
         id: conformance
         run: |
           set -eu
-          python deploy/bifrost-conformance/conformance.py \
-            "${{ steps.digest.outputs.image }}" --report conformance-report.json
-          python deploy/bifrost-spike/compare-report.py conformance-report.json \
-            docs/fixtures/bifrost/conformance-summary.json
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh conformance
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-conformance-report
           path: conformance-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
       - name: The tools of the managed path
         # The proof of the published digest runs the real Controller of this
         # repository and the hook of the router with Node. Both tools are
@@ -621,15 +994,74 @@ jobs:
         id: managed-path
         run: |
           set -eu
-          python deploy/bifrost-e2e/managed-path.py \
-            "${{ steps.digest.outputs.image }}" --report managed-path-report.json
-          python deploy/bifrost-spike/compare-report.py managed-path-report.json \
-            docs/fixtures/bifrost/managed-path-summary.json
+          BIFROST_IMAGE="${{ steps.digest.outputs.image }}" \
+            bash deploy/run-bifrost-ci.sh managed-path
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # The report is uploaded even when the proof failed: the state
+        # the proof stopped in is the thing that has to be looked at.
+        if: always()
         with:
           name: bifrost-published-managed-path-report
           path: managed-path-report.json
-          if-no-files-found: error
+          if-no-files-found: warn
+      - name: The summary of the proofs
+        # The summary of the run names every domain of the publication, its
+        # verdict and the command that reproduces it, so the next person
+        # does not have to read the log of the job. The diagnostics never
+        # change the verdict of a proof: a summary that failed does not fail
+        # a proof that passed, and every section is written even when the
+        # section before it failed.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -u
+          status=0
+          python deploy/bifrost-spike/summary.py --domain image \
+            --report e2e-report.json \
+            --artifact bifrost-published-e2e-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh image-check" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          # The proof of the cancellation is a report of its own: the
+          # published digest carries its verdict and its failed conditions
+          # even when the checks of the image passed.
+          python deploy/bifrost-spike/summary.py --domain cancellation \
+            --report cancellation-report.json \
+            --artifact bifrost-published-cancellation-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh image-check" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          python deploy/bifrost-spike/summary.py --domain spool \
+            --report spool-report.json \
+            --artifact bifrost-published-spool-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh spool" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          python deploy/bifrost-spike/summary.py --domain crash \
+            --report crash-report.json \
+            --artifact bifrost-published-crash-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh crash" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          python deploy/bifrost-spike/summary.py --domain conformance \
+            --report conformance-report.json \
+            --artifact bifrost-published-conformance-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh conformance" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          python deploy/bifrost-spike/summary.py --domain managed-path \
+            --report managed-path-report.json \
+            --artifact bifrost-published-managed-path-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh managed-path" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          python deploy/bifrost-spike/summary.py --domain overlay \
+            --report overlay-report.json \
+            --artifact bifrost-published-overlay-report \
+            --reproduce "BIFROST_IMAGE=${{ steps.digest.outputs.image }} bash deploy/run-bifrost-ci.sh overlay" \
+            --commit "$GITHUB_SHA" \
+            --merge "${{ github.event.pull_request.merge_commit_sha }}" || status=$?
+          exit "$status"
       - name: The package is pullable without a credential
         # The deployment pulls the image by digest and carries no registry
         # credential, so the package must be readable without one. The

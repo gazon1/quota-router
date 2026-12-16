@@ -48,6 +48,7 @@ sys.path.insert(0, BENCH)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import failure as failure_output  # noqa: E402
 from bifrost_proofs.identity import (  # noqa: E402
     admission_identities,
     provider_calls,
@@ -101,6 +102,142 @@ BURST_DEADLINE = 180.0
 # with different moments, so a shutdown is not proved for one moment of a
 # stream only.
 SHUTDOWN_HOLD_AFTER = int(os.environ.get("BIFROST_SHUTDOWN_HOLD_AFTER", "1") or 1)
+
+# The rounds of the spool the proof inspects: the state of the spool before
+# the restart, the state of it after the delivery of the event and the
+# state of it after the restart of the gateway. Every round is inspected on
+# its own.
+SPOOL_ROUNDS = ("", " after the delivery", " after the restart")
+
+# The checks of the spool of a round, with the round they belong to.
+SPOOL_CHECKS = (
+    "spool: the backlog is empty%s",
+    "spool: nothing is dead lettered%s",
+    "spool: no file is quarantined%s",
+    "spool: no reservation is left%s",
+    "spool: the file system of the spool works%s",
+    "spool: the recovery of the spool finished%s",
+    "spool: the state of the spool is healthy%s",
+)
+
+# The decisions of the burst the gateway has to refuse: a decision of
+# another session, a decision it does not know and a decision that is
+# consumed already. Every decision is refused on its own.
+REFUSED_DECISIONS = (
+    "a decision of another session",
+    "a foreign decision",
+    "an already consumed decision",
+)
+
+# The checks of a decision the gateway refuses, with the decision they
+# belong to.
+REFUSED_CHECKS = (
+    "concurrency: %s is refused",
+    "concurrency: %s calls no provider",
+    "concurrency: %s leaves no usage event",
+)
+
+# The checks of a run of the proof that passed. The list is the contract of
+# the proof: the preflight builds the report of the proof with it and
+# compares that report with the committed fixture, so a proof that lost a
+# check is found before the first image is built and without Docker. A run
+# that failed holds more names: the diagnostics of the failure are not part
+# of the contract.
+EXPECTED_CHECKS = (
+    "config: the virtual key is configured",
+    "config: the plugin is enabled",
+    "config: the authentication is enforced",
+    "config: the spool is on a volume",
+    "config: a managed request is dispatched once",
+    "gateway: the health check answers",
+    "gateway: a caller without the key is refused",
+    "gateway: a request without a decision is refused",
+    "gateway: a request without a decision calls no provider",
+    "gateway: a request with a decision is served",
+    "gateway: the request reached the provider",
+    "controller: the usage event arrives",
+    "identity: the request with a forged identity is served",
+    "identity: the forged identity does not reach the provider",
+    "identity: the forged request still matches its usage event",
+    "gateway: the container really restarts",
+    "gateway: the gateway answers after the restart",
+    "spool: the request of the recovery was served",
+    "controller: the refused usage was not recorded",
+    "spool: the undelivered event is on the volume",
+    "spool: the spool holds the event and nothing else",
+    "gateway: the container really restarts with an undelivered event",
+    "gateway: the gateway restarts with an undelivered event",
+    "spool: the event waits for the delivery after the restart",
+    "controller: the event of the restart is delivered",
+    "spool: the spool holds no record after the delivery",
+    "stream: the request is served",
+    "stream: the answer carries more than one event",
+    "stream: the terminal event reaches the client",
+    "stream: the first event reaches the client before the last one is produced",
+    "concurrency: every request of the burst finished",
+    "concurrency: the provider dispatches equal the size of the burst",
+    "concurrency: every provider dispatch carries a distinct request identity",
+    "concurrency: every request produced exactly one usage event",
+    "concurrency: every attempt was admitted once",
+    "concurrency: every provider dispatch correlates with its admission and usage event",
+    "concurrency: the first attempt of every request is numbered once",
+    "concurrency: every decision of the burst was consumed once",
+    "concurrency: no failed consumption hides behind a successful one",
+    "concurrency: every decision of the burst was accounted once",
+    "concurrency: every decision of the burst was consumed by its own session",
+    "concurrency: every attempt was admitted for its own session",
+    "concurrency: every usage event belongs to the attempt of its own decision",
+    "concurrency: every request of the burst but the cancelled one was served",
+    "concurrency: the cancelled request was accounted once",
+    "concurrency: the cancelled request keeps exactly its own provider and Controller identities",
+    "concurrency: the client of the cancelled request went away",
+    "concurrency: the decision of the mismatched case is a decision of the Controller",
+    "shutdown: the request before the stop is served",
+    "shutdown: the event of the request before the stop is on the volume",
+    "shutdown: the container received the signal",
+    "shutdown: the container stops inside the grace period",
+    "shutdown: the container exited",
+    "shutdown: the docker stop worker finished",
+    "shutdown: the client of the stream in flight ends without hanging",
+    "shutdown: the stream in flight ended as the shutdown documents it",
+    "shutdown: the provider stream is no longer open",
+    "shutdown: the stream in flight was not truncated",
+    "shutdown: the undelivered events are on the volume",
+    "shutdown: every undelivered event survives the stop",
+    "shutdown: every event of the volume belongs to this round",
+    "shutdown: Docker starts the gateway",
+    "shutdown: the gateway starts again",
+    "shutdown: the events of the volume wait for the delivery",
+    "shutdown: the undelivered events wait on the volume",
+    "shutdown: every undelivered event is delivered after the restart",
+    "shutdown: no event is delivered twice",
+    "shutdown: every other event is the report of the interrupted attempt",
+    "shutdown: the spool holds no record after the delivery",
+    "shutdown: the spool holds no pending event after the delivery",
+    "shutdown: the spool holds no dead letter after the delivery",
+    "shutdown: the spool holds no reservation after the delivery",
+    "controller: the event carries the attempt",
+    "controller: the event carries the request",
+    "identity: the provider, the admission and the usage carry one identity",
+    "controller: the event carries the decision",
+    "controller: the event is not ambiguous",
+    "shutdown: the first event of the stream reaches the client",
+    "shutdown: the upstream holds the stream open",
+    "shutdown: the open stream has one provider call identity",
+    "spool: the state of the spool is written",
+)
+
+
+def expected_checks():
+    """The names of the checks of a run of the proof that passed."""
+    names = list(EXPECTED_CHECKS)
+    for round_name in SPOOL_ROUNDS:
+        for check in SPOOL_CHECKS:
+            names.append(check % round_name)
+    for decision in REFUSED_DECISIONS:
+        for check in REFUSED_CHECKS:
+            names.append(check % decision)
+    return names
 
 
 def provider_call_summary(call):
@@ -406,11 +543,15 @@ class Proof:
 
         built = await docker.build_stub_image()
         if not built.ok:
-            self.check("stub: the controller double starts", False, built.output[:200])
+            self.check("stub: the controller double starts", False,
+                       failure_output.failure("image check", "docker build of the double",
+                       built, reproduce="bash deploy/run-bifrost-ci.sh image-check"))
             return False
         network = await docker.run(["docker", "network", "create", self.network], timeout=60)
         if not network.ok:
-            self.check("stub: the network starts", False, network.output[:200])
+            self.check("stub: the network starts", False,
+                       failure_output.failure("image check", "docker network create",
+                       network, reproduce="bash deploy/run-bifrost-ci.sh image-check"))
             return False
         self.network_started = True
         stub = await docker.run([
@@ -423,7 +564,9 @@ class Proof:
             docker.STUB_IMAGE,
         ], timeout=180)
         if not stub.ok:
-            self.check("stub: the controller double starts", False, stub.output[:200])
+            self.check("stub: the controller double starts", False,
+                       failure_output.failure("image check", "docker run of the double",
+                       stub, reproduce="bash deploy/run-bifrost-ci.sh image-check"))
             return False
         self.stub_started = True
         self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
@@ -465,7 +608,9 @@ class Proof:
             self.image,
         ], timeout=180)
         if not run_result.ok:
-            self.check("gateway: the container starts", False, run_result.output[:200])
+            self.check("gateway: the container starts", False,
+                       failure_output.failure("image check", "docker run of the gateway",
+                       run_result, reproduce="bash deploy/run-bifrost-ci.sh image-check"))
             return False
         self.gateway_started = True
         os.chmod(self.work, 0o777)
