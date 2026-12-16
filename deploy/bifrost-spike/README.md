@@ -27,6 +27,12 @@ hook embedded**. It does not load a dynamic `.so` plugin.
 | `permission-answer.py` | Reads the answer of the permission probe, and nothing else |
 | `check-image.sh` | The checks of an image: a static binary, the UI, the proof of the gateway |
 | `compare-report.py` | The comparison of the report of a proof with the committed fixture, and the two commands that show and write the difference. The write is atomic, and it refuses a report that is not a passed proof, a report with a check that did not pass, or a fixture that is the report itself |
+| `preflight.py` | The contract preflight of the proofs: the reports are built by the real producers and compared with the committed fixtures by `compare-report.py`, without Docker and without an image |
+| `test_preflight.py` | The tests of the preflight: every fixture is checked, and a report that does not match its fixture is a failure |
+| `summary.py` | Writes the section of the summary of the run of one proof domain: the verdict, the check that failed, the artifact, the commits and the command that reproduces it |
+| `check-freshness.sh` | The freshness guard of a pull request: the branch has to carry the base of the pull request, because a rerun of an old commit is not evidence |
+| `../run-bifrost-ci.sh` | The one local entry point of the proofs: `image-check`, `spool`, `crash`, `conformance`, `managed-path`, `overlay`, `reports` and `all`. The CI calls the same script, so the command of the summary reproduces the run |
+| `../bifrost_proofs/failure.py` | The shared failure of the proofs: the redacted output of stdout and of stderr, the bounded detail, the annotation of the run and the command that reproduces the failure |
 | `check-reproducible.sh` | Two builds of one commit produce the same digest |
 | `checkout-upstream.sh` | The checkout of the pinned upstream source of the image |
 | `publish-gate.sh` | May this run publish? Only a merge into `main` publishes |
@@ -251,6 +257,10 @@ go test ./deploy/bifrost-spike/
 The CI job `bifrost-contract` runs the three suites above and adds the pinned
 Codex Router revision the reference patch is written against, so the check
 that the router forwards the decision headers cannot be skipped.
+
+The same job runs the preflight (`preflight.py`): the reports are built by the
+real producers and compared with the committed fixtures, so a contract that
+drifted is found before a single Docker image is built.
 
 The double of the Controller and of the upstream (`stub.py`) is a Litestar
 application served by uvicorn, the same framework the provider double of the

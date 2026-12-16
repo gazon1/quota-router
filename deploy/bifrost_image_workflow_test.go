@@ -158,19 +158,29 @@ func (n *workflowNeeds) UnmarshalYAML(value *yaml.Node) error {
 
 // workflowStep is one step of a job of the workflow.
 type workflowStep struct {
-	ID   string            `yaml:"id"`
-	Name string            `yaml:"name"`
-	Run  string            `yaml:"run"`
-	Uses string            `yaml:"uses"`
-	If   string            `yaml:"if"`
-	Env  map[string]string `yaml:"env"`
-	With map[string]string `yaml:"with"`
+	ID              string            `yaml:"id"`
+	Name            string            `yaml:"name"`
+	Run             string            `yaml:"run"`
+	Uses            string            `yaml:"uses"`
+	If              string            `yaml:"if"`
+	ContinueOnError bool              `yaml:"continue-on-error"`
+	Env             map[string]string `yaml:"env"`
+	With            map[string]string `yaml:"with"`
 }
 
 // workflowDocument is the workflow of the image.
 type workflowDocument struct {
-	On   workflowOn             `yaml:"on"`
-	Jobs map[string]workflowJob `yaml:"jobs"`
+	On          workflowOn             `yaml:"on"`
+	Concurrency workflowConcurrency    `yaml:"concurrency"`
+	Jobs        map[string]workflowJob `yaml:"jobs"`
+}
+
+// workflowConcurrency is the concurrency control of the workflow. The flag
+// of the workflow is an expression of the event of the run, so it is read
+// as the text of that expression and not as a boolean.
+type workflowConcurrency struct {
+	Group            string `yaml:"group"`
+	CancelInProgress string `yaml:"cancel-in-progress"`
 }
 
 // workflowOn are the events that start the workflow.
@@ -191,6 +201,36 @@ func readImageWorkflow(t *testing.T) workflowDocument {
 	var document workflowDocument
 	require.NoError(t, yaml.Unmarshal(raw, &document), "parse the workflow of the image")
 	return document
+}
+
+// proofJobs are the jobs of the workflow that prove one domain of the
+// image. Every one of them runs a proof of the run on the image of the
+// run, and every one of them names its domain, so a failure of a proof is
+// a failure of a domain and not of a job that proves everything.
+var proofJobs = []string{"image-check", "spool", "crash", "conformance", "managed-path", "overlay"}
+
+// proofDomains are the domains of the summary of every proof job. The job
+// of the checks of the image proves two things and writes two reports: the
+// checks of the image and the proof of the cancellation. Every report has
+// its own section, and a report that is not summarized is a report that
+// nobody reads.
+var proofDomains = map[string][]string{
+	"image-check":  {"image", "cancellation"},
+	"spool":        {"spool"},
+	"crash":        {"crash"},
+	"conformance":  {"conformance"},
+	"managed-path": {"managed-path"},
+	"overlay":      {"overlay"},
+}
+
+// readRunScript reads the shared entry point of the proofs of the image.
+// The workflow and the operator run the same commands, and the script is
+// the one place where they are written down.
+func readRunScript(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "deploy", "run-bifrost-ci.sh"))
+	require.NoError(t, err, "read the entry point of the proofs of the image")
+	return string(raw)
 }
 
 // stepOf returns the step of a job with the given id and the place it
@@ -242,17 +282,26 @@ func TestImageWorkflowFollowsTheGate(t *testing.T) {
 
 	publish, ok := document.Jobs["publish"]
 	require.True(t, ok, "the workflow has no publish job")
-	build, ok := document.Jobs["build"]
-	require.True(t, ok, "the workflow has no build job")
+	image, ok := document.Jobs["image"]
+	require.True(t, ok, "the workflow has no image job")
 	// The publication starts only when both answers are yes, and the path
 	// that publishes nothing is the other side of the same decision.
 	requiresCondition(t, "the publish job", publish.If, "publish", "true")
 	requiresCondition(t, "the publish job", publish.If, "can_change", "true")
 	assert.NotContains(t, publish.If, "!= 'true'", "the publish job publishes on a negative answer")
-	assert.Contains(t, build.If, "needs.gate.outputs.publish != 'true'", "the build job ignores the gate")
-	assert.Contains(t, build.If, "needs.gate.outputs.can_change != 'true'", "the build job ignores the artifact")
+	assert.Contains(t, image.If, "needs.gate.outputs.publish != 'true'", "the image job ignores the gate")
+	assert.Contains(t, image.If, "needs.gate.outputs.can_change != 'true'", "the image job ignores the artifact")
 	assert.Contains(t, publish.Needs, "gate", "the publish job does not wait for the gate")
-	assert.Contains(t, build.Needs, "gate", "the build job does not wait for the gate")
+	assert.Contains(t, image.Needs, "gate", "the image job does not wait for the gate")
+
+	// Every proof of the run waits for the image of the run: a proof that
+	// runs against another build than the one of the run proves nothing of
+	// the run.
+	for _, name := range proofJobs {
+		job, ok := document.Jobs[name]
+		require.True(t, ok, "the workflow has no %s job", name)
+		assert.Contains(t, job.Needs, "image", "the %s job does not wait for the image of the run", name)
+	}
 }
 
 // TestImageWorkflowRunsTheProofsInTheLockedEnvironment proves that the
@@ -263,7 +312,10 @@ func TestImageWorkflowFollowsTheGate(t *testing.T) {
 // the same library.
 func TestImageWorkflowRunsTheProofsInTheLockedEnvironment(t *testing.T) {
 	document := readImageWorkflow(t)
-	for _, name := range []string{"build", "publish"} {
+	// Every job that runs a proof of the image installs the locked
+	// environment of the proofs: the contract, the domains and the
+	// publication.
+	for _, name := range append(append([]string{}, proofJobs...), "contract", "publish") {
 		job, ok := document.Jobs[name]
 		require.True(t, ok, "the workflow has no %s job", name)
 		found := false
@@ -289,7 +341,7 @@ func TestImageWorkflowRunsTheProofsInTheLockedEnvironment(t *testing.T) {
 // locked environment.
 func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) {
 	document := readImageWorkflow(t)
-	for _, name := range []string{"build", "publish"} {
+	for _, name := range []string{"image", "publish"} {
 		job, ok := document.Jobs[name]
 		require.True(t, ok, "the workflow has no %s job", name)
 
@@ -302,6 +354,11 @@ func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) 
 			"the %s job does not check the schema of the configuration", name)
 
 		// The venv of the proofs is on the PATH of the run after that check.
+		// The job that only builds the image proves nothing and needs no
+		// PATH: the proof of the domain runs in the job of the domain.
+		if name == "image" {
+			continue
+		}
 		pathAt := -1
 		for position, step := range job.Steps {
 			if !strings.Contains(step.Run, "GITHUB_PATH") {
@@ -339,7 +396,7 @@ func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) 
 			}
 			assert.NotContains(t, step.Run, "python3 deploy/bifrost-spike/",
 				"the proof of the %s job runs with the python of the system", name)
-			if !strings.Contains(step.Run, "python deploy/bifrost-spike/") {
+			if !strings.Contains(step.Run, "deploy/run-bifrost-ci.sh") {
 				continue
 			}
 			proofs++
@@ -356,15 +413,14 @@ func TestImageWorkflowAddsTheLockedEnvironmentAfterTheSchemaCheck(t *testing.T) 
 // proves the overlay before the pin of the deployment is written.
 func TestImageWorkflowProvesTheDeploymentOverlay(t *testing.T) {
 	document := readImageWorkflow(t)
-	for _, name := range []string{"build", "publish"} {
+	script := readRunScript(t)
+	for _, name := range []string{"overlay", "publish"} {
 		job, ok := document.Jobs[name]
-		require.True(t, ok, "the workflow has no %s job", name)
+		require.True(t, ok, "the workflow has no %q job", name)
 
 		step, at := stepOf(t, job, "overlay")
-		assert.Contains(t, step.Run, "deploy/bifrost-rollout/overlay-check.py",
+		assert.Contains(t, step.Run, "deploy/run-bifrost-ci.sh overlay",
 			"the %s job does not prove the overlay of the deployment", name)
-		assert.Contains(t, step.Run, "docs/fixtures/bifrost/overlay-summary.json",
-			"the %s job does not compare the report of the overlay with the committed evidence", name)
 		assert.Contains(t, step.Run, "set -eu",
 			"the proof of the overlay of the %s job does not stop at the first failure", name)
 
@@ -398,18 +454,27 @@ func TestImageWorkflowProvesTheDeploymentOverlay(t *testing.T) {
 			"the %s job uploads no report of the proof of the overlay", name)
 	}
 
-	// The build job proves the overlay with the image of the run and reads
-	// the pin of the deployment: a pin without an image is a deployment
-	// without a gateway, and the run says so before the proof.
-	build, ok := document.Jobs["build"]
-	require.True(t, ok, "the workflow has no build job")
-	buildOverlay, _ := stepOf(t, build, "overlay")
-	assert.Contains(t, buildOverlay.Run, "bifrost-image:ci",
-		"the build job does not prove the overlay with the image of the run")
-	assert.Contains(t, buildOverlay.Run, "deploy/bifrost-image.env",
-		"the build job does not read the pin of the deployment")
-	assert.Contains(t, buildOverlay.Run, `test -n "$pinned"`,
-		"the build job proves the overlay with an empty pin")
+	// The commands of the proof are written down in the shared entry point
+	// of the proofs, so the CI and the operator run the same proof and the
+	// same comparison with the committed fixture.
+	assert.Contains(t, script, "deploy/bifrost-rollout/overlay-check.py",
+		"the entry point of the proofs does not prove the overlay of the deployment")
+	assert.Contains(t, script, "overlay-summary.json",
+		"the entry point of the proofs does not compare the report of the overlay with the committed evidence")
+	// The proof reads the pin of the deployment: a pin without an image is
+	// a deployment without a gateway, and the run says so before the proof.
+	assert.Contains(t, script, "deploy/bifrost-image.env",
+		"the entry point of the proofs does not read the pin of the deployment")
+	assert.Contains(t, script, `if [ -z "$pinned" ]`,
+		"the entry point of the proofs proves the overlay with an empty pin")
+
+	// The domain of the overlay proves the image of the run: the artifact
+	// of the tree under test is the artifact the deployment will run.
+	overlay, ok := document.Jobs["overlay"]
+	require.True(t, ok, "the workflow has no overlay job")
+	domainOverlay, _ := stepOf(t, overlay, "overlay")
+	assert.Equal(t, "bifrost-image:ci", domainOverlay.Env["BIFROST_IMAGE"],
+		"the overlay job does not prove the overlay with the image of the run")
 
 	// The publish job proves the overlay with the digest it published, and
 	// the proof runs before the pin of the deployment is written and before
@@ -436,22 +501,34 @@ func TestImageWorkflowProvesTheDeploymentOverlay(t *testing.T) {
 // never rewrites the fixture.
 func TestImageWorkflowComparesTheReportsWithTheCommittedEvidence(t *testing.T) {
 	document := readImageWorkflow(t)
-	build, ok := document.Jobs["build"]
-	require.True(t, ok, "the workflow has no build job")
-	step, _ := stepOf(t, build, "build-reports")
-	assert.Contains(t, step.Run, "docs/fixtures/bifrost/e2e-image-summary.json",
-		"the report of the image is not compared with the committed evidence")
-	assert.Contains(t, step.Run, "docs/fixtures/bifrost/cancellation-summary.json",
-		"the report of the cancellation is not compared with the committed evidence")
+	script := readRunScript(t)
+	reports, ok := document.Jobs["reports"]
+	require.True(t, ok, "the workflow has no reports job")
+	step, _ := stepOf(t, reports, "build-reports")
+	assert.Contains(t, step.Run, "deploy/run-bifrost-ci.sh reports",
+		"the reports of the run are not compared with the committed evidence")
 	assert.NotContains(t, step.Run, ">",
 		"the comparison of the reports writes the fixture instead of reading it")
+
+	// Every proof of the image is compared with the fixture of that proof,
+	// and the comparison is strict in both directions.
+	for _, fixture := range []string{
+		"e2e-image-summary.json",
+		"cancellation-summary.json",
+		"conformance-summary.json",
+		"managed-path-summary.json",
+		"overlay-summary.json",
+	} {
+		assert.Contains(t, script, fixture,
+			"the entry point of the proofs does not compare the report of the run with %s", fixture)
+	}
 
 	// The report of the cancellation is the artifact of the run: a run that
 	// does not publish it cannot be looked at afterwards.
 	uploaded := false
-	for _, step := range build.Steps {
+	for _, step := range document.Jobs["image-check"].Steps {
 		if strings.Contains(step.Uses, "upload-artifact") &&
-			step.With["path"] == "cancellation-report.json" {
+			strings.Contains(step.With["path"], "cancellation-report.json") {
 			uploaded = true
 		}
 	}
@@ -467,15 +544,17 @@ func TestImageWorkflowProvesTheDigestBeforeThePin(t *testing.T) {
 	publish := document.Jobs["publish"]
 
 	// The path that publishes nothing proves the image in the same way: the
-	// absence of a publication is not a reason to skip a proof.
-	for _, name := range []string{"build", "publish"} {
-		job, ok := document.Jobs[name]
-		require.True(t, ok, "the workflow has no %q job", name)
-		proof, _ := stepOf(t, job, "proof")
-		crash, _ := stepOf(t, job, "crash")
-		assert.NotEmpty(t, proof.Run, "the job %q does not run the checks of the image", name)
-		assert.NotEmpty(t, crash.Run, "the job %q does not run the crash matrix", name)
-	}
+	// absence of a publication is not a reason to skip a proof. The proofs
+	// of the domains of the run are the jobs of their domain, and the
+	// publication proves the same domains against the digest it published.
+	imageProof, _ := stepOf(t, document.Jobs["image-check"], "proof")
+	assert.NotEmpty(t, imageProof.Run, "the image-check job does not run the checks of the image")
+	crashProof, _ := stepOf(t, document.Jobs["crash"], "crash")
+	assert.NotEmpty(t, crashProof.Run, "the crash job does not run the crash matrix")
+	publishedProof, _ := stepOf(t, document.Jobs["publish"], "proof")
+	publishedCrash, _ := stepOf(t, document.Jobs["publish"], "crash")
+	assert.NotEmpty(t, publishedProof.Run, "the publish job does not run the checks of the image")
+	assert.NotEmpty(t, publishedCrash.Run, "the publish job does not run the crash matrix")
 
 	// The pin is written after the proof of the published digest: the order
 	// of the steps is the contract, not the text of a step.
@@ -1331,8 +1410,10 @@ func TestImageWorkflowProvesTheCrashMatrixAgainstThePublishedDigest(t *testing.T
 	document := readImageWorkflow(t)
 	publish := document.Jobs["publish"]
 	crash, _ := stepOf(t, publish, "crash")
-	assert.Contains(t, crash.Run, "e2e-crash.py",
+	assert.Contains(t, crash.Run, "deploy/run-bifrost-ci.sh crash",
 		"the publication does not prove the crash matrix")
+	assert.Contains(t, readRunScript(t), "e2e-crash.py",
+		"the entry point of the proofs does not run the crash matrix")
 	assert.Contains(t, crash.Run, "steps.digest.outputs.image",
 		"the crash matrix does not run against the published digest")
 }
@@ -1495,5 +1576,243 @@ func TestTheManifestOfTheImageRefusesAnIndexWithoutAnImage(t *testing.T) {
 			assert.NotRegexp(t, `(?m)^sha256:[0-9a-f]{64}$`, string(result),
 				"the script answered with a digest of an index it refused")
 		})
+	}
+}
+
+// TestImageWorkflowChecksTheContractBeforeTheImage proves that the
+// contract of the reports and of the fixtures is checked before anything
+// expensive runs (issues #250 and #253): a report that lost its status is
+// found in seconds and not after a build of the image and a proof of a
+// provider.
+func TestImageWorkflowChecksTheContractBeforeTheImage(t *testing.T) {
+	document := readImageWorkflow(t)
+	contract, ok := document.Jobs["contract"]
+	require.True(t, ok, "the workflow has no contract job")
+	found := false
+	for _, step := range contract.Steps {
+		if strings.Contains(step.Run, "preflight.py") {
+			found = true
+		}
+	}
+	assert.True(t, found, "the run does not check the contract of the reports")
+
+	image, ok := document.Jobs["image"]
+	require.True(t, ok, "the workflow has no image job")
+	assert.Contains(t, image.Needs, "contract",
+		"the image of the run is built before the contract of the reports is checked")
+}
+
+// TestImageWorkflowGuardsTheFreshnessOfTheBranch proves that the run
+// proves the branch against the base of the run, and that a stale run
+// cannot compete with a fresh one (issue #256).
+func TestImageWorkflowGuardsTheFreshnessOfTheBranch(t *testing.T) {
+	document := readImageWorkflow(t)
+	freshness, ok := document.Jobs["freshness"]
+	require.True(t, ok, "the workflow has no freshness job")
+	found := false
+	for _, step := range freshness.Steps {
+		if strings.Contains(step.Run, "check-freshness.sh") {
+			found = true
+		}
+		if !strings.HasPrefix(step.Uses, "actions/checkout") {
+			continue
+		}
+		assert.Equal(t, "0", step.With["fetch-depth"],
+			"the guard of the freshness does not have the history it needs")
+	}
+	assert.True(t, found, "the run does not guard the freshness of the branch")
+
+	// One commit of a pull request has one authoritative result: a new run
+	// cancels the older run of the same pull request, and a run of main is
+	// never cancelled.
+	assert.Contains(t, document.Concurrency.Group, "pull_request.number",
+		"the runs of a pull request do not share one group")
+	assert.Contains(t, document.Concurrency.CancelInProgress, "pull_request",
+		"a stale run of a pull request is not cancelled")
+}
+
+// TestImageWorkflowUploadsTheReportsOfAFailedProof proves that the report
+// of a failed proof is uploaded anyway: the state the proof stopped in is
+// the thing that has to be looked at (issue #254).
+func TestImageWorkflowUploadsTheReportsOfAFailedProof(t *testing.T) {
+	document := readImageWorkflow(t)
+	for _, name := range proofJobs {
+		job := document.Jobs[name]
+		uploads := 0
+		for _, step := range job.Steps {
+			if !strings.Contains(step.Uses, "actions/upload-artifact") {
+				continue
+			}
+			uploads++
+			assert.Equal(t, "always()", step.If,
+				"the report of the %s job is not uploaded when the proof failed", name)
+			assert.Equal(t, "warn", step.With["if-no-files-found"],
+				"a missing report of the %s job is not a warning", name)
+		}
+		assert.NotZero(t, uploads, "the %s job uploads no report", name)
+	}
+}
+
+// TestImageWorkflowSummarizesEveryProofDomain proves that the summary of
+// the run names every domain of the proofs, its verdict and the command
+// that reproduces it (issue #254).
+func TestImageWorkflowSummarizesEveryProofDomain(t *testing.T) {
+	document := readImageWorkflow(t)
+	for _, name := range proofJobs {
+		job := document.Jobs[name]
+		summaries := 0
+		for _, step := range job.Steps {
+			if !strings.Contains(step.Run, "summary.py") {
+				continue
+			}
+			summaries++
+			assert.Equal(t, "always()", step.If,
+				"the summary of the %s job is not written when the proof failed", name)
+			assert.Contains(t, step.Run, "--reproduce",
+				"the summary of the %s job names no command that reproduces the proof", name)
+			assert.Contains(t, step.Run, "--commit",
+				"the summary of the %s job names no commit of the run", name)
+			// The diagnostics of a run never change the verdict of a proof: a
+			// summary that failed does not fail a proof that passed.
+			assert.True(t, step.ContinueOnError,
+				"the summary of the %s job can fail a proof that passed", name)
+		}
+		assert.NotZero(t, summaries, "the %s job writes no summary of its proof", name)
+		// Every domain of the job has its own section of the summary.
+		run := summaryOf(job)
+		for _, domain := range proofDomains[name] {
+			assert.Contains(t, run, "--domain "+domain,
+				"the summary of the %s job names no section for the domain %s", name, domain)
+		}
+	}
+}
+
+// summaryOf is the text of the steps of a job that write the summary of
+// its proofs. The text of a step is allowed to change, the contract of the
+// summary is not: the tests of the workflow look at the domains, at the
+// reports and at the artifact that the summary names.
+func summaryOf(job workflowJob) string {
+	text := ""
+	for _, step := range job.Steps {
+		if strings.Contains(step.Run, "summary.py") {
+			text += step.Run
+		}
+	}
+	return text
+}
+
+// TestImageWorkflowSummarizesEveryReportOfTheImageCheck proves that the two
+// reports of the job of the checks of the image have a section each: the
+// checks of the image and the proof of the cancellation are two reports of
+// one job, and a cancellation that failed is not hidden by an image check
+// that passed (issue #254).
+func TestImageWorkflowSummarizesEveryReportOfTheImageCheck(t *testing.T) {
+	document := readImageWorkflow(t)
+	job, ok := document.Jobs["image-check"]
+	require.True(t, ok, "the workflow has no image-check job")
+	summary := summaryOf(job)
+	require.NotEmpty(t, summary, "the image-check job writes no summary of its proof")
+
+	// One call per report: the reports are not merged into one another, and
+	// the identity of the checks of every report is kept.
+	assert.Equal(t, 2, strings.Count(summary, "summary.py"),
+		"the image-check job does not write one section per report")
+	assert.Contains(t, summary, "--domain image",
+		"the image-check job writes no section for the checks of the image")
+	assert.Contains(t, summary, "--report e2e-report.json",
+		"the section of the checks of the image names no report")
+	assert.Contains(t, summary, "--domain cancellation",
+		"the image-check job writes no section for the proof of the cancellation")
+	assert.Contains(t, summary, "--report cancellation-report.json",
+		"the section of the proof of the cancellation names no report")
+
+	// Both sections name the artifact that holds their report and the
+	// command that reproduces the proof, and they name the same commit and
+	// the same merge commit: the sections are of one run.
+	assert.Equal(t, 2, strings.Count(summary, "--artifact bifrost-image-check-report"),
+		"the sections of the image-check job name no artifact of their report")
+	assert.Equal(t, 2, strings.Count(summary, "--reproduce"),
+		"the sections of the image-check job name no command that reproduces the proof")
+	assert.Equal(t, 2, strings.Count(summary, "--commit"),
+		"the sections of the image-check job name no commit of the run")
+	assert.Equal(t, 2, strings.Count(summary, "--merge"),
+		"the sections of the image-check job name no merge commit of the run")
+
+	// The artifact of the job holds both reports: a section that names an
+	// artifact without its report names nothing.
+	uploaded := false
+	for _, step := range job.Steps {
+		if !strings.Contains(step.Uses, "actions/upload-artifact") {
+			continue
+		}
+		if step.With["name"] != "bifrost-image-check-report" {
+			continue
+		}
+		uploaded = true
+		assert.Contains(t, step.With["path"], "e2e-report.json",
+			"the artifact of the image-check job holds no report of the checks of the image")
+		assert.Contains(t, step.With["path"], "cancellation-report.json",
+			"the artifact of the image-check job holds no report of the cancellation")
+	}
+	assert.True(t, uploaded, "the image-check job uploads no report of its proof")
+}
+
+// TestThePublicationSummarizesTheCancellationOfTheDigest proves that the
+// publication writes a section for the cancellation of the published digest
+// too: the digest is proved for the cancellation as well, and the verdict of
+// that proof is a report of its own.
+func TestThePublicationSummarizesTheCancellationOfTheDigest(t *testing.T) {
+	document := readImageWorkflow(t)
+	publish, ok := document.Jobs["publish"]
+	require.True(t, ok, "the workflow has no publish job")
+	summary := summaryOf(publish)
+	require.NotEmpty(t, summary, "the publish job writes no summary of its proofs")
+	assert.Contains(t, summary, "--domain cancellation",
+		"the publication writes no section for the proof of the cancellation")
+	assert.Contains(t, summary, "--report cancellation-report.json",
+		"the section of the proof of the cancellation names no report")
+	assert.Contains(t, summary, "--artifact bifrost-published-cancellation-report",
+		"the section of the proof of the cancellation names no artifact of its report")
+}
+
+// TestImageWorkflowRunsOnAChangeOfTheDeploymentPin proves that the workflow
+// runs when the pin of the deployment changes: the pin is an input of the
+// proof of the overlay, and the proof of the overlay is a gate of the run.
+// A change of the pin that does not run the workflow is a change that no
+// proof ever sees.
+func TestImageWorkflowRunsOnAChangeOfTheDeploymentPin(t *testing.T) {
+	document := readImageWorkflow(t)
+	paths := document.On.PullRequest.Paths
+	assert.Contains(t, paths, "deploy/bifrost-image.env",
+		"a change of the pin of the deployment does not run the workflow")
+	// The deployment that the proof of the overlay composes is an input of
+	// the proof as well.
+	for _, path := range []string{
+		"deploy/compose.yaml",
+		"deploy/compose.bifrost.override.yaml",
+		"deploy/litellm-config.yaml",
+		"deploy/custom_callbacks.py",
+		"deploy/litellm-alias-slice/plugin/**",
+	} {
+		assert.Contains(t, paths, path,
+			"a change of %s does not run the workflow", path)
+	}
+	// The filters that were there stay: the sources of the proofs, the entry
+	// point of the proofs and the contract of the reports are inputs of the
+	// run.
+	for _, path := range []string{
+		"deploy/bifrost-spike/**",
+		"deploy/bifrost-bench/**",
+		"deploy/bifrost-conformance/**",
+		"deploy/bifrost-e2e/**",
+		"deploy/bifrost-rollout/**",
+		"deploy/bifrost_proofs/**",
+		"docs/fixtures/bifrost/**",
+		"deploy/bifrost-config.json",
+		"deploy/bifrost-config.source.yaml",
+		"deploy/run-bifrost-ci.sh",
+		".github/workflows/bifrost-image.yml",
+	} {
+		assert.Contains(t, paths, path, "the filter %s was removed", path)
 	}
 }

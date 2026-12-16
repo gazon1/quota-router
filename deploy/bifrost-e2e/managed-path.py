@@ -71,6 +71,7 @@ sys.path.insert(0, DEPLOY)
 
 from bifrost_proofs import client as http_client  # noqa: E402
 from bifrost_proofs import docker  # noqa: E402
+from bifrost_proofs import failure as failure_output  # noqa: E402
 from bifrost_proofs import process  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
@@ -94,6 +95,67 @@ SESSIONS = 4
 # One of them is the same session as one of the four, so the run holds both
 # kinds of concurrency at once.
 EXTRA_TURNS = 2
+
+# The checks of a run of the proof that passed. The list is the contract of
+# the proof: the preflight builds the report of the proof with it and
+# compares that report with the committed fixture, so a proof that lost a
+# check is found before the first image is built and without Docker. A run
+# that failed holds more names: the diagnostics of the failure are not part
+# of the contract.
+EXPECTED_CHECKS = (
+    "accounting: usage events and admissions are linked",
+    "controller: the real Controller answers",
+    "controller: the process of the Controller finished",
+    "gateway: the health check answers",
+    "managed path: every dispatch of the run has an answer",
+    "managed path: every dispatch was served",
+    "managed path: every dispatch carries its own decision",
+    "managed path: the provider was called once per dispatch",
+    "managed path: every call reached the deployment of the decision",
+    "managed path: every call carried the key of the account",
+    "managed path: no call carried a fallback",
+    "managed path: every dispatch has its own attempt identity",
+    "managed path: the run leaves nothing behind",
+    "concurrency: the turns of one session have their own decisions",
+    "concurrency: the turns of one session are accounted apart",
+    "accounting: the Controller holds one usage event per attempt",
+    "accounting: the Controller holds one admission per attempt",
+    "accounting: every usage event has its own attempt identity",
+    "accounting: every usage event names the decision of its dispatch",
+    "accounting: every usage event carries attempt one",
+    "no exchange: the decision of another session is refused",
+    "no exchange: the decision of another session calls no provider",
+    "no replay: a consumed decision is refused",
+    "no replay: a consumed decision calls no provider",
+    "no bypass: a request without a decision is refused",
+    "no bypass: a request without a decision calls no provider",
+    "no bypass: a Responses request without a decision is refused",
+    "no bypass: a Responses request without a decision calls no provider",
+    "cancellation: the cancelled dispatch left in the middle of the answer",
+    "cancellation: the dispatch of the other session was served",
+    "streaming: the answer of the stream arrives event by event",
+    "streaming: the terminal event of the stream reaches the client",
+    "cancellation: the upstream of the cancelled dispatch was closed",
+    "cancellation: the dispatch of the other session completed at the provider",
+    "cancellation: the cancelled dispatch and the other one are accounted apart",
+    "cancellation: every dispatch of the pair names its own decision",
+    "continuation: the first turn of the cycle was served",
+    "continuation: the answer of the provider carries the tool call",
+    "continuation: the second turn of the cycle was served",
+    "continuation: the two turns of the cycle have their own decisions",
+    "continuation: the history of the cycle carries the tool call and its result",
+    "continuation: the two turns of the cycle are accounted apart",
+    "continuation: each turn of the cycle is accounted once",
+    "responses: the dispatch of the Responses surface was served",
+    "responses: the provider was called on the Responses path of the deployment",
+    "responses: the dispatch of the Responses surface is accounted once",
+    "redaction: the report holds no credential",
+)
+
+
+def expected_checks():
+    """The names of the checks of a run of the proof that passed."""
+    return list(EXPECTED_CHECKS)
 
 
 def read_json(path):
@@ -378,7 +440,9 @@ class Proof:
         build = await process.run(
             ["go", "build", "-o", binary, "./deploy/bifrost-spike/e2e/controller"], timeout=600)
         if not build.ok:
-            self.check("controller: the real Controller is built", False, build.output[:200])
+            self.check("controller: the real Controller is built", False,
+                       failure_output.failure("managed path", "go build of the Controller",
+                       build, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return False
         self.controller_port = free_port()
         environment = dict(os.environ)
@@ -419,12 +483,16 @@ class Proof:
     async def start_stub(self):
         built = await docker.build_stub_image()
         if not built.ok:
-            self.check("provider: the double of the provider is built", False, built.output[:200])
+            self.check("provider: the double of the provider is built", False,
+                       failure_output.failure("managed path", "docker build of the double",
+                       built, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return False
         self.network_attempted = True
         network = await docker.run(["docker", "network", "create", self.network], timeout=60)
         if not network.ok:
-            self.check("provider: the network of the run starts", False, network.output[:200])
+            self.check("provider: the network of the run starts", False,
+                       failure_output.failure("managed path", "docker network create",
+                       network, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return False
         self.network_started = True
         self.stub_attempted = True
@@ -439,7 +507,9 @@ class Proof:
             docker.STUB_IMAGE,
         ], timeout=180)
         if not stub.ok:
-            self.check("provider: the double of the provider starts", False, stub.output[:200])
+            self.check("provider: the double of the provider starts", False,
+                       failure_output.failure("managed path", "docker run of the double",
+                       stub, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return False
         self.stub_started = True
         self.stub_port = await self.published_port(self.stub_container, STUB_SERVICE_PORT)
@@ -469,7 +539,9 @@ class Proof:
             self.image,
         ], timeout=180)
         if not started.ok:
-            self.check("gateway: the container starts", False, started.output[:200])
+            self.check("gateway: the container starts", False,
+                       failure_output.failure("managed path", "docker run of the gateway",
+                       started, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return False
         self.gateway_started = True
         port = await self.published_port(self.container, GATEWAY_SERVICE_PORT)
@@ -498,7 +570,9 @@ class Proof:
         })
         result = await process.run(["node", HOOK_CLIENT, path], env=environment, timeout=180)
         if not result.ok:
-            self.check("hook: the client of the router runs", False, result.output[:300])
+            self.check("hook: the client of the router runs", False,
+                       failure_output.failure("managed path", "node hook-client.mjs",
+                       result, reproduce="bash deploy/run-bifrost-ci.sh managed-path"))
             return []
         parsed = []
         for line in result.stdout.splitlines():

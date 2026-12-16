@@ -66,8 +66,8 @@ func TestTheJobsFollowTheDecisionOfTheGate(t *testing.T) {
 	require.True(t, ok, "the workflow has no gate job")
 	publish, ok := document.Jobs["publish"]
 	require.True(t, ok, "the workflow has no publish job")
-	build, ok := document.Jobs["build"]
-	require.True(t, ok, "the workflow has no build job")
+	image, ok := document.Jobs["image"]
+	require.True(t, ok, "the workflow has no image job")
 	reproducible, ok := document.Jobs["reproducible"]
 	require.True(t, ok, "the workflow has no reproducible job")
 
@@ -75,7 +75,7 @@ func TestTheJobsFollowTheDecisionOfTheGate(t *testing.T) {
 	assert.Empty(t, gate.If, "the gate job does not always run")
 
 	// The answers of the gate job reach the jobs that wait for it.
-	for _, name := range []string{"publish", "build", "reproducible"} {
+	for _, name := range []string{"publish", "image", "reproducible"} {
 		job := document.Jobs[name]
 		assert.Contains(t, job.Needs, "gate", "the job %q does not wait for the decision", name)
 	}
@@ -88,8 +88,8 @@ func TestTheJobsFollowTheDecisionOfTheGate(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				assert.Equal(t, mayPublish, evaluateGateCondition(t, publish.If, answers),
 					"the publish job does not follow the decision of the gate")
-				assert.Equal(t, !mayPublish, evaluateGateCondition(t, build.If, answers),
-					"the build job does not follow the decision of the gate")
+				assert.Equal(t, !mayPublish, evaluateGateCondition(t, image.If, answers),
+					"the image job does not follow the decision of the gate")
 				assert.Equal(t, !mayPublish, evaluateGateCondition(t, reproducible.If, answers),
 					"the reproducible job does not follow the decision of the gate")
 			})
