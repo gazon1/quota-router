@@ -230,18 +230,16 @@ explicitly declared `unknown` keeps it out of the routing candidates, the
 same way a `denied` one does.
 
 So an unknown entitlement is never a positive authorization signal, and the
-discovery cannot turn one into one. The observed catalogue of the discovery
-and the routing candidates read the entitlement the same way: it reports
-`catalogue_eligible` only for a model whose entitlement is explicitly
-granted, because the report answers for the
-permission of the account and a permission that was never established is not
-a confirmation. A declared `unknown` keeps the model out of the routing
-candidates as well; a model nobody declared keeps its place, because the
-absence of the field is not a statement about the account. The two questions
-are not merged: the routing asks what the entitlement permits, and the report
-asks what the entitlement confirms. The routing of a request is decided by
-the controller and by the checks it applies immediately before the dispatch,
-and never by either of the two reports.
+discovery cannot turn one into one. The two mechanisms do not read the
+absence of a declaration the same way. Routing uses `Allows()`: an explicitly
+declared `denied` or `unknown` blocks the route, while a model with no
+declaration keeps its place for backward compatibility. Discovery uses
+`Authorizes()`: `catalogue_eligible` requires an explicitly granted
+entitlement, so neither a declared `unknown` nor a missing declaration counts
+as confirmed. The routing asks what the entitlement permits; the report asks
+what the entitlement confirms. The routing of a request is decided by the
+controller and by the checks it applies immediately before the dispatch, and
+never by either of the two reports.
 
 ## The stale and grace policy
 
