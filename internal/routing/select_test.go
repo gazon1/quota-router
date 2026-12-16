@@ -1170,6 +1170,21 @@ func TestSelectEntitlementHardFilter(t *testing.T) {
 		}
 	}
 	assert.True(t, found)
+	// stage snapshot excludes the candidate
+	stageFound := false
+	for _, st := range d.Stages {
+		if st.Stage == "entitlement" {
+			stageFound = true
+			elimFound := false
+			for _, e := range st.Eliminated {
+				if e.Alias == "mm-general" {
+					elimFound = true
+				}
+			}
+			assert.True(t, elimFound)
+		}
+	}
+	assert.True(t, stageFound)
 	for _, c := range d.Candidates {
 		if c.Alias == "mm-general" {
 			assert.False(t, c.Eligible)
@@ -1190,6 +1205,13 @@ func TestSelectEntitlementHardFilter(t *testing.T) {
 		}
 	}
 	assert.True(t, found)
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			assert.False(t, c.Eligible)
+			assert.Equal(t, "entitlement", c.EliminatedStage)
+			assert.Equal(t, ReasonEntitlementUnknown, c.ReasonCode)
+		}
+	}
 
 	// missing declaration keeps behaviour
 	cfg = base(nil)
@@ -1202,6 +1224,11 @@ func TestSelectEntitlementHardFilter(t *testing.T) {
 		}
 	}
 	assert.False(t, mmFound)
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			assert.True(t, c.Eligible)
+		}
+	}
 
 	// all denied -> no route
 	cfg = base(map[string]map[string]settings.Entitlement{
@@ -1211,7 +1238,7 @@ func TestSelectEntitlementHardFilter(t *testing.T) {
 	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
 	d = sel.Select(baseRequest(), state)
 	assert.Empty(t, d.SelectedAlias)
-	assert.NotEmpty(t, d.NoRouteReasonCode)
+	assert.Equal(t, ReasonNoEligibleCandidate, d.NoRouteReasonCode)
 
 	// manual override cannot bypass entitlement
 	cfg = base(map[string]map[string]settings.Entitlement{"minimax": {"MiniMax-M2.7": settings.EntitlementDenied}})

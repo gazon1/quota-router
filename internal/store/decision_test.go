@@ -413,3 +413,46 @@ func TestDecisionMigrationUpgradesExistingData(t *testing.T) {
 	assert.Nil(t, code)
 	assert.Nil(t, taskClass)
 }
+
+func TestDecisionRoundTripEntitlementReasonCodes(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	now := time.Now().UTC()
+
+	c := candidate("mm-general", "minimax", 1)
+	c.EliminatedStage = "entitlement"
+	c.Eligible = false
+	c.ReasonCode = "entitlement_denied"
+	rec := decisionRecord(now, c)
+	rec.Candidates[0].ReasonCode = "entitlement_denied"
+	require.NoError(t, s.SaveRoutingDecision(ctx, rec), "SaveRoutingDecision")
+
+	recs, err := s.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err, "LatestRoutingDecisions")
+	require.Len(t, recs, 1)
+	require.Len(t, recs[0].Candidates, 1)
+	assert.Equal(t, "entitlement", recs[0].Candidates[0].EliminatedStage)
+	assert.Equal(t, "entitlement_denied", recs[0].Candidates[0].ReasonCode)
+	assert.False(t, recs[0].Candidates[0].Eligible)
+
+	c2 := candidate("cc-fast", "commandcode", 1)
+	c2.EliminatedStage = "entitlement"
+	c2.Eligible = false
+	c2.ReasonCode = "entitlement_unknown"
+	rec2 := decisionRecord(now, c2)
+	rec2.DecisionID = "dec-2"
+	require.NoError(t, s.SaveRoutingDecision(ctx, rec2), "SaveRoutingDecision")
+	recs2, err := s.LatestRoutingDecisions(ctx, 10)
+	require.NoError(t, err)
+	// find dec-2
+	found := false
+	for _, r := range recs2 {
+		if r.DecisionID == "dec-2" {
+			found = true
+			require.Len(t, r.Candidates, 1)
+			assert.Equal(t, "entitlement_unknown", r.Candidates[0].ReasonCode)
+			assert.False(t, r.Candidates[0].Eligible)
+		}
+	}
+	assert.True(t, found)
+}
