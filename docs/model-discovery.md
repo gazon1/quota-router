@@ -233,7 +233,7 @@ So an unknown entitlement is never a positive authorization signal, and the
 discovery cannot turn one into one. The observed catalogue of the discovery
 and the routing candidates read the entitlement the same way: it reports
 `catalogue_eligible` only for a model whose entitlement is explicitly
-granted, whether it was declared or not, because the report answers for the
+granted, because the report answers for the
 permission of the account and a permission that was never established is not
 a confirmation. A declared `unknown` keeps the model out of the routing
 candidates as well; a model nobody declared keeps its place, because the
