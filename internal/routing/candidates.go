@@ -94,7 +94,7 @@ type CandidateEvaluation struct {
 // history that says the opposite.
 func stageEligibility(stage string) (eligible bool, known bool) {
 	switch stage {
-	case "configuration", "capabilities", "model_availability", "provider_health",
+	case "configuration", "entitlement", "capabilities", "model_availability", "provider_health",
 		"subscription_quota", "temporary_exclusions", "request_budget":
 		return false, true
 	case "manual_override", "session_affinity":
