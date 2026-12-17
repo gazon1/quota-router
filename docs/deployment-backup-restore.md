@@ -106,6 +106,18 @@ never holds the content of a file that is somewhere else. The backup verifies
 the archive it has written before it publishes it: a backup that cannot
 verify its archive publishes nothing.
 
+The size of the content of an archive is bounded, and the bound is the one
+the reading of an archive applies: a file of an archive holds no more than
+4 GiB, and the whole content of an archive holds no more than 16 GiB. The
+bound is applied while the archive is written and not only when it is read:
+the database is measured right after the snapshot and before it is written
+into the archive, every file of the spool is measured before it is copied, and
+the content of the database and of the spool is counted together. A database
+or a spool that does not fit stops the backup before the copy and before the
+archive, and the disk of the operator does not hold a copy of it for nothing.
+A file of the spool that grows while it is copied is refused as well: the
+copy reads at most the size that was measured.
+
 A backup that fails never leaves the deployment down. The archive that could
 not be published under its own name is kept under its temporary name, and the
 writers that were running before the backup are started again whatever the

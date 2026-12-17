@@ -222,6 +222,35 @@ func TestABackupRefusesAListingThatNamesARecordTheSpoolDoesNotHold(t *testing.T)
 	assert.NoFileExists(t, archive, "the backup published an archive it could not describe")
 }
 
+// A listing that names a record twice cannot be read in one way only: the
+// counts of the manifest would be a guess, and the backup stops instead of
+// publishing counts of a listing it does not understand.
+//
+// The listing of the gateway is the authority on the records of the spool, and
+// the comparison of it with the files of the spool is a contract of its own:
+// every way the listing can disagree with the spool stops the backup.
+func TestABackupRefusesAListingThatNamesARecordTwice(t *testing.T) {
+	db := migratedDB(t)
+	spool := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(spool, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(spool, "event-1.json"), []byte("{}"), 0o600))
+	listing := filepath.Join(t.TempDir(), "spool-records.json")
+	require.NoError(t, os.WriteFile(listing, []byte(
+		"[{\"name\":\"event-1.json\",\"kind\":\"pending\"},{\"name\":\"event-1.json\",\"kind\":\"pending\"}]"), 0o600))
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+
+	_, err := Create(context.Background(), Options{
+		ControllerDB: db,
+		SpoolDir:     spool,
+		SpoolRecords: listing,
+		Archive:      archive,
+	})
+	require.Error(t, err, "a listing that names a record twice stops the backup")
+	assert.Contains(t, err.Error(), "twice",
+		"the backup did not say that the listing cannot be read in one way only")
+	assert.NoFileExists(t, archive, "the backup published an archive it could not describe")
+}
+
 // A listing that calls a record another kind than its name says cannot be
 // read in one way only: the backup stops.
 func TestABackupRefusesAListingThatCallsARecordAnotherKind(t *testing.T) {

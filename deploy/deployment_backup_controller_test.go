@@ -182,14 +182,12 @@ func backupDeploymentOfTest(args []string) int {
 	fs.StringVar(&opts.ConfigRevision, "config-revision", "", "revision of the configuration")
 	fs.StringVar(&opts.BackupID, "backup-id", "", "identity of the backup")
 	// The listing of the records of the spool is the authority of the
-	// gateway on the records it holds. The stand-in of the gateway cannot
-	// name the kinds of the records the way the gateway does, and a stand-in
-	// that guessed them would make the counts of the manifest a guess. The
-	// counts are therefore taken from the names of the files, and the
-	// agreement of the listing with the files is proved by the tests of the
-	// binary.
-	var spoolRecords string
-	fs.StringVar(&spoolRecords, "spool-records", "", "the listing of the records of the spool")
+	// gateway on the records it holds, and the controller reads it: the
+	// counts of the manifest are the counts of the gateway and not a guess
+	// of the names of the files. The stand-in of the controller is the
+	// controller of this repository, and it takes the listing the way the
+	// binary of the deployment takes it.
+	fs.StringVar(&opts.SpoolRecords, "spool-records", "", "the listing of the records of the spool")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

@@ -556,6 +556,7 @@ restore-deployment)
 backup-deployment)
 	db=""
 	spool=""
+	records=""
 	out=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
@@ -566,6 +567,14 @@ backup-deployment)
 			;;
 		--spool)
 			spool=$(rewrite_path "$2")
+			shift
+			shift
+			;;
+		--spool-records)
+			# The listing of the records is the authority of the gateway on the
+			# records it holds, and the controller of the deployment reads it:
+			# the counts of the manifest are the counts of the gateway.
+			records=$(rewrite_path "$2")
 			shift
 			shift
 			;;
@@ -585,7 +594,7 @@ backup-deployment)
 	# stand-in that wrote a manifest of its own would be a second writer of
 	# the format.
 	if [ -n "$spool" ]; then
-		controller backup-deployment --controller-db "$db" --spool "$spool" --out "$out"
+		controller backup-deployment --controller-db "$db" --spool "$spool" --spool-records "$records" --out "$out"
 	else
 		controller backup-deployment --controller-db "$db" --out "$out"
 	fi
@@ -611,6 +620,19 @@ if [ "${STUB_LIST_FAIL:-}" = 1 ]; then
 	exit 1
 fi
 
+if [ "${STUB_LIST_EMPTY:-}" = 1 ]; then
+	# The tool says nothing: the listing of the records is empty, and the
+	# backup has to read it and refuse it.
+	printf ''
+	exit 0
+fi
+
+if [ "${STUB_LIST_INVALID:-}" = 1 ]; then
+	# The tool answers something that is not a listing.
+	printf '{not a listing'
+	exit 0
+fi
+
 dir=""
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -633,17 +655,47 @@ done <"$tmp/pairs"
 
 printf '['
 first=yes
+dup=no
 if [ -d "$dir" ]; then
 	for f in "$dir"/*; do
 		[ -f "$f" ] || continue
 		name=$(basename "$f")
+		# The tool of the gateway names the kind of a record the way the
+		# gateway names it, and it says nothing about a file that is not a
+		# record: the files that are not records are kept by the backup and
+		# are not counted as records.
+		case "$name" in
+		event-*) kind=pending ;;
+		dead-*) kind=dead ;;
+		resv-*) kind=reservation ;;
+		corrupt-*) kind=corrupt ;;
+		*) continue ;;
+		esac
+		if [ -n "${STUB_LIST_KIND:-}" ]; then
+			kind=$STUB_LIST_KIND
+		fi
 		if [ "$first" = yes ]; then
 			first=no
 		else
 			printf ','
 		fi
-		printf '{"name": "%s", "kind": "pending"}' "$name"
+		printf '{"name": "%s", "kind": "%s"}' "$name" "$kind"
+		if [ "${STUB_LIST_DUP:-}" = 1 ] && [ "$dup" = no ]; then
+			# The listing names a record twice: it cannot be read in one way
+			# only, and the backup has to stop there.
+			dup=yes
+			printf ',{"name": "%s", "kind": "%s"}' "$name" "$kind"
+		fi
 	done
+fi
+if [ "${STUB_LIST_OTHER:-}" = 1 ]; then
+	# The listing names a record of another spool: the backup would lose it.
+	if [ "$first" = yes ]; then
+		first=no
+	else
+		printf ','
+	fi
+	printf '{"name": "event-9.json", "kind": "pending"}'
 fi
 printf ']\n'
 `

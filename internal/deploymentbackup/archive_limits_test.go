@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,19 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// lowerBounds lowers the bounds of the content of an archive for the sake of
+// one test, so that the rules of the bounds are proved without writing a
+// file of many gigabytes. The bounds of a deployment are put back when the
+// test is over.
+func lowerBounds(t *testing.T, entry, total int64) {
+	t.Helper()
+	oldEntry, oldTotal := maxEntrySize, maxTotalSize
+	maxEntrySize, maxTotalSize = entry, total
+	t.Cleanup(func() {
+		maxEntrySize, maxTotalSize = oldEntry, oldTotal
+	})
+}
 
 // rawTarHeader builds the block of the header of a tar entry whose content is
 // not there: the shape of an archive whose headers announce more than the
@@ -206,4 +220,156 @@ func TestTheBoundsOfTheArchiveDoNotTouchTheArchivesOfADeployment(t *testing.T) {
 	_, err = Restore(archive, out)
 	require.NoError(t, err)
 	assert.DirExists(t, filepath.Join(out, SpoolPath), "the restore holds no spool")
+}
+
+// A spool record that cannot be part of a backup of the deployment is
+// refused before it is copied: the disk of the operator does not hold a copy
+// of a file that the archive would refuse anyway.
+func TestABackupRefusesASpoolRecordThatIsTooBigBeforeItIsCopied(t *testing.T) {
+	lowerBounds(t, 1<<20, 16<<20)
+	db := migratedDB(t)
+	spool := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(spool, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(spool, "event-1.json"), make([]byte, 2<<20), 0o600))
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+
+	copied := []string{}
+	copying := []string{}
+	written := false
+	backupHooks.spoolFileCopying = func(name string) { copying = append(copying, name) }
+	backupHooks.spoolFileCopied = func(name string) { copied = append(copied, name) }
+	backupHooks.archiveWritten = func(path string) { written = true }
+	t.Cleanup(func() {
+		backupHooks.spoolFileCopying = nil
+		backupHooks.spoolFileCopied = nil
+		backupHooks.archiveWritten = nil
+	})
+
+	_, err := Create(context.Background(), Options{ControllerDB: db, SpoolDir: spool, Archive: archive})
+	require.Error(t, err, "a spool record that does not fit stops the backup")
+	assert.Contains(t, err.Error(), "bytes")
+	assert.Empty(t, copying, "the content of the record was copied before the backup refused it")
+	assert.Empty(t, copied, "the record was copied before the backup refused it")
+	assert.False(t, written, "the archive was written before the backup refused it")
+	assert.NoFileExists(t, archive, "the backup published an archive it could not hold")
+}
+
+// The bound of the whole content is a bound of the database and of the spool
+// together: a spool whose files are small enough and that holds more content
+// than a backup of the deployment may hold is refused as well, and the file
+// that would pass the bound is refused before it is copied.
+func TestABackupRefusesASpoolThatHoldsMoreContentThanTheBackupMayHold(t *testing.T) {
+	lowerBounds(t, 16<<20, 1<<20)
+	db := migratedDB(t)
+	spool := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(spool, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(spool, "event-1.json"), make([]byte, 450<<10), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(spool, "event-2.json"), make([]byte, 450<<10), 0o600))
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+
+	copied := []string{}
+	copying := []string{}
+	written := false
+	backupHooks.spoolFileCopying = func(name string) { copying = append(copying, name) }
+	backupHooks.spoolFileCopied = func(name string) { copied = append(copied, name) }
+	backupHooks.archiveWritten = func(path string) { written = true }
+	t.Cleanup(func() {
+		backupHooks.spoolFileCopying = nil
+		backupHooks.spoolFileCopied = nil
+		backupHooks.archiveWritten = nil
+	})
+
+	_, err := Create(context.Background(), Options{ControllerDB: db, SpoolDir: spool, Archive: archive})
+	require.Error(t, err, "a spool that holds too much content stops the backup")
+	assert.Contains(t, err.Error(), "more content")
+	assert.Equal(t, []string{"event-1.json"}, copying,
+		"the record that would pass the bound was copied before the backup refused it")
+	assert.Equal(t, []string{"event-1.json"}, copied,
+		"the content of the spool was not counted as the files were copied")
+	assert.False(t, written, "the archive was written before the backup refused it")
+	assert.NoFileExists(t, archive, "the backup published an archive it could not hold")
+}
+
+// The database is measured before the spool is copied: a database that
+// cannot be part of a backup of the deployment is refused before the spool
+// is copied and before the archive is written.
+func TestABackupRefusesADatabaseThatIsTooBigBeforeItIsCopied(t *testing.T) {
+	lowerBounds(t, 1, 16<<20)
+	db := migratedDB(t)
+	spool := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(spool, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(spool, "event-1.json"), []byte("{}"), 0o600))
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+
+	copied := []string{}
+	copying := []string{}
+	written := false
+	backupHooks.spoolFileCopying = func(name string) { copying = append(copying, name) }
+	backupHooks.spoolFileCopied = func(name string) { copied = append(copied, name) }
+	backupHooks.archiveWritten = func(path string) { written = true }
+	t.Cleanup(func() {
+		backupHooks.spoolFileCopying = nil
+		backupHooks.spoolFileCopied = nil
+		backupHooks.archiveWritten = nil
+	})
+
+	_, err := Create(context.Background(), Options{ControllerDB: db, SpoolDir: spool, Archive: archive})
+	require.Error(t, err, "a database that does not fit stops the backup")
+	assert.Contains(t, err.Error(), "database of the controller")
+	assert.Empty(t, copying, "the spool was copied before the backup refused the database")
+	assert.Empty(t, copied, "the spool was copied before the backup refused the database")
+	assert.False(t, written, "the archive was written before the backup refused it")
+	assert.NoFileExists(t, archive, "the backup published an archive it could not hold")
+}
+
+// A record that grows while it is copied is refused: the copy reads at most
+// the size that was measured, so a file that changed under the backup cannot
+// pass the bound of a backup of the deployment.
+func TestABackupRefusesASpoolRecordThatGrowsWhileItIsCopied(t *testing.T) {
+	db := migratedDB(t)
+	spool := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(spool, 0o700))
+	record := filepath.Join(spool, "event-1.json")
+	require.NoError(t, os.WriteFile(record, []byte("0123456789"), 0o600))
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+
+	copying := []string{}
+	copied := []string{}
+	written := false
+	backupHooks.spoolFileCopying = func(name string) {
+		copying = append(copying, name)
+		f, err := os.OpenFile(record, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		f.Write([]byte("the record grew under the backup"))
+		f.Close()
+	}
+	backupHooks.spoolFileCopied = func(name string) { copied = append(copied, name) }
+	backupHooks.archiveWritten = func(path string) { written = true }
+	t.Cleanup(func() {
+		backupHooks.spoolFileCopying = nil
+		backupHooks.spoolFileCopied = nil
+		backupHooks.archiveWritten = nil
+	})
+
+	_, err := Create(context.Background(), Options{ControllerDB: db, SpoolDir: spool, Archive: archive})
+	require.Error(t, err, "a record that grows while it is copied stops the backup")
+	assert.Contains(t, err.Error(), "grew")
+	assert.Equal(t, []string{"event-1.json"}, copying, "the record was not copied at all")
+	assert.Empty(t, copied, "the record was copied before the backup refused it")
+	assert.False(t, written, "the archive was written before the backup refused it")
+	assert.NoFileExists(t, archive, "the backup published an archive it could not hold")
+}
+
+// The content that is counted cannot overflow: the size of a file is
+// compared with what is left of the bound before it is added, so a size that
+// does not fit is refused and never counted.
+func TestTheContentThatIsCountedCannotOverflow(t *testing.T) {
+	limit := &sizeLimit{what: "the archive that is written"}
+	require.NoError(t, limit.add(maxEntrySize, "a file of the bound of a file"))
+
+	err := limit.add(math.MaxInt64, "a size that does not fit")
+	require.Error(t, err, "a size that cannot be counted is refused")
+	assert.Equal(t, maxEntrySize, limit.total, "the refused size was counted")
 }

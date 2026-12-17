@@ -66,15 +66,88 @@ const CurrentManifestVersion = 2
 // not the size of a test: a restore that cannot read the backup of a real
 // deployment is not a restore, and a limit that no deployment ever reaches
 // costs nothing.
-const (
+//
+// The bounds are one rule, and the archive that is written and the archive
+// that is read both go through it: a backup that is written is a backup that
+// can be read, and a bound that is applied in one place only is a bound that
+// the other place can break.
+//
+// The bounds are variables and not constants so that the tests of the
+// package can lower them and prove the rules themselves without writing a
+// file of many gigabytes. The values are the ones of a deployment.
+var (
 	// maxEntrySize is the size of the largest file of an archive.
-	maxEntrySize = 4 << 30
+	maxEntrySize int64 = 4 << 30
 	// maxTotalSize is the size of the whole content of an archive, once it
 	// is uncompressed.
-	maxTotalSize = 16 << 30
+	maxTotalSize int64 = 16 << 30
 	// maxManifestSize is the size of the manifest of an archive.
-	maxManifestSize = 1 << 20
+	maxManifestSize int64 = 1 << 20
 )
+
+// sizeLimit counts the content of an archive against the bounds of a backup
+// of the deployment.
+//
+// The limit is used while the archive is written and while it is read, and
+// it holds the content that was counted so far: the content of a file is
+// counted once, and the content of the whole archive is counted as the files
+// are added to it.
+type sizeLimit struct {
+	// what names the content that is counted, so that a refusal says what
+	// did not fit.
+	what string
+	// total is the content that was counted so far.
+	total int64
+}
+
+// checkFileSize refuses a size of one file that a backup of the deployment
+// does not hold.
+//
+// The size is checked before the file is copied or read, so that a file
+// that cannot be part of a backup costs nothing.
+func checkFileSize(size int64, what string) error {
+	if size < 0 {
+		return fmt.Errorf("%s has a negative size", what)
+	}
+	if size > maxEntrySize {
+		return fmt.Errorf("%s has %d bytes: a backup of the deployment holds no file of that size", what, size)
+	}
+	return nil
+}
+
+// checkManifestSize refuses a manifest that is larger than the manifest of a
+// backup of the deployment may be.
+func checkManifestSize(size int64, what string) error {
+	if size > maxManifestSize {
+		return fmt.Errorf("%s is larger than the manifest of a backup of the deployment may be", what)
+	}
+	return nil
+}
+
+// fits reports whether a file of the given size still fits in the bound of
+// the whole content.
+//
+// The size of the file is compared with what is left of the bound of the
+// whole content and the sum is made after the comparison, so that the sum
+// of the sizes cannot overflow.
+func (l *sizeLimit) fits(size int64, what string) error {
+	// The content that was counted is at most the bound of the whole
+	// content and the size of the file is compared with what is left of it,
+	// so that the sum of the two cannot overflow.
+	if size > maxTotalSize-l.total {
+		return fmt.Errorf("%s holds more content than a backup of the deployment may hold", l.what)
+	}
+	return checkFileSize(size, what)
+}
+
+// add counts the size of a file against the bound of the whole content.
+func (l *sizeLimit) add(size int64, what string) error {
+	if err := l.fits(size, what); err != nil {
+		return err
+	}
+	l.total += size
+	return nil
+}
 
 // Manifest describes one backup of the deployment.
 //
@@ -265,6 +338,17 @@ func Create(ctx context.Context, opts Options) (*Manifest, error) {
 		return nil, fmt.Errorf("the controller database is not a usable backup: %w", err)
 	}
 
+	// The bounds of the content of an archive are applied while the archive
+	// is written and not only when it is read: a database or a spool that
+	// cannot be part of a backup of the deployment is refused before it is
+	// copied and before the archive is written, and the disk of the operator
+	// does not hold a copy of it for nothing. The bounds are the ones of the
+	// reading of an archive, and they are one rule.
+	limit := &sizeLimit{what: "the archive that is written"}
+	if err := limit.add(info.Size, "the database of the controller"); err != nil {
+		return nil, err
+	}
+
 	// The files of the spool are copied into a directory of their own before
 	// they are archived, and the archive is written from the copies. A file
 	// of the spool may be replaced between the reading of it and the writing
@@ -278,7 +362,7 @@ func Create(ctx context.Context, opts Options) (*Manifest, error) {
 		}
 		defer os.RemoveAll(copyDir)
 	}
-	spool, err := spoolFiles(opts.SpoolDir, copyDir)
+	spool, err := spoolFiles(opts.SpoolDir, copyDir, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +475,11 @@ var backupHooks struct {
 	// spoolFileOpened runs after a file of the spool has been opened and
 	// before it is copied.
 	spoolFileOpened func(name string)
+	// spoolFileCopying runs after a file of the spool has been measured and
+	// accepted and before its content is copied. The tests use it to change
+	// the file under the backup, which is the only way to reproduce a file
+	// that grows while it is copied.
+	spoolFileCopying func(name string)
 	// spoolFileCopied runs after a file of the spool has been copied and
 	// before the archive is written.
 	spoolFileCopied func(name string)
@@ -421,7 +510,7 @@ type spoolFile struct {
 // each of them. Every file of the directory is taken: a reservation or a
 // terminal-loss record is never discarded by a backup, and a temporary file
 // of a crash is evidence as well.
-func spoolFiles(dir, copyDir string) ([]spoolFile, error) {
+func spoolFiles(dir, copyDir string, limit *sizeLimit) ([]spoolFile, error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -462,7 +551,7 @@ func spoolFiles(dir, copyDir string) ([]spoolFile, error) {
 		// The record is measured and copied through its own name: an entry
 		// of the spool that cannot be read is an error of the backup, not a
 		// record the backup may drop.
-		size, digest, copyPath, err := copySpoolFile(path, entry.Name(), copyDir)
+		size, digest, copyPath, err := copySpoolFile(path, entry.Name(), copyDir, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -488,7 +577,7 @@ func spoolFiles(dir, copyDir string) ([]spoolFile, error) {
 // is therefore compared with the entry of the directory: a file that was
 // replaced under the backup is refused instead of archived, and a link that
 // took the place of a file is never followed.
-func copySpoolFile(path, name, copyDir string) (int64, string, string, error) {
+func copySpoolFile(path, name, copyDir string, limit *sizeLimit) (int64, string, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, "", "", fmt.Errorf("read the spool record %s: %w", name, err)
@@ -511,17 +600,43 @@ func copySpoolFile(path, name, copyDir string) (int64, string, string, error) {
 	if !os.SameFile(opened, current) {
 		return 0, "", "", fmt.Errorf("the spool record %s was replaced while it was read: the backup does not archive a file that changed under it", name)
 	}
+	// The file is measured before it is copied: a file that does not fit in
+	// a backup of the deployment is refused before it is copied, and the
+	// disk of the operator does not hold a copy of it for nothing.
+	if err := limit.fits(opened.Size(), fmt.Sprintf("the spool record %s", name)); err != nil {
+		return 0, "", "", err
+	}
+	if backupHooks.spoolFileCopying != nil {
+		backupHooks.spoolFileCopying(name)
+	}
 	copyPath := filepath.Join(copyDir, name)
 	out, err := os.OpenFile(copyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, "", "", fmt.Errorf("copy the spool record %s: %w", name, err)
 	}
 	h := sha256.New()
-	size, err := io.Copy(io.MultiWriter(out, h), f)
+	// The copy reads at most the size that was measured and one byte more:
+	// a file that grows while it is copied is refused instead of being
+	// copied in part, and a copy that is not the whole of the file is not a
+	// recovery point.
+	size, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(f, opened.Size()+1))
 	if err != nil {
 		out.Close()
 		os.Remove(copyPath)
 		return 0, "", "", fmt.Errorf("copy the spool record %s: %w", name, err)
+	}
+	if size > opened.Size() {
+		out.Close()
+		os.Remove(copyPath)
+		return 0, "", "", fmt.Errorf("the spool record %s grew while it was copied: the backup does not archive a file that changed under it", name)
+	}
+	// The size that was copied is the size that is counted: the file may
+	// have been smaller than it was measured, and the content of the archive
+	// is the content that was copied.
+	if err := limit.add(size, fmt.Sprintf("the spool record %s", name)); err != nil {
+		out.Close()
+		os.Remove(copyPath)
+		return 0, "", "", err
 	}
 	if err := out.Close(); err != nil {
 		os.Remove(copyPath)
@@ -693,6 +808,9 @@ func writeArchive(target string, manifest *Manifest, controllerDB string, spool 
 	if err != nil {
 		return fail(err)
 	}
+	if err := checkManifestSize(int64(len(raw)), "the manifest of the backup"); err != nil {
+		return fail(err)
+	}
 	if err := tw.WriteHeader(&tar.Header{Name: ManifestName, Mode: 0o600, Size: int64(len(raw)), ModTime: createdAt()}); err != nil {
 		return fail(err)
 	}
@@ -727,6 +845,11 @@ func writeArchive(target string, manifest *Manifest, controllerDB string, spool 
 func createdAt() time.Time { return time.Now().UTC() }
 
 // writeFile writes one file of the disk into the archive.
+//
+// The file is measured before it is written and the content that is written
+// is the content that was measured: a file that changed under the backup is
+// caught by the verification of the archive, which compares the content of
+// the archive with the checksum of the manifest.
 func writeFile(tw *tar.Writer, name, path string) error {
 	in, err := os.Open(path)
 	if err != nil {
@@ -737,11 +860,16 @@ func writeFile(tw *tar.Writer, name, path string) error {
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", path, err)
 	}
+	if err := checkFileSize(info.Size(), fmt.Sprintf("the file %s of the backup", name)); err != nil {
+		return err
+	}
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: info.Size(), ModTime: info.ModTime()}); err != nil {
 		return err
 	}
-	_, err = io.Copy(tw, in)
-	return err
+	if _, err := io.CopyN(tw, in, info.Size()); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	return nil
 }
 
 // fileDigest returns the checksum of the content of a file.
@@ -853,18 +981,12 @@ func describeTarEntry(header *tar.Header) string {
 // are the bound of what the reader writes to the disk, and an archive that
 // announces more content altogether than a backup of the deployment may hold
 // is refused before the entry that would pass the bound is read.
-func checkEntrySize(header *tar.Header, path string, total *int64) error {
-	if header.Size < 0 {
-		return fmt.Errorf("the archive %s carries %s, which announces a negative size", path, header.Name)
-	}
-	*total += header.Size
-	if *total > maxTotalSize {
-		return fmt.Errorf("the archive %s holds more content than a backup of the deployment may hold", path)
-	}
-	if header.Size > maxEntrySize {
-		return fmt.Errorf("the archive %s carries %s, which announces %d bytes: a backup of the deployment holds no file of that size", path, header.Name, header.Size)
-	}
-	return nil
+//
+// The bound is the one of the writing of an archive: the rules of the bounds
+// are one rule, and the archive that is written and the archive that is read
+// go through the same one.
+func checkEntrySize(header *tar.Header, path string, limit *sizeLimit) error {
+	return limit.add(header.Size, fmt.Sprintf("the file %s of the archive %s", header.Name, path))
 }
 
 // verifyArchive reads an archive through an open handle and checks it. It
@@ -895,7 +1017,7 @@ func verifyArchive(f *os.File, path string) (*Manifest, map[string]content, erro
 	// content is checked before a file is read, so an archive that
 	// expands into more than the bound is refused before it fills the
 	// disk of the operator.
-	total := int64(0)
+	limit := &sizeLimit{what: fmt.Sprintf("the archive %s", path)}
 	for {
 		header, err := tw.Next()
 		if errors.Is(err, io.EOF) {
@@ -915,8 +1037,8 @@ func verifyArchive(f *os.File, path string) (*Manifest, map[string]content, erro
 			if err != nil {
 				return nil, nil, fmt.Errorf("read the manifest of %s: %w", path, err)
 			}
-			if int64(len(raw)) > maxManifestSize {
-				return nil, nil, fmt.Errorf("the manifest of %s is larger than the manifest of a backup of the deployment may be", path)
+			if err := checkManifestSize(int64(len(raw)), fmt.Sprintf("the manifest of %s", path)); err != nil {
+				return nil, nil, err
 			}
 			manifests++
 			if manifests > 1 {
@@ -937,7 +1059,7 @@ func verifyArchive(f *os.File, path string) (*Manifest, map[string]content, erro
 		if seen[header.Name] {
 			return nil, nil, fmt.Errorf("the archive %s carries %s twice: it cannot be read in one way only", path, header.Name)
 		}
-		if err := checkEntrySize(header, path, &total); err != nil {
+		if err := checkEntrySize(header, path, limit); err != nil {
 			return nil, nil, err
 		}
 		h := sha256.New()
@@ -1123,11 +1245,8 @@ func validateManifest(manifest *Manifest) error {
 		if f.Path == ControllerPath {
 			controllers++
 		}
-		if f.Size < 0 {
-			return fmt.Errorf("the manifest says %s has %d bytes", f.Path, f.Size)
-		}
-		if f.Size > maxEntrySize {
-			return fmt.Errorf("the manifest says %s has %d bytes: a backup of the deployment holds no file of that size", f.Path, f.Size)
+		if err := checkFileSize(f.Size, fmt.Sprintf("the manifest says %s", f.Path)); err != nil {
+			return err
 		}
 		if !validDigest(f.SHA256) {
 			return fmt.Errorf("the manifest says %s has no usable checksum", f.Path)
@@ -1347,7 +1466,7 @@ func extract(f *os.File, dir string, expected map[string]content, path string) e
 	defer gz.Close()
 	tw := tar.NewReader(gz)
 	seen := map[string]bool{}
-	total := int64(0)
+	limit := &sizeLimit{what: fmt.Sprintf("the archive %s", path)}
 	for {
 		header, err := tw.Next()
 		if errors.Is(err, io.EOF) {
@@ -1366,7 +1485,7 @@ func extract(f *os.File, dir string, expected map[string]content, path string) e
 		if !ok {
 			return fmt.Errorf("the archive %s carries %s, which the manifest does not name", path, header.Name)
 		}
-		if err := checkEntrySize(header, path, &total); err != nil {
+		if err := checkEntrySize(header, path, limit); err != nil {
 			return err
 		}
 		target := filepath.Join(dir, filepath.FromSlash(header.Name))
