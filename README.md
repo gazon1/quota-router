@@ -778,6 +778,25 @@ CGO_ENABLED=0 go build ./...
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these on every push and every pull request and fails when any of them fails; that run is the authoritative check.
 
+### The local verification
+
+```sh
+scripts/verify.sh
+```
+
+One entry point runs the gates of the CI in the order the CI runs them: the
+job `checks` (the build, gofmt, go vet, sqlc, the tests, the race detector,
+the module of the gateway, staticcheck, govulncheck) and the job `shim` (the
+tests of the Python of the deployment). The jobs that pull a pinned image or
+that need a browser stay the jobs of the CI: they need the images and the
+network of the CI.
+
+The exit code of every step is printed when the step is over and is written to
+`verify-results.txt` (one line per step: the name of the step, a tab and the
+exit code). The file is written as the run goes, so a run that is interrupted
+still leaves the result of the steps that were done on disk. The run fails as
+a whole when a step failed, and it names the steps that failed.
+
 ### Typed queries (sqlc)
 
 The routine SQL lives in [`internal/store/queries`](./internal/store/queries) and the

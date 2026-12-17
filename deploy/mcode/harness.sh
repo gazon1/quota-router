@@ -21,6 +21,11 @@
 # goes with it. A signal that reaches the harness does not reach the child -
 # the child leads a group of its own - and the cleanup of the harness ends
 # that group itself, before the controller is restored.
+#
+# The mechanism that ends a child is the shell and the files of /proc. A
+# mechanism that has to start a program is slow on a busy machine, and a
+# cleanup that is slow outlives the signal that asked for it: the controller
+# would stay stopped while the harness waits for a program to start.
 HARNESS_CHILD_WRAPPER='import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 os.setpgid(0, 0)
@@ -30,28 +35,23 @@ except OSError as error:
     sys.stderr.write("%s: %s\n" % (sys.argv[1], error.strerror))
     raise SystemExit(127)'
 
-# How long a child gets to end by itself after the soft signal, before the
-# kill that cannot be refused is sent to the whole group.
+# The pause between two checks of a group.
 #
-# The value is checked here, where the harness is loaded and before anything
-# is started: a grace that never ends would wait for a child that ignores the
-# soft signal forever, and the controller would stay stopped while the wait
-# never ends. So a grace that cannot bound the wait stops the harness here,
-# with a message that says what is wrong.
-HARNESS_GRACE=${HARNESS_GRACE:-5}
-if ! python3 -c '
-import math
-import sys
-
-try:
-    grace = float(sys.argv[1])
-except ValueError:
-    sys.exit(1)
-sys.exit(0 if math.isfinite(grace) and 0 < grace <= 60 else 1)
-' "$HARNESS_GRACE" 2>/dev/null; then
-	echo "HARNESS_GRACE must be a number of seconds between 0 and 60, but it is '$HARNESS_GRACE'" >&2
-	exit 2
+# The pause is a fraction of a second: a group that ended on the soft signal
+# is noticed at once, and the cleanup must not wait a second for it. A shell
+# whose sleep cannot count a fraction of a second waits a second instead, and
+# the grace is then counted in those pauses.
+HARNESS_PAUSE_MS=50
+HARNESS_PAUSE_SEC=0.05
+if ! sleep 0.05 2>/dev/null; then
+	HARNESS_PAUSE_MS=1000
+	HARNESS_PAUSE_SEC=1
 fi
+
+# The grace of the harness: how long a child gets to end by itself after the
+# soft signal, before the kill that cannot be refused is sent to the whole
+# group.
+HARNESS_GRACE=${HARNESS_GRACE:-5}
 
 # The children that may still be running.
 HARNESS_CHILDREN=""
@@ -123,6 +123,229 @@ harness_record_unstopped() {
 	HARNESS_UNSTOPPED="$HARNESS_UNSTOPPED $1/$2"
 }
 
+# The grace of the harness: a number of seconds between 0 and 60.
+#
+# The whole part and the fraction of a second are left in
+# HARNESS_GRACE_WHOLE and HARNESS_GRACE_FRACTION, and the grace in
+# milliseconds is left in HARNESS_GRACE_MS. The whole part is read as a
+# number, and the arithmetic of the shell reads a leading zero as an octal
+# number, so the zeros in front of it are removed first.
+harness_grace_read() {
+	HARNESS_GRACE_WHOLE=""
+	HARNESS_GRACE_FRACTION=""
+	HARNESS_GRACE_MS=0
+	case "$1" in
+	''|*[!0-9.]*) return 1 ;;
+	esac
+	case "$1" in
+	*.*)
+		HARNESS_GRACE_WHOLE=${1%%.*}
+		HARNESS_GRACE_FRACTION=${1#*.}
+		case "$HARNESS_GRACE_FRACTION" in
+		''|*[!0-9]*) return 1 ;;
+		esac
+		;;
+	*)
+		HARNESS_GRACE_WHOLE=$1
+		HARNESS_GRACE_FRACTION=0
+		;;
+	esac
+	while [ "$HARNESS_GRACE_WHOLE" != "0" ]; do
+		case "$HARNESS_GRACE_WHOLE" in
+		0*) HARNESS_GRACE_WHOLE=${HARNESS_GRACE_WHOLE#0} ;;
+		*) break ;;
+		esac
+	done
+	[ -n "$HARNESS_GRACE_WHOLE" ] || HARNESS_GRACE_WHOLE=0
+	if [ "$HARNESS_GRACE_WHOLE" -gt 60 ]; then
+		return 1
+	fi
+	if [ "$HARNESS_GRACE_WHOLE" = "60" ]; then
+		# Sixty seconds and a fraction is more than sixty seconds.
+		harness_fraction_is_zero "$HARNESS_GRACE_FRACTION" || return 1
+	elif [ "$HARNESS_GRACE_WHOLE" = "0" ]; then
+		# The grace is a fraction of a second: it has to be more than zero.
+		harness_fraction_is_zero "$HARNESS_GRACE_FRACTION" && return 1
+	fi
+	# The fraction of a second, in milliseconds: the digits of the fraction
+	# and the zeros that follow them.
+	harness_grace_fraction_ms=$(printf '%.3s' "${HARNESS_GRACE_FRACTION}000")
+	while [ "${harness_grace_fraction_ms#0}" != "$harness_grace_fraction_ms" ] &&
+		[ "${harness_grace_fraction_ms#0}" != "0" ]; do
+		harness_grace_fraction_ms=${harness_grace_fraction_ms#0}
+	done
+	HARNESS_GRACE_MS=$((HARNESS_GRACE_WHOLE * 1000 + harness_grace_fraction_ms))
+	return 0
+}
+
+# Whether a fraction of a second is zero.
+harness_fraction_is_zero() {
+	case "$1" in
+	*[!0]*) return 1 ;;
+	esac
+	return 0
+}
+
+# The grace of the harness is checked here, where the harness is loaded and
+# before anything is started: a grace that never ends would wait for a child
+# that ignores the soft signal forever, and the controller would stay stopped
+# while the wait never ends. So a grace that cannot bound the wait stops the
+# harness here, with a message that says what is wrong.
+if ! harness_grace_read "$HARNESS_GRACE"; then
+	echo "HARNESS_GRACE must be a number of seconds between 0 and 60, but it is '$HARNESS_GRACE'" >&2
+	exit 2
+fi
+
+# The fields of a process that follow its command, in HARNESS_FIELDS.
+#
+# The command of a process may hold a space or a bracket, so the fields after
+# it are the ones after the last bracket: the state, the parent and the group.
+harness_process() {
+	HARNESS_FIELDS=""
+	[ -r "/proc/$1/stat" ] || return 1
+	harness_line=""
+	# The line of /proc has no newline at its end, so the read ends without a
+	# line and its status says nothing about the fields that were read.
+	read -r harness_line 2>/dev/null <"/proc/$1/stat"
+	[ -n "$harness_line" ] || return 1
+	HARNESS_FIELDS=${harness_line##*) }
+	return 0
+}
+
+# Whether a process runs. A dead child is a zombie until it is reaped, and a
+# zombie does not run: it ended and nobody has collected it yet.
+harness_runs() {
+	harness_process "$1" || return 1
+	# shellcheck disable=SC2086 # the fields are split on the spaces
+	set -- $HARNESS_FIELDS
+	[ "$1" != "Z" ]
+}
+
+# The group a process leads, in HARNESS_PGID_VALUE.
+harness_pgid() {
+	HARNESS_PGID_VALUE=""
+	harness_process "$1" || return 1
+	# shellcheck disable=SC2086 # the fields are split on the spaces
+	set -- $HARNESS_FIELDS
+	HARNESS_PGID_VALUE=$3
+	return 0
+}
+
+# The group of the harness itself, in HARNESS_OWN_GROUP.
+#
+# The group of the harness is never the answer: a signal to it would take the
+# harness with it.
+harness_own_group() {
+	HARNESS_OWN_GROUP=""
+	harness_pgid "$$" || return 1
+	HARNESS_OWN_GROUP=$HARNESS_PGID_VALUE
+	return 0
+}
+
+# The processes of a group that still run, in HARNESS_MEMBERS.
+#
+# The members are the processes of /proc whose group is the one of the child.
+# A zombie is not one of them: it ended and nobody has collected it yet.
+harness_members() {
+	HARNESS_MEMBERS=""
+	harness_group_id=$1
+	for harness_entry in /proc/[0-9]*; do
+		harness_process "${harness_entry#/proc/}" || continue
+		# shellcheck disable=SC2086 # the fields are split on the spaces
+		set -- $HARNESS_FIELDS
+		[ "$1" = "Z" ] && continue
+		if [ "$3" = "$harness_group_id" ]; then
+			HARNESS_MEMBERS="$HARNESS_MEMBERS ${harness_entry#/proc/}"
+		fi
+	done
+	return 0
+}
+
+# The group a child leads, in HARNESS_CHILD_GROUP, once it leads one of its
+# own.
+#
+# The child sets the group itself when it starts, so the read waits for it: a
+# child that is still on the way is still on the group of the harness.
+harness_child_group() {
+	HARNESS_CHILD_GROUP=""
+	harness_own_group || return 1
+	harness_settle=0
+	while [ "$harness_settle" -lt 10 ]; do
+		harness_pgid "$1" || return 1
+		if [ "$HARNESS_PGID_VALUE" != "$HARNESS_OWN_GROUP" ]; then
+			HARNESS_CHILD_GROUP=$HARNESS_PGID_VALUE
+			return 0
+		fi
+		harness_settle=$((harness_settle + 1))
+		harness_pause
+	done
+	return 1
+}
+
+# The pause between two checks of a group.
+harness_pause() {
+	sleep "$HARNESS_PAUSE_SEC" 2>/dev/null || sleep 1
+}
+
+# The signal goes to one process.
+harness_signal_one() {
+	[ -n "$1" ] || return 0
+	kill -s "$2" "$1" 2>/dev/null || true
+	return 0
+}
+
+# The signal goes to every member of a group.
+#
+# The group is signalled as a group and every member that was found is
+# signalled on its own: a shell that cannot signal a group as a group still
+# ends what it found, and a member that was not found yet is found by the scan
+# that follows.
+harness_signal_group() {
+	[ -n "$1" ] || return 0
+	kill -s "$2" "-$1" 2>/dev/null || true
+	for harness_member in $HARNESS_MEMBERS; do
+		harness_signal_one "$harness_member" "$2"
+	done
+	return 0
+}
+
+# Whether something of a child is left: the child itself, or a member of the
+# group it leads.
+#
+# The members that were found are watched one by one: a scan of /proc for
+# every check of a group is slow on a busy machine, and the members that were
+# found are the ones that can still keep the group alive.
+harness_left() {
+	harness_runs "$1" && return 0
+	for harness_known in $HARNESS_MEMBERS; do
+		harness_runs "$harness_known" && return 0
+	done
+	return 1
+}
+
+# The wait for a group to end, in HARNESS_GONE.
+#
+# The grace is counted in pauses: the check of the child and the pause after
+# it, until the grace is over. The last check is the one that counts: a child
+# that ended in the last pause is gone.
+harness_wait_until_gone() {
+	HARNESS_GONE=0
+	harness_wait_left=$(( $2 / HARNESS_PAUSE_MS ))
+	[ "$harness_wait_left" -gt 0 ] || harness_wait_left=1
+	while [ "$harness_wait_left" -gt 0 ]; do
+		if ! harness_left "$1"; then
+			HARNESS_GONE=1
+			return 0
+		fi
+		harness_wait_left=$((harness_wait_left - 1))
+		harness_pause
+	done
+	if ! harness_left "$1"; then
+		HARNESS_GONE=1
+	fi
+	return 0
+}
+
 # harness_group <what> <pid> [signal] [seconds]: what is left of a child.
 #
 # This is the one mechanism that ends a child, and the matrix and the launcher
@@ -144,175 +367,130 @@ harness_record_unstopped() {
 #
 # "wait" only watches: it says whether the child ended within the seconds.
 #
-# The answer is "gone" or "alive". The program never fails: a child that
+# The answer is "gone" or "alive". The mechanism never fails: a child that
 # cannot be reached at all is gone as far as the shell is concerned.
 harness_group() {
-	python3 - "$@" <<'PY'
-import os
-import signal
-import sys
-import time
-import math
-
-what = sys.argv[1]
-pid = int(sys.argv[2])
-number = signal.SIGTERM
-grace = 5.0
-if what == "kill":
-    number = getattr(signal, "SIG" + sys.argv[3].upper(), signal.SIGTERM)
-    grace = float(sys.argv[4])
-elif what in ("clean", "wait"):
-    grace = float(sys.argv[3])
-
-if not math.isfinite(grace) or not 0 < grace <= 60:
-    # A grace that never ends would wait for a child that ignores the soft
-    # signal forever: the wait has to be bounded, or the cleanup never ends.
-    raise SystemExit("the grace of the harness is not a number of seconds between 0 and 60")
-
-
-def fields_of(number):
-    try:
-        with open("/proc/%d/stat" % number, encoding="utf-8") as handle:
-            return handle.read().rsplit(") ", 1)[-1].split()
-    except OSError:
-        return None
-
-
-def runs(number):
-    # A dead child is a zombie until the shell reaps it, and a zombie still
-    # holds its pid: the state of the process says whether it runs.
-    fields = fields_of(number)
-    return bool(fields) and fields[0] != "Z"
-
-
-def group_of(number):
-    fields = fields_of(number)
-    return int(fields[2]) if fields else None
-
-
-def members(pgid):
-    """The processes of the group that still run."""
-    alive = []
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return alive
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        fields = fields_of(int(entry))
-        if not fields or fields[0] == "Z":
-            continue
-        if int(fields[2]) == pgid:
-            alive.append(int(entry))
-    return alive
-
-
-def send(pgid, sig):
-    # The group is only signalled when it is not the group of this program:
-    # a group that holds the harness would take the harness with it.
-    if pgid is not None and pgid > 1 and pgid != os.getpgrp():
-        try:
-            os.killpg(pgid, sig)
-        except OSError:
-            pass
-    try:
-        os.kill(pid, sig)
-    except OSError:
-        pass
-
-
-def send_group(pgid, sig):
-    """The group alone, without the pid.
-
-    The leader of a cleaned group is gone and its pid may belong to another
-    process by now, so only the group is signalled.
-    """
-    if pgid is None or pgid <= 1 or pgid == os.getpgrp():
-        return
-    try:
-        os.killpg(pgid, sig)
-    except OSError:
-        pass
-
-
-def left(pgid):
-    """Whether something of the child still runs."""
-    if runs(pid):
-        return True
-    if pgid is None:
-        return False
-    return bool(members(pgid))
-
-
-if what == "pgid":
-    # The group the child leads. The child sets it itself when it starts, so
-    # the group is read once the child leads one of its own.
-    settle = time.monotonic() + 0.5
-    while time.monotonic() < settle:
-        current = group_of(pid)
-        if current is None or current != os.getpgrp():
-            break
-        time.sleep(0.02)
-    pgid = group_of(pid)
-    if pgid is not None and pgid == os.getpgrp():
-        pgid = None
-    print(pgid if pgid is not None else "none")
-    raise SystemExit(0)
-
-if what == "clean":
-    # What is left of a group whose leader is gone. The soft signal comes
-    # first, the group gets a bounded grace, and then the kill that cannot be
-    # refused ends what ignored the soft signal.
-    pgid = pid
-    if pgid <= 1 or pgid == os.getpgrp() or not members(pgid):
-        print("gone")
-        raise SystemExit(0)
-    send_group(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and members(pgid):
-        time.sleep(0.05)
-    if members(pgid):
-        send_group(pgid, signal.SIGKILL)
-        deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and members(pgid):
-            time.sleep(0.05)
-    print("gone" if not members(pgid) else "alive")
-    raise SystemExit(0)
-
-if what == "wait":
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if not runs(pid):
-            print("gone")
-            raise SystemExit(0)
-        time.sleep(0.05)
-    print("gone" if not runs(pid) else "alive")
-    raise SystemExit(0)
-
-# The group the child leads. The child sets it itself when it starts, so the
-# group is read once the child leads one of its own.
-settle = time.monotonic() + 0.5
-while time.monotonic() < settle:
-    current = group_of(pid)
-    if current is None or current != os.getpgrp():
-        break
-    time.sleep(0.02)
-pgid = group_of(pid)
-if pgid is not None and pgid == os.getpgrp():
-    pgid = None
-
-send(pgid, number)
-deadline = time.monotonic() + grace
-while time.monotonic() < deadline and left(pgid):
-    time.sleep(0.05)
-if left(pgid):
-    send(pgid, signal.SIGKILL)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and left(pgid):
-        time.sleep(0.05)
-print("gone" if not left(pgid) else "alive")
-PY
+	harness_what=$1
+	harness_pid=$2
+	harness_signal=TERM
+	harness_grace=$HARNESS_GRACE
+	case "$harness_what" in
+	kill)
+		harness_signal=${3:-$harness_signal}
+		harness_grace=${4:-$harness_grace}
+		;;
+	clean|wait)
+		harness_grace=${3:-$harness_grace}
+		;;
+	esac
+	# The grace is a number of seconds: a grace that cannot bound the wait
+	# is refused, so that a caller that passes one cannot wait forever.
+	if ! harness_grace_read "$harness_grace"; then
+		echo "the grace of the harness is not a number of seconds between 0 and 60" >&2
+		return 1
+	fi
+	case "$harness_what" in
+	pgid)
+		# The group the child leads. The child sets it itself when it starts,
+		# so the group is read once the child leads one of its own.
+		if harness_child_group "$harness_pid"; then
+			echo "$HARNESS_CHILD_GROUP"
+		else
+			echo "none"
+		fi
+		return 0
+		;;
+	wait)
+		HARNESS_MEMBERS=""
+		harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
+		if [ "$HARNESS_GONE" = "1" ]; then
+			echo "gone"
+		else
+			echo "alive"
+		fi
+		return 0
+		;;
+	clean)
+		# What is left of a group whose leader is gone. The soft signal comes
+		# first, the group gets a bounded grace, and then the kill that cannot
+		# be refused ends what ignored the soft signal.
+		harness_clean_group=$harness_pid
+		harness_own_group || HARNESS_OWN_GROUP=""
+		if [ -z "$harness_clean_group" ] || [ "$harness_clean_group" -le 1 ] ||
+			[ "$harness_clean_group" = "$HARNESS_OWN_GROUP" ]; then
+			echo "gone"
+			return 0
+		fi
+		harness_members "$harness_clean_group"
+		if [ -z "$HARNESS_MEMBERS" ]; then
+			echo "gone"
+			return 0
+		fi
+		harness_signal_group "$harness_clean_group" TERM
+		harness_wait_until_gone "" "$HARNESS_GRACE_MS"
+		if [ "$HARNESS_GONE" != "1" ]; then
+			# What ignored the soft signal is ended by the kill that cannot be
+			# refused, and the members that appeared in the meantime are found.
+			harness_members "$harness_clean_group"
+			harness_signal_group "$harness_clean_group" KILL
+			harness_wait_until_gone "" "$HARNESS_GRACE_MS"
+		fi
+		harness_members "$harness_clean_group"
+		if [ -n "$HARNESS_MEMBERS" ]; then
+			echo "alive"
+		else
+			echo "gone"
+		fi
+		return 0
+		;;
+	esac
+	# The group the child leads. The child sets it itself when it starts, so
+	# the group is read once the child leads one of its own.
+	harness_child_group "$harness_pid" || HARNESS_CHILD_GROUP=""
+	harness_own_group || HARNESS_OWN_GROUP=""
+	if [ -n "$HARNESS_CHILD_GROUP" ]; then
+		if [ "$HARNESS_CHILD_GROUP" -le 1 ] || [ "$HARNESS_CHILD_GROUP" = "$HARNESS_OWN_GROUP" ]; then
+			HARNESS_CHILD_GROUP=""
+		fi
+	fi
+	# The members of the group are known before the signal: they are the ones
+	# that have to end, and the ones that are watched while they end.
+	if [ -n "$HARNESS_CHILD_GROUP" ]; then
+		harness_members "$HARNESS_CHILD_GROUP"
+	else
+		HARNESS_MEMBERS=""
+	fi
+	harness_signal_group "$HARNESS_CHILD_GROUP" "$harness_signal"
+	harness_signal_one "$harness_pid" "$harness_signal"
+	harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
+	if [ "$HARNESS_GONE" != "1" ]; then
+		# What ignored the soft signal is ended by the kill that cannot be
+		# refused, and the members that appeared in the meantime are found.
+		if [ -n "$HARNESS_CHILD_GROUP" ]; then
+			harness_members "$HARNESS_CHILD_GROUP"
+			harness_signal_group "$HARNESS_CHILD_GROUP" KILL
+		fi
+		harness_signal_one "$harness_pid" KILL
+		harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
+	fi
+	# The answer is read from a fresh scan of /proc: a member that was not
+	# found before has to be seen, or the answer would be a guess.
+	harness_alive=0
+	if [ -n "$HARNESS_CHILD_GROUP" ]; then
+		harness_members "$HARNESS_CHILD_GROUP"
+		if [ -n "$HARNESS_MEMBERS" ]; then
+			harness_alive=1
+		fi
+	fi
+	if [ "$harness_alive" = "0" ] && harness_runs "$harness_pid"; then
+		harness_alive=1
+	fi
+	if [ "$harness_alive" = "1" ]; then
+		echo "alive"
+	else
+		echo "gone"
+	fi
+	return 0
 }
 
 # harness_wait_for <pid> <seconds>: whether the child ended in that time.

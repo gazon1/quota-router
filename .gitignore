@@ -24,3 +24,6 @@ docs/fixtures/litellm-alt/alt-report-partial.json
 # deploy/bifrost_proofs are installed into it with `uv sync --frozen`.
 .venv/
 .pytest_cache/
+
+# The summary of a local verification run (scripts/verify.sh).
+verify-results.txt
