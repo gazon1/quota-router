@@ -14,12 +14,23 @@ What is proved here:
   - a summary that cannot be written stops the run, and such a run is never
     reported as a success;
   - a run that is interrupted keeps the result of the steps that were done;
-  - the local gates are the gates of the CI, and every job of the CI is
-    accounted for: it is a local gate or it is a gate of the CI with a
-    reason.
+  - the local verification and the CI agree: every step of the verification is
+    a gate of the job of the CI it belongs to, the CI runs that gate with the
+    same command and in the same directory, every gate of the CI that is not
+    run locally is documented with a reason, and every job of the CI is either
+    a local gate or a job of the CI with a written reason.
+
+That agreement has three sides and the tests read all of them: the jobs and
+the commands of the workflow, the commands the script really runs, and the
+expectations of this file. A change of one side without the other two fails
+these tests: a step of the verification that is removed, a command that
+changes, a directory that changes, a job of the CI that is added or moved, or
+a job of the CI that is dropped from the list of the exclusions.
 """
+import glob
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -34,8 +45,12 @@ WORKFLOW = os.path.join(REPO, ".github", "workflows", "ci.yml")
 # The stub of a tool of the verification: it fails when its arguments match
 # the pattern of the environment, and it sleeps when they match the other
 # one. The tools of the gates are the real ones in the CI, and the gates
-# themselves are proved there.
+# themselves are proved there. The stub writes down every call it serves, so
+# the tests can see which commands the verification really ran.
 STUB = """#!/bin/sh
+if [ -n "$STUB_LOG" ]; then
+	printf '%s\\t%s\\n' "$PWD" "$*" >>"$STUB_LOG"
+fi
 if [ -n "$STUB_FAIL" ]; then
 	case "$*" in
 	$STUB_FAIL) echo "the stub failed: $*" >&2; exit 3 ;;
@@ -50,78 +65,241 @@ exit 0
 """
 
 # The steps of the verification, in the order the verification runs them: the
-# gates of the CI in the order of the workflow.
-STEPS = (
-    "build",
-    "gofmt",
-    "go vet",
-    "sqlc generate",
-    "sqlc generated code is up to date",
-    "go test",
-    "the generated Bifrost configuration matches its source",
-    "go test -race",
-    "go vet (embedded module)",
-    "go test (embedded module)",
-    "go test -race (embedded module)",
-    "staticcheck",
-    "govulncheck",
-    "the environment of the proofs",
-    "the tests of the proofs",
-    "the usage callback shim's tests",
-    "the tests of the filter (litellm-fit)",
-    "the tests of the filter (litellm-filter)",
-    "the tests of the spike (litellm-spike)",
-    "the cross-boundary contract",
-    "the harness of the proofs of the image",
-    "the reports of the proofs and the fixtures agree",
-    "shellcheck",
-    "the rendered deployment",
-)
-
-# Every local gate is a gate of the CI: the command of the gate is in the
-# workflow of the CI. The fragment is the part of the command that names the
-# gate, and it is the part the workflow of the CI has to carry.
+# gates of the CI in the order of the workflow. Every step names the job of
+# the CI it is a gate of, the directory it runs in, and the command it runs.
 GATES = (
-    ("build", "CGO_ENABLED=0 go build ./..."),
-    ("gofmt", 'test -z "$(gofmt -l .)"'),
-    ("go vet", "go vet ./..."),
-    ("sqlc generate", "sqlc@v1.31.1 generate"),
-    ("sqlc generated code is up to date", "git status --porcelain -- internal/store/sqlc"),
-    ("go test", "go test ./... -count=1"),
+    ("build", "build", ".", "env CGO_ENABLED=0 go build ./..."),
+    ("gofmt", "checks", ".", "sh -c 'test -z \"$(gofmt -l .)\"'"),
+    ("go vet", "checks", ".", "go vet ./..."),
+    (
+        "sqlc generate",
+        "checks",
+        ".",
+        "env GOTOOLCHAIN=go1.27.5 "
+        "go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate",
+    ),
+    (
+        "sqlc generated code is up to date",
+        "checks",
+        ".",
+        "sh -c 'test -z \"$(git status --porcelain -- internal/store/sqlc)\"'",
+    ),
+    ("go test", "checks", ".", "go test ./... -count=1"),
     (
         "the generated Bifrost configuration matches its source",
-        "cmd/bifrost-config",
+        "checks",
+        ".",
+        "go run ./cmd/bifrost-config --config deploy/bifrost-config.source.yaml "
+        "--out deploy/bifrost-config.json --check",
     ),
-    ("go test -race", "go test -race ./... -count=1"),
-    ("go vet (embedded module)", "go vet ./..."),
-    ("go test (embedded module)", "go test ./... -count=1"),
-    ("go test -race (embedded module)", "go test -race ./... -count=1"),
-    ("staticcheck", "staticcheck@v0.8.2"),
-    ("govulncheck", "govulncheck@v1.10.0"),
-    ("the environment of the proofs", "uv sync --frozen --project deploy/bifrost_proofs"),
-    ("the tests of the proofs", "-m pytest -q"),
-    ("the usage callback shim's tests", 'unittest discover -s deploy -p "test_*.py"'),
+    ("go test -race", "checks", ".", "go test -race ./... -count=1"),
+    (
+        "go vet (embedded module)",
+        "checks",
+        "deploy/bifrost-spike/embedded",
+        "go vet ./...",
+    ),
+    (
+        "go test (embedded module)",
+        "checks",
+        "deploy/bifrost-spike/embedded",
+        "go test ./... -count=1",
+    ),
+    (
+        "go test -race (embedded module)",
+        "checks",
+        "deploy/bifrost-spike/embedded",
+        "go test -race ./... -count=1",
+    ),
+    (
+        "staticcheck",
+        "checks",
+        ".",
+        "env GOTOOLCHAIN=go1.27.5 "
+        "go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...",
+    ),
+    (
+        "govulncheck",
+        "checks",
+        ".",
+        "go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...",
+    ),
+    (
+        "the environment of the proofs",
+        "proofs",
+        ".",
+        "uv sync --frozen --project deploy/bifrost_proofs",
+    ),
+    (
+        "the tests of the proofs",
+        "proofs",
+        "deploy/bifrost_proofs",
+        ".venv/bin/python -m pytest -q",
+    ),
+    (
+        "the usage callback shim's tests",
+        "shim",
+        ".",
+        "sh -c 'python3 -m unittest discover -s deploy -p \"test_*.py\"'",
+    ),
     (
         "the tests of the filter (litellm-fit)",
-        'unittest discover -s deploy/litellm-fit -p "test_*.py"',
+        "shim",
+        ".",
+        "sh -c 'python3 -m unittest discover -s deploy/litellm-fit -p \"test_*.py\"'",
     ),
     (
         "the tests of the filter (litellm-filter)",
-        'unittest discover -s deploy/litellm-filter -p "test_*.py"',
+        "shim",
+        ".",
+        "sh -c 'python3 -m unittest discover -s deploy/litellm-filter -p \"test_*.py\"'",
     ),
     (
         "the tests of the spike (litellm-spike)",
-        'unittest discover -s deploy/litellm-spike -p "test_*.py"',
+        "shim",
+        ".",
+        "sh -c 'python3 -m unittest discover -s deploy/litellm-spike -p \"test_*.py\"'",
     ),
-    ("the cross-boundary contract", "go test ./deploy/bifrost-spike/ -count=1"),
-    ("the harness of the proofs of the image", "-m unittest discover"),
+    (
+        "the cross-boundary contract",
+        "bifrost-contract",
+        ".",
+        "go test ./deploy/bifrost-spike/ -count=1",
+    ),
+    (
+        "the harness of the proofs of the image",
+        "bifrost-contract",
+        ".",
+        "deploy/bifrost_proofs/.venv/bin/python -m unittest discover "
+        "-s deploy/bifrost-spike -p \"test_*.py\"",
+    ),
     (
         "the reports of the proofs and the fixtures agree",
-        "deploy/bifrost-spike/preflight.py",
+        "bifrost-contract",
+        ".",
+        "deploy/bifrost_proofs/.venv/bin/python deploy/bifrost-spike/preflight.py",
     ),
-    ("shellcheck", "deploy/backup-deployment.sh"),
-    ("the rendered deployment", "TestBifrostOverlayContract"),
+    (
+        "shellcheck",
+        "bifrost-path",
+        ".",
+        "shellcheck deploy/*.sh deploy/bifrost-spike/*.sh deploy/bifrost-bench/*.sh "
+        "deploy/bifrost-rollout/*.sh scripts/*.sh deploy/backup-deployment.sh "
+        "deploy/restore-deployment.sh deploy/rehearse-deployment-restore.sh",
+    ),
+    (
+        "the rendered deployment",
+        "bifrost-path",
+        ".",
+        "go test ./deploy/ -count=1 "
+        "-run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'",
+    ),
 )
+
+# The steps of the verification, by name.
+STEPS = tuple(gate[0] for gate in GATES)
+
+# The jobs of the CI that are not run locally, and the reason of every one of
+# them. A job of the CI that is neither a local gate nor in this list is a job
+# nobody decided about, and the tests fail.
+CI_ONLY = (
+    ("deployment-filter", "the pinned image of LiteLLM (docker pull)"),
+    (
+        "alias-slice-request-scope",
+        "the pinned image of LiteLLM (docker pull)",
+    ),
+    (
+        "deployment-backup",
+        "the image of the controller and the pinned image of the gateway "
+        "(docker build, docker pull)",
+    ),
+    (
+        "codex-router-hook",
+        "the checkout of the pinned revision of the Codex Router and the pinned "
+        "image of LiteLLM",
+    ),
+    ("ui", "the browser of the smoke test (playwright)"),
+)
+
+# The gates of a job of the CI that are not run locally, the name of the step
+# of the workflow that runs them, and the words the verification has to say
+# about them. The words are the proof that the exclusion is written down and
+# not only decided.
+EXCEPTIONS = (
+    (
+        "bifrost-contract",
+        "The embedded gateway hook",
+        "the race detector of the embedded module",
+    ),
+    (
+        "bifrost-contract",
+        "The pinned Codex Router forwards the decision headers",
+        "the pinned revision of the Codex Router is a checkout of another repository",
+    ),
+)
+
+# The markers of a block of the YAML: the command of the step is the text of
+# the lines that follow.
+BLOCKS = ("|", ">", "|-", ">-", "|+", ">+")
+
+# An argument of the shell: a quoted word or a bare one.
+ARGUMENT = r'"[^"]*"|\'[^\']*\'|\S+'
+
+
+def read(path):
+    """The text of a file of the repository."""
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def normalize(text):
+    """The text as one line: the spaces of the layout are not a difference."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def unquoted(text):
+    """The text without the quotes of the shell: the words are the words."""
+    return normalize(text.replace('"', "").replace("'", ""))
+
+
+def documentation(text):
+    """The comments of a script as one text: the words the script says.
+
+    A comment is written in the width of the file, so the words of a reason
+    can be spread over several lines. The comments are read as one text, so
+    a reason is found whatever the width of its lines is.
+    """
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            stripped = stripped.lstrip("#").strip()
+            if stripped:
+                lines.append(stripped)
+    return normalize(" ".join(lines))
+
+
+def command_of(raw):
+    """The command of a step without the wrappers the shell needs.
+
+    The verification writes a command the way the shell reads it: a program
+    with its arguments, a program behind `sh -c`, an environment before a
+    program. The command of the step is what the program is asked to do.
+    """
+    text = normalize(raw)
+    if text.startswith("sh -c '") and text.endswith("'"):
+        text = text[len("sh -c '") : -1]
+    match = re.fullmatch(r'test -z "\$\((.*)\)"', text)
+    if match:
+        text = match.group(1)
+    text = re.sub(r"^env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "", text)
+    return normalize(text)
+
+
+def arguments_of(command):
+    """The arguments of the program of a command."""
+    parts = command.split(None, 1)
+    return parts[1] if len(parts) > 1 else ""
 
 
 def ci_jobs(text):
@@ -140,6 +318,111 @@ def ci_jobs(text):
         if match:
             jobs.append(match.group(1))
     return jobs
+
+
+def ci_steps(text):
+    """The steps of every job of the workflow.
+
+    The workflow is read as the lines it is: a job is a key of the jobs
+    mapping, a step is an item of the list of steps of a job, and the command
+    of a step is the text of its run. The reader is small on purpose: it
+    reads the shape of this workflow and not the shape of the YAML.
+    """
+    jobs = {}
+    job = None
+    step = None
+    inside = False
+    block = False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        content = line.strip()
+        if block:
+            if indent > 8:
+                step["command"].append(content)
+                continue
+            block = False
+        if content == "jobs:":
+            inside = True
+            continue
+        if not inside:
+            continue
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
+            job = match.group(1)
+            jobs[job] = []
+            step = None
+            continue
+        if job is None:
+            continue
+        match = re.match(r"^      - (.*)$", line)
+        if match:
+            step = {"name": None, "directory": ".", "command": []}
+            jobs[job].append(step)
+            rest = match.group(1)
+            if rest.startswith("name:"):
+                step["name"] = rest[len("name:") :].strip()
+            elif rest.startswith("run:"):
+                value = rest[len("run:") :].strip()
+                if value in BLOCKS:
+                    block = True
+                else:
+                    step["command"].append(value)
+            elif rest.startswith("working-directory:"):
+                step["directory"] = rest[len("working-directory:") :].strip()
+            continue
+        match = re.match(r"^        ([A-Za-z0-9_-]+):(.*)$", line)
+        if match and step is not None:
+            key = match.group(1)
+            value = match.group(2).strip()
+            if key == "run":
+                if value in BLOCKS:
+                    block = True
+                else:
+                    step["command"].append(value)
+            elif key == "working-directory":
+                step["directory"] = value
+    return jobs
+
+
+def step_text(step):
+    """The command of a step of the workflow, as one text."""
+    lines = []
+    for line in step["command"]:
+        line = line.rstrip()
+        if line.endswith("\\"):
+            line = line[:-1].rstrip()
+        if line:
+            lines.append(line)
+    return normalize(" ".join(lines))
+
+
+def local_steps(text):
+    """The steps the verification runs: the name, the directory, the command."""
+    steps = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        match = re.match(r"^run_step\s+(.*)$", lines[index])
+        if match:
+            chunk = match.group(1)
+            while chunk.rstrip().endswith("\\"):
+                chunk = chunk.rstrip()[:-1]
+                index += 1
+                chunk = chunk + " " + lines[index].strip()
+            found = re.match(r"^(%s)\s+(%s)\s+(.*)$" % (ARGUMENT, ARGUMENT), chunk)
+            if found:
+                steps.append(
+                    (
+                        shlex.split(found.group(1))[0],
+                        shlex.split(found.group(2))[0],
+                        normalize(found.group(3)),
+                    )
+                )
+        index += 1
+    return steps
 
 
 class VerifyTest(unittest.TestCase):
@@ -169,6 +452,7 @@ class VerifyTest(unittest.TestCase):
         # The module of the gateway is checked in its own directory.
         os.makedirs(os.path.join(self.work, "deploy", "bifrost-spike", "embedded"))
         self.results = os.path.join(self.work, "verify-results.txt")
+        self.log = os.path.join(self.work, "stub.log")
 
     def write_stub(self, path):
         with open(path, "w", encoding="utf-8") as handle:
@@ -287,30 +571,185 @@ class VerifyTest(unittest.TestCase):
             if stream is not None:
                 stream.close()
 
-    def test_every_gate_is_a_gate_of_the_workflow(self):
-        with open(WORKFLOW, encoding="utf-8") as handle:
-            workflow = handle.read()
-        for name, fragment in GATES:
-            with self.subTest(gate=name):
+    # The agreement between the workflow, the script and these expectations.
+
+    def test_the_steps_of_the_verification_are_the_expected_steps(self):
+        """Every step of the script is the step these tests expect.
+
+        A step that is removed from the script, a command that changes and a
+        directory that changes are all a difference between the script and the
+        expectations, and the expectations are the contract of the local
+        verification.
+        """
+        steps = local_steps(read(VERIFY))
+        self.assertEqual(
+            [step[0] for step in steps],
+            list(STEPS),
+            "the steps of the verification are not the steps of the CI",
+        )
+        for (name, job, directory, command), step in zip(GATES, steps):
+            with self.subTest(step=name):
+                self.assertEqual(step[1], directory, "the directory of %s" % name)
+                self.assertEqual(step[2], normalize(command), "the command of %s" % name)
+
+    def test_every_step_is_a_gate_of_its_job_of_the_workflow(self):
+        """Every local step is a gate of the job of the CI it names.
+
+        The command of the job of the CI has to carry the command of the
+        local step, and the CI has to run it in the same directory. A gate of
+        the CI that changed its command, or a gate whose directory changed,
+        is found here.
+        """
+        jobs = ci_steps(read(WORKFLOW))
+        for name, job, directory, command in GATES:
+            with self.subTest(step=name):
+                self.assertIn(job, jobs, "the job %s is not a job of the CI" % job)
+                text = command_of(command)
+                matching = [
+                    step
+                    for step in jobs[job]
+                    if step["directory"] == directory and text in step_text(step)
+                ]
+                self.assertTrue(
+                    matching,
+                    "the gate %s of the job %s is not a gate of the CI" % (name, job),
+                )
+
+    def test_every_gate_of_the_workflow_that_is_not_local_is_documented(self):
+        """A gate of the CI that is not run locally has to be written down.
+
+        The gates of a local job that the local run leaves out are the
+        exceptions of the agreement, and every one of them is named here with
+        the words the verification says about it.
+        """
+        jobs = ci_steps(read(WORKFLOW))
+        local = {}
+        for name, job, directory, command in GATES:
+            local.setdefault(job, []).append((directory, command_of(command)))
+        expected = {}
+        for job, step, words in EXCEPTIONS:
+            expected[(job, step)] = words
+        for job, steps in local.items():
+            for step in jobs[job]:
+                text = step_text(step)
+                if not text:
+                    # A step without a command is a checkout of the sources.
+                    continue
+                matched = [
+                    directory
+                    for directory, command in local[job]
+                    if directory == step["directory"] and command in text
+                ]
+                if matched:
+                    continue
+                key = (job, step["name"])
+                with self.subTest(job=job, step=step["name"]):
+                    self.assertIn(
+                        key,
+                        expected,
+                        "the gate %s of the job %s is neither run locally nor "
+                        "documented" % (step["name"], job),
+                    )
+                    self.assertTrue(
+                        expected[key] in documentation(read(VERIFY)),
+                        "the verification does not say why the gate %s of the job %s "
+                        "is not run locally" % (step["name"], job),
+                    )
+        for (job, step) in expected:
+            with self.subTest(job=job, step=step):
+                names = [entry["name"] for entry in jobs.get(job, [])]
                 self.assertIn(
-                    fragment,
-                    workflow,
-                    "the gate %s is not a gate of the CI" % name,
+                    step,
+                    names,
+                    "the gate %s of the job %s is not a gate of the CI any more"
+                    % (step, job),
                 )
 
     def test_every_job_of_the_workflow_is_accounted_for(self):
-        # A job of the CI is either a local gate or a gate of the CI with a
-        # reason: the local verification must not leave a job of the CI
-        # unmentioned.
-        with open(WORKFLOW, encoding="utf-8") as handle:
-            workflow = handle.read()
-        with open(VERIFY, encoding="utf-8") as handle:
-            script = handle.read()
-        jobs = ci_jobs(workflow)
+        """Every job of the CI is a local gate or a job of the CI with a reason.
+
+        A job of the CI that is added is a job nobody decided about: the
+        tests fail until it is a local gate or an exclusion with its reason.
+        """
+        jobs = ci_jobs(read(WORKFLOW))
         self.assertTrue(jobs, "the workflow of the CI has no job")
+        local = set(gate[1] for gate in GATES)
+        excluded = set(job for job, reason in CI_ONLY)
         for job in jobs:
             with self.subTest(job=job):
-                self.assertIn(job, script, "the job %s is not accounted for" % job)
+                self.assertTrue(
+                    job in local or job in excluded,
+                    "the job %s is not accounted for" % job,
+                )
+        for job, reason in CI_ONLY:
+            with self.subTest(job=job):
+                self.assertIn(job, jobs, "the job %s is not a job of the CI" % job)
+                self.assertTrue(reason, "the job %s has no reason" % job)
+
+    def test_the_jobs_of_the_ci_only_are_documented_in_the_verification(self):
+        """The exclusion of a job of the CI is written down where it is run.
+
+        The name of the job and the reason of the exclusion are both in the
+        script of the verification, so a job that is dropped from the list of
+        the exclusions is found here.
+        """
+        script = documentation(read(VERIFY))
+        for job, reason in CI_ONLY:
+            with self.subTest(job=job):
+                self.assertTrue(job in script, "the job %s is not named" % job)
+                self.assertTrue(
+                    reason in script, "the reason of %s is not written" % job
+                )
+
+    def test_the_verification_runs_the_commands_of_the_workflow(self):
+        """The verification really runs the commands the CI runs.
+
+        The stubs of the tools write down every call they serve, so the run of
+        the verification is compared with the commands of the workflow: a
+        step that runs another command, or another directory, is found here
+        even when the stubs all succeed.
+        """
+        run = self.run_verify(STUB_LOG=self.log)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        served = []
+        if os.path.exists(self.log):
+            with open(self.log, encoding="utf-8") as handle:
+                for line in handle.read().splitlines():
+                    if not line.strip():
+                        continue
+                    directory, arguments = line.split("\t", 1)
+                    served.append((os.path.relpath(directory, self.work), unquoted(arguments)))
+        expected = [
+            (
+                directory,
+                unquoted(self.expand(arguments_of(command_of(command)), directory)),
+            )
+            for name, job, directory, command in GATES
+        ]
+        self.assertEqual(
+            served,
+            expected,
+            "the verification did not run the commands of the workflow",
+        )
+
+    def expand(self, arguments, directory):
+        """The arguments of a command as the shell hands them to the program.
+
+        A pattern that names a file of the tree of the test is the name of
+        that file: the shell expands it before the program is started.
+        """
+        words = []
+        base = os.path.join(self.work, directory)
+        for word in arguments.split(" "):
+            if not word:
+                continue
+            if any(character in word for character in "*?["):
+                matches = sorted(glob.glob(os.path.join(base, word)))
+                if matches:
+                    words.extend(os.path.relpath(match, base) for match in matches)
+                    continue
+            words.append(word)
+        return " ".join(words)
 
 
 if __name__ == "__main__":

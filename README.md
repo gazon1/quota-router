@@ -791,6 +791,14 @@ it names the steps that failed. The summary is the result of the run: when it
 cannot be created or cannot be written, the run stops with a non-zero exit
 code instead of reporting a success it cannot prove.
 
+The agreement between the local run and the CI is proved by
+[`deploy/test_verify.py`](./deploy/test_verify.py): every step of the script is
+a gate of the job of the CI it names, the CI runs that gate with the same
+command and in the same directory, every gate of the CI that is not run locally
+is written down with its reason, every job of the CI is either a local gate or
+an exclusion with a reason, and the tests run the script itself and see which
+commands it really ran.
+
 ### Typed queries (sqlc)
 
 The routine SQL lives in [`internal/store/queries`](./internal/store/queries) and the
