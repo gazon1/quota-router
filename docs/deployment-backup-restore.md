@@ -106,6 +106,38 @@ never holds the content of a file that is somewhere else. The backup verifies
 the archive it has written before it publishes it: a backup that cannot
 verify its archive publishes nothing.
 
+The copy of a file proves that the file did not change while it was read. The
+directory of the spool is read once more after the copy, and the names are
+compared: a record that appeared or that disappeared while the spool was
+copied refuses the backup, because the archive would describe a spool that
+is not the one of the deployment. A record that was truncated under the
+backup is refused as well, because the copy of a part of a record is not a
+record.
+
+What the copy cannot prove is what happened to a file after it was copied:
+the archive holds the record as it was copied, and a check of the files says
+nothing about the directory of the spool as a whole. There is no atomic
+snapshot of a directory here and no lock of the writer of the gateway: the
+boundary of the backup is the one of the caller. The procedure of the backup
+stops the writers of the deployment (the controller and the gateway) before
+it copies anything, checks that no writer runs any more, and takes the
+listing of the records of the gateway in the same boundary. The code of the
+backup cannot prove that the writers were stopped and does not pretend to: it
+refuses the changes of the spool that it can see, and it refuses the archive
+whose listing and whose copies do not describe one spool.
+
+The size of the content of an archive is bounded, and the bound is the one
+the reading of an archive applies: a file of an archive holds no more than
+4 GiB, and the whole content of an archive holds no more than 16 GiB. The
+bound is applied while the archive is written and not only when it is read:
+the database is measured right after the snapshot and before it is written
+into the archive, every file of the spool is measured before it is copied, and
+the content of the database and of the spool is counted together. A database
+or a spool that does not fit stops the backup before the copy and before the
+archive, and the disk of the operator does not hold a copy of it for nothing.
+A file of the spool that grows while it is copied is refused as well: the
+copy reads at most the size that was measured.
+
 A backup that fails never leaves the deployment down. The archive that could
 not be published under its own name is kept under its temporary name, and the
 writers that were running before the backup are started again whatever the
@@ -134,6 +166,7 @@ The manifest names:
 
 | Field | Meaning |
 |---|---|
+| `manifest_version` | the version of the shape of the manifest. It is written in every archive of this build, and it names the fields the reader may rely on. |
 | `backup_id`, `created_at` | the identity and the moment of the backup |
 | `controller.revision` | the commit the controller was built from |
 | `controller.schema_version` | the schema version of the database |
@@ -148,11 +181,36 @@ with a gateway whose spool holds no record and a deployment without a gateway
 look the same in the files of an archive, and a restore that cannot tell them
 apart either refuses a restore it should publish or publishes a spool into a
 deployment that has no gateway. The manifest says it in so many words
-(`spool_present`), and an archive of the old format, whose manifest has no
-such field, tells it by the files it carries: an archive with a file of the
-spool has a spool, and an archive without one has none. A manifest that says
-the deployment had no gateway and that names a file of the spool is refused:
-it describes two archives at once.
+(`spool_present`). A manifest that says the deployment had no gateway and
+that names a file of the spool is refused: it describes two archives at
+once.
+
+The version of the manifest names its shape, so that the reader never has to
+guess it. This build speaks one shape only — the version it writes — and
+every other version is refused with a message that names the reason, because
+the way out of them is not the same:
+
+| The version of the manifest | What it is | What the reader says |
+|---|---|---|
+| absent (`0`) | an archive of an older controller | the archive was made by an older controller: recreate the backup with the current controller, or upgrade the controller |
+| negative | a damaged archive | the version is not a version: the archive is damaged |
+| a version below this build (`1`) | a controller this build does not know | the archive is of a controller this build does not know |
+| the version of this build (`2`) | the shape this build writes | the archive is read |
+| a version above this build (`3`) | a newer controller | the archive is of a newer controller: read it with a newer controller |
+
+A manifest of a version this build does not know is never read with a rule of
+its own: the presence of the spool is not derived from the files of the
+archive, and the fields of such a manifest are not looked at at all. The
+same is true of a manifest of this version that does not say whether the
+deployment had a gateway: the reader does not derive it from the files of the
+archive, and an archive of the gateway and an archive of a deployment without
+one are told apart by the field, never by a guess.
+
+The presence of the spool is therefore decided in exactly one place in Go,
+in the manifest of the archive, and the shell of the restore asks the
+controller binary about it instead of reading the manifest itself. The two
+answers are compared over the fixtures of the archive in the tests, so that
+they cannot drift apart.
 
 The manifest carries no secret and no request payload. A configuration file
 carries the keys of the providers, so the configuration goes into the manifest
@@ -175,13 +233,46 @@ own, verifies the restored database with `quota-controller verify-backup`,
 lists the restored spool records with `outbox-admin list`, and prints what the
 operator has to do to publish it. Nothing of the live deployment is touched.
 
+The reader of the archive is the controller binary, and the shell of the
+procedure never reads a manifest of its own. The steps of the restore are:
+
+| Step | What it does | Who reads the archive |
+|---|---|---|
+| 1 | `quota-controller verify-deployment-backup <archive>` checks the archive as a whole: the shape of the tar, the version of the manifest, the files it names with their checksums, the presence of the spool and the schema of the database | the controller binary |
+| 1a | `quota-controller verify-deployment-backup --spool-presence <archive>` answers the question the procedure needs — does the archive carry the spool of the gateway? — with the single word `yes` or `no` | the controller binary |
+| 2 | `quota-controller restore-deployment --archive <archive> --out <dir>` writes the content of the archive into a new directory and publishes it under a name that replaces nothing | the controller binary |
+
+The answer of step 1a is the answer of step 1: the same reader, the same
+manifest and the same rule. An archive that the controller cannot read is
+refused at step 1, before anything is written, and the answer of step 1a is
+never given for it — a manifest that is not a document, a manifest without a
+version, a manifest without the presence of the spool, a manifest whose
+presence of the spool is not a yes or a no, a manifest that says there is no
+spool and names one, and a manifest that carries a key twice are all refused
+with the reason of the refusal.
+
 The staged copy is published under a name of its own with one atomic step
 that replaces nothing: a destination that is already there is refused, and
 the content of another process is never removed. Where the filesystem cannot
 publish a directory under a name that replaces nothing, the publication is
 refused rather than emulated with a sequence of steps that only looks
 atomic: a restore that destroys the content of another process is worse than
-a restore that did not happen.
+a restore that did not happen. The refusal names the way out of it: the
+reason the kernel gave, the filesystem of the destination, the kernel of the
+host, the filesystems that do support the publication (ext4 with kernel 3.15
+and later, btrfs with kernel 3.17 and later, xfs with kernel 4.0 and later,
+tmpfs with kernel 3.17 and later) and the directory of the stage, which
+`QUOTA_ROUTER_RESTORE_DIR` chooses. The refusal is the default on every
+platform, and there is no fallback that replaces an existing destination.
+A kernel that does not know the publication at all is told apart from a
+filesystem that does not know the flag: the first one is not fixed by another
+filesystem, the second one is. The refusal of a kernel that does not know the
+syscall names the filesystem of the destination, the kernel of the host and
+the filesystems that do support the publication, but its way out is not to
+look for a filesystem: no filesystem of that host can publish the restore,
+and `QUOTA_ROUTER_RESTORE_DIR` does not change that. A refusal of the kernel
+for a reason that is not known keeps the same diagnostics and does not blame
+the filesystem of the destination, which may be innocent.
 
 An archive that is incomplete or corrupt is refused at the first step, before
 anything is written: a missing file, a file whose checksum does not match, a
@@ -241,20 +332,22 @@ the reason; the staged copy and the live volumes are both left as they are,
 and the writers were never stopped.
 
 The presence of the spool of the archive is the presence its manifest says
-(`spool_present`, or the files of the archive for an archive of the old
-format). The manifest is read by the controller binary and not by the
-script: `quota-controller verify-deployment-backup --spool-presence` answers
-with the single word `yes` or `no`, and the script believes that answer and
-uses it in every step of the procedure. A script that read the manifest
-itself would be a second rule about the same archive, and the two rules may
-disagree: an answer that is neither `yes` nor `no` refuses the restore
-rather than guesses. The content of the live spool is never looked at to
-make that decision: the question is not what the deployment holds now, it is
-what the archive was taken from. A deployment with a gateway and an archive whose
-spool is empty are published: an empty spool is a state of the recovery
-point, and the records that arrived after the backup are kept in the copy of
-the state before the restore. A deployment without a gateway and an archive
-without a spool are published as well.
+(`spool_present`). An archive of an older controller, whose manifest carries
+no version, is refused before that question is asked: there is no rule that
+reads the presence of the spool out of the files of such an archive. The
+manifest is read by the controller binary and not by the script:
+`quota-controller verify-deployment-backup --spool-presence` answers with the
+single word `yes` or `no`, and the script believes that answer and uses it in
+every step of the procedure. A script that read the manifest itself would be a
+second rule about the same archive, and the two rules may disagree: an answer
+that is neither `yes` nor `no` refuses the restore rather than guesses. The
+content of the live spool is never looked at to make that decision: the
+question is not what the deployment holds now, it is what the archive was
+taken from. A deployment with a gateway and an archive whose spool is empty
+are published: an empty spool is a state of the recovery point, and the
+records that arrived after the backup are kept in the copy of the state
+before the restore. A deployment without a gateway and an archive without a
+spool are published as well.
 
 **B. Publish.** The new database is written into the volume of the controller
 next to the live one and verified there, and the new spool is written into the
@@ -285,6 +378,7 @@ provider for anything.
 
 | Requirement | Why |
 |---|---|
+| A destination on a filesystem that supports the atomic publication that replaces nothing (ext4 with kernel 3.15 and later, btrfs with kernel 3.17 and later, xfs with kernel 4.0 and later, tmpfs with kernel 3.17 and later) | the publication of the staged restore is one atomic step that replaces nothing. A filesystem without it (FUSE, sshfs, virtiofs, an old kernel) refuses the publication and names the filesystem, the kernel and the way out: point `QUOTA_ROUTER_RESTORE_DIR` at a directory of a filesystem that supports it. |
 | A destination that supports hard links | the publication of the archive is a hard link, so it never replaces another archive. A filesystem without hard links publishes nothing and keeps the verified archive under its temporary name, and the operator moves it into place by hand. |
 | Free space for one full copy of the database and of the spool | the archive holds both. The snapshot of the database is written twice: once into the volume by `VACUUM INTO`, once into the archive. |
 | Permission to run `docker compose` | the script drives the containers of the deployment. It needs no root on the host: the containers run as root for the file operations, and the archive is handed to the operator afterwards. |
@@ -294,6 +388,7 @@ provider for anything.
 
 | Failure | What is left | What to do |
 |---|---|---|
+| the archive carries no version | nothing was staged and nothing was published; the message names that the archive was made by an older controller | recreate the backup with the current controller, or upgrade the controller |
 | the backup fails | the deployment is running again on the state it had; nothing was published | fix the cause and run it again |
 | the archive does not verify | nothing was published under a name; the temporary file is removed | take another backup; the cause is in the message |
 | the restore fails while it prepares | the live stores are untouched and the deployment is running | fix the cause and run it again |

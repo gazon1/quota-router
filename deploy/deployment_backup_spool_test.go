@@ -122,18 +122,20 @@ func TestARestoreOfAnArchiveWithAnEmptySpoolIsPublished(t *testing.T) {
 		"the copy of the state before the restore does not hold the records of the live spool")
 }
 
-// An archive of the old format, whose manifest does not say whether it has
-// a spool, is published when it carries the files of a spool: the presence
-// of the spool is told by the files of the archive.
-func TestARestoreOfAnArchiveOfTheOldFormatWithASpoolIsPublished(t *testing.T) {
+// An archive of an older controller, whose manifest carries no version, is
+// refused: the controller of the deployment reads the manifest, and it does
+// not read the shape of a manifest it does not know (issue #265).
+func TestARestoreOfAnArchiveOfAnOlderControllerIsRefused(t *testing.T) {
 	h := newRestoreHarness(t)
 	h.writeArchiveOf(t, archiveWithSpoolOfTheOldFormat)
 
 	code, out := h.run(t, "./restore-deployment.sh", []string{h.archive, "--publish"}, nil)
 
-	require.Equal(t, 0, code, "the publication of an archive of the old format failed: %s", out)
-	assert.Equal(t, archivedDB, h.liveDB(t), "the live database was not replaced")
-	assert.Equal(t, archived, h.liveSpool(t), "the live spool was not replaced")
+	require.NotEqual(t, 0, code, "the publication of an archive of an older controller went on: %s", out)
+	assert.Contains(t, out, "older controller",
+		"the procedure did not say that the archive is of an older controller")
+	assert.Equal(t, liveDB, h.liveDB(t), "the refused restore replaced the live database")
+	assert.Equal(t, liveSpool, h.liveSpool(t), "the refused restore replaced the live spool")
 }
 
 // An archive of a deployment with a gateway whose spool is empty cannot be
@@ -154,21 +156,18 @@ func TestARestoreOfAnArchiveWithAnEmptySpoolIntoADeploymentWithoutAGatewayIsRefu
 		"the refused publication stopped the writers before it refused")
 }
 
-// The staged restore of an archive of the old format is published as well:
-// the files of the archive tell the procedure that the archive has a spool,
-// and the procedure does not need a field in the manifest to know it.
-func TestTheStagingOfAnArchiveOfTheOldFormatTellsTheSpoolFromTheFiles(t *testing.T) {
+// The staging of an archive of an older controller is refused as well: the
+// procedure asks the controller about the archive, and the controller refuses
+// an archive of an older controller (issue #265).
+func TestTheStagingOfAnArchiveOfAnOlderControllerIsRefused(t *testing.T) {
 	h := newRestoreHarness(t)
 	h.writeArchiveOf(t, archiveWithSpoolOfTheOldFormat)
 
 	code, out := h.run(t, "./restore-deployment.sh", []string{h.archive}, nil)
 
-	require.Equal(t, 0, code, "the staging failed: %s", out)
-	assert.Contains(t, out, "staged:", "the procedure did not say where the staged restore is")
-	assert.Contains(t, out, "The restore is staged",
-		"the procedure did not say that the restore is staged")
-	assert.False(t, strings.Contains(out, "cannot be published here"),
-		"the procedure refused a staging of an archive that has a spool")
+	require.NotEqual(t, 0, code, "the staging of an archive of an older controller went on: %s", out)
+	assert.Contains(t, out, "older controller",
+		"the procedure did not say that the archive is of an older controller")
 }
 
 // The procedure does not read the manifest of the archive: the rule about
