@@ -84,3 +84,71 @@ func TestEveryRefusalOfTheKernelIsRefusedWithoutAReplace(t *testing.T) {
 		})
 	}
 }
+
+// A refusal of a kernel that does not know the syscall is not the refusal of
+// a filesystem: no filesystem of the host can publish the restore, and a way
+// out that names one sends the operator after a filesystem that is not the
+// cause (issue #264).
+func TestARefusalOfAKernelThatDoesNotKnowTheSyscallDoesNotSendTheOperatorAfterAFilesystem(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "staged")
+	err := publicationError(out, unix.ENOSYS)
+	require.Error(t, err, "a kernel that does not know the syscall is not refused")
+
+	message := err.Error()
+	assert.Contains(t, message, "the kernel of the host does not know",
+		"the refusal does not name the cause")
+	assert.Contains(t, message, "is on a ",
+		"the refusal does not name the filesystem of the destination")
+	assert.Contains(t, message, "the kernel of the host is",
+		"the refusal does not name the kernel")
+	assert.Contains(t, message, "ext4 (kernel 3.15 and later)",
+		"the refusal does not name the filesystems that support the publication")
+	assert.Contains(t, message, "QUOTA_ROUTER_RESTORE_DIR",
+		"the refusal does not name the directory of the staged restore")
+	assert.NotContains(t, message,
+		"point QUOTA_ROUTER_RESTORE_DIR at a directory of a filesystem that supports",
+		"the refusal tells the operator that another filesystem would help, and none would")
+}
+
+// The refusal of a kernel that refused for a reason of its own keeps the
+// diagnostics of every refusal: the operator knows where it happened and
+// what the host is. The filesystem of the destination is not the cause that
+// is known here, and the refusal does not blame it.
+func TestARefusalOfTheKernelThatIsNotTheFilesystemKeepsItsDiagnostics(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "staged")
+	err := publicationError(out, unix.EPERM)
+	require.Error(t, err, "the refusal of the kernel is not refused")
+
+	message := err.Error()
+	assert.Contains(t, message, "publish the restored directory",
+		"the refusal does not name the operation that failed")
+	assert.Contains(t, message, "operation not permitted",
+		"the refusal does not keep the reason of the kernel")
+	assert.Contains(t, message, "is on a ",
+		"the refusal does not name the filesystem of the destination")
+	assert.Contains(t, message, "the kernel of the host is",
+		"the refusal does not name the kernel")
+	assert.Contains(t, message, "tmpfs (kernel 3.17 and later)",
+		"the refusal does not name the filesystems that support the publication")
+	assert.Contains(t, message, "QUOTA_ROUTER_RESTORE_DIR",
+		"the refusal does not name the directory of the staged restore")
+}
+
+// A destination whose filesystem cannot be read is told so: the refusal
+// names the reason instead of naming a filesystem that is not known, and it
+// keeps the other diagnostics of a refusal.
+func TestARefusalThatCannotNameTheFilesystemOfTheDestinationSaysSo(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "no-such-directory", "staged")
+	err := publicationError(out, unix.EOPNOTSUPP)
+	require.Error(t, err, "a filesystem that cannot be read is not refused")
+
+	message := err.Error()
+	assert.Contains(t, message, "could not be read",
+		"the refusal does not say that the filesystem of the destination could not be read")
+	assert.Contains(t, message, "the kernel of the host is",
+		"the refusal does not name the kernel")
+	assert.Contains(t, message, "ext4 (kernel 3.15 and later)",
+		"the refusal does not name the filesystems that support the publication")
+	assert.Contains(t, message, "QUOTA_ROUTER_RESTORE_DIR",
+		"the refusal does not name the way out")
+}

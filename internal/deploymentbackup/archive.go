@@ -443,7 +443,17 @@ func Create(ctx context.Context, opts Options) (*Manifest, error) {
 // archive. The copy is taken with VACUUM INTO, the mechanism the controller
 // already uses for its own backups, so the copy holds every committed page of
 // the database and none of the pages of a transaction that did not commit.
-func snapshot(ctx context.Context, dbPath, archive string) (string, error) {
+//
+// The snapshot owns the file it names until it is complete. The file is
+// removed when anything goes wrong, and the ownership passes to the caller
+// only when the snapshot is there: a backup that failed leaves no snapshot
+// behind, and a deployment whose backups keep failing does not fill the disk
+// of the operator with the leftovers of its own failures.
+//
+// A failure of the removal does not hide the failure of the backup: the
+// reason of the backup is the reason of the error, and the failure of the
+// removal is told beside it.
+func snapshot(ctx context.Context, dbPath, archive string) (_ string, err error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return "", fmt.Errorf("the controller database %s is not readable: %w", dbPath, err)
 	}
@@ -451,21 +461,47 @@ func snapshot(ctx context.Context, dbPath, archive string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("create the snapshot of the database: %w", err)
 	}
-	name := tmp.Name()
-	tmp.Close()
+	file := tmp.Name()
+	// From here on the file belongs to this function: every failure removes
+	// it, and only a complete snapshot is handed to the caller.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rmErr := os.Remove(file); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove the snapshot of the database %s: %w", file, rmErr))
+		}
+	}()
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("create the snapshot of the database: %w", err)
+	}
 	// VACUUM INTO writes into a file that does not exist yet.
-	if err := os.Remove(name); err != nil {
+	if err := os.Remove(file); err != nil {
 		return "", fmt.Errorf("prepare the snapshot of the database: %w", err)
 	}
+	if err := takeSnapshot(ctx, dbPath, file); err != nil {
+		return "", err
+	}
+	return file, nil
+}
+
+// takeSnapshot opens the database of the controller and writes the snapshot
+// of it into the given path.
+//
+// It is a variable so that the tests can reproduce a failure of the backup
+// that a caller of the package cannot see: a snapshot that is on the disk and
+// a backup that failed afterwards is the one case in which a snapshot is left
+// behind, and it cannot be staged from the outside.
+var takeSnapshot = func(ctx context.Context, dbPath, name string) error {
 	st, err := store.Open(store.Config{Path: dbPath}, slog.Default())
 	if err != nil {
-		return "", fmt.Errorf("open the database %s: %w", dbPath, err)
+		return fmt.Errorf("open the database %s: %w", dbPath, err)
 	}
 	defer st.Close()
 	if err := st.Backup(ctx, name); err != nil {
-		return "", fmt.Errorf("snapshot the database %s: %w", dbPath, err)
+		return fmt.Errorf("snapshot the database %s: %w", dbPath, err)
 	}
-	return name, nil
+	return nil
 }
 
 // backupHooks are the seams of the backup. The tests use them to change
@@ -519,6 +555,7 @@ func spoolFiles(dir, copyDir string, limit *sizeLimit) ([]spoolFile, error) {
 		return nil, fmt.Errorf("read the usage spool %s: %w", dir, err)
 	}
 	files := make([]spoolFile, 0, len(entries))
+	copied := map[string]bool{}
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
 		// The entry is measured through its own name and not through the
@@ -562,6 +599,41 @@ func spoolFiles(dir, copyDir string, limit *sizeLimit) ([]spoolFile, error) {
 			digest:      digest,
 			kind:        spoolKind(entry.Name()),
 		})
+		copied[entry.Name()] = true
+	}
+	// The directory of the spool is read again after the copy. The copy of
+	// a file proves that the file did not change under the backup, and it
+	// says nothing about the directory: a record that appeared or that
+	// disappeared while the spool was copied is not in the archive, and an
+	// archive of a spool that is not the spool of the deployment is not a
+	// recovery point. The names are compared and not the files: the files
+	// are compared with the copies of them, one by one.
+	//
+	// The check is a check of the directory and not an atomic snapshot of
+	// it: a file whose content was changed in place after it was copied
+	// keeps the content it had when it was copied, and a writer that runs
+	// during the backup may still write the next record of the spool after
+	// the directory was read the second time. The boundary of the backup is
+	// the one of the caller: the writers of the deployment are stopped for
+	// the duration of the backup (deploy/backup-deployment.sh), and the
+	// listing of the gateway is taken in the same boundary and compared
+	// with the copies.
+	after, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read the usage spool %s again: %w", dir, err)
+	}
+	left := map[string]bool{}
+	for _, entry := range after {
+		left[entry.Name()] = true
+	}
+	for name := range copied {
+		if !left[name] {
+			return nil, fmt.Errorf("the spool record %s disappeared while the spool was copied: the backup does not publish an archive of a spool that changed under it", name)
+		}
+		delete(left, name)
+	}
+	for name := range left {
+		return nil, fmt.Errorf("the spool record %s appeared while the spool was copied: the backup does not publish an archive of a spool that changed under it", name)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].archivePath < files[j].archivePath })
 	return files, nil
@@ -630,9 +702,18 @@ func copySpoolFile(path, name, copyDir string, limit *sizeLimit) (int64, string,
 		os.Remove(copyPath)
 		return 0, "", "", fmt.Errorf("the spool record %s grew while it was copied: the backup does not archive a file that changed under it", name)
 	}
-	// The size that was copied is the size that is counted: the file may
-	// have been smaller than it was measured, and the content of the archive
-	// is the content that was copied.
+	if size < opened.Size() {
+		// The file was smaller than it was measured: it was truncated under
+		// the backup, and a copy of a part of a record is not a record. The
+		// backup does not archive a file that changed under it, and the size
+		// that was measured is the size that is counted.
+		out.Close()
+		os.Remove(copyPath)
+		return 0, "", "", fmt.Errorf("the spool record %s shrank while it was copied: the backup does not archive a file that changed under it", name)
+	}
+	// The size that was copied is the size that is counted: the file is the
+	// file that was measured, and the content of the archive is the content
+	// that was copied.
 	if err := limit.add(size, fmt.Sprintf("the spool record %s", name)); err != nil {
 		out.Close()
 		os.Remove(copyPath)

@@ -106,6 +106,26 @@ never holds the content of a file that is somewhere else. The backup verifies
 the archive it has written before it publishes it: a backup that cannot
 verify its archive publishes nothing.
 
+The copy of a file proves that the file did not change while it was read. The
+directory of the spool is read once more after the copy, and the names are
+compared: a record that appeared or that disappeared while the spool was
+copied refuses the backup, because the archive would describe a spool that
+is not the one of the deployment. A record that was truncated under the
+backup is refused as well, because the copy of a part of a record is not a
+record.
+
+What the copy cannot prove is what happened to a file after it was copied:
+the archive holds the record as it was copied, and a check of the files says
+nothing about the directory of the spool as a whole. There is no atomic
+snapshot of a directory here and no lock of the writer of the gateway: the
+boundary of the backup is the one of the caller. The procedure of the backup
+stops the writers of the deployment (the controller and the gateway) before
+it copies anything, checks that no writer runs any more, and takes the
+listing of the records of the gateway in the same boundary. The code of the
+backup cannot prove that the writers were stopped and does not pretend to: it
+refuses the changes of the spool that it can see, and it refuses the archive
+whose listing and whose copies do not describe one spool.
+
 The size of the content of an archive is bounded, and the bound is the one
 the reading of an archive applies: a file of an archive holds no more than
 4 GiB, and the whole content of an archive holds no more than 16 GiB. The
@@ -246,7 +266,13 @@ tmpfs with kernel 3.17 and later) and the directory of the stage, which
 platform, and there is no fallback that replaces an existing destination.
 A kernel that does not know the publication at all is told apart from a
 filesystem that does not know the flag: the first one is not fixed by another
-filesystem, the second one is.
+filesystem, the second one is. The refusal of a kernel that does not know the
+syscall names the filesystem of the destination, the kernel of the host and
+the filesystems that do support the publication, but its way out is not to
+look for a filesystem: no filesystem of that host can publish the restore,
+and `QUOTA_ROUTER_RESTORE_DIR` does not change that. A refusal of the kernel
+for a reason that is not known keeps the same diagnostics and does not blame
+the filesystem of the destination, which may be innocent.
 
 An archive that is incomplete or corrupt is refused at the first step, before
 anything is written: a missing file, a file whose checksum does not match, a

@@ -41,10 +41,12 @@ func publicationError(outDir string, cause error) error {
 	case errors.Is(cause, unix.ENOSYS):
 		// The kernel does not know the syscall at all: no filesystem of the
 		// host can do the publication, and another filesystem would not help
-		// either. The refusal says so, so that the operator does not look for
-		// a filesystem that is not the cause.
-		return publicationRefusal(outDir, cause,
-			"the kernel of the host does not know a publication that replaces nothing")
+		// either. The refusal says so, and its way out does not send the
+		// operator after a filesystem that is not the cause: the way out of a
+		// kernel that does not know the syscall is another host.
+		return publicationRefusalWithWayOut(outDir, cause,
+			"the kernel of the host does not know a publication that replaces nothing",
+			missingSyscallWayOut)
 	case errors.Is(cause, unix.EINVAL), errors.Is(cause, unix.EOPNOTSUPP),
 		errors.Is(cause, unix.ENOTSUP):
 		// The filesystem does not know the flag. A plain rename would replace
@@ -57,7 +59,15 @@ func publicationError(outDir string, cause error) error {
 		return publicationRefusal(outDir, cause,
 			"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process")
 	default:
-		return fmt.Errorf("publish the restored directory %s: %w", outDir, cause)
+		// The kernel refused for a reason of its own. The refusal keeps the
+		// diagnostics of every other refusal: the filesystem of the
+		// destination, the kernel of the host, the filesystems that do
+		// support the publication and the way of asking for one of them. The
+		// reason is not the one of a filesystem that does not know the flag,
+		// and the refusal does not blame a filesystem that may be innocent.
+		return publicationRefusalWithWayOut(outDir, cause,
+			fmt.Sprintf("the kernel refused the publication for a reason of its own: publish the restored directory %s again once the reason of the refusal is gone", outDir),
+			unknownReasonWayOut)
 	}
 }
 
@@ -71,13 +81,25 @@ func publicationError(outDir string, cause error) error {
 // that refused: the filesystem does not know the flag, or the kernel does
 // not know the syscall at all.
 func publicationRefusal(outDir string, cause error, reason string) error {
+	return publicationRefusalWithWayOut(outDir, cause, reason, restoreDirWayOut)
+}
+
+// publicationRefusalWithWayOut is the refusal of a publication that cannot
+// be done atomically, with the way out that belongs to the cause of it.
+//
+// The way out is a field of the refusal and not a constant: the cause
+// decides it. A filesystem that does not know the flag is answered with
+// another filesystem, and a kernel that does not know the syscall is not:
+// a way out that names a filesystem for a refusal of the kernel sends the
+// operator after a filesystem that is not the cause.
+func publicationRefusalWithWayOut(outDir string, cause error, reason, wayOut string) error {
 	return noSafePublication(outDir,
 		reason,
 		fmt.Sprintf("the kernel refused the publication: %v", cause),
 		filesystemOf(outDir),
 		kernelOf(),
 		"the filesystems that support the publication are "+supportedFilesystems,
-		restoreDirWayOut)
+		wayOut)
 }
 
 // filesystemOf names the filesystem of the destination, so that a refusal
