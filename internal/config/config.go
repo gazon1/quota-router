@@ -145,6 +145,20 @@ type Provider struct {
 	// the provider documents no listing: such a provider keeps its explicit
 	// local model definitions and is never asked for a list.
 	Discovery ProviderDiscovery `koanf:"discovery"`
+	// Capabilities describes what the provider itself documents: whether it
+	// has a model listing and whether it has a subscription quota API. The two
+	// are independent, and neither of them is a property of the models the
+	// provider serves: streaming and tool calling stay on the models.
+	Capabilities ProviderCapabilities `koanf:"capabilities"`
+	// Entitlement declares the permission of the account of the provider for
+	// the models of the provider, keyed by the upstream model id.
+	//
+	// It is an operator-owned override of a fact about the account: a
+	// model that is not named keeps the unknown entitlement, and an unknown
+	// entitlement never grants anything. The discovery never writes it: a
+	// model listing establishes that a model was seen, not that the account
+	// may use it.
+	Entitlement map[string]Entitlement `koanf:"entitlement" validate:"dive,keys,model_name,endkeys,oneof=unknown granted denied"`
 	// Enabled reports whether the provider is polled and exposed. Absent
 	// means enabled, for backward compatibility.
 	Enabled *bool `koanf:"enabled"`
@@ -180,6 +194,12 @@ type ModelDiscovery struct {
 	// Attempts bounds one refresh, the first attempt included. A provider that
 	// stays down is retried at the normal cadence instead of in a tight loop.
 	Attempts int `koanf:"attempts" validate:"omitempty,gte=1"`
+	// MissingGrace is how long a model the provider no longer lists stays in
+	// the observed catalogue. The model is marked absent at once and leaves
+	// the observed catalogue when the grace passes, so one listing that lost
+	// a model does not delete its history. Zero removes it at the next
+	// refresh.
+	MissingGrace time.Duration `koanf:"missing_grace" validate:"gte=0"`
 }
 
 // Gateway is the shape of one provider for a gateway that fronts it.
@@ -195,6 +215,14 @@ type Gateway struct {
 	// that is not named is refused, so a provider that cannot carry a request
 	// never receives it.
 	AllowedRequests map[string]bool `koanf:"allowed_requests"`
+}
+
+// runtime converts the adapter shape to the runtime shape. It is the
+// capability of the gateway adapter, and it is read apart from the
+// capabilities of the upstream models: a route that translates a request
+// does not make the upstream support it.
+func (g Gateway) runtime() settings.GatewayCapabilities {
+	return settings.GatewayCapabilities{AllowedRequests: g.AllowedRequests}
 }
 
 // IsEnabled reports whether the provider is enabled. Absent means enabled.
@@ -295,6 +323,7 @@ func Default() Config {
 			RequestTimeout: 15 * time.Second,
 			StaleAfter:     24 * time.Hour,
 			Attempts:       3,
+			MissingGrace:   24 * time.Hour,
 		},
 		Routing: Routing{
 			// Manual is the safe default: the controller makes no automatic

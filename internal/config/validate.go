@@ -68,6 +68,17 @@ func validateProviderMetadata(c Config) []error {
 		if !p.Discovery.Enabled && (p.Discovery.Path != "" || p.Discovery.Auth != "") {
 			errs = append(errs, fmt.Errorf("providers.%s.discovery describes a listing but discovery is disabled", name))
 		}
+		// The declared capabilities are descriptive metadata: they describe
+		// what the provider documents, and not what the operator configured.
+		// A capability that contradicts the configuration of the operator is
+		// refused, and a capability that only describes what the provider
+		// could do is not: a provider may document a model listing the
+		// operator never asks for, and a provider may document a quota API
+		// the operator never reads. The enablement of the operator is his own
+		// decision and it is never derived from a capability.
+		if p.DeclaredModelDiscovery() == CapabilityUnsupported && p.Discovery.Enabled {
+			errs = append(errs, fmt.Errorf("providers.%s.capabilities.model_discovery is unsupported but discovery is enabled: the provider documents no model listing", name))
+		}
 	}
 	return errs
 }
@@ -214,6 +225,9 @@ func formatValidationError(fe validator.FieldError) error {
 		}
 		if strings.Contains(path, ".capabilities.") {
 			return fmt.Errorf("%s must be %q, %q or absent, got %q", path, CapabilitySupported, CapabilityUnsupported, fe.Value())
+		}
+		if strings.Contains(path, ".entitlement.") {
+			return fmt.Errorf("%s must be %q, %q or %q, got %q", path, "unknown", "granted", "denied", fe.Value())
 		}
 		return fmt.Errorf("%s must be one of [%s], got %v", path, fe.Param(), fe.Value())
 	case "http_url":

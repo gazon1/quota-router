@@ -304,6 +304,74 @@ type ProviderStatus struct {
 	Missing []string `json:"missing,omitempty"`
 	// Stale reports that the listing is older than the freshness bound.
 	Stale bool `json:"stale,omitempty"`
+	// Observed is the observed catalogue of the provider: one entry per
+	// model the provider was seen to list, with the operator's policy and
+	// the entitlement of the account beside the observation.
+	//
+	// It is a report, never an input of the routing: the routing asks the
+	// Controller, and the Controller asks the operator's catalogue and the
+	// quota, not this list.
+	Observed []ObservedModel `json:"observed,omitempty"`
+}
+
+// ObservedModel is one model of the observed catalogue of a provider.
+//
+// The four things it carries are four different things and are kept apart:
+// the observation (what the provider reported and when), the operator's
+// policy (whether the operator enabled the model), the entitlement of the
+// account (whether the account may use the model) and the eligibility of the
+// catalogue that is derived from them. A refresh writes the observation and
+// nothing else.
+type ObservedModel struct {
+	// ModelID is the upstream model id the provider reported.
+	ModelID string `json:"model_id"`
+	// FirstSeenAt is when the provider was first seen to list the model.
+	FirstSeenAt time.Time `json:"first_seen_at"`
+	// LastSeenAt is when the provider was last seen to list the model.
+	LastSeenAt time.Time `json:"last_seen_at"`
+	// Absent reports that the provider no longer lists the model. The
+	// record stays in the observed catalogue until the grace of the absence
+	// passes, so one listing that lost a model does not delete its history.
+	Absent bool `json:"absent,omitempty"`
+	// AbsentSince is when the provider stopped listing the model.
+	AbsentSince *time.Time `json:"absent_since,omitempty"`
+	// Stale reports that the observation of the model is older than the
+	// freshness bound. A stale observation is not a fresh one: it says
+	// nothing about the entitlement or the quota of the model.
+	Stale bool `json:"stale,omitempty"`
+	// Entitlement is the permission of the account of the provider for the
+	// model. It is unknown unless it was established independently: a model
+	// listing establishes that a model was seen, not that the account may
+	// use it.
+	Entitlement settings.Entitlement `json:"entitlement"`
+	// OperatorEnabled reports whether the operator's catalogue enables the
+	// model. The discovery never writes it: a refresh cannot enable or
+	// disable a model.
+	OperatorEnabled bool `json:"operator_enabled"`
+	// CatalogueEligible reports whether the model passes the checks the
+	// catalogue itself can make: the operator enabled it, the permission of
+	// the account is explicitly granted, the provider still lists it and the
+	// observation is fresh.
+	//
+	// It is the eligibility of the catalogue and nothing else. It is not the
+	// routing eligibility: the quota, the admission, the capability and the
+	// availability of the model are checked by the controller immediately
+	// before the dispatch, and only there. The name says so, because a field
+	// called "eligible" would be read as the answer of the routing (issue
+	// #232).
+	//
+	// The check is stricter than the gate of the routing on purpose. The gate
+	// refuses an explicitly denied entitlement and leaves the other models to
+	// the checks of the controller, while the report asks for a positive
+	// confirmation, so that an unknown permission is never presented as a
+	// confirmed eligibility. It is never read from a discovery payload
+	// either.
+	CatalogueEligible bool `json:"catalogue_eligible"`
+	// Reason names why the model is not eligible in the catalogue: the
+	// operator disabled it, the operator's catalogue does not name it, the
+	// provider no longer lists it, the observation is stale, the permission
+	// of the account is unknown, or the permission of the account is denied.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Snapshot is the published state of the discovery of every provider. It is
@@ -323,7 +391,10 @@ type Service struct {
 	interval   time.Duration
 	attempts   int
 	staleAfter time.Duration
-	targets    []Target
+	// missingGrace is how long a model the provider no longer lists stays
+	// in the observed catalogue.
+	missingGrace time.Duration
+	targets      []Target
 
 	// published is the snapshot the readers see. It is swapped as a whole.
 	published atomic.Pointer[Snapshot]
@@ -341,6 +412,9 @@ type Options struct {
 	Attempts int
 	// StaleAfter is how long a listing stays fresh.
 	StaleAfter time.Duration
+	// MissingGrace is how long a model the provider no longer lists stays
+	// in the observed catalogue. Zero removes it at the next refresh.
+	MissingGrace time.Duration
 }
 
 // NewService builds the service. The catalogue is the operator's: discovery
@@ -362,15 +436,16 @@ func NewService(store Store, log *slog.Logger, catalogue settings.Catalogue, opt
 		staleAfter = 24 * time.Hour
 	}
 	s := &Service{
-		store:      store,
-		log:        log,
-		catalogue:  catalogue,
-		interval:   interval,
-		attempts:   attempts,
-		staleAfter: staleAfter,
-		targets:    targets,
-		now:        func() time.Time { return time.Now().UTC() },
-		wait:       sleep,
+		store:        store,
+		log:          log,
+		catalogue:    catalogue,
+		interval:     interval,
+		attempts:     attempts,
+		staleAfter:   staleAfter,
+		missingGrace: opts.MissingGrace,
+		targets:      targets,
+		now:          func() time.Time { return time.Now().UTC() },
+		wait:         sleep,
 	}
 	s.published.Store(&Snapshot{})
 	return s
@@ -416,29 +491,98 @@ func (s *Service) Restore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for provider, state := range states {
-		models := make([]string, 0, len(entries[provider]))
-		for _, entry := range entries[provider] {
-			models = append(models, entry.ModelID)
+	for provider := range states {
+		status, ok, err := s.statusFromStore(provider, states, entries)
+		if err != nil {
+			return err
 		}
-		status := ProviderStatus{
-			Provider:      provider,
-			State:         state.State,
-			Error:         state.Error,
-			LastAttemptAt: &state.LastAttemptAt,
-			LastSuccessAt: state.LastSuccessAt,
-			Models:        models,
+		if !ok {
+			continue
 		}
-		if status.State == "" {
-			status.State = StateUnknown
-		}
-		if status.LastSuccessAt != nil && s.now().Sub(*status.LastSuccessAt) > s.staleAfter {
-			status.Stale = true
-		}
-		s.reconcile(&status)
 		s.publish(status)
 	}
 	return nil
+}
+
+// persistedStatus builds the status of one provider from what is on the disk.
+//
+// The status is the view of the persisted observation: the listing of the
+// last good refresh, the state of the provider, the absence of a model and
+// the moment of every sighting. It is the view a restart would publish, and
+// it is the only view that may be published for a refresh the store did not
+// apply.
+func (s *Service) persistedStatus(ctx context.Context, provider string) (ProviderStatus, bool, error) {
+	states, err := s.store.DiscoveryStates(ctx)
+	if err != nil {
+		return ProviderStatus{}, false, err
+	}
+	entries, err := s.store.DiscoveryEntries(ctx)
+	if err != nil {
+		return ProviderStatus{}, false, err
+	}
+	return s.statusFromStore(provider, states, entries)
+}
+
+// statusFromStore builds the status of one provider from the states and the
+// entries of the store.
+func (s *Service) statusFromStore(provider string, states map[string]store.DiscoveryState, entries map[string][]store.DiscoveryEntry) (ProviderStatus, bool, error) {
+	state, ok := states[provider]
+	if !ok {
+		return ProviderStatus{}, false, nil
+	}
+	models := make([]string, 0, len(entries[provider]))
+	for _, entry := range entries[provider] {
+		// A model the provider no longer lists is not part of the last
+		// listing of the provider: it stays in the observed catalogue
+		// with the moment it disappeared, and a restart must not turn
+		// it back into a model of the provider. The listing of the last
+		// good refresh is what the provider actually said, and an
+		// absent model is not in it.
+		if entry.AbsentSince != nil {
+			continue
+		}
+		models = append(models, entry.ModelID)
+	}
+	status := ProviderStatus{
+		Provider:      provider,
+		State:         state.State,
+		Error:         state.Error,
+		LastAttemptAt: &state.LastAttemptAt,
+		LastSuccessAt: state.LastSuccessAt,
+		Models:        models,
+	}
+	if status.State == "" {
+		status.State = StateUnknown
+	}
+	if status.LastSuccessAt != nil && s.now().Sub(*status.LastSuccessAt) > s.staleAfter {
+		status.Stale = true
+	}
+	s.reconcile(&status)
+	observed, err := s.observed(provider)
+	if err != nil {
+		return ProviderStatus{}, false, err
+	}
+	status.Observed = observed
+	return status, true, nil
+}
+
+// publishPersisted publishes the status of one provider as it is on the disk.
+//
+// It is the answer to a refresh the store did not apply: the snapshot is
+// rebuilt from the persisted observation, so the two views of the catalogue
+// describe one state. A store that cannot be read leaves the published
+// snapshot as it is: the newer refresh that overtook this one has published
+// its own result already.
+func (s *Service) publishPersisted(ctx context.Context, provider string) {
+	status, ok, err := s.persistedStatus(ctx, provider)
+	if err != nil {
+		s.log.Error("read the persisted model catalogue", "provider", provider, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	s.publish(status)
 }
 
 // loop refreshes one provider forever: one refresh, then the interval. The
@@ -461,7 +605,13 @@ func (s *Service) loop(ctx context.Context, target Target) {
 // good listing stays in place either way.
 func (s *Service) Refresh(ctx context.Context, target Target) error {
 	var err error
+	// The moment of the observation. It is taken before the listing is
+	// asked for, because it is the moment the observation describes: two
+	// refreshes of one provider are ordered by it, and the older one may
+	// not write over the newer one, however late it is answered.
+	var observedAt time.Time
 	for attempt := 1; attempt <= s.attempts; attempt++ {
+		observedAt = s.now()
 		var models []string
 		models, err = target.Fetcher.Fetch(ctx)
 		if err == nil {
@@ -474,7 +624,7 @@ func (s *Service) Refresh(ctx context.Context, target Target) error {
 			}
 			// The listing is published only after it is persisted: a listing
 			// that a restart would lose is not a result.
-			return s.commit(ctx, target, models)
+			return s.commit(ctx, target, models, observedAt)
 		}
 		if !retryable(err) {
 			break
@@ -489,7 +639,7 @@ func (s *Service) Refresh(ctx context.Context, target Target) error {
 		// written, so a cancelled refresh leaves no trace of itself.
 		return ctx.Err()
 	}
-	s.fail(ctx, target, err)
+	s.fail(ctx, target, err, observedAt)
 	return err
 }
 
@@ -534,13 +684,13 @@ func backoff(attempt int) time.Duration {
 // state, and a listing that is persisted but not published would leave the
 // readers with the previous listing until the next refresh, six hours away
 // by default.
-func (s *Service) commit(ctx context.Context, target Target, models []string) error {
+func (s *Service) commit(ctx context.Context, target Target, models []string, observedAt time.Time) error {
 	if ctx.Err() != nil {
 		// The refresh was cut short before it wrote anything: there is
 		// nothing to persist and nothing to publish.
 		return ctx.Err()
 	}
-	now := s.now()
+	now := observedAt
 	status := s.status(target.Provider)
 	status.State = StateOK
 	status.Error = ""
@@ -561,6 +711,7 @@ func (s *Service) commit(ctx context.Context, target Target, models []string) er
 				State:         StateOK,
 			},
 			Established: true,
+			Grace:       s.missingGrace,
 		}
 		for _, model := range models {
 			refresh.Entries = append(refresh.Entries, store.DiscoveryEntry{
@@ -571,6 +722,17 @@ func (s *Service) commit(ctx context.Context, target Target, models []string) er
 			})
 		}
 		if err := s.store.SaveDiscovery(ctx, refresh); err != nil {
+			if errors.Is(err, store.ErrRefreshSuperseded) {
+				// A newer refresh of this provider is already on the
+				// disk, and this one was not written. It describes the
+				// provider no more, so it is not published: the published
+				// snapshot is rebuilt from what is on the disk, so the
+				// database and the snapshot describe one state.
+				s.publishPersisted(ctx, target.Provider)
+				s.log.Info("the model discovery of the provider was overtaken by a newer refresh",
+					"provider", target.Provider)
+				return nil
+			}
 			s.log.Error("persist the model discovery", "provider", target.Provider, "error", err)
 			if cancelled(ctx, err) {
 				// The write was cut short by the shutdown. The refresh did not
@@ -592,6 +754,16 @@ func (s *Service) commit(ctx context.Context, target Target, models []string) er
 			s.publish(failed)
 			return fmt.Errorf("persist the model discovery of %s: %w", target.Provider, err)
 		}
+		// The observed catalogue is read back from the store, so it is the
+		// same view a restart would publish: the moment of the first
+		// sighting, the absence of a model and its grace are facts of the
+		// persisted observation and not of this process.
+		observed, err := s.observed(target.Provider)
+		if err != nil {
+			s.log.Error("read the observed model catalogue", "provider", target.Provider, "error", err)
+		} else {
+			status.Observed = observed
+		}
 	}
 	// The listing is on the disk, so it is published. The shutdown may have
 	// begun in the meantime, but the write is done: a listing that was
@@ -603,17 +775,111 @@ func (s *Service) commit(ctx context.Context, target Target, models []string) er
 	return nil
 }
 
+// observed builds the observed catalogue of a provider from the persisted
+// observations, the operator's catalogue and the entitlement of the account.
+//
+// The three sources are read apart: the observations say what the provider
+// reported, the operator's catalogue says what the operator decided, and the
+// entitlement says what the account may use. The eligibility of the
+// catalogue is derived from them, and an unknown entitlement never grants
+// anything.
+func (s *Service) observed(provider string) ([]ObservedModel, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	entries, err := s.store.DiscoveryEntries(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	out := make([]ObservedModel, 0, len(entries[provider]))
+	for _, entry := range entries[provider] {
+		model := ObservedModel{
+			ModelID:     entry.ModelID,
+			FirstSeenAt: entry.FirstSeenAt,
+			LastSeenAt:  entry.LastSeenAt,
+			AbsentSince: entry.AbsentSince,
+			Absent:      entry.AbsentSince != nil,
+		}
+		if now.Sub(entry.LastSeenAt) > s.staleAfter {
+			model.Stale = true
+		}
+		// The entitlement is read from the one place that knows it: the
+		// verdict of the catalogue carries the state of the entitlement and
+		// whether the operator declared it at all.
+		verdict := s.catalogue.EntitlementVerdict(provider, entry.ModelID)
+		model.Entitlement = verdict.State
+		model.OperatorEnabled, model.Reason = s.operatorPolicy(provider, entry.ModelID)
+		// The eligibility of the catalogue needs an explicitly granted
+		// entitlement: an unknown permission is the honest state of a fact
+		// nobody established, and it is never a positive confirmation. The
+		// report is therefore stricter than the gate of the routing, which
+		// refuses an explicitly denied entitlement and leaves the rest to the
+		// checks of the controller: the report must not present an unknown
+		// permission as a confirmed eligibility (issue #232).
+		//
+		// A model the provider no longer lists and a model whose observation
+		// is stale are not eligible either: the catalogue says nothing about
+		// them now, and the routing eligibility of such a model is a question
+		// for the controller.
+		model.CatalogueEligible = model.OperatorEnabled && verdict.Authorizes() && !model.Absent && !model.Stale
+		if !model.CatalogueEligible && model.Reason == "" {
+			switch {
+			case model.Absent:
+				model.Reason = "the provider no longer lists the model"
+			case model.Stale:
+				model.Reason = "the observation of the model is stale"
+			case model.Entitlement.Denies():
+				model.Reason = "the entitlement of the account is denied"
+			default:
+				model.Reason = "the entitlement of the account is unknown"
+			}
+		}
+		out = append(out, model)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModelID < out[j].ModelID })
+	return out, nil
+}
+
+// operatorPolicy reports whether the operator's catalogue enables the model
+// of the provider, and why it does not when it does not.
+//
+// The catalogue is the operator's own configuration and the discovery never
+// writes it: a refresh cannot enable a model, and a model that disappears
+// from a listing does not remove the operator's entry.
+func (s *Service) operatorPolicy(provider, modelID string) (bool, string) {
+	found := false
+	for _, alias := range settings.SortedAliases(s.catalogue.ModelAliases) {
+		model := s.catalogue.ModelAliases[alias]
+		if model.Provider() != provider {
+			continue
+		}
+		identity := model.Identity()
+		if identity.Model != modelID {
+			continue
+		}
+		found = true
+		if model.IsEnabled() {
+			return true, ""
+		}
+	}
+	if !found {
+		return false, "not in the operator's catalogue"
+	}
+	return false, "disabled by the operator"
+}
+
 // fail publishes the failure of a refresh. The last known good listing stays
 // in place and is marked stale, so a provider outage does not empty the
 // catalogue.
-func (s *Service) fail(ctx context.Context, target Target, cause error) {
+func (s *Service) fail(ctx context.Context, target Target, cause error, observedAt time.Time) {
 	if ctx.Err() != nil {
 		// The refresh was cut short by the shutdown: it is not a failure of
 		// the provider, so no failure state is written and nothing is
 		// published.
 		return
 	}
-	now := s.now()
+	now := observedAt
 	status := s.status(target.Provider)
 	status.State = StateDegraded
 	status.Error = reason(cause)
@@ -640,6 +906,14 @@ func (s *Service) fail(ctx context.Context, target Target, cause error) {
 			},
 		}
 		if err := s.store.SaveDiscovery(ctx, refresh); err != nil {
+			if errors.Is(err, store.ErrRefreshSuperseded) {
+				// A newer refresh of this provider is already on the
+				// disk. This failure is older than the state it would
+				// overwrite, so it is not written and not published: the
+				// published snapshot keeps the newer state.
+				s.publishPersisted(ctx, target.Provider)
+				return
+			}
 			s.log.Error("persist the model discovery", "provider", target.Provider, "error", err)
 			if cancelled(ctx, err) {
 				// The write was cut short by the shutdown: the failure is not

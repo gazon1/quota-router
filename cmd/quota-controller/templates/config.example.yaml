@@ -129,6 +129,26 @@ providers:
       enabled: true
       path: /v1/models
       auth: bearer
+    # What the provider itself documents. The two capabilities are
+    # independent: a model listing says nothing about a quota API, and a
+    # quota API says nothing about a model listing. They are descriptive
+    # metadata: they are not operator enablement, not entitlement, not
+    # quota and not routing authorization.
+    capabilities:
+      # MiniMax serves the documented model listing above.
+      model_discovery: supported
+      # The Token Plan quota is read from base_url.
+      quota_api: supported
+    # The permission of the account of the provider for a model, when the
+    # operator established it. The key is the upstream model id. A model
+    # nobody declared keeps the unknown entitlement, and an unknown
+    # entitlement grants nothing: it is not a permission. A model whose
+    # entitlement is declared as unknown is therefore not a routing
+    # candidate, while a model nobody declared keeps its place, as in the
+    # catalogues that predate the entitlement. The discovery never writes
+    # this block, and a model listing never establishes an entitlement.
+    entitlement:
+      MiniMax-M2.7: granted
     # The shape of the provider for a gateway that fronts it: the family it
     # speaks and the requests it may serve. A request that is not named is
     # refused before it reaches the provider.
@@ -168,6 +188,13 @@ providers:
       enabled: true
       path: /v1/models
       auth: bearer
+    # CommandCode serves the model listing above, but it documents no
+    # subscription quota API: its quota stays UNKNOWN and the deployment
+    # opts into the unknown quota explicitly. The declaration and the
+    # adapter that reads no quota agree.
+    capabilities:
+      model_discovery: supported
+      quota_api: unsupported
     # The measured configuration of CommandCode serves chat completions and
     # responses, but not the native responses stream: its stream corrupts the
     # tool echo of a real Codex CLI request, and the gateway uses its own
@@ -259,6 +286,12 @@ model_discovery:
   stale_after: 24h
   # How many attempts one refresh gets, the first one included.
   attempts: 3
+  # How long a model the provider no longer lists stays in the observed
+  # catalogue. The model is marked absent at once and leaves the observed
+  # catalogue when the grace passes, so one listing that lost a model does
+  # not delete its history. The operator's own entry of the model is never
+  # touched by the discovery.
+  missing_grace: 24h
 
 routing:
   # The routing mode is one setting, not a set of booleans (#29):

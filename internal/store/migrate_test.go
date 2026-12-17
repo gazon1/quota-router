@@ -46,7 +46,9 @@ func TestBrokenMigrationRollsBack(t *testing.T) {
 	apply(t, mig, "0016_routing_decision_admission_claim.sql", readMigration(t, "0016_routing_decision_admission_claim.sql"))
 	apply(t, mig, "0017_usage_admission_attempt.sql", readMigration(t, "0017_usage_admission_attempt.sql"))
 	apply(t, mig, "0018_usage_admission_attempt_unique.sql", readMigration(t, "0018_usage_admission_attempt_unique.sql"))
-	apply(t, mig, "0020_broken.sql", `
+	apply(t, mig, "0019_model_discovery.sql", readMigration(t, "0019_model_discovery.sql"))
+	apply(t, mig, "0020_model_discovery_absence.sql", readMigration(t, "0020_model_discovery_absence.sql"))
+	apply(t, mig, "0021_broken.sql", `
 -- +goose Up
 CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
 INSERT INTO no_such_table (id) VALUES (1);
@@ -65,14 +67,14 @@ DROP TABLE half_applied;
 	err = s.db.QueryRow("SELECT name FROM sqlite_master WHERE name='half_applied'").Scan(&name)
 	assert.Error(t, err, "half_applied survived: the failed migration was not rolled back")
 	var applied int
-	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 20 AND is_applied = 1").Scan(&applied),
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM goose_db_version WHERE version_id = 21 AND is_applied = 1").Scan(&applied),
 		"count versions")
 	assert.Equal(t, 0, applied, "the failed version is recorded as applied")
 	// The versions that already committed must still be intact and usable:
 	// startup can report where it stopped.
 	v, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(19), v, "version after a failed migration")
+	assert.Equal(t, int64(20), v, "version after a failed migration")
 }
 
 // Upgrading from a pre-cycle-id schema must keep the observations a controller
@@ -276,16 +278,17 @@ func TestMigration0013RollsBackAndKeepsTheDecisions(t *testing.T) {
 		ts(now))
 	require.NoError(t, err, "insert the decision record")
 
-	// The newest migrations are rolled back first: the consumption table of the
-	// durable single-use record and the budget admissions above it. The
-	// decision history is not touched by them.
+	// The newest migrations are rolled back first: the absence column of the
+	// observed catalogue, then the consumption table of the durable
+	// single-use record and the budget admissions above it. The decision
+	// history is not touched by them.
 	last, err := provider.Down(ctx)
 	require.NoError(t, err, "roll back the last migration")
-	assert.EqualValues(t, 19, last.Source.Version, "the rollback did not undo migration 19")
+	assert.EqualValues(t, 20, last.Source.Version, "the rollback did not undo migration 20")
 
 	last, err = provider.Down(ctx)
 	require.NoError(t, err, "roll back the last migration")
-	assert.EqualValues(t, 18, last.Source.Version, "the rollback did not undo migration 18")
+	assert.EqualValues(t, 19, last.Source.Version, "the rollback did not undo migration 19")
 
 	// The rollback drops the deployment column and nothing else. It rolls back
 	// to the version before migration 13, so the migrations above it stay
@@ -410,7 +413,7 @@ func TestMigration0019RollsBackAndReapplies(t *testing.T) {
 	require.NoError(t, s.Migrate(ctx), "migrate an already migrated database")
 	version, err := s.Version(ctx)
 	require.NoError(t, err, "Version")
-	assert.Equal(t, int64(19), version)
+	assert.Equal(t, int64(20), version)
 
 	// The data of the tables the migration does not touch survives the
 	// rollback and the upgrade.
@@ -444,6 +447,64 @@ func TestMigration0019RollsBackAndReapplies(t *testing.T) {
 	}
 	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM quota_snapshots").Scan(&snapshots), "count the snapshots")
 	assert.Equal(t, 1, snapshots, "the data of the other tables must survive the upgrade")
+}
+
+// TestMigration0020RollsBackAndReapplies asserts the rollback path of the
+// grace of a disappeared model: the column goes away with the migration and
+// comes back empty, and the observations of the catalogue survive both
+// steps. The migration touches no history of the discovery.
+func TestMigration0020RollsBackAndReapplies(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openMigrated(t)
+	provider := migrationProvider(t, s)
+
+	version, err := s.Version(ctx)
+	require.NoError(t, err, "Version")
+	require.Equal(t, int64(20), version, "the migration of the absence is applied")
+
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	_, err = s.db.ExecContext(ctx,
+		"INSERT INTO model_discovery_entry (provider, model_id, first_seen_at, last_seen_at) "+
+			"VALUES ('minimax', 'mm-fast', ?, ?)", ts(at), ts(at))
+	require.NoError(t, err, "insert an observation")
+
+	columns := func(table string) []string {
+		rows, err := s.db.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+		require.NoError(t, err, "read the columns")
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name), "read a column")
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err(), "the columns")
+		return names
+	}
+	require.Contains(t, columns("model_discovery_entry"), "absent_since",
+		"the migration did not add the column of the absence")
+
+	_, err = provider.DownTo(ctx, 19)
+	require.NoError(t, err, "roll back the migration of the absence")
+	assert.NotContains(t, columns("model_discovery_entry"), "absent_since",
+		"the column of the absence survives the rollback")
+	var entries int
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM model_discovery_entry").Scan(&entries),
+		"count the observations")
+	assert.Equal(t, 1, entries, "the observations must survive the rollback")
+
+	_, err = provider.Up(ctx)
+	require.NoError(t, err, "apply the migration again")
+	require.Contains(t, columns("model_discovery_entry"), "absent_since",
+		"the column of the absence did not come back")
+	require.NoError(t, s.db.QueryRow("SELECT COUNT(*) FROM model_discovery_entry").Scan(&entries),
+		"count the observations")
+	assert.Equal(t, 1, entries, "the observations must survive the upgrade")
+	var absent sql.NullString
+	require.NoError(t, s.db.QueryRow(
+		"SELECT absent_since FROM model_discovery_entry WHERE provider='minimax' AND model_id='mm-fast'").Scan(&absent),
+		"read the absence")
+	assert.False(t, absent.Valid, "a model the provider still lists carries no absence")
 }
 
 func apply(t *testing.T, dir, name, body string) {

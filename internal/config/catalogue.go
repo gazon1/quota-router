@@ -17,17 +17,32 @@ import (
 func (c Config) Catalogue() settings.Catalogue {
 	models := make(map[string]settings.Model, len(c.LiteLLM.ModelAliases))
 	providers := make(map[string]bool, len(c.Providers))
+	providerCapabilities := make(map[string]settings.ProviderCapabilities, len(c.Providers))
+	gateway := make(map[string]settings.GatewayCapabilities, len(c.Providers))
+	entitlements := make(map[string]map[string]settings.Entitlement, len(c.Providers))
 	for id, p := range c.Providers {
 		providers[id] = p.IsEnabled()
+		providerCapabilities[id] = p.Capabilities.runtime()
+		gateway[id] = p.Gateway.runtime()
+		if len(p.Entitlement) > 0 {
+			granted := make(map[string]settings.Entitlement, len(p.Entitlement))
+			for model, entitlement := range p.Entitlement {
+				granted[model] = entitlement.runtime()
+			}
+			entitlements[id] = granted
+		}
 	}
 	for alias, m := range c.LiteLLM.ModelAliases {
 		models[alias] = m.runtime()
 	}
 	return settings.Catalogue{
-		ModelAliases: models,
-		Routing:      c.Routing.runtime(),
-		Performance:  c.Performance.runtime(),
-		Providers:    providers,
+		ModelAliases:         models,
+		Routing:              c.Routing.runtime(),
+		Performance:          c.Performance.runtime(),
+		Providers:            providers,
+		ProviderCapabilities: providerCapabilities,
+		Gateway:              gateway,
+		Entitlements:         entitlements,
 	}
 }
 

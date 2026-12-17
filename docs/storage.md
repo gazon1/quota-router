@@ -328,6 +328,11 @@ could serve.
 
 A backup is one self-contained file with no `-wal`/`-shm` dependency.
 
+This section is the database alone. The deployment has a second store — the
+usage spool of the gateway — and the backup of the whole deployment, with the
+manifest and the procedure, is in
+[deployment-backup-restore.md](./deployment-backup-restore.md).
+
 **Recommended, and verified on this deployment:** stop the controller, then copy
 the file. A clean shutdown checkpoints the WAL, so the database is complete on
 its own — measured: `integrity_check` returns `ok` and the copy holds every row.

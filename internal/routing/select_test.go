@@ -1139,3 +1139,142 @@ func TestSelectNeverReturnsADecisionWithBothResults(t *testing.T) {
 		assert.False(t, d.ContradictsResult(), "%s: the decision carries both results", name)
 	}
 }
+
+func TestSelectEntitlementHardFilter(t *testing.T) {
+	base := func(ent map[string]map[string]settings.Entitlement) settings.Catalogue {
+		cfg := testConfig()
+		return settings.Catalogue{ModelAliases: cfg.ModelAliases, Routing: cfg.Routing, Entitlements: ent}
+	}
+	state := SelectState{Now: selNow, Quota: availableQuota(selNow, "commandcode", "minimax"), Health: healthyProviders(selNow, "commandcode", "minimax"), QuotaMaxAge: time.Hour}
+
+	// granted stays available
+	cfg := base(map[string]map[string]settings.Entitlement{"minimax": {"MiniMax-M2.7": settings.EntitlementGranted}})
+	sel := Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	d := sel.Select(baseRequest(), state)
+	assert.NotEmpty(t, d.SelectedAlias)
+	grantedFound := false
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			grantedFound = true
+			assert.True(t, c.Eligible)
+		}
+	}
+	assert.True(t, grantedFound)
+
+	// denied excluded with entitlement_denied
+	cfg = base(map[string]map[string]settings.Entitlement{"minimax": {"MiniMax-M2.7": settings.EntitlementDenied}})
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	d = sel.Select(baseRequest(), state)
+	found := false
+	for _, r := range d.Rejected {
+		if r.Alias == "mm-general" && r.Stage == "entitlement" {
+			found = true
+			assert.Equal(t, ReasonEntitlementDenied, r.Code)
+		}
+	}
+	assert.True(t, found)
+	// stage snapshot excludes the candidate
+	stageFound := false
+	for _, st := range d.Stages {
+		if st.Stage == "entitlement" {
+			stageFound = true
+			elimFound := false
+			for _, e := range st.Eliminated {
+				if e.Alias == "mm-general" {
+					elimFound = true
+				}
+			}
+			assert.True(t, elimFound)
+		}
+	}
+	assert.True(t, stageFound)
+	deniedFound := false
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			deniedFound = true
+			assert.False(t, c.Eligible)
+			assert.Equal(t, "entitlement", c.EliminatedStage)
+			assert.Equal(t, ReasonEntitlementDenied, c.ReasonCode)
+		}
+	}
+	assert.True(t, deniedFound)
+
+	// unknown excluded with entitlement_unknown
+	cfg = base(map[string]map[string]settings.Entitlement{"minimax": {"MiniMax-M2.7": settings.EntitlementUnknown}})
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	d = sel.Select(baseRequest(), state)
+	found = false
+	for _, r := range d.Rejected {
+		if r.Alias == "mm-general" && r.Stage == "entitlement" {
+			found = true
+			assert.Equal(t, ReasonEntitlementUnknown, r.Code)
+		}
+	}
+	assert.True(t, found)
+	// stage snapshot excludes the candidate with unknown reason
+	stageFoundUnknown := false
+	for _, st := range d.Stages {
+		if st.Stage == "entitlement" {
+			stageFoundUnknown = true
+			elimFound := false
+			for _, e := range st.Eliminated {
+				if e.Alias == "mm-general" {
+					elimFound = true
+				}
+			}
+			assert.True(t, elimFound)
+		}
+	}
+	assert.True(t, stageFoundUnknown)
+	unknownFound := false
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			unknownFound = true
+			assert.False(t, c.Eligible)
+			assert.Equal(t, "entitlement", c.EliminatedStage)
+			assert.Equal(t, ReasonEntitlementUnknown, c.ReasonCode)
+		}
+	}
+	assert.True(t, unknownFound)
+
+	// missing declaration keeps behaviour
+	cfg = base(nil)
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	d = sel.Select(baseRequest(), state)
+	mmFound := false
+	for _, r := range d.Rejected {
+		if r.Alias == "mm-general" && r.Stage == "entitlement" {
+			mmFound = true
+		}
+	}
+	assert.False(t, mmFound)
+	missingFound := false
+	for _, c := range d.Candidates {
+		if c.Alias == "mm-general" {
+			missingFound = true
+			assert.True(t, c.Eligible)
+		}
+	}
+	assert.True(t, missingFound)
+
+	// all denied -> no route
+	cfg = base(map[string]map[string]settings.Entitlement{
+		"commandcode": {"glyph:free": settings.EntitlementDenied, "fast:free": settings.EntitlementDenied},
+		"minimax":     {"MiniMax-M2.7": settings.EntitlementDenied},
+	})
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	d = sel.Select(baseRequest(), state)
+	assert.Empty(t, d.SelectedAlias)
+	assert.Equal(t, ReasonNoEligibleCandidate, d.NoRouteReasonCode)
+
+	// manual override cannot bypass entitlement
+	cfg = base(map[string]map[string]settings.Entitlement{"minimax": {"MiniMax-M2.7": settings.EntitlementDenied}})
+	sel = Selector{Mode: settings.RoutingModeActive, Catalogue: cfg}
+	req := baseRequest()
+	req.Override = &ManualOverride{ModelAlias: "mm-general"}
+	d = sel.Select(req, state)
+	assert.False(t, d.OverrideApplied)
+	assert.True(t, d.OverrideRejected)
+	assert.Equal(t, ReasonEntitlementDenied, d.OverrideReasonCode)
+	assert.Equal(t, "", d.SelectedAlias)
+}

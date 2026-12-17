@@ -122,12 +122,15 @@ func defaultConfigPathHint() string {
 // helpText lists the subcommands. The daemon takes no flags — every setting comes
 // from the file and the environment — so this stays short.
 func helpText() string {
-	return "usage: quota-controller [init-config|setup|performance|backup|verify-backup]\n\n" +
+	return "usage: quota-controller [init-config|setup|performance|backup|verify-backup|backup-deployment|verify-deployment-backup|restore-deployment]\n\n" +
 		"Run with no subcommand to serve; configuration comes from " + defaultConfigPathHint() +
 		" and the environment.\n\n" +
 		"  init-config [path]   write a starter configuration and print where it went\n" +
 		"  setup [flags]        prepare a deployment: secrets, credentials and the gateway configuration\n" +
 		"  performance [flags]  read-only report over the stored request/outcome events\n" +
 		"  backup [flags] <target>        write a consistent snapshot of the database and verify it\n" +
-		"  verify-backup <file>           check a backup file's integrity and schema version\n"
+		"  verify-backup <file>           check a backup file's integrity and schema version\n" +
+		"  backup-deployment [flags]      write the archive of the database and the usage spool\n" +
+		"  verify-deployment-backup <a>   check the archive of the deployment\n" +
+		"  restore-deployment [flags]     write the archive of the deployment into a new directory\n"
 }

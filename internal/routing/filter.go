@@ -21,6 +21,38 @@ func filterCapabilities(cs []candidate, req RouteRequest) ([]candidate, []Reject
 	return cs, elim
 }
 
+// filterEntitlement applies the account entitlement as a hard constraint. An
+// entitlement the operator declared authorizes only when it is granted; an
+// entitlement nobody declared keeps the behaviour of configurations that
+// predate the entitlement.
+func filterEntitlement(cs []candidate, cfg settings.Catalogue) ([]candidate, []RejectedCandidate) {
+	var elim []RejectedCandidate
+	for _, c := range cs {
+		id := c.Model.Identity()
+		if id.Model == "" {
+			continue
+		}
+		v := cfg.EntitlementVerdict(id.Provider, id.Model)
+		if v.Allows() {
+			continue
+		}
+		code := ReasonEntitlementDenied
+		reason := "entitlement denied"
+		if v.Declared && v.State == settings.EntitlementUnknown {
+			code = ReasonEntitlementUnknown
+			reason = "entitlement unknown"
+		}
+		elim = append(elim, RejectedCandidate{
+			Alias:    c.Alias,
+			Provider: c.Provider,
+			Stage:    "entitlement",
+			Code:     code,
+			Reason:   reason,
+		})
+	}
+	return cs, elim
+}
+
 func requirementsFromRequest(req RouteRequest) settings.Requirements {
 	r := settings.Requirements{}
 	if req.Capabilities != nil {

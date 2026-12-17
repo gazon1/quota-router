@@ -23,13 +23,17 @@ model_discovery:
   stale_after: 24h
   # How many attempts one refresh gets, the first one included.
   attempts: 3
+  # How long a model the provider no longer lists stays in the observed
+  # catalogue.
+  missing_grace: 24h
 ```
 
 Every value has an environment name:
 `QUOTA_ROUTER_MODEL_DISCOVERY__INTERVAL`,
 `QUOTA_ROUTER_MODEL_DISCOVERY__REQUEST_TIMEOUT`,
-`QUOTA_ROUTER_MODEL_DISCOVERY__STALE_AFTER` and
-`QUOTA_ROUTER_MODEL_DISCOVERY__ATTEMPTS`.
+`QUOTA_ROUTER_MODEL_DISCOVERY__STALE_AFTER`,
+`QUOTA_ROUTER_MODEL_DISCOVERY__ATTEMPTS` and
+`QUOTA_ROUTER_MODEL_DISCOVERY__MISSING_GRACE`.
 
 A provider opts in by declaring its listing:
 
@@ -49,6 +53,14 @@ documented listings sit at different paths. A provider without a
 `discovery` block is never asked for a list: it keeps its explicit local
 model entries. The built-in definitions are in
 [docs/provider-catalogue.md](./provider-catalogue.md).
+
+The opt-in of the operator and the capability of the provider are two
+different facts. A provider may document a model listing
+(`capabilities.model_discovery: supported`) that the operator never asks for,
+and the declaration never switches the discovery on: only the operator does.
+The other direction is a contradiction and it is refused at startup: a
+provider that documents no model listing (`unsupported`) and is asked for one
+anyway.
 
 Only a verified listing endpoint may be used. The listing of the built-in
 providers is the OpenAI-style answer (`{"object":"list","data":[{"id":…}]}`),
@@ -151,6 +163,84 @@ The discovery owns its goroutines: it runs beside the controller and waits
 for every provider loop to finish before the database is closed, so a write
 never lands on a closed database.
 
+## Four different things
+
+A model listing establishes one thing: that the provider was seen to list a
+model. Four other things are different from it, and the discovery keeps all
+four apart (issue #232):
+
+| Concept | Who owns it | Meaning |
+|---|---|---|
+| **Observed state** | the provider | the model was listed, when it was first and last seen, whether it is stale or absent |
+| **Operator policy** | the operator | the operator enabled the model, or overrode it |
+| **Entitlement** | the account | the account of the provider may (or may not) use the model |
+| **Routing eligibility** | the controller | the derived answer: may a request be routed to the model now |
+
+The rules that keep them apart:
+
+- A refresh writes the observed state and nothing else. It cannot enable or
+  disable a model, and it cannot write the operator's own entry.
+- A listing never establishes an entitlement. The entitlement of an account
+  is a fact about the account, and it comes from the operator's declaration
+  (below) or from another source that established it — never from a model
+  list.
+- The operator's policy survives a successful refresh, a failed refresh, the
+  disappearance of a model and a restart of the controller.
+- The eligibility of the catalogue is derived from the operator's policy, the
+  entitlement, the absence and the freshness of the observation. It is
+  reported as `catalogue_eligible`, and it is never read from a discovery
+  payload. The quota, the admission, the capability and the availability
+  checks stay mandatory immediately before the dispatch, and they are the
+  only answer to the routing eligibility.
+
+The entitlement is declared by the operator, per provider and upstream model
+id:
+
+```yaml
+providers:
+  minimax:
+    entitlement:
+      MiniMax-M2.7: granted
+      MiniMax-M2.1: denied
+```
+
+A model nobody declared keeps the **unknown** entitlement, and the unknown
+state is the honest one: an entitlement that could not be established grants
+nothing.
+
+The entitlement is one fact with three states, and every representation of
+the catalogue reads them the same way:
+
+| State | Meaning | Effect on the routing candidates |
+|---|---|---|
+| `granted` | the permission of the account was explicitly established | the model is a candidate |
+| `denied` | the prohibition of the account was explicitly established | the model is not a candidate |
+| `unknown` | the permission of the account was not established | the model is not a candidate: an unknown entitlement is not a permission |
+
+A fourth fact is the absence of a declaration, and it is not the same as a
+declared `unknown`: a model whose entitlement nobody declared is a model of a
+configuration that predates the entitlement, and it keeps its place in the
+routing. This is the migration contract of the entitlement: the absence of
+the new field must not take the models of an operator out of the routing.
+An operator who writes `unknown` explicitly has looked at the model and did
+not establish the permission of the account, and that is a statement, not
+the absence of one. The statement is not a permission either: a model whose
+entitlement nobody established is not a model the account may use, so an
+explicitly declared `unknown` keeps it out of the routing candidates, the
+same way a `denied` one does.
+
+So an unknown entitlement is never a positive authorization signal, and the
+discovery cannot turn one into one. The two mechanisms do not read the
+absence of a declaration the same way. Routing uses `Allows()`: an explicitly
+declared `denied` or `unknown` blocks the route, while a model with no
+declaration keeps its place for backward compatibility. Discovery uses
+`Authorizes()`: `catalogue_eligible` requires an explicitly granted
+entitlement, so neither a declared `unknown` nor a missing declaration counts
+as confirmed. The routing asks what the entitlement permits; the report asks
+what the entitlement confirms. The routing of a request is decided by the
+controller and by the checks it applies immediately before the dispatch, and
+never by either of the two reports.
+
 ## The stale and grace policy
 
 A listing older than `stale_after` is reported as stale. The catalogue
@@ -159,6 +249,29 @@ is reported as *missing* and stays in the catalogue, and the operator decides
 what to do with it. Nothing is deleted, and a model that vanishes from a
 listing never breaks an in-flight decision — the Controller never routed on
 the discovery in the first place.
+
+The *observed* catalogue is a different thing and has its own grace: a model
+the provider no longer lists is marked **absent** at once, with the moment it
+disappeared, and it leaves the observed catalogue when `missing_grace`
+passes. One listing that lost a model therefore does not delete its history,
+and the absence survives a restart of the controller, because it is a fact
+of the persisted observation and not of the process.
+
+```yaml
+model_discovery:
+  # How long a model the provider no longer lists stays in the observed
+  # catalogue. Zero removes it at the next refresh.
+  missing_grace: 24h
+```
+
+The grace is about the observation only. The operator's entry of the model is
+never touched by the discovery, whatever the grace is.
+
+An absent model and a stale observation are not eligible in the catalogue
+either: the catalogue says nothing about a model the provider no longer
+lists, and it says nothing fresh about a model it listed long ago. The
+controller still decides the routing on its own, with the checks it applies
+to every other model.
 
 ## The status
 
@@ -177,7 +290,18 @@ provider names the models an account may call.
       "models": ["stealth/glyph-cluster:free"],
       "confirmed": ["stealth/glyph-cluster:free"],
       "candidates": ["brand-new-model"],
-      "missing": []
+      "missing": [],
+      "observed": [
+        {
+          "model_id": "stealth/glyph-cluster:free",
+          "first_seen_at": "2026-01-01T09:00:00Z",
+          "last_seen_at": "2026-01-02T03:04:05Z",
+          "entitlement": "unknown",
+          "operator_enabled": true,
+          "catalogue_eligible": false,
+          "reason": "the entitlement of the account is unknown"
+        }
+      ]
     }
   ]
 }
@@ -191,10 +315,32 @@ provider names the models an account may call.
   are not routable: an operator has to put them in the catalogue first.
 - `missing` are the catalogue models the provider no longer lists. They stay
   in the catalogue.
+- `observed` is the observed catalogue of the provider: one entry per model
+  the provider was seen to list, with the moment of the first and the last
+  sighting, the absence and its grace, the entitlement of the account, the
+  operator's policy and the eligibility of the catalogue. It is a report: the
+  routing asks the controller, and the controller asks the operator's
+  catalogue and the quota — never this list.
+- `catalogue_eligible` is the eligibility of the catalogue and nothing else:
+  the operator enabled the model, the permission of the account is
+  explicitly granted, the provider still lists the model and the observation
+  is fresh. It is not the routing eligibility — the controller decides that,
+  with its quota, its admission and its capability checks, immediately
+  before the dispatch. The field is named after what it answers, because a
+  field called `eligible` would be read as the answer of the routing
+  (issue #232).
+- `reason` names why a model is not eligible in the catalogue: the operator
+  disabled it, the operator's catalogue does not name it, the provider no
+  longer lists it, the observation is stale, the permission of the account is
+  unknown, or the permission of the account is denied.
 
 ## What the discovery never does
 
 - It never makes a model routable. A candidate is a suggestion, not a route.
+- It never enables or disables a model, and it never writes the operator's
+  policy.
+- It never grants, revokes or infers an entitlement.
 - It never infers quota or a subscription from a listing.
 - It never asks a provider that declares no listing.
 - It never publishes a partial snapshot.
+- It never deletes the history of a model that disappeared from a listing.

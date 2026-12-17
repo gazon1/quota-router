@@ -39,6 +39,13 @@ const (
 	// recurring unavailable window.
 	ReasonModelUnavailableWindow ReasonCode = "model_unavailable_window"
 
+	// ReasonEntitlementDenied means the account's entitlement for the model was
+	// explicitly denied.
+	ReasonEntitlementDenied ReasonCode = "entitlement_denied"
+	// ReasonEntitlementUnknown means the account's entitlement for the model
+	// was not established.
+	ReasonEntitlementUnknown ReasonCode = "entitlement_unknown"
+
 	// ReasonHealthNotObserved means the provider carries no health observation.
 	ReasonHealthNotObserved ReasonCode = "health_not_observed"
 	// ReasonHealthStale means the health observation is older than the
@@ -118,6 +125,7 @@ func (c ReasonCode) Known() bool {
 	case ReasonSelectedByPreference, ReasonSelectedByOverride, ReasonSelectedByAffinity,
 		ReasonEligibleNotSelected, ReasonNotSelectedByOverride, ReasonNotSelectedByAffinity,
 		ReasonModelDisabled, ReasonProviderDisabled, ReasonCapabilityMismatch, ReasonModelUnavailableWindow,
+		ReasonEntitlementDenied, ReasonEntitlementUnknown,
 		ReasonHealthNotObserved, ReasonHealthStale, ReasonProviderUnavailable, ReasonHealthUnknown,
 		ReasonQuotaNotObserved, ReasonQuotaUnknown, ReasonQuotaExhausted, ReasonQuotaReserved,
 		ReasonQuotaIneligible, ReasonQuotaUnknownOptIn, ReasonProviderCooldown,

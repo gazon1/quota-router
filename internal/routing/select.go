@@ -14,7 +14,7 @@ import (
 
 // PolicyVersion identifies the selection policy. Decisions with identical
 // inputs, state, and policy version must produce identical output.
-const PolicyVersion = "routing.v2"
+const PolicyVersion = "routing.v3"
 
 // Decision is the result of one routing selection. It is machine-readable and
 // explains which stages eliminated candidates and what influenced the choice.
@@ -363,7 +363,11 @@ func (s Selector) selectRoute(req RouteRequest, state SelectState) Decision {
 	d.addEliminations(&candidates, configElim)
 	d.recordStage("configuration", candidates, configElim, "")
 
-	candidates, elim := filterCapabilities(candidates, req)
+	candidates, elim := filterEntitlement(candidates, s.Catalogue)
+	d.addEliminations(&candidates, elim)
+	d.recordStage("entitlement", candidates, elim, "")
+
+	candidates, elim = filterCapabilities(candidates, req)
 	d.addEliminations(&candidates, elim)
 	d.recordStage("capabilities", candidates, elim, "")
 

@@ -48,6 +48,93 @@ deploy/bifrost-config.json --check` proves that the committed configuration is
 the projection of the source. A hand edit of the generated file fails the
 check instead of becoming a second truth.
 
+## What a provider documents, and what a model supports
+
+Three kinds of capability live in the catalogue, and they are three different
+things (issue #231). Mixing them is what makes a routing assumption unsafe:
+a provider that exposes a model-list endpoint does not prove that it exposes
+quota information, and one model that supports tools does not prove that
+every model of that provider does.
+
+| Kind | Where | What it says |
+|---|---|---|
+| Provider capability | `providers.<id>.capabilities.model_discovery`, `providers.<id>.capabilities.quota_api` | what the provider itself documents |
+| Model capability | `litellm.model_aliases.<alias>.capabilities.*` | what one upstream model supports |
+| Gateway capability | `providers.<id>.gateway.allowed_requests` | what the gateway adapter can carry |
+
+```yaml
+providers:
+  minimax:
+    base_url: https://www.minimax.io/v1
+    inference_base_url: https://api.minimax.io
+    discovery:
+      enabled: true
+      path: /v1/models
+      auth: bearer
+    capabilities:
+      model_discovery: supported
+      quota_api: supported
+    gateway:
+      base_provider_type: openai
+      allowed_requests:
+        chat_completion: true
+        chat_completion_stream: true
+```
+
+The rules:
+
+- **The two provider capabilities are independent.** Neither is inferred from
+  the other, and a discovery that succeeded never proves that the next one
+  will. A provider that declares `model_discovery: supported` and nothing
+  else does not declare a quota API.
+- **A provider capability is never inherited by its models.** Streaming, tool
+  calling and structured output stay on the model they were measured for. A
+  model of a provider with capabilities is still unverified.
+- **The upstream capability and the gateway capability are separate.** A
+  gateway that translates a request into one the upstream does serve does not
+  make the upstream support it natively. The route of the deployment carries
+  the request; the model carries the capability.
+- **Unknown is never supported.** A capability is `supported`,
+  `unsupported` or absent (= unverified, also written `unknown`). Only an
+  explicit `supported` answers yes, an unverified capability never satisfies
+  a requirement, and it is never read as zero quota or as evidence of
+  entitlement.
+- **A capability is descriptive metadata.** It is not operator enablement, not
+  entitlement, not quota and not routing authorization. The quota state of a
+  provider comes from the observation of its quota surface, and the
+  enablement of a provider comes from the operator's configuration.
+
+The validation refuses a declaration that contradicts the configuration of
+the operator: a provider that declares `model_discovery: unsupported` and is
+asked for a listing anyway. The controller refuses at startup to read the
+quota of a provider that declares `quota_api: unsupported`.
+
+The other direction is not a contradiction and it is not refused: a provider
+that declares `model_discovery: supported` and is never asked for a listing,
+and a provider that declares `quota_api: supported` and names no quota
+surface, are configurations that work. A capability describes what the
+provider documents, and the enablement of the operator is his own decision:
+the two are never mixed, and neither is derived from the other. A capability
+is never turned into an enablement, and an enablement is never turned into a
+capability.
+
+An existing configuration that declares no capabilities keeps working: the
+capabilities are unknown and nothing else changes. The built-in definitions
+declare what they already established: MiniMax serves a listing and a quota
+surface, CommandCode serves a listing and documents no quota API.
+
+The evidence of the declarations of the built-in definitions:
+
+| Provider | `model_discovery` | `quota_api` | The evidence |
+|---|---|---|---|
+| `minimax` | `supported` | `supported` | the listing at `https://api.minimax.io/v1/models` and the Token Plan quota of [minimax-quota-adapter.md](./minimax-quota-adapter.md) |
+| `commandcode` | `supported` | `unsupported` | the listing at `https://api.commandcode.ai/v1/models`; no subscription quota API is documented, so the quota of the provider stays `UNKNOWN` — [commandcode-quota-adapter.md](./commandcode-quota-adapter.md) |
+
+A declaration is a claim about the documentation of a provider, so it is
+changed when the documentation of the provider changes, and the evidence above
+is what it rests on. A provider of the operator's own gets its declaration
+from the same kind of evidence, or it declares nothing and stays unknown.
+
 ## The credentials stay local
 
 The definitions carry no credential, and the loader refuses a configuration
@@ -160,6 +247,10 @@ The configuration is refused at startup when a definition contradicts itself:
   listing and then does not ask for it.
 - A `discovery.path` that is not absolute: the path is appended to the
   inference endpoint.
+- A declared capability that contradicts the configuration of the operator: a
+  provider that declares no model listing and is asked for one. A provider
+  that declares a capability the operator does not use is not a
+  contradiction, and the configuration is kept.
 - A credential in the configuration file: secrets belong in the environment or
   in a mounted secret file.
 

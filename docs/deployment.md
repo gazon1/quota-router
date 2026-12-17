@@ -202,6 +202,16 @@ secrets file is not part of that backup: it holds the credentials, so keep it
 with the backup of the host, or keep the credentials in a secret store and
 write them into `deploy/.env` after a restore.
 
+The managed deployment has a second store — the usage spool of the gateway —
+and the backup of both, with one manifest and one procedure, is in
+[deployment-backup-restore.md](./deployment-backup-restore.md):
+`deploy/backup-deployment.sh` and `deploy/restore-deployment.sh`.
+
+The procedure is rehearsed, not only described: `sh deploy/rehearse-deployment-restore.sh`
+runs both scripts against a deployment of its own, with deterministic data, and
+CI runs the same script on every change. The rehearsal is the release
+rehearsal of the procedure.
+
 ### Teardown
 
 `docker compose down -v` removes the containers and the database volume. The
