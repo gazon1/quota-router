@@ -91,6 +91,33 @@ func TestTheDeploymentRestoreStagesAndNeverOverwrites(t *testing.T) {
 		"restore-deployment.sh must keep the state that was there before the restore")
 }
 
+// The manifest of an archive is read by the code of the repository and by
+// nothing else: a second reader of the manifest in the shell of the
+// procedure is a second interpreter of the rules of the manifest, and the
+// two of them can disagree about the same archive. The shell of the
+// procedure asks the controller binary and takes its answer as it is.
+func TestTheShellOfTheProcedureNeverReadsTheManifestOfAnArchive(t *testing.T) {
+	for _, name := range []string{"backup-deployment.sh", "restore-deployment.sh"} {
+		body := stripComments(readScript(t, name))
+		for _, field := range []string{"manifest_version", "spool_present", "manifest.json"} {
+			assert.NotContains(t, body, field,
+				"%s must not read the field %s of the manifest: the controller binary is the only reader of the manifest",
+				name, field)
+		}
+	}
+	// The stand-in of the controller binary of the test is a part of the
+	// procedure of the test, and it stands in for the binary of the
+	// deployment: it leads the calls to the code of the repository and it
+	// does not read the manifest either.
+	stub := stripComments(controllerStub)
+	for _, field := range []string{"manifest_version", "spool_present", "manifest.json"} {
+		assert.NotContains(t, stub, field,
+			"the stand-in of the controller binary must not read the field %s of the manifest", field)
+	}
+	assert.Contains(t, stub, "STUB_CONTROLLER_BINARY",
+		"the stand-in of the controller binary must lead the calls to the code of the repository")
+}
+
 // The rehearsal is the release rehearsal of the procedure: it must run the
 // two scripts of the procedure, and it must run them against a deployment of
 // its own, so the deployment of the operator is never touched by a rehearsal.
@@ -375,6 +402,20 @@ set -u
 
 tmp=${STUB_TMP:-/tmp}
 
+# controller runs the controller of the deployment. The stand-in only leads
+# the calls to it: the manifest of an archive is read by the code of the
+# repository and by nothing else, so that the shell of the procedure and the
+# code of the controller cannot disagree about the same archive.
+controller() {
+	if [ -z "${STUB_CONTROLLER_BINARY:-}" ]; then
+		echo "the controller of the deployment is not there" >&2
+		exit 1
+	fi
+	QUOTA_ROUTER_TEST_CONTROLLER=1
+	export QUOTA_ROUTER_TEST_CONTROLLER
+	exec "$STUB_CONTROLLER_BINARY" "$@"
+}
+
 rewrite_path() {
 	arg=$1
 	while IFS='|' read -r container host; do
@@ -448,14 +489,6 @@ verify-deployment-backup)
 		echo "the archive $file does not exist" >&2
 		exit 1
 	fi
-	if ! tar -tzf "$file" | grep -q "controller/quota-router.db"; then
-		echo "the archive $file carries no database of the controller" >&2
-		exit 1
-	fi
-	if ! tar -xzOf "$file" manifest.json | grep -q "controller/quota-router.db"; then
-		echo "the manifest of $file names no database of the controller" >&2
-		exit 1
-	fi
 	if [ "$spool_only" = yes ]; then
 		# The test may say what the binary answers: an answer that is not
 		# one of the two words is an answer the procedure cannot use.
@@ -463,26 +496,14 @@ verify-deployment-backup)
 			echo "$STUB_SPOOL_PRESENCE"
 			exit 0
 		fi
-		# The answer of the binary: the manifest says it, and an archive of
-		# an older controller is refused with the reason of the refusal.
-		manifest=$(tar -xzOf "$file" manifest.json)
-		case "$manifest" in
-		*'"manifest_version"'*)
-			;;
-		*)
-			echo "the manifest carries no version: the archive was made by an older controller" >&2
-			exit 1
-			;;
-		esac
-		case "$manifest" in
-		*'"spool_present": true'*) echo yes; exit 0 ;;
-		*'"spool_present":true'*) echo yes; exit 0 ;;
-		*'"spool_present": false'*) echo no; exit 0 ;;
-		*'"spool_present":false'*) echo no; exit 0 ;;
-		esac
-		echo "the manifest does not say whether the deployment had a gateway" >&2
-		exit 1
+		# The answer of the binary: the rule about the manifest is the rule
+		# of the code that reads it, and the stand-in does not read the
+		# manifest of the archive itself.
+		controller verify-deployment-backup --spool-presence "$file"
+		exit $?
 	fi
+	controller verify-deployment-backup "$file"
+	exit $?
 	;;
 restore-deployment)
 	archive=""
@@ -499,6 +520,24 @@ restore-deployment)
 			shift
 			shift
 			;;
+		--spool-records)
+			# The listing of the records of the spool is the authority of the
+			# gateway on the records it holds. The stand-in of the gateway
+			# cannot name the kinds of the records the way the gateway does,
+			# and a stand-in that guessed them would make the counts of the
+			# manifest a guess. The counts are therefore taken from the names
+			# of the files by the code of the controller, and the agreement of
+			# the listing with the files is proved by the tests of the binary.
+			shift
+			shift
+			;;
+		--controller-revision|--bifrost-image|--bifrost-digest|--config-revision|--backup-id)
+			# The revisions of the deployment are of no interest to the
+			# procedure of the restore, and the tests of the deployment do not
+			# look at them.
+			shift
+			shift
+			;;
 		*)
 			shift
 			;;
@@ -508,14 +547,16 @@ restore-deployment)
 		echo "the directory $out exists" >&2
 		exit 1
 	fi
-	mkdir -p "$out"
-	tar -xzf "$archive" -C "$out"
+	# The archive is written out by the code of the repository: the content
+	# that lands on the disk is the content that was checked against the
+	# manifest of the archive.
+	controller restore-deployment --archive "$archive" --out "$out"
+	exit $?
 	;;
 backup-deployment)
 	db=""
 	spool=""
 	out=""
-	has_spool=no
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--controller-db)
@@ -525,7 +566,6 @@ backup-deployment)
 			;;
 		--spool)
 			spool=$(rewrite_path "$2")
-			has_spool=yes
 			shift
 			shift
 			;;
@@ -539,56 +579,17 @@ backup-deployment)
 			;;
 		esac
 	done
-	work=$(mktemp -d)
-	mkdir -p "$work/controller"
-	cp "$db" "$work/controller/quota-router.db"
-	if [ "$has_spool" = yes ]; then
-		mkdir -p "$work/bifrost/usage-outbox"
-		if [ -d "$spool" ]; then
-			for f in "$spool"/*; do
-				[ -f "$f" ] || continue
-				cp "$f" "$work/bifrost/usage-outbox/$(basename "$f")"
-			done
-		fi
-	fi
-	{
-		echo '{'
-		echo '  "manifest_version": 2,'
-		echo '  "backup_id": "stub",'
-		echo '  "created_at": "2026-12-16T00:00:00Z",'
-		echo '  "controller": {"revision": "stub", "schema_version": 0},'
-		echo '  "bifrost": {"image": "stub", "digest": "stub"},'
-		echo '  "config": {"revision": "stub"},'
-		echo '  "files": ['
-		first=yes
-		for f in "$work/controller/quota-router.db" "$work"/bifrost/usage-outbox/*; do
-			[ -f "$f" ] || continue
-			rel=${f#"$work"/}
-			size=$(stat -c %s "$f")
-			sum=$(sha256sum "$f" | cut -d' ' -f1)
-			if [ "$first" = yes ]; then
-				first=no
-			else
-				printf ','
-			fi
-			printf '\n    {"path": "%s", "size": %s, "sha256": "%s"}' "$rel" "$size" "$sum"
-		done
-		echo
-		echo '  ],'
-		echo '  "spool": {},'
-		if [ "$has_spool" = yes ]; then
-			echo '  "spool_present": true'
-		else
-			echo '  "spool_present": false'
-		fi
-		echo '}'
-	} >"$work/manifest.json"
-	if [ "$has_spool" = yes ]; then
-		tar -czf "$out" -C "$work" manifest.json controller bifrost
+	# The manifest of the archive is written by the code of the repository:
+	# the version of the manifest, the presence of the spool and the counts
+	# of the records are the rule of the one place that writes them, and a
+	# stand-in that wrote a manifest of its own would be a second writer of
+	# the format.
+	if [ -n "$spool" ]; then
+		controller backup-deployment --controller-db "$db" --spool "$spool" --out "$out"
 	else
-		tar -czf "$out" -C "$work" manifest.json controller
+		controller backup-deployment --controller-db "$db" --out "$out"
 	fi
-	rm -rf "$work"
+	exit $?
 	;;
 *)
 	echo "unknown command $cmd" >&2
@@ -679,13 +680,27 @@ type restoreHarness struct {
 // The content of the live stores and of the archive. The two are different,
 // so a test can tell which of them is in place.
 const (
-	liveDB      = "the live database"
 	archivedDB  = "the archived database"
 	liveSpool   = "dead-1.json=the live dead letter|event-1.json=the live event|resv-1.json=the live reservation"
 	archived    = "dead-1.json=the archived dead letter|event-1.json=the archived event|resv-1.json=the archived reservation"
 	sidecar     = "the write-ahead log"
 	sidecarName = "quota-router.db-wal"
 )
+
+// liveDB is the content of the database of the controller of the deployment
+// of the test.
+//
+// The database is a real SQLite database, because the controller of the
+// deployment takes a snapshot of it with VACUUM INTO and a file that is not
+// a database cannot be snapshotted. It is created once for the tests of the
+// deployment and copied into the volume of every deployment of the test, so
+// that every deployment of the test starts with the same database.
+var liveDB string
+
+// liveDatabasePath is the file of the database of the controller of the
+// deployment of the test. Every deployment of the test copies it into its
+// own volume.
+var liveDatabasePath string
 
 // newRestoreHarness builds a deployment of the test: a live controller and a
 // live gateway, and an archive of another moment.
@@ -722,7 +737,9 @@ func newRestoreHarness(t *testing.T) *restoreHarness {
 // writeLive writes the state of the running deployment.
 func (h *restoreHarness) writeLive(t *testing.T) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(h.controller, "quota-router.db"), []byte(liveDB), 0o600))
+	raw, err := os.ReadFile(liveDatabasePath)
+	require.NoError(t, err, "the deployment of the test has no database")
+	require.NoError(t, os.WriteFile(filepath.Join(h.controller, "quota-router.db"), raw, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(h.controller, sidecarName), []byte(sidecar), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(h.controller, "quota-router.db-shm"), []byte(sidecar), 0o600))
 	for _, record := range strings.Split(liveSpool, "|") {
@@ -794,8 +811,11 @@ func (h *restoreHarness) writeArchiveOf(t *testing.T, kind archiveKind) {
 		}
 	case archiveWithEmptySpool:
 		// The spool of the gateway is there and it holds nothing: the
-		// directory is a part of the archive.
-		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "bifrost/usage-outbox", Typeflag: tar.TypeDir, Mode: 0o700}))
+		// manifest says that the deployment had a gateway, and the archive
+		// carries no record of it. The directory of the spool is not a part
+		// of the archive: an archive of a deployment holds files only, and
+		// the restore creates the directory of the spool out of the
+		// manifest.
 	case archiveWithoutSpool:
 	}
 	parts := make([]string, 0, len(entries))
@@ -803,12 +823,22 @@ func (h *restoreHarness) writeArchiveOf(t *testing.T, kind archiveKind) {
 		sum := sha256.Sum256([]byte(e.body))
 		parts = append(parts, fmt.Sprintf(`{"path": %q, "size": %d, "sha256": %q}`, e.path, len(e.body), hex.EncodeToString(sum[:])))
 	}
-	manifest := `{"manifest_version":2,"backup_id":"stub","files":[` + strings.Join(parts, ",") + `]`
+	// The manifest of the fixture names the fields a manifest of the
+	// version of this build has to name: the version of the manifest, the
+	// moment of the backup, the schema of the database and the presence of
+	// the gateway. The counts of the records of the spool are a part of the
+	// fixture: the code of the repository checks them against the files of
+	// the archive, and a fixture whose counts do not agree with its files
+	// is refused by it.
+	manifest := `{"manifest_version":2,"backup_id":"stub","created_at":"2026-12-16T00:00:00Z",` +
+		`"controller":{"revision":"stub","schema_version":0},"files":[` + strings.Join(parts, ",") + `]`
 	switch kind {
 	case archiveWithoutSpool:
-		manifest += `,"spool_present":false`
-	case archiveWithSpool, archiveWithEmptySpool:
-		manifest += `,"spool_present":true`
+		manifest += `,"spool":{},"spool_present":false`
+	case archiveWithSpool:
+		manifest += `,"spool":{"dead":1,"pending":1,"reservation":1},"spool_present":true`
+	case archiveWithEmptySpool:
+		manifest += `,"spool":{},"spool_present":true`
 	case archiveWithSpoolOfTheOldFormat:
 		// The archive of an older controller: it carries no version and it
 		// does not say whether the deployment had a gateway.
@@ -839,6 +869,7 @@ func (h *restoreHarness) run(t *testing.T, script string, args []string, extra [
 		"PATH="+h.stub+":/usr/bin:/bin:/usr/local/bin",
 		"STUB_LOG="+filepath.Join(h.dir, "docker.log"),
 		"STUB_TMP="+h.dir,
+		"STUB_CONTROLLER_BINARY="+controllerBinary(),
 		"STUB_CONTROLLER_VOLUME="+h.controller,
 		"STUB_BIFROST_VOLUME="+h.bifrost,
 		"QUOTA_ROUTER_COMPOSE_FILES=-f compose.yaml",

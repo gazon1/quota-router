@@ -449,3 +449,100 @@ func deploymentArchiveWithManifest(t *testing.T, path, manifest string, files ma
 	require.NoError(t, tw.Close())
 	require.NoError(t, gz.Close())
 }
+
+// The answer of the controller is refused for every manifest it cannot read
+// in one way only.
+//
+// The shell of the restore asks the binary whether the archive carries the
+// spool of the gateway, and it goes on with the answer. An answer that was
+// given for a manifest the binary refuses would let the procedure publish a
+// restore of an archive it does not understand, so the answer is refused
+// together with the archive, and the reason of the refusal is named
+// (issue #265).
+func TestTheAnswerAboutTheSpoolIsRefusedForEveryManifestTheControllerCannotRead(t *testing.T) {
+	db := []byte("the database")
+	sum := sha256.Sum256(db)
+	controller := deploymentbackup.FileEntry{
+		Path:   deploymentbackup.ControllerPath,
+		Size:   int64(len(db)),
+		SHA256: hex.EncodeToString(sum[:]),
+	}
+	record := []byte(`{"request_id":"req-1"}`)
+	recordSum := sha256.Sum256(record)
+	spool := deploymentbackup.FileEntry{
+		Path:   deploymentbackup.SpoolPath + "/event-1.json",
+		Size:   int64(len(record)),
+		SHA256: hex.EncodeToString(recordSum[:]),
+	}
+	entry := func(e deploymentbackup.FileEntry) string {
+		raw, err := json.Marshal(e)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	// The head of a manifest of the version of this build: the fields every
+	// manifest of this version has to name, apart from the presence of the
+	// spool, which is the field every case of the table below is about.
+	head := `{"manifest_version":2,"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z",` +
+		`"controller":{"revision":"r","schema_version":1},"files":[`
+	onlyTheDatabase := map[string][]byte{deploymentbackup.ControllerPath: db}
+	withTheSpool := map[string][]byte{
+		deploymentbackup.ControllerPath: db,
+		spool.Path:                      record,
+	}
+
+	cases := []struct {
+		name     string
+		manifest string
+		files    map[string][]byte
+		reason   string
+	}{
+		{
+			name:     "a manifest that is not a document",
+			manifest: `{"manifest_version": 2,`,
+			files:    onlyTheDatabase,
+			reason:   "not valid JSON",
+		},
+		{
+			name:     "a manifest without a version",
+			manifest: `{"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z","controller":{"revision":"r","schema_version":1},"files":[` + entry(controller) + `],"spool_present":false}`,
+			files:    onlyTheDatabase,
+			reason:   "carries no version",
+		},
+		{
+			name:     "a manifest without the presence of the spool",
+			manifest: head + entry(controller) + `]}`,
+			files:    onlyTheDatabase,
+			reason:   "does not say whether the deployment had a gateway",
+		},
+		{
+			name:     "a manifest whose presence of the spool is not a yes or a no",
+			manifest: head + entry(controller) + `],"spool_present":"yes"}`,
+			files:    onlyTheDatabase,
+			reason:   "unreadable",
+		},
+		{
+			name:     "a manifest that says there is no spool and names one",
+			manifest: head + entry(controller) + `,` + entry(spool) + `],"spool_present":false}`,
+			files:    withTheSpool,
+			reason:   "had no gateway",
+		},
+		{
+			name:     "a manifest that carries the presence of the spool twice",
+			manifest: head + entry(controller) + `],"spool_present":false,"spool_present":true}`,
+			files:    onlyTheDatabase,
+			reason:   "ambiguous",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+			deploymentArchiveWithManifest(t, archive, tc.manifest, tc.files)
+
+			var out, errOut bytes.Buffer
+			code := deploymentCmd([]string{"verify-deployment-backup", "--spool-presence", archive}, &out, &errOut)
+			assert.Equal(t, 1, code, "the manifest was read: %s", errOut.String())
+			assert.Empty(t, out.String(), "the refusal answers the question of the shell")
+			assert.Contains(t, errOut.String(), tc.reason, "the refusal does not name the reason")
+		})
+	}
+}

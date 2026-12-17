@@ -1070,12 +1070,23 @@ func rejectDuplicateKeys(raw []byte) error {
 
 func validateManifest(manifest *Manifest) error {
 	// The version of the manifest names its shape, so that the reader does
-	// not have to guess it. A manifest without a version was made by an older
-	// controller: it is refused with a message that names the reason and the
-	// way out, instead of being read with a rule of its own (issue #265).
+	// not have to guess it. This build speaks one shape only, the one it
+	// writes, so every other version is refused with a message that names
+	// the reason: a manifest of an unknown version is never read with a rule
+	// of its own (issue #265).
+	//
+	// The reasons are kept apart, because the way out of them is not the
+	// same: a manifest without a version is of an older controller, a
+	// manifest of a newer version is of a newer controller, a manifest of a
+	// version between the two is of a controller this build does not know,
+	// and a negative version is not a version at all.
 	switch {
 	case manifest.ManifestVersion == 0:
 		return errors.New("the manifest carries no version: the archive was made by an older controller; recreate the backup with the current controller, or upgrade the controller")
+	case manifest.ManifestVersion < 0:
+		return fmt.Errorf("the manifest carries the version %d, which is not a version: the archive is damaged", manifest.ManifestVersion)
+	case manifest.ManifestVersion < CurrentManifestVersion:
+		return fmt.Errorf("the manifest carries the version %d; this build speaks the version %d: the archive is of a controller this build does not know", manifest.ManifestVersion, CurrentManifestVersion)
 	case manifest.ManifestVersion > CurrentManifestVersion:
 		return fmt.Errorf("the manifest carries the version %d; this build speaks the version %d: the archive is of a newer controller", manifest.ManifestVersion, CurrentManifestVersion)
 	}

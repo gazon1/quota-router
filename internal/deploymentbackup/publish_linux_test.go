@@ -3,6 +3,7 @@
 package deploymentbackup
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -19,11 +20,13 @@ import (
 // supports the publication, so the message it carries is proved here.
 func TestARefusedPublicationNamesTheFilesystemTheKernelAndTheWayOut(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "staged")
-	err := publicationRefusal(out)
+	err := publicationRefusal(out, errors.New("operation not supported"))
 	require.Error(t, err, "a filesystem without the publication is refused")
 
 	message := err.Error()
 	assert.Contains(t, message, out, "the refusal does not name the destination")
+	assert.Contains(t, message, "operation not supported",
+		"the refusal does not keep the reason of the kernel")
 	assert.Contains(t, message, "is on a ",
 		"the refusal does not name the filesystem of the destination")
 	assert.Contains(t, message, "the kernel of the host is", "the refusal does not name the kernel")

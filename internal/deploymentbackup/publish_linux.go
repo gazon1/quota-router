@@ -31,7 +31,11 @@ func publishDir(tmp, outDir string) error {
 		// a file that another process put there in the meantime, and a
 		// restore would destroy what is not its own: the publication is
 		// refused instead of being emulated with steps that are not atomic.
-		return publicationRefusal(outDir)
+		// The refusal keeps the reason of the kernel: an operator who is
+		// told that the filesystem does not support the publication cannot
+		// tell a filesystem that does not know the flag from a kernel that
+		// does not know it either.
+		return publicationRefusal(outDir, err)
 	default:
 		return fmt.Errorf("publish the restored directory %s: %w", outDir, err)
 	}
@@ -40,12 +44,14 @@ func publishDir(tmp, outDir string) error {
 // publicationRefusal is the refusal of a publication that the filesystem of
 // the destination cannot do atomically.
 //
-// It names the cause, the filesystem, the kernel, the filesystems that do
-// support the publication and the way of asking for one of them: a refusal
-// that only explains the principle leaves the operator without a next step.
-func publicationRefusal(outDir string) error {
+// It names the cause, the refusal of the kernel, the filesystem, the kernel,
+// the filesystems that do support the publication and the way of asking for
+// one of them: a refusal that only explains the principle leaves the
+// operator without a next step.
+func publicationRefusal(outDir string, cause error) error {
 	return noSafePublication(outDir,
 		"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process",
+		fmt.Sprintf("the kernel refused the publication: %v", cause),
 		filesystemOf(outDir),
 		kernelOf(),
 		"the filesystems that support the publication are "+supportedFilesystems,

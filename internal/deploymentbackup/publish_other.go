@@ -12,5 +12,6 @@ package deploymentbackup
 func publishDir(tmp, outDir string) error {
 	return noSafePublication(outDir,
 		"the platform has no atomic publication that replaces nothing, and a plain rename would replace the content of another process",
+		"the filesystems that support the publication are "+supportedFilesystems,
 		"the way out: the publication is a Linux operation: run the restore on the host of the deployment, where the publication is atomic")
 }

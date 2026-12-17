@@ -1,9 +1,12 @@
 package deploymentbackup
 
 import (
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,6 +26,15 @@ import (
 // cannot call one from the other: it reads the source of the gateway and
 // compares the two classifications, so a new prefix of the gateway cannot
 // be counted differently by the backup without breaking the build.
+//
+// The reading of the source is closed. The reader does not look for a
+// switch somewhere in the body of the classification and compare that one
+// switch with the backup: the whole path of the execution of the function
+// is read, and a shape of the function that the reader does not know is an
+// error. A reader that picked one switch out of a function that returns
+// early, that branches before it and that classifies a record in a second
+// switch would compare half of the classification with the backup and would
+// keep passing while the two sides drifted apart.
 
 // gatewaySource is the directory of the source of the embedded gateway.
 var gatewaySource = filepath.Join("..", "..", "deploy", "bifrost-spike", "embedded", "quota_decision")
@@ -31,9 +43,9 @@ var gatewaySource = filepath.Join("..", "..", "deploy", "bifrost-spike", "embedd
 // record, and a file the gateway does not count as a record must not be
 // counted as one by the backup either.
 func TestTheBackupAndTheGatewayClassifyTheRecordsOfTheSpoolTheSameWay(t *testing.T) {
-	prefixes := gatewayPrefixes(t)
-	kinds := gatewayKinds(t)
-	require.NotEmpty(t, kinds, "the source of the gateway does not name a single kind of record")
+	files := parseGatewaySources(t, gatewayFiles(t))
+	prefixes := gatewayPrefixes(t, files)
+	kinds := gatewayKinds(t, files)
 
 	for constName, kind := range kinds {
 		prefix, ok := prefixes[constName]
@@ -52,14 +64,381 @@ func TestTheBackupAndTheGatewayClassifyTheRecordsOfTheSpoolTheSameWay(t *testing
 	}
 }
 
+// The reading of the classification of the gateway is closed: a case that
+// this reader does not understand is an error and not a case that is
+// skipped.
+//
+// A gateway that classifies a record in a way this reader does not know
+// would otherwise be classified differently by the backup, and the test
+// would keep passing: the comparison would only cover the cases that are
+// left, and the gap would be invisible.
+func TestAClassificationOfTheGatewayThisReaderDoesNotUnderstandIsAnError(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		reason string
+	}{
+		{
+			name: "a case the reader does not know",
+			source: `package quota_decision
+
+import "strings"
+
+const (
+	eventPrefix = "event-"
+	deadPrefix  = "dead-"
+)
+
+func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case isDeadName(name):
+		return "dead"
+	default:
+		return ""
+	}
+}
+`,
+			reason: "does not understand",
+		},
+		{
+			name: "a default that names a kind",
+			source: `package quota_decision
+
+import "strings"
+
+const (
+	eventPrefix = "event-"
+)
+
+func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	default:
+		return "other"
+	}
+}
+`,
+			reason: "does not know it",
+		},
+		{
+			name: "a prefix the gateway does not define",
+			source: `package quota_decision
+
+import "strings"
+
+const (
+	eventPrefix = "event-"
+)
+
+func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case strings.HasPrefix(name, quarantinePrefix):
+		return "corrupt"
+	default:
+		return ""
+	}
+}
+`,
+			reason: "does not define it",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files, err := parseSources(map[string]string{"admin.go": tc.source})
+			require.NoError(t, err)
+			_, err = readGatewayKinds(files)
+			require.Error(t, err, "a classification this reader does not understand is read")
+			assert.Contains(t, err.Error(), tc.reason, "the error does not name the reason")
+		})
+	}
+}
+
+// The whole path of the execution of the classification of the gateway is
+// read: a shape that this reader does not know is refused, and every shape
+// below is a way for the gateway to classify a record that the comparison
+// would not see.
+//
+// The shapes are the ones a change of the gateway can take: a return before
+// the switch, a second switch, a helper that decides in two steps, a test of
+// the prefix in the wrong order, a call this reader does not know, a branch
+// that names a kind that is not a kind of record, a prefix that the gateway
+// does not define, a helper of another shape and no classification at all.
+func TestEveryShapeOfTheClassificationOfTheGatewayThatThisReaderDoesNotKnowIsAnError(t *testing.T) {
+	const head = `package quota_decision
+
+import "strings"
+
+const (
+	eventPrefix   = "event-"
+	deadPrefix    = "dead-"
+	resvPrefix    = "resv-"
+	corruptPrefix = "corrupt-"
+)
+
+`
+	const helper = `func isCorruptName(name string) bool {
+	return strings.HasPrefix(name, corruptPrefix)
+}
+`
+	cases := []struct {
+		name   string
+		source string
+		reason string
+	}{
+		{
+			name: "a return before the switch",
+			source: head + `func adminKind(name string) string {
+	if name == "" {
+		return "pending"
+	}
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "not a switch of the cases",
+		},
+		{
+			name: "a second switch in the body of the classification",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	default:
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(name, deadPrefix):
+		return "dead"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "not a switch of the cases",
+		},
+		{
+			name: "a second switch in a case of the classification",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		switch {
+		case strings.HasPrefix(name, deadPrefix):
+			return "dead"
+		}
+		return "pending"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "a case this reader does not understand",
+		},
+		{
+			name: "a helper that decides in two steps",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case isCorruptName(name):
+		return "corrupt"
+	default:
+		return ""
+	}
+}
+
+func isCorruptName(name string) bool {
+	if strings.HasPrefix(name, corruptPrefix) {
+		return true
+	}
+	return false
+}
+`,
+			reason: "this reader does not understand it",
+		},
+		{
+			name: "a prefix that is tested in the wrong order",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(eventPrefix, name):
+		return "pending"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "not the name of the file",
+		},
+		{
+			name: "a call in a condition this reader does not know",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case isDeadName(name):
+		return "dead"
+	default:
+		return ""
+	}
+}
+
+func isDeadName(name string) bool {
+	return strings.HasPrefix(name, deadPrefix)
+}
+
+` + helper,
+			reason: "does not understand",
+		},
+		{
+			name: "a branch that names a kind that is not a kind of record",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case strings.HasPrefix(name, releasedPrefix):
+		return "released"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "is not a kind of record of the spool",
+		},
+		{
+			name: "a prefix the gateway does not define",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case strings.HasPrefix(name, markerPrefix):
+		return "pending"
+	default:
+		return ""
+	}
+}
+
+` + helper,
+			reason: "does not define it",
+		},
+		{
+			name: "a helper of another shape",
+			source: head + `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, eventPrefix):
+		return "pending"
+	case isCorruptName(name):
+		return "corrupt"
+	default:
+		return ""
+	}
+}
+
+func isCorruptName(name string) bool {
+	return hasCorruptPrefix(name)
+}
+
+func hasCorruptPrefix(name string) bool {
+	return strings.HasPrefix(name, corruptPrefix)
+}
+`,
+			reason: "does not name its files by a prefix this reader knows",
+		},
+		{
+			name:   "no classification at all",
+			source: head + helper,
+			reason: "no classification of the records of the spool",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files, err := parseSources(map[string]string{"admin.go": tc.source})
+			require.NoError(t, err)
+			_, err = readGatewayKinds(files)
+			require.Error(t, err, "a classification of a shape this reader does not know is read")
+			assert.Contains(t, err.Error(), tc.reason, "the error does not name the reason")
+		})
+	}
+}
+
+// The classification of the gateway is read: the reader knows the cases of
+// the gateway of today.
+func TestTheClassificationOfTheGatewayIsRead(t *testing.T) {
+	files := parseGatewaySources(t, gatewayFiles(t))
+	kinds := gatewayKinds(t, files)
+	assert.NotEmpty(t, kinds, "the classification of the gateway names no kind of record")
+}
+
+// gatewayFiles lists the source files of the gateway, without the tests.
+func gatewayFiles(t *testing.T) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(gatewaySource, "*.go"))
+	require.NoError(t, err)
+	files := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		files = append(files, path)
+	}
+	require.NotEmpty(t, files)
+	return files
+}
+
+// parseGatewaySources parses the source of the gateway.
+func parseGatewaySources(t *testing.T, paths []string) map[string]*ast.File {
+	t.Helper()
+	sources := map[string]string{}
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err, "read %s", path)
+		sources[path] = string(raw)
+	}
+	files, err := parseSources(sources)
+	require.NoError(t, err)
+	return files
+}
+
+// parseSources parses the given sources.
+func parseSources(sources map[string]string) (map[string]*ast.File, error) {
+	files := map[string]*ast.File{}
+	for name, source := range sources {
+		file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", name, err)
+		}
+		files[name] = file
+	}
+	return files, nil
+}
+
 // gatewayPrefixes reads the prefixes of the names of the files of the spool
 // from the source of the gateway.
-func gatewayPrefixes(t *testing.T) map[string]string {
+func gatewayPrefixes(t *testing.T, files map[string]*ast.File) map[string]string {
 	t.Helper()
+	prefixes, err := readPrefixConstants(files)
+	require.NoError(t, err)
+	require.NotEmpty(t, prefixes, "the source of the gateway does not define a single prefix of the names of the spool")
+	return prefixes
+}
+
+// readPrefixConstants reads the constants of the gateway that name the
+// prefixes of the names of the files of the spool.
+func readPrefixConstants(files map[string]*ast.File) (map[string]string, error) {
 	prefixes := map[string]string{}
-	for _, path := range gatewayFiles(t) {
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-		require.NoError(t, err)
+	for _, file := range files {
 		for _, decl := range file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.CONST {
@@ -79,88 +458,320 @@ func gatewayPrefixes(t *testing.T) map[string]string {
 						continue
 					}
 					text, err := strconv.Unquote(literal.Value)
-					require.NoError(t, err)
+					if err != nil {
+						return nil, err
+					}
 					prefixes[name.Name] = text
 				}
 			}
 		}
 	}
-	require.NotEmpty(t, prefixes, "the source of the gateway does not define a single prefix of the names of the spool")
-	return prefixes
+	return prefixes, nil
 }
 
 // gatewayKinds reads the kinds of the records of the spool from the
 // classification of the gateway's own tool.
-func gatewayKinds(t *testing.T) map[string]string {
+func gatewayKinds(t *testing.T, files map[string]*ast.File) map[string]string {
 	t.Helper()
-	kinds := map[string]string{}
-	for _, path := range gatewayFiles(t) {
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-		require.NoError(t, err)
-		for _, decl := range file.Decls {
-			function, ok := decl.(*ast.FuncDecl)
-			if !ok || function.Name.Name != "adminKind" {
-				continue
-			}
-			ast.Inspect(function.Body, func(node ast.Node) bool {
-				switcher, ok := node.(*ast.SwitchStmt)
-				if !ok {
-					return true
-				}
-				for _, item := range switcher.Body.List {
-					clause, ok := item.(*ast.CaseClause)
-					if !ok || len(clause.Body) != 1 {
-						continue
-					}
-					returned, ok := clause.Body[0].(*ast.ReturnStmt)
-					if !ok || len(returned.Results) != 1 {
-						continue
-					}
-					literal, ok := returned.Results[0].(*ast.BasicLit)
-					if !ok || literal.Kind != token.STRING {
-						continue
-					}
-					kind, err := strconv.Unquote(literal.Value)
-					require.NoError(t, err)
-					for _, condition := range clause.List {
-						call, ok := condition.(*ast.CallExpr)
-						if !ok {
-							continue
-						}
-						// strings.HasPrefix(name, eventPrefix)
-						selector, ok := call.Fun.(*ast.SelectorExpr)
-						if ok && selector.Sel.Name == "HasPrefix" && len(call.Args) == 2 {
-							if ident, ok := call.Args[1].(*ast.Ident); ok {
-								kinds[ident.Name] = kind
-							}
-							continue
-						}
-						// isCorruptName(name), which is the prefix of the
-						// quarantined files.
-						if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "isCorruptName" {
-							kinds["corruptPrefix"] = kind
-						}
-					}
-				}
-				return true
-			})
-		}
-	}
+	kinds, err := readGatewayKinds(files)
+	require.NoError(t, err, "the classification of the gateway cannot be read")
 	return kinds
 }
 
-// gatewayFiles lists the source files of the gateway, without the tests.
-func gatewayFiles(t *testing.T) []string {
-	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(gatewaySource, "*.go"))
-	require.NoError(t, err)
-	files := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
+// readGatewayKinds reads the classification of the gateway: the prefix of
+// the name of a file of the spool and the kind of the record it holds.
+//
+// The reading is closed over the whole path of the execution of the
+// function. The body of the classification has to be a switch of the cases
+// and nothing else, every case has to be a test of the prefix of the name of
+// the file and to return a kind of record, and the helper that names the
+// quarantined files has to be a single test of a prefix. A shape that this
+// reader does not know is an error: a classification the reader does not
+// know is a classification the backup does not check, and the test would
+// keep passing while the two sides drifted apart.
+func readGatewayKinds(files map[string]*ast.File) (map[string]string, error) {
+	prefixes, err := readPrefixConstants(files)
+	if err != nil {
+		return nil, err
+	}
+
+	admin := functionNamed(files, "adminKind")
+	if admin == nil {
+		return nil, errors.New("the gateway has no classification of the records of the spool: the function adminKind is not there")
+	}
+	param, err := stringParameterOf(admin, "the classification of the gateway")
+	if err != nil {
+		return nil, err
+	}
+
+	// The gateway names the quarantined files with a helper of its own. The
+	// helper is read as well, so that a change of it is seen here and not
+	// silently skipped.
+	corrupt := ""
+	if helper := functionNamed(files, "isCorruptName"); helper != nil {
+		name, err := prefixOfHelper(helper, prefixes)
+		if err != nil {
+			return nil, err
+		}
+		corrupt = name
+	}
+
+	// The whole body is read: a function that returns before its switch, or
+	// that decides in a second switch, classifies records the comparison
+	// below would never see.
+	switcher, err := theOnlySwitch(admin)
+	if err != nil {
+		return nil, err
+	}
+
+	kinds := map[string]string{}
+	for _, item := range switcher.Body.List {
+		clause, ok := item.(*ast.CaseClause)
+		if !ok {
+			return nil, errors.New("the classification of the gateway has a case this reader does not understand")
+		}
+		kind, err := kindOfClause(clause)
+		if err != nil {
+			return nil, err
+		}
+		if len(clause.List) == 0 {
+			// The default of the gateway counts no record it does not
+			// know: the tool of the gateway lists the records and nothing
+			// else.
+			if kind != "" {
+				return nil, fmt.Errorf("the default of the classification of the gateway is the kind %q, and this reader does not know it", kind)
+			}
 			continue
 		}
-		files = append(files, path)
+		// A case that names a kind that is not a kind of record is a
+		// classification the backup cannot count the same way: the kinds
+		// are the contract between the two sides.
+		if !isRecordKind(kind) {
+			return nil, fmt.Errorf("the classification of the gateway names the kind %q, which is not a kind of record of the spool", kind)
+		}
+		for _, condition := range clause.List {
+			name, err := prefixOfCondition(condition, param, corrupt)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := prefixes[name]; !ok {
+				return nil, fmt.Errorf("the classification of the gateway uses the prefix %s, and the gateway does not define it", name)
+			}
+			kinds[name] = kind
+		}
 	}
-	require.NotEmpty(t, files)
-	return files
+	if len(kinds) == 0 {
+		return nil, errors.New("the classification of the gateway names no kind of record")
+	}
+	return kinds, nil
+}
+
+// functionNamed returns the function of the given name, if the sources hold
+// one.
+func functionNamed(files map[string]*ast.File, name string) *ast.FuncDecl {
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			function, ok := decl.(*ast.FuncDecl)
+			if ok && function.Name.Name == name {
+				return function
+			}
+		}
+	}
+	return nil
+}
+
+// theOnlySwitch reads the switch of the cases of the classification.
+//
+// The body of the function has to be that switch and nothing else: a return
+// before it, a statement that prepares it or a second switch after it are
+// all ways for the gateway to classify a record that the comparison would
+// not see.
+func theOnlySwitch(function *ast.FuncDecl) (*ast.SwitchStmt, error) {
+	if len(function.Body.List) != 1 {
+		return nil, fmt.Errorf("the classification of the gateway is not a switch of the cases: the body of %s has %d statements",
+			function.Name.Name, len(function.Body.List))
+	}
+	switcher, ok := function.Body.List[0].(*ast.SwitchStmt)
+	if !ok {
+		return nil, fmt.Errorf("the classification of the gateway is not a switch of the cases: the body of %s is a %s",
+			function.Name.Name, statementName(function.Body.List[0]))
+	}
+	if switcher.Init != nil {
+		return nil, errors.New("the classification of the gateway starts with a statement, and this reader does not understand it")
+	}
+	if switcher.Tag != nil {
+		return nil, errors.New("the classification of the gateway is a switch on a value, and this reader does not understand it")
+	}
+	return switcher, nil
+}
+
+// statementName names a statement of the body of a function, so that the
+// refusal says what is there instead of only saying that something is.
+func statementName(statement ast.Stmt) string {
+	switch statement.(type) {
+	case *ast.ReturnStmt:
+		return "return"
+	case *ast.IfStmt:
+		return "condition"
+	case *ast.SwitchStmt:
+		return "switch"
+	case *ast.TypeSwitchStmt:
+		return "switch on the type"
+	case *ast.ForStmt:
+		return "loop"
+	case *ast.RangeStmt:
+		return "loop"
+	case *ast.AssignStmt:
+		return "assignment"
+	case *ast.DeclStmt:
+		return "declaration"
+	case *ast.ExprStmt:
+		return "call"
+	case *ast.BlockStmt:
+		return "block"
+	case *ast.BranchStmt:
+		return "branch"
+	default:
+		return fmt.Sprintf("%T", statement)
+	}
+}
+
+// stringParameterOf reads the name of the parameter of a function that
+// takes the name of a file of the spool.
+//
+// The reader has to know the name of the parameter to know which argument of
+// a call is the name of the file: a function of another shape is a shape
+// this reader does not know.
+func stringParameterOf(function *ast.FuncDecl, what string) (string, error) {
+	if function.Type.Params == nil || len(function.Type.Params.List) != 1 {
+		count := 0
+		if function.Type.Params != nil {
+			count = len(function.Type.Params.List)
+		}
+		return "", fmt.Errorf("%s takes %d parameters, and this reader does not understand it", what, count)
+	}
+	field := function.Type.Params.List[0]
+	if len(field.Names) != 1 {
+		return "", fmt.Errorf("%s takes a parameter without a name, and this reader does not understand it", what)
+	}
+	ident, ok := field.Type.(*ast.Ident)
+	if !ok || ident.Name != "string" {
+		return "", fmt.Errorf("%s takes a parameter that is not a name, and this reader does not understand it", what)
+	}
+	return field.Names[0].Name, nil
+}
+
+// prefixOfHelper reads the prefix a helper of the gateway names its files
+// by.
+//
+// The helper has to be a single test of the prefix of the name of the file:
+// a helper that decides in two steps, or that hands the name to another
+// function, is a shape this reader does not know, because the reader cannot
+// tell then which files the gateway calls quarantined.
+func prefixOfHelper(helper *ast.FuncDecl, prefixes map[string]string) (string, error) {
+	param, err := stringParameterOf(helper, "the helper "+helper.Name.Name+" of the gateway")
+	if err != nil {
+		return "", err
+	}
+	if len(helper.Body.List) != 1 {
+		return "", fmt.Errorf("the helper %s of the gateway has %d statements, and this reader does not understand it",
+			helper.Name.Name, len(helper.Body.List))
+	}
+	returned, ok := helper.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(returned.Results) != 1 {
+		return "", fmt.Errorf("the helper %s of the gateway does not name its files by a prefix this reader knows", helper.Name.Name)
+	}
+	call, ok := returned.Results[0].(*ast.CallExpr)
+	if !ok {
+		return "", fmt.Errorf("the helper %s of the gateway does not name its files by a prefix this reader knows", helper.Name.Name)
+	}
+	name, err := prefixOfCall(call, param)
+	if err != nil {
+		return "", fmt.Errorf("the helper %s of the gateway does not name its files by a prefix this reader knows: %w", helper.Name.Name, err)
+	}
+	if _, ok := prefixes[name]; !ok {
+		return "", fmt.Errorf("the helper %s of the gateway uses the prefix %s, and the gateway does not define it", helper.Name.Name, name)
+	}
+	return name, nil
+}
+
+// prefixOfCondition reads the prefix a case of the classification of the
+// gateway names its files by.
+//
+// The condition has to be a test of the prefix of the name of the file, or
+// the helper that names the quarantined files of the gateway. Every other
+// condition is a shape this reader does not understand.
+func prefixOfCondition(condition ast.Expr, param string, corrupt string) (string, error) {
+	call, ok := condition.(*ast.CallExpr)
+	if !ok {
+		return "", errors.New("the classification of the gateway uses a case this reader does not understand")
+	}
+	if ident, ok := call.Fun.(*ast.Ident); ok {
+		if ident.Name != "isCorruptName" {
+			return "", fmt.Errorf("the classification of the gateway uses the case %s, which this reader does not understand", ident.Name)
+		}
+		if len(call.Args) != 1 {
+			return "", fmt.Errorf("the classification of the gateway uses the case isCorruptName with %d arguments, and this reader does not understand it", len(call.Args))
+		}
+		argument, ok := call.Args[0].(*ast.Ident)
+		if !ok || argument.Name != param {
+			return "", errors.New("the classification of the gateway uses the case isCorruptName with something that is not the name of the file, and this reader does not understand it")
+		}
+		if corrupt == "" {
+			return "", errors.New("the helper that names the quarantined files of the gateway is not understood by this reader")
+		}
+		return corrupt, nil
+	}
+	return prefixOfCall(call, param)
+}
+
+// prefixOfCall reads the prefix a call of the classification of the gateway
+// tests the name of the file by.
+//
+// The call has to be a test of the prefix of the name of the file: the name
+// of the file is the first argument and the prefix is the second one. A call
+// that tests the prefix of the name in the other order classifies something
+// else, and the reader cannot tell what.
+func prefixOfCall(call *ast.CallExpr, param string) (string, error) {
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != "HasPrefix" {
+		return "", errors.New("the classification of the gateway uses a call this reader does not understand")
+	}
+	receiver, ok := selector.X.(*ast.Ident)
+	if !ok || receiver.Name != "strings" {
+		return "", errors.New("the classification of the gateway uses a call this reader does not understand")
+	}
+	if len(call.Args) != 2 {
+		return "", fmt.Errorf("the classification of the gateway uses a test of the prefix with %d arguments, and this reader does not understand it", len(call.Args))
+	}
+	first, ok := call.Args[0].(*ast.Ident)
+	if !ok || first.Name != param {
+		return "", errors.New("the classification of the gateway tests something that is not the name of the file, and this reader does not understand it")
+	}
+	second, ok := call.Args[1].(*ast.Ident)
+	if !ok {
+		return "", errors.New("the classification of the gateway uses a prefix this reader does not understand")
+	}
+	return second.Name, nil
+}
+
+// kindOfClause reads the kind a case of the classification of the gateway
+// names its records by.
+func kindOfClause(clause *ast.CaseClause) (string, error) {
+	if len(clause.Body) != 1 {
+		return "", errors.New("the classification of the gateway has a case this reader does not understand")
+	}
+	returned, ok := clause.Body[0].(*ast.ReturnStmt)
+	if !ok || len(returned.Results) != 1 {
+		return "", errors.New("the classification of the gateway has a case this reader does not understand")
+	}
+	literal, ok := returned.Results[0].(*ast.BasicLit)
+	if !ok || literal.Kind != token.STRING {
+		return "", errors.New("the classification of the gateway has a case this reader does not understand")
+	}
+	kind, err := strconv.Unquote(literal.Value)
+	if err != nil {
+		return "", err
+	}
+	return kind, nil
 }
