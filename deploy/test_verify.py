@@ -119,7 +119,7 @@ GATES = (
         "the reports of the proofs and the fixtures agree",
         "deploy/bifrost-spike/preflight.py",
     ),
-    ("shellcheck", "deploy/mcode/harness.sh"),
+    ("shellcheck", "deploy/backup-deployment.sh"),
     ("the rendered deployment", "TestBifrostOverlayContract"),
 )
 

@@ -45,9 +45,8 @@ attempt on record twice. The header carries a credential, not a flag: the shim
 believes it only when the header names the secret the deployment configured in
 ``QUOTA_ROUTER_SELF_REPORTED_SECRET``, so a client that may reach the proxy
 cannot silence the proxy's accounting by setting a header. A client that names
-nothing - MCode, for one - would
-be missing from the accounting altogether, so a deployment can open a second
-channel: the **proxy-origin** channel. It is closed by default and opened by
+nothing would be missing from the accounting altogether, so a deployment can
+open a second channel: the **proxy-origin** channel. It is closed by default and opened by
 naming the aliases the proxy serves and the provider each one belongs to
 (``QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax``). A request that arrives without
 metadata is then reported under an identity derived from the proxy's own call

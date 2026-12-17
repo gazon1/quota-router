@@ -1,8 +1,8 @@
-"""The controller's database, as the acceptance matrix reads it.
+"""The controller's database, as a reader of it waits for a row.
 
-The matrix has to wait for the usage row of a request it made: the proxy
-posts the report in the background, so the row of a request can arrive after
-the request itself is over. A reader that looks once calls that a failure.
+A reader has to wait for the usage row of a request: the proxy posts the
+report in the background, so the row of a request can arrive after the
+request itself is over. A reader that looks once calls that a failure.
 
 The docker of these tests is a stub: it serves one SQLite file as if it were
 the controller's database, and it can be told to write the row only on its
@@ -22,7 +22,7 @@ import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HELPER = os.path.join(REPO, "deploy", "mcode", "controller-db.py")
+HELPER = os.path.join(REPO, "deploy", "controller-db.py")
 
 # The container is named by id: a name is not an identity, and the reader
 # checks the compose labels of that very id before it copies anything.

@@ -160,7 +160,6 @@ run_step "shellcheck" "." shellcheck \
 	deploy/bifrost-spike/*.sh \
 	deploy/bifrost-bench/*.sh \
 	deploy/bifrost-rollout/*.sh \
-	deploy/mcode/harness.sh \
 	scripts/*.sh \
 	deploy/backup-deployment.sh \
 	deploy/restore-deployment.sh \

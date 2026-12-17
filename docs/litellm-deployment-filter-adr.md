@@ -94,9 +94,9 @@ that class:
 | Alias | Model | Tasks | Source |
 |---|---|---|---|
 | `fast` | `minimax/MiniMax-M2.7` | `[coding]` | `cmd/quota-controller/templates/config.example.yaml` |
-| `free-coding` | `commandcode/stealth/glyph-cluster:free` | `[coding]` | the same file, and `deploy/mcode/acceptance-controller-config.yaml` |
+| `free-coding` | `commandcode/stealth/glyph-cluster:free` | `[coding]` | the same file |
 
-`deploy/mcode/run-mcode-route.sh` asks for `TASK_CLASS="coding"` and
+The client of that traffic asks for `TASK_CLASS="coding"` and
 `CAPABILITIES="streaming,tool_calling"` - one class and one capability set,
 which is the profile of that traffic. An instance for it is therefore
 `FILTER_TASK_CLASS=coding` and

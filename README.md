@@ -217,36 +217,6 @@ admits a request is [#173](https://github.com/gazon1/quota-router/issues/173);
 the domain and the persistence layer are
 [docs/daily-request-budgets.md](./docs/daily-request-budgets.md).
 
-## MiniMax Code (MCode)
-
-MCode is the client an operator actually runs, and it is not a Go program: it
-cannot speak the route request and it cannot report usage. Two pieces bridge
-that gap:
-
-- **A launcher**, [deploy/mcode/run-mcode-route.sh](./deploy/mcode/run-mcode-route.sh):
-  asks the controller for one route, writes MCode a private configuration that
-  points at the proxy with the chosen alias, and runs `mcode exec --model`. It
-  fails closed on a controller outage, a `409` and a malformed answer, and the
-  model is chosen once per run, so a run cannot switch routes in the middle.
-  The configuration declares no context limit: the launcher has no verified
-  number to declare, and the catalogue holds the verified ones.
-- **The proxy-origin usage channel**, opened by
-  `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`: one usage
-  row per request MCode makes, with the decision relayed from the
-  `x-quota-router-decision-id` header the launcher sets.
-
-The launcher writes a **usage correlation** header, not an enforcement
-contract: it lets the usage row of the attempt name the decision that led to
-it. It does not make the LiteLLM path enforce the decision, and it does not
-make the launcher compatible with the enforced Bifrost path — the gateway
-that enforces a decision reads the identity of the decision from its own
-headers and refuses a request that carries none. The compatibility of the
-launcher with the enforced path is a separate finding
-([#196](https://github.com/gazon1/quota-router/issues/196)).
-
-The measured capabilities, the acceptance matrix, the verdict and the runbook:
-[docs/mcode-byok-verification.md](./docs/mcode-byok-verification.md).
-
 ## Routing request contract
 
 [internal/routing](./internal/routing) defines the versioned agent-to-router

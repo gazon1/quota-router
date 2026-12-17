@@ -22,9 +22,7 @@ import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HELPER = os.path.join(REPO, "deploy", "mcode", "acceptance-container.py")
-MATRIX = os.path.join(REPO, "deploy", "mcode", "acceptance-matrix.sh")
-CLEANUP = os.path.join(REPO, "deploy", "mcode", "matrix-cleanup.sh")
+HELPER = os.path.join(REPO, "deploy", "acceptance-container.py")
 
 spec = importlib.util.spec_from_file_location("acceptance_container", HELPER)
 helper = importlib.util.module_from_spec(spec)
@@ -379,16 +377,6 @@ class ContainerIdentityTest(unittest.TestCase):
         self.assertIn("quota-router", stderr)
         self.assertFalse(self.read_state()["containers"]["operator"]["running"])
 
-    def test_the_matrix_stops_and_starts_the_container_by_id(self):
-        # The matrix must carry the id the helper named: a stop or a start by
-        # name can hit another container.
-        with open(MATRIX, encoding="utf-8") as handle:
-            matrix = handle.read()
-        self.assertIn('stop --id "$CONTAINER_ID"', matrix)
-        self.assertIn('start --id "$CONTAINER_ID"', matrix)
-        self.assertNotIn('docker stop "$QUOTA_ROUTER_CONTAINER"', matrix)
-
-
 class ContainerStateTest(unittest.TestCase):
     """Whether the acceptance controller runs, and what a hanging docker means.
 
@@ -667,72 +655,6 @@ class TimeoutConfigurationTest(unittest.TestCase):
         )
         self.assertEqual(code, 3)
         self.assertFalse(self.read_state()["containers"]["acceptance"]["running"])
-
-
-class MatrixContractTest(unittest.TestCase):
-    """What the matrix does with the container, the results and the quota.
-
-    The matrix is a script, so its contract is read from it: the container is
-    named by the id the ownership check accepted, the results of two parallel
-    runs do not share a file, a signal takes the children with it, and an alias
-    that reaches a paid model is not run.
-    """
-
-    def setUp(self):
-        with open(MATRIX, encoding="utf-8") as handle:
-            self.matrix = handle.read()
-        with open(CLEANUP, encoding="utf-8") as handle:
-            self.cleanup = handle.read()
-
-    def test_the_database_is_read_by_the_id_the_check_accepted(self):
-        self.assertIn('snapshot --container "$CONTAINER_ID"', self.matrix)
-        self.assertIn('await --container "$CONTAINER_ID"', self.matrix)
-        self.assertNotIn('snapshot --container "$QUOTA_ROUTER_CONTAINER"', self.matrix)
-
-    def test_the_state_of_the_container_is_asked_of_the_helper(self):
-        self.assertIn('running --id "$CONTAINER_ID"', self.matrix)
-        self.assertNotIn("docker inspect -f", self.matrix)
-
-    def test_two_runs_do_not_share_their_result_file(self):
-        self.assertIn('mktemp "$RESULT_DIR/', self.matrix)
-
-    def test_a_signal_takes_the_children_with_it(self):
-        # Every child of the matrix runs through the harness: in the
-        # background, in a process group of its own, and waited for. A signal
-        # reaches the trap while the matrix waits for the child.
-        self.assertIn('. "$REPO/deploy/mcode/harness.sh"', self.matrix)
-        self.assertIn('. "$REPO/deploy/mcode/matrix-cleanup.sh"', self.matrix)
-        self.assertIn("matrix_traps", self.matrix)
-        # The children die with the cleanup library the matrix installs.
-        self.assertIn("harness_kill_all", self.cleanup)
-        self.assertIn("harness_start", self.matrix)
-        self.assertIn("harness_wait", self.matrix)
-        self.assertNotIn('CHILDREN="$CHILDREN', self.matrix)
-        # The agent runs and the launcher calls are children too.
-        self.assertIn('harness_run "$WORK/run.out" "$WORK/run.err" \\', self.matrix)
-        self.assertIn('"$MCODE_BIN" exec', self.matrix)
-        self.assertIn('"$LAUNCHER" --config-only', self.matrix)
-
-    def test_the_ownership_check_comes_before_the_stop(self):
-        # A configuration the helper refuses is refused by the check, so the
-        # matrix never gets the id it would stop the container by.
-        self.assertLess(
-            self.matrix.index('"$CONTAINER_HELPER" check'),
-            self.matrix.index('"$CONTAINER_HELPER" stop'),
-        )
-
-    def test_an_alias_that_reaches_a_paid_model_is_not_run(self):
-        self.assertIn("QUOTA_ROUTER_ALLOW_PAID_MODELS", self.matrix)
-        self.assertIn("refusal_of", self.matrix)
-        self.assertIn("default_route_refusal", self.matrix)
-        self.assertIn("SKIPPED", self.matrix)
-
-    def test_a_catalogue_that_is_not_read_refuses_the_run(self):
-        # The guard fails closed: a catalogue that could not be read says
-        # nothing about what a run would spend.
-        self.assertIn("CATALOGUE_HELPER", self.matrix)
-        self.assertIn("catalogue.py", self.matrix)
-        self.assertIn("STATUS_FILE", self.matrix)
 
 
 if __name__ == "__main__":

@@ -236,9 +236,9 @@ curl -fsS -X POST http://127.0.0.1:4000/v1/chat/completions \
 
 ### The proxy-origin channel
 
-A client that names nothing in its metadata — MCode, for one — is missing from
-the accounting altogether: the shim stays silent, because it cannot tell a
-request nobody will report from one somebody will. A deployment can open a
+A client that names nothing in its metadata is missing from the accounting
+altogether: the shim stays silent, because it cannot tell a request nobody
+will report from one somebody will. A deployment can open a
 second channel for those requests. It is **closed by default** and opened by
 naming the aliases the proxy serves and the provider each one belongs to:
 
@@ -360,10 +360,8 @@ Two things stay true:
   `proxy-<call id>` request id and stays exactly one row per request. The
   header adds a correlation, not a second row.
 
-`[deploy/mcode/run-mcode-route.sh](../deploy/mcode/run-mcode-route.sh)` is the
-launcher that sets this header on every request it makes (issue #122), and
-[docs/mcode-byok-verification.md](./mcode-byok-verification.md) shows the row it
-produces.
+A client that sets this header on every request it makes gets a row that
+carries the correlation (issue #122).
 
 #### The trust contract of a proxy-origin `decision_id`
 

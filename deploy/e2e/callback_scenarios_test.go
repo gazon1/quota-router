@@ -49,8 +49,9 @@ func scenarioCallbackAttempt(t *testing.T, ctx context.Context, run *smokeRun) {
 
 // scenarioProxyOriginRequest proves that a request the proxy served without
 // any Quota Router metadata of its own is on record as a row of its own
-// (issue #123). MCode sends no metadata, so without this channel its traffic
-// would be missing from the accounting altogether.
+// (issue #123). A request without metadata is missing from the accounting
+// without this channel, so the traffic of such a client would not be on
+// record.
 func scenarioProxyOriginRequest(t *testing.T, ctx context.Context, run *smokeRun) {
 	t.Helper()
 	before := run.proxyOriginRequestIDs(t)

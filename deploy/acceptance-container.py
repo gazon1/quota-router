@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Decide whether the acceptance matrix may stop a container, and start it again.
+"""Decide whether a container may be stopped, and start it again.
 
-The matrix stops the controller for one leg: it has to see the proxy serve a
-model while the controller is down. That container is the operator's, and its
-name arrives from the environment - so a name alone must not be enough. The
-container has to carry the compose labels of the acceptance project, and
-anything else is refused: a wrong name in the environment must not be able to
-stop a production controller (issue #124).
+The container of an operator arrives by name from the environment - so a name
+alone must not be enough. The container has to carry the compose labels of the
+expected project, and anything else is refused: a wrong name in the
+environment must not be able to stop a production controller (issue #124).
 
 A name is not an identity either: between the check and the stop the name can
 point at another container. So the check answers with the id of the container
@@ -23,7 +21,7 @@ Usage:
     acceptance-container.py running --id <id> [--project <p>] [--service <s>]
 
 Exit codes:
-    0  the container is the acceptance controller / it runs again / it runs
+    0  the container is the accepted one / it runs again / it runs
     1  the container is refused / it could not be started / it is stopped
     2  the container could not be examined at all
     3  the configuration of the helper is refused, so no container is touched
@@ -40,15 +38,15 @@ up says that the controller could not be restored.
 
 Both bounds have to be whole numbers of seconds between 1 and an hour. A
 bound of zero would expire before the first attempt, so the restore would
-fail at once and leave the controller stopped - and the controller is what
-the matrix stops in the first place. A configuration that is refused is
-refused before anything is touched: the helper answers with exit code 3 and
-the matrix stops no container at all.
+fail at once and leave the controller stopped - and the controller is what a
+caller stops in the first place. A configuration that is refused is refused
+before anything is touched: the helper answers with exit code 3 and no
+container is touched at all.
 
 `check` prints the id of the container it accepted on stdout; every refusal is
 printed with its reason on stderr. The expected project defaults to the
-acceptance project of the runbook (QUOTA_ROUTER_ACCEPTANCE_PROJECT), the
-expected service to `quota-controller` (QUOTA_ROUTER_ACCEPTANCE_SERVICE).
+project of the deployment (QUOTA_ROUTER_ACCEPTANCE_PROJECT), the expected
+service to `quota-controller` (QUOTA_ROUTER_ACCEPTANCE_SERVICE).
 """
 import argparse
 import json
@@ -204,7 +202,7 @@ def check_labels(entry, reference, project, service):
     actual_service = labels.get(SERVICE_LABEL, "")
     if not actual_project or not actual_service:
         print(
-            "the container %s carries no compose labels, so it is not the acceptance controller"
+            "the container %s carries no compose labels, so it is not the controller of the project"
             % reference,
             file=sys.stderr,
         )
@@ -311,8 +309,8 @@ def start_container(container, deadline=None):
     """Start the container and wait until it runs again.
 
     The start is retried: a start that races the stop that is still running
-    leaves the container stopped, and a container that was stopped by this
-    matrix has to come back.
+    leaves the container stopped, and a container that was stopped has to come
+    back.
 
     One deadline covers the whole restore. Every docker call gets only the
     time that is left of it, and no attempt is started once the deadline is
@@ -394,8 +392,8 @@ def running(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
     """Whether the container with this id runs, after the same checks.
 
     The checks are the ones the stop makes: the id has to resolve to itself and
-    to carry the compose labels of the acceptance controller. A container that
-    does not is not the one the matrix may stop.
+    to carry the compose labels of the controller of the project. A container
+    that does not is not the one that may be stopped.
     """
     if not ID_PATTERN.match(container_id):
         print("%s is not a container id, so its state is unknown" % container_id, file=sys.stderr)
@@ -419,7 +417,7 @@ def running(container_id, project=DEFAULT_PROJECT, service=DEFAULT_SERVICE):
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="Decide whether the acceptance matrix may stop a container.",
+        description="Decide whether a container may be stopped, and start it again.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -444,7 +442,7 @@ def main(argv):
     arguments = parser.parse_args(argv[1:])
     # The bounds are checked before any command runs: a bound that is not one
     # would leave the restore without a deadline at all, and the controller
-    # that the matrix stops would stay stopped. A refused configuration stops
+    # that a caller stops would stay stopped. A refused configuration stops
     # nothing.
     refusal = _timeout_refusal()
     if refusal:
