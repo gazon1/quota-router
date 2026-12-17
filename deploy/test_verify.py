@@ -13,7 +13,10 @@ What is proved here:
     step that failed;
   - a summary that cannot be written stops the run, and such a run is never
     reported as a success;
-  - a run that is interrupted keeps the result of the steps that were done;
+  - a run that is interrupted while a step runs keeps the result of the steps
+    that were done, and the interrupted step leaves no result;
+  - two runs at the same time keep the results of their own steps: no run
+    changes the results of another one;
   - the local verification and the CI agree: every step of the verification is
     a gate of the job of the CI it belongs to, the CI runs that gate with the
     same command and in the same directory, every gate of the CI that is not
@@ -26,6 +29,11 @@ expectations of this file. A change of one side without the other two fails
 these tests: a step of the verification that is removed, a command that
 changes, a directory that changes, a job of the CI that is added or moved, or
 a job of the CI that is dropped from the list of the exclusions.
+
+The agreement is about the commands and not about the environment: the CI
+pins its tools and the local run uses the tools of the machine, and the
+differences of the environment are written down in the script and in the
+README.
 """
 import glob
 import os
@@ -34,6 +42,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -43,25 +52,58 @@ VERIFY = os.path.join(REPO, "scripts", "verify.sh")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "ci.yml")
 
 # The stub of a tool of the verification: it fails when its arguments match
-# the pattern of the environment, and it sleeps when they match the other
-# one. The tools of the gates are the real ones in the CI, and the gates
-# themselves are proved there. The stub writes down every call it serves, so
-# the tests can see which commands the verification really ran.
+# the pattern of the environment, and it waits when they match the other one.
+# The tools of the gates are the real ones in the CI, and the gates themselves
+# are proved there. The stub writes down every call it serves, so the tests can
+# see which commands the verification really ran.
+#
+# A stub that waits says first that it started, so a test that interrupts a run
+# knows that the step was running when the signal was sent: the event is
+# written to a file of its own and the step does not report that it is over.
 STUB = """#!/bin/sh
 if [ -n "$STUB_LOG" ]; then
-	printf '%s\\t%s\\n' "$PWD" "$*" >>"$STUB_LOG"
+\tprintf '%s\\t%s\\n' "$PWD" "$*" >>"$STUB_LOG"
 fi
 if [ -n "$STUB_FAIL" ]; then
-	case "$*" in
-	$STUB_FAIL) echo "the stub failed: $*" >&2; exit 3 ;;
-	esac
+\tcase "$*" in
+\t$STUB_FAIL) echo "the stub failed: $*" >&2; exit 3 ;;
+\tesac
 fi
 if [ -n "$STUB_SLEEP" ]; then
-	case "$*" in
-	$STUB_SLEEP) sleep 120 ;;
-	esac
+\tcase "$*" in
+\t$STUB_SLEEP)
+\t\t# The step waits in the helper, which says that it started and
+\t\t# opens the signal of the interruption: the shell that starts the
+\t\t# step can leave that signal blocked, and a step that cannot hear
+\t\t# it stays behind when the run is over.
+\t\tif [ -n "$STUB_HELPER" ]; then
+\t\t\t"$STUB_HELPER" "$*" &
+\t\t\twait
+\t\telse
+\t\t\tsleep 120
+\t\tfi ;;
+\tesac
 fi
 exit 0
+"""
+
+# The helper of a stub that waits: it says that the step started, it opens
+# the signal of the interruption and it waits. It is a program of its own and
+# not a shell, because a shell cannot open a signal that the shell that
+# started it left blocked.
+HELPER = """#!@INTERPRETER@
+import os
+import signal
+import sys
+import time
+
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+event = os.environ.get("STUB_EVENT")
+if event:
+    with open(event + ".tmp", "w") as handle:
+        handle.write("%d\\t%s\\t%s\\n" % (os.getpid(), os.getcwd(), " ".join(sys.argv[1:])))
+    os.rename(event + ".tmp", event)
+time.sleep(120)
 """
 
 # The steps of the verification, in the order the verification runs them: the
@@ -453,6 +495,15 @@ class VerifyTest(unittest.TestCase):
         os.makedirs(os.path.join(self.work, "deploy", "bifrost-spike", "embedded"))
         self.results = os.path.join(self.work, "verify-results.txt")
         self.log = os.path.join(self.work, "stub.log")
+        # The event of a step that started: the stub writes it and the test
+        # waits for it, so the test knows the step is running.
+        self.event = os.path.join(self.work, "stub-event")
+        # The helper of a stub that waits: it is a program of its own, so it
+        # can open the signal of the interruption.
+        self.helper = os.path.join(self.work, "stub-helper")
+        with open(self.helper, "w", encoding="utf-8") as handle:
+            handle.write(HELPER.replace("@INTERPRETER@", sys.executable))
+        os.chmod(self.helper, 0o755)
 
     def write_stub(self, path):
         with open(path, "w", encoding="utf-8") as handle:
@@ -462,6 +513,12 @@ class VerifyTest(unittest.TestCase):
     def environment(self, **extra):
         environment = dict(os.environ)
         environment["PATH"] = self.bin + os.pathsep + environment["PATH"]
+        # The summary of the run is the file of the test, so the test reads a
+        # known path. A run that gets a summary of its own says so with an
+        # empty VERIFY_RESULTS.
+        environment.setdefault("VERIFY_RESULTS", self.results)
+        # The helper of a stub that waits: the step waits in it.
+        environment.setdefault("STUB_HELPER", self.helper)
         environment.update(extra)
         return environment
 
@@ -482,6 +539,63 @@ class VerifyTest(unittest.TestCase):
             return []
         with open(self.results, encoding="utf-8") as handle:
             return [line for line in handle.read().splitlines() if line.strip()]
+
+    def lines_of(self, path):
+        """The lines of a summary file."""
+        if not path or not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [line for line in handle.read().splitlines() if line.strip()]
+
+    def results_of_file(self, path):
+        """The exit code of every step of a summary file, by name."""
+        results = {}
+        for line in self.lines_of(path):
+            name, code = line.split("\t")
+            results[name] = code
+        return results
+
+    def summary_path_of(self, output):
+        """The path of the summary the run of the verification named."""
+        found = re.findall(r"the exit code of every step is in (\S+)", output)
+        return found[-1] if found else ""
+
+    def wait_for(self, predicate, timeout=60):
+        """Wait for a condition, without guessing the moment it holds."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return bool(predicate())
+
+    def alive(self, pid):
+        """Whether a process is running: a process that is over is not."""
+        try:
+            with open("/proc/%d/stat" % pid, encoding="utf-8") as handle:
+                data = handle.read()
+        except OSError:
+            return False
+        # The state of the process follows the name of it in the brackets.
+        return data[data.rindex(")") + 1 :].split()[0] != "Z"
+
+    def processes_of_group(self, group):
+        """The processes of a process group that are still running."""
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            fields = data[data.rindex(")") + 1 :].split()
+            if len(fields) < 3:
+                continue
+            if int(fields[2]) == group and fields[0] != "Z":
+                found.append(int(entry))
+        return sorted(found)
 
     def results_of(self):
         """The exit code of every step of the summary, by name."""
@@ -539,25 +653,188 @@ class VerifyTest(unittest.TestCase):
         process = subprocess.Popen(
             [self.script],
             cwd=self.work,
-            env=self.environment(STUB_SLEEP="test ./... -count=1"),
+            env=self.environment(STUB_SLEEP="-l .", STUB_EVENT=self.event),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
         self.addCleanup(self.stop, process)
+        group = os.getpgid(process.pid)
         # The first step is done when its result is on disk.
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and not self.summary():
-            time.sleep(0.05)
-        self.assertTrue(self.summary(), "the first step left no result")
+        self.assertTrue(self.wait_for(lambda: self.summary()), "the first step left no result")
+        self.assertEqual(self.results_of(), {"build": "0"}, self.summary())
+        # The second step says that it started: the signal of the interruption
+        # reaches a step that is running and not a step that has not begun.
+        self.assertTrue(
+            self.wait_for(lambda: os.path.exists(self.event)),
+            "the second step did not start",
+        )
+        with open(self.event, encoding="utf-8") as handle:
+            pid, directory, arguments = handle.read().rstrip("\n").split("\t")
+        self.assertIsNone(process.poll(), "the run ended before it was interrupted")
+        # The step that was running is running: the signal of the
+        # interruption reaches a step that waits, not a step that is over.
+        self.assertTrue(self.alive(int(pid)), "the step that waits is not running")
+        self.assertNotIn(
+            "gofmt",
+            self.results_of(),
+            "the step that was running left a result",
+        )
         # The run is interrupted while the second step runs.
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        os.killpg(group, signal.SIGTERM)
         process.wait(timeout=60)
         lines = self.summary()
         self.assertTrue(lines, "the interrupted run lost the results of its steps")
-        self.assertEqual(lines[0].split("\t")[0], "build", lines)
-        self.assertEqual(lines[0].split("\t")[1], "0", lines)
+        self.assertEqual(lines, ["build\t0"], lines)
+        # The step that was running was not done, so it has no result.
+        self.assertNotIn("gofmt", self.results_of(), lines)
+        # Nothing of the interrupted step is left behind. The signal is
+        # delivered by the kernel and the processes of the group go away on
+        # their own, so the test waits for them with a bound instead of
+        # looking at the very first moment after the signal.
+        self.assertTrue(
+            self.wait_for(lambda: not self.alive(int(pid)), timeout=30),
+            "the interrupted step is still running: %s" % pid,
+        )
+        self.assertTrue(
+            self.wait_for(lambda: not self.processes_of_group(group), timeout=30),
+            "the interrupted run left processes behind: %s"
+            % self.processes_of_group(group),
+        )
+
+    def test_the_summary_of_a_run_is_a_file_of_its_own(self):
+        """Every run writes its results to a file of its own.
+
+        Two runs at the same time would write the same file and one run
+        would change the results of the other one, so the name of the file
+        carries the identity of the run.
+        """
+        first = self.run_verify(VERIFY_RESULTS="")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        path = self.summary_path_of(first.stdout)
+        self.assertTrue(path, first.stdout)
+        self.assertNotEqual(path, self.results, "the run wrote the summary of the test")
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(len(self.lines_of(path)), len(STEPS), path)
+        second = self.run_verify(VERIFY_RESULTS="")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        other = self.summary_path_of(second.stdout)
+        self.assertTrue(other, second.stdout)
+        self.assertNotEqual(other, path, "two runs wrote the same summary")
+
+    def test_two_runs_at_the_same_time_keep_their_own_results(self):
+        """A run that fails does not change the results of another run."""
+        first = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(VERIFY_RESULTS=""),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        second = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(STUB_FAIL="test ./... -count=1", VERIFY_RESULTS=""),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out_first, err_first = first.communicate(timeout=300)
+        out_second, err_second = second.communicate(timeout=300)
+        self.assertEqual(first.returncode, 0, out_first + err_first)
+        self.assertEqual(second.returncode, 1, out_second + err_second)
+        path_first = self.summary_path_of(out_first)
+        path_second = self.summary_path_of(out_second)
+        self.assertNotEqual(
+            path_first,
+            path_second,
+            "the two runs wrote the same summary",
+        )
+        results_first = self.results_of_file(path_first)
+        results_second = self.results_of_file(path_second)
+        self.assertEqual(len(results_first), len(STEPS), results_first)
+        self.assertEqual(len(results_second), len(STEPS), results_second)
+        # The run that failed is the one that names the failed step, and the
+        # other run is not touched by it.
+        self.assertEqual(results_second["go test"], "3", results_second)
+        self.assertIn("go test", out_second)
+        for name, code in results_first.items():
+            self.assertEqual(code, "0", "the failed run changed %s" % name)
+
+    def test_an_interrupted_run_does_not_change_the_results_of_another_run(self):
+        """A run that is interrupted does not change the results of another run."""
+        mine = os.path.join(self.work, "mine.txt")
+        theirs = os.path.join(self.work, "theirs.txt")
+        interrupted = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(
+                VERIFY_RESULTS=mine,
+                STUB_SLEEP="-l .",
+                STUB_EVENT=self.event,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(self.stop, interrupted)
+        other = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(VERIFY_RESULTS=theirs),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertTrue(
+            self.wait_for(lambda: os.path.exists(self.event)),
+            "the interrupted run did not start its second step",
+        )
+        out, err = other.communicate(timeout=300)
+        self.assertEqual(other.returncode, 0, out + err)
+        os.killpg(os.getpgid(interrupted.pid), signal.SIGTERM)
+        interrupted.wait(timeout=60)
+        # The interrupted run keeps the result of the step that was done.
+        self.assertEqual(self.results_of_file(mine), {"build": "0"}, self.lines_of(mine))
+        # The other run kept the results of all of its steps.
+        results = self.results_of_file(theirs)
+        self.assertEqual(len(results), len(STEPS), results)
+        for name, code in results.items():
+            self.assertEqual(code, "0", "the interrupted run changed %s" % name)
+
+    def test_a_run_that_cannot_write_its_summary_leaves_the_other_runs_alone(self):
+        """A run with a summary it cannot write does not touch another run."""
+        blocked = os.path.join(self.work, "blocked")
+        os.makedirs(blocked)
+        theirs = os.path.join(self.work, "theirs.txt")
+        broken = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(VERIFY_RESULTS=blocked),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        other = subprocess.Popen(
+            [self.script],
+            cwd=self.work,
+            env=self.environment(VERIFY_RESULTS=theirs),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out_broken, err_broken = broken.communicate(timeout=300)
+        out_other, err_other = other.communicate(timeout=300)
+        self.assertNotEqual(broken.returncode, 0, out_broken)
+        self.assertIn("cannot write its summary", err_broken)
+        self.assertEqual(other.returncode, 0, out_other + err_other)
+        results = self.results_of_file(theirs)
+        self.assertEqual(len(results), len(STEPS), results)
+        for name, code in results.items():
+            self.assertEqual(code, "0", "the broken run changed %s" % name)
 
     def stop(self, process):
         """The run of the test ends, and nothing of it stays behind."""
@@ -731,6 +1008,39 @@ class VerifyTest(unittest.TestCase):
             expected,
             "the verification did not run the commands of the workflow",
         )
+
+    def test_the_differences_of_the_environment_are_written_down(self):
+        """The pins of the CI and the tools of the local run are named.
+
+        The commands of the local run are the commands of the CI, and the
+        other tests prove it. The environment is not the same: the CI pins
+        uv, Python and ShellCheck, and the local run uses the tools of the
+        machine of the operator. The difference is written down in the script
+        and in the README, so a local run is never read as a run of the CI.
+        """
+        workflow = read(WORKFLOW)
+        script = read(VERIFY)
+        stated = documentation(script)
+        readme = read(os.path.join(REPO, "README.md"))
+        # The pins of the CI, read from the CI.
+        uv = re.search(r"uv==([0-9][0-9.]*)", workflow)
+        python = re.search(r'python-version:\s*"([0-9][0-9.]*)"', workflow)
+        shellcheck = re.search(r"version=(v[0-9][0-9.]*)", workflow)
+        for pin in (uv, python, shellcheck):
+            self.assertIsNotNone(pin, "the CI does not pin a tool any more")
+        pins = ("uv==%s" % uv.group(1), python.group(1), shellcheck.group(1))
+        for pin in pins:
+            with self.subTest(pin=pin):
+                self.assertIn(pin, stated, "the script does not name %s" % pin)
+                self.assertIn(pin, readme, "the README does not name %s" % pin)
+        # The local run installs nothing and changes nothing of the machine.
+        for tool in ("pip install", "curl ", "wget ", "apt-get", "brew ", "npm install"):
+            with self.subTest(tool=tool):
+                self.assertNotIn(
+                    tool,
+                    script,
+                    "the local run changes the machine of the operator: %s" % tool,
+                )
 
     def expand(self, arguments, directory):
         """The arguments of a command as the shell hands them to the program.

@@ -782,14 +782,31 @@ pins the version of the linter (v0.10.0) and downloads it; the local run uses
 the linter of the machine, so a finding of another version is a finding of the
 local run and not of the CI.
 
+The local run and the CI run the same commands in the same directories, but not
+in the same environment. The CI pins its tools and the local run uses the tools
+of the machine of the operator:
+
+| tool | the CI | the local run |
+| --- | --- | --- |
+| `uv` | installed with pip as `uv==0.13.0` | the `uv` of the machine, which can be another version |
+| Python | 3.13 | the `python3` of the machine, which can be another version |
+| ShellCheck | v0.10.0, downloaded by the job | the linter of the machine, so a finding of another version is a finding of the local run and not of the CI |
+
+The local run installs nothing and changes nothing of the machine: it needs the
+tools of the machine, and the environment of the proofs is installed from the
+lockfile by `uv sync --frozen`. So the local run is the same gates and not the
+same environment as the CI: the CI is the authoritative check.
+
 The exit code of every step is printed when the step is over and is written to
-`verify-results.txt` (one line per step: the name of the step, a tab and the
-exit code). The file is written as the run goes, so a run that is interrupted
-still leaves the result of the steps that were done on disk. A step that failed
-does not stop the other steps, the run fails as a whole when a step failed, and
-it names the steps that failed. The summary is the result of the run: when it
-cannot be created or cannot be written, the run stops with a non-zero exit
-code instead of reporting a success it cannot prove.
+the summary of the run (one line per step: the name of the step, a tab and the
+exit code). Every run has a summary of its own, named `verify-results.XXXXXX` in
+the root of the repository and printed when the run is over, so two runs at the
+same time do not write over each other. The file is written as the run goes, so
+a run that is interrupted still leaves the result of the steps that were done on
+disk. A step that failed does not stop the other steps, the run fails as a
+whole when a step failed, and it names the steps that failed. The summary is the
+result of the run: when it cannot be created or cannot be written, the run stops
+with a non-zero exit code instead of reporting a success it cannot prove.
 
 The agreement between the local run and the CI is proved by
 [`deploy/test_verify.py`](./deploy/test_verify.py): every step of the script is

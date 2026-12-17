@@ -34,11 +34,27 @@
 # are covered elsewhere: the race detector of the embedded module runs in the
 # job "checks", and the pinned revision of the Codex Router is a checkout of
 # another repository.
+#
+# The local run and the CI run the same commands in the same directories, but
+# not in the same environment: the CI pins its tools and the local run uses the
+# tools of the machine of the operator. The differences are named here, and
+# they are the differences of the environment and not of the commands:
+#
+#   uv          the CI installs "uv==0.13.0" with pip; the local run uses the
+#               uv of the machine, which can be another version.
+#   python      the CI runs Python 3.13; the local run runs the python3 of the
+#               machine, which can be another version.
+#   the linter  the CI pins v0.10.0 and downloads it; the local run uses the
+#               linter of the machine, so a finding of another version is a
+#               finding of the local run and not of the CI.
+#
+# The local run installs nothing and changes nothing of the machine of the
+# operator: the tools it needs are the tools of the machine, and the
+# environment of the proofs is installed from the lockfile by uv sync.
 
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd) || exit 1
-RESULTS="$REPO/verify-results.txt"
 cd "$REPO" || exit 1
 
 # The summary of this run: the file is emptied when the run starts, and every
@@ -46,9 +62,23 @@ cd "$REPO" || exit 1
 #
 # The summary is created before the first step: a run that cannot write it
 # cannot report the result of a step, so it stops right away.
-if ! ( : >"$RESULTS" ) 2>/dev/null; then
-	printf 'the verification cannot write its summary: %s\n' "$RESULTS" >&2
-	exit 1
+#
+# Every run has a summary of its own: two runs at the same time do not write
+# the same file, so one run cannot change the results of another one. The name
+# of the file is printed when the run is over.
+RESULTS=${VERIFY_RESULTS:-}
+if [ -n "$RESULTS" ]; then
+	if ! ( : >"$RESULTS" ) 2>/dev/null; then
+		printf 'the verification cannot write its summary: %s\n' "$RESULTS" >&2
+		exit 1
+	fi
+else
+	RESULTS=$(mktemp "$REPO/verify-results.XXXXXX" 2>/dev/null) || RESULTS=""
+	if [ -z "$RESULTS" ]; then
+		printf 'the verification cannot write its summary: %s\n' \
+			"$REPO/verify-results.XXXXXX" >&2
+		exit 1
+	fi
 fi
 
 failed=""
