@@ -48,6 +48,16 @@ if ! sleep 0.05 2>/dev/null; then
 	HARNESS_PAUSE_SEC=1
 fi
 
+# How often the group is looked at while it has its grace.
+#
+# The group is looked at again and again: a member can appear in it after the
+# first scan of it, and a group that is called finished while it runs is a
+# group that is left behind. The scan of /proc is not free on a busy machine,
+# so the group is looked at on every pause while it is young - a group that
+# ends at once is noticed at once - and every HARNESS_SCAN_MS after that.
+HARNESS_FAST_MS=1000
+HARNESS_SCAN_MS=500
+
 # The grace of the harness: how long a child gets to end by itself after the
 # soft signal, before the kill that cannot be refused is sent to the whole
 # group.
@@ -134,21 +144,71 @@ harness_grace_read() {
 	HARNESS_GRACE_WHOLE=""
 	HARNESS_GRACE_FRACTION=""
 	HARNESS_GRACE_MS=0
-	case "$1" in
-	''|*[!0-9.]*) return 1 ;;
+	# The number is read the way the old implementation read it, with a
+	# number that can carry an exponent: "5e1" is fifty seconds. The sign is
+	# read here, and a negative grace is out of the range below.
+	harness_grace_number=$1
+	case "$harness_grace_number" in
+	+*) harness_grace_number=${harness_grace_number#+} ;;
+	-*) return 1 ;;
 	esac
-	case "$1" in
-	*.*)
-		HARNESS_GRACE_WHOLE=${1%%.*}
-		HARNESS_GRACE_FRACTION=${1#*.}
-		case "$HARNESS_GRACE_FRACTION" in
-		''|*[!0-9]*) return 1 ;;
-		esac
+	# The exponent of the number, if it carries one.
+	harness_grace_exponent=0
+	harness_grace_exponent_sign=1
+	case "$harness_grace_number" in
+	*e*|*E*)
+		harness_grace_mantissa=${harness_grace_number%%[eE]*}
+		harness_grace_exponent_text=${harness_grace_number##*[eE]}
 		;;
 	*)
-		HARNESS_GRACE_WHOLE=$1
+		harness_grace_mantissa=$harness_grace_number
+		harness_grace_exponent_text=""
+		;;
+	esac
+	case "$harness_grace_exponent_text" in
+	'')
+		harness_grace_exponent_text=0
+		;;
+	+*)
+		harness_grace_exponent_text=${harness_grace_exponent_text#+}
+		;;
+	-*)
+		harness_grace_exponent_sign=-1
+		harness_grace_exponent_text=${harness_grace_exponent_text#-}
+		;;
+	esac
+	case "$harness_grace_exponent_text" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	while [ "${harness_grace_exponent_text#0}" != "$harness_grace_exponent_text" ] &&
+		[ "$harness_grace_exponent_text" != "0" ]; do
+		harness_grace_exponent_text=${harness_grace_exponent_text#0}
+	done
+	# An exponent of more digits than the shell can hold is out of the range
+	# of the grace in any case.
+	if [ "${#harness_grace_exponent_text}" -gt 3 ]; then
+		return 1
+	fi
+	harness_grace_exponent=$(( harness_grace_exponent_sign * harness_grace_exponent_text ))
+	# The number is normalized into a plain decimal number, so the whole part
+	# and the fraction of a second are read the same way whatever the number
+	# was written as.
+	harness_grace_plain=$(harness_grace_plain "$harness_grace_mantissa" "$harness_grace_exponent") || return 1
+	case "$harness_grace_plain" in
+	*.*)
+		HARNESS_GRACE_WHOLE=${harness_grace_plain%%.*}
+		HARNESS_GRACE_FRACTION=${harness_grace_plain#*.}
+		;;
+	*)
+		HARNESS_GRACE_WHOLE=$harness_grace_plain
 		HARNESS_GRACE_FRACTION=0
 		;;
+	esac
+	case "$HARNESS_GRACE_WHOLE" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	case "$HARNESS_GRACE_FRACTION" in
+	''|*[!0-9]*) return 1 ;;
 	esac
 	while [ "$HARNESS_GRACE_WHOLE" != "0" ]; do
 		case "$HARNESS_GRACE_WHOLE" in
@@ -157,7 +217,12 @@ harness_grace_read() {
 		esac
 	done
 	[ -n "$HARNESS_GRACE_WHOLE" ] || HARNESS_GRACE_WHOLE=0
-	if [ "$HARNESS_GRACE_WHOLE" -gt 60 ]; then
+	# A whole part of more than two digits is more than sixty seconds, and the
+	# arithmetic of the shell cannot hold it.
+	if [ "${#HARNESS_GRACE_WHOLE}" -gt 2 ]; then
+		return 1
+	fi
+	if [ "${#HARNESS_GRACE_WHOLE}" -eq 2 ] && [ "$HARNESS_GRACE_WHOLE" -gt 60 ]; then
 		return 1
 	fi
 	if [ "$HARNESS_GRACE_WHOLE" = "60" ]; then
@@ -171,10 +236,89 @@ harness_grace_read() {
 	# and the zeros that follow them.
 	harness_grace_fraction_ms=$(printf '%.3s' "${HARNESS_GRACE_FRACTION}000")
 	while [ "${harness_grace_fraction_ms#0}" != "$harness_grace_fraction_ms" ] &&
-		[ "${harness_grace_fraction_ms#0}" != "0" ]; do
+		[ "$harness_grace_fraction_ms" != "0" ]; do
 		harness_grace_fraction_ms=${harness_grace_fraction_ms#0}
 	done
 	HARNESS_GRACE_MS=$((HARNESS_GRACE_WHOLE * 1000 + harness_grace_fraction_ms))
+	# A grace that is smaller than a millisecond is a grace of a millisecond:
+	# the wait has to end, and the pause is the smallest unit of it.
+	if [ "$HARNESS_GRACE_MS" -lt 1 ]; then
+		HARNESS_GRACE_MS=1
+	fi
+	return 0
+}
+
+# A number of the grace, normalized into a plain decimal number.
+#
+# The exponent of the number moves the point of the decimal: "1.5e2" is
+# "150" and "1e-1" is "0.1". The digits are moved and the point is put
+# where it belongs, so the number is read the same way whatever it was
+# written as. The digits are taken one by one, because the shell of the
+# harness has no substring of its own.
+harness_grace_plain() {
+	harness_plain_mantissa=$1
+	harness_plain_exponent=$2
+	case "$harness_plain_mantissa" in
+	*.*)
+		harness_plain_int=${harness_plain_mantissa%%.*}
+		harness_plain_frac=${harness_plain_mantissa#*.}
+		;;
+	*)
+		harness_plain_int=$harness_plain_mantissa
+		harness_plain_frac=""
+		;;
+	esac
+	case "$harness_plain_int" in
+	*[!0-9]*) return 1 ;;
+	esac
+	case "$harness_plain_frac" in
+	*[!0-9]*) return 1 ;;
+	esac
+	# The number needs a digit: an empty number and a point alone are not
+	# numbers.
+	harness_plain_digits=$harness_plain_int$harness_plain_frac
+	[ -n "$harness_plain_digits" ] || return 1
+	harness_plain_point=$(( ${#harness_plain_int} + harness_plain_exponent ))
+	if [ "$harness_plain_point" -le 0 ]; then
+		# The point is before the first digit: a zero, the point and the
+		# digits. The zeros of the gap are counted: a number that small is a
+		# fraction of a millisecond, and the grace is not read finer.
+		harness_plain_zeros=$(( -harness_plain_point ))
+		[ "$harness_plain_zeros" -le 60 ] || harness_plain_zeros=60
+		printf '0.'
+		harness_plain_count=0
+		while [ "$harness_plain_count" -lt "$harness_plain_zeros" ]; do
+			printf '0'
+			harness_plain_count=$((harness_plain_count + 1))
+		done
+		printf '%s\n' "$harness_plain_digits"
+		return 0
+	fi
+	if [ "$harness_plain_point" -ge "${#harness_plain_digits}" ]; then
+		# The point is after the last digit: the digits and the zeros of the
+		# gap.
+		harness_plain_zeros=$(( harness_plain_point - ${#harness_plain_digits} ))
+		printf '%s' "$harness_plain_digits"
+		harness_plain_count=0
+		while [ "$harness_plain_count" -lt "$harness_plain_zeros" ]; do
+			printf '0'
+		harness_plain_count=$((harness_plain_count + 1))
+		done
+		printf '\n'
+		return 0
+	fi
+	# The point is between the digits: the digits before it and the digits
+	# after it.
+	harness_plain_rest=$harness_plain_digits
+	harness_plain_head=""
+	harness_plain_count=0
+	while [ "$harness_plain_count" -lt "$harness_plain_point" ]; do
+		harness_plain_digit=${harness_plain_rest%"${harness_plain_rest#?}"}
+		harness_plain_head="$harness_plain_head$harness_plain_digit"
+		harness_plain_rest=${harness_plain_rest#?}
+		harness_plain_count=$((harness_plain_count + 1))
+	done
+	printf '%s.%s\n' "$harness_plain_head" "$harness_plain_rest"
 	return 0
 }
 
@@ -229,6 +373,19 @@ harness_pgid() {
 	set -- $HARNESS_FIELDS
 	HARNESS_PGID_VALUE=$3
 	return 0
+}
+
+# Whether a process is a child of the harness that still runs.
+#
+# The parent of a process is read from /proc: a pid that was reaped and given
+# to another process has another parent, so it is not a child of the harness
+# any more, and a signal to it would end that process. A child that ended is a
+# zombie until it is reaped, and a zombie does not run.
+harness_child_runs() {
+	harness_process "$1" || return 1
+	# shellcheck disable=SC2086 # the fields are split on the spaces
+	set -- $HARNESS_FIELDS
+	[ "$1" != "Z" ] && [ "$2" = "$$" ]
 }
 
 # The group of the harness itself, in HARNESS_OWN_GROUP.
@@ -309,17 +466,14 @@ harness_signal_group() {
 	return 0
 }
 
-# Whether something of a child is left: the child itself, or a member of the
-# group it leads.
+# Whether the child itself is left.
 #
-# The members that were found are watched one by one: a scan of /proc for
-# every check of a group is slow on a busy machine, and the members that were
-# found are the ones that can still keep the group alive.
+# The wait of a child is the wait of the child: the members of the group it
+# leads are not its members, and the group is watched by the wait of the
+# group. A child that ended is a zombie until it is reaped, and a zombie does
+# not run.
 harness_left() {
 	harness_runs "$1" && return 0
-	for harness_known in $HARNESS_MEMBERS; do
-		harness_runs "$harness_known" && return 0
-	done
 	return 1
 }
 
@@ -344,6 +498,59 @@ harness_wait_until_gone() {
 		HARNESS_GONE=1
 	fi
 	return 0
+}
+
+# The wait for a group to end, in HARNESS_GONE.
+#
+# The group is looked at again and again while it has its grace: a member
+# can appear in the group after the first scan of it, and only a fresh scan
+# of the group can say that it is empty. The group is looked at on every
+# pause while it is young - a group that ends at once is noticed at once -
+# and every HARNESS_SCAN_MS after that, because the scan of /proc is not
+# free on a busy machine. The last look is a fresh one: the answer is read
+# from what the group is now and not from what it was.
+harness_wait_group() {
+	HARNESS_GONE=0
+	harness_wait_left=$(( $2 / HARNESS_PAUSE_MS ))
+	[ "$harness_wait_left" -gt 0 ] || harness_wait_left=1
+	harness_wait_elapsed=0
+	harness_wait_next=0
+	while [ "$harness_wait_left" -gt 0 ]; do
+		if [ "$harness_wait_elapsed" -ge "$harness_wait_next" ]; then
+			harness_members "$1"
+			if [ "$harness_wait_elapsed" -lt "$HARNESS_FAST_MS" ]; then
+				harness_wait_next=$((harness_wait_elapsed + HARNESS_PAUSE_MS))
+			else
+				harness_wait_next=$((harness_wait_elapsed + HARNESS_SCAN_MS))
+			fi
+			if [ -z "$HARNESS_MEMBERS" ]; then
+				HARNESS_GONE=1
+				return 0
+			fi
+		fi
+		harness_wait_left=$((harness_wait_left - 1))
+		harness_pause
+		harness_wait_elapsed=$((harness_wait_elapsed + HARNESS_PAUSE_MS))
+	done
+	# The last look at the group is a fresh one.
+	harness_members "$1"
+	if [ -z "$HARNESS_MEMBERS" ]; then
+		HARNESS_GONE=1
+	fi
+	return 0
+}
+
+# The group is looked at again: a member that appeared after the soft signal
+# has to be seen, or the group would be called finished while it runs.
+#
+# A member that is still on its way is given a pause: the signal that was
+# sent is the reason it appears.
+harness_group_settled() {
+	harness_members "$1"
+	if [ -z "$HARNESS_MEMBERS" ]; then
+		harness_pause
+		harness_members "$1"
+	fi
 }
 
 # harness_group <what> <pid> [signal] [seconds]: what is left of a child.
@@ -427,14 +634,18 @@ harness_group() {
 			return 0
 		fi
 		harness_signal_group "$harness_clean_group" TERM
-		harness_wait_until_gone "" "$HARNESS_GRACE_MS"
-		if [ "$HARNESS_GONE" != "1" ]; then
-			# What ignored the soft signal is ended by the kill that cannot be
-			# refused, and the members that appeared in the meantime are found.
-			harness_members "$harness_clean_group"
+		# The group is watched while it has its grace: a member can appear in
+		# it after the soft signal.
+		harness_wait_group "$harness_clean_group" "$HARNESS_GRACE_MS"
+		# The group is looked at again, and what is left of it is ended by the
+		# kill that cannot be refused.
+		harness_group_settled "$harness_clean_group"
+		if [ -n "$HARNESS_MEMBERS" ]; then
 			harness_signal_group "$harness_clean_group" KILL
-			harness_wait_until_gone "" "$HARNESS_GRACE_MS"
+			harness_wait_group "$harness_clean_group" "$HARNESS_GRACE_MS"
 		fi
+		# The answer is read from a fresh scan of /proc: a member that was not
+		# found before has to be seen, or the answer would be a guess.
 		harness_members "$harness_clean_group"
 		if [ -n "$HARNESS_MEMBERS" ]; then
 			echo "alive"
@@ -460,16 +671,36 @@ harness_group() {
 	else
 		HARNESS_MEMBERS=""
 	fi
+	# The soft signal goes to the group first: the child leads it and
+	# everything it started is in it. The leader is signalled on its own too,
+	# but only while it is a child of the harness that runs: a pid that was
+	# reaped belongs to another process by now, and a signal to it would end
+	# that process.
 	harness_signal_group "$HARNESS_CHILD_GROUP" "$harness_signal"
-	harness_signal_one "$harness_pid" "$harness_signal"
-	harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
-	if [ "$HARNESS_GONE" != "1" ]; then
-		# What ignored the soft signal is ended by the kill that cannot be
-		# refused, and the members that appeared in the meantime are found.
-		if [ -n "$HARNESS_CHILD_GROUP" ]; then
-			harness_members "$HARNESS_CHILD_GROUP"
+	if harness_child_runs "$harness_pid"; then
+		harness_signal_one "$harness_pid" "$harness_signal"
+	fi
+	# The group is watched while it has its grace: a member can appear in it
+	# after the soft signal, and the members that were found before the signal
+	# are not the members of the group now.
+	if [ -n "$HARNESS_CHILD_GROUP" ]; then
+		harness_wait_group "$HARNESS_CHILD_GROUP" "$HARNESS_GRACE_MS"
+	else
+		harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
+	fi
+	# The group is looked at again, and what is left of it is ended by the
+	# kill that cannot be refused.
+	if [ -n "$HARNESS_CHILD_GROUP" ]; then
+		harness_group_settled "$HARNESS_CHILD_GROUP"
+		if [ -n "$HARNESS_MEMBERS" ]; then
 			harness_signal_group "$HARNESS_CHILD_GROUP" KILL
+			harness_wait_group "$HARNESS_CHILD_GROUP" "$HARNESS_GRACE_MS"
 		fi
+	fi
+	# The leader that ignored the soft signal is ended too, but only while it
+	# is a child of the harness that runs: a pid that was reaped belongs to
+	# another process by now.
+	if harness_child_runs "$harness_pid"; then
 		harness_signal_one "$harness_pid" KILL
 		harness_wait_until_gone "$harness_pid" "$HARNESS_GRACE_MS"
 	fi
@@ -482,7 +713,7 @@ harness_group() {
 			harness_alive=1
 		fi
 	fi
-	if [ "$harness_alive" = "0" ] && harness_runs "$harness_pid"; then
+	if [ "$harness_alive" = "0" ] && harness_child_runs "$harness_pid"; then
 		harness_alive=1
 	fi
 	if [ "$harness_alive" = "1" ]; then

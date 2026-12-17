@@ -170,8 +170,96 @@ kill -9 "$first" "$second" 2>/dev/null || true
 
 # The grace of the harness. A grace that cannot bound the wait is refused
 # before the harness starts anything.
+#
+# The numbers are the ones the harness accepts: the ones with a fraction, the
+# ones with zeros in front of them and the ones with more than one digit
+# after the point. The ones that cannot bound the wait are refused: the zero,
+# the negative ones, the ones that are not a number and the ones that are
+# more than sixty seconds.
 BAD_GRACES = ("0", "-1", "nan", "inf", "1e309", "soon", "60.5")
-GOOD_GRACES = ("5", "0.5", "60")
+GOOD_GRACES = ("5", "0.5", "60", "05", "007", "5.250", "0.050")
+
+# The leader of a group that changes while the group is cleaned: the handler
+# of its soft signal makes a child in the group of the leader, and the child
+# ignores the soft signal. The leader ends on the signal and writes its own
+# exit code down, so the test knows that it ended by itself and not by the
+# kill that cannot be refused.
+DYNAMIC_LEADER = '''#!/bin/sh
+WORK=$1
+trap 'sh "$WORK/spawner.sh" "$WORK" & echo $! >"$WORK/child.pid"; echo 42 >"$WORK/leader.code"; exit 42' TERM
+echo ready >"$WORK/leader.ready"
+while : ; do
+	sleep 0.02
+done
+'''
+
+# The child the leader makes in its handler: it ignores the soft signal, so
+# the only thing that ends it is the kill that cannot be refused.
+DYNAMIC_SPAWNER = '''#!/bin/sh
+WORK=$1
+trap '' TERM
+echo ready >"$WORK/child.ready"
+while : ; do
+	sleep 0.02
+done
+'''
+
+# The script that drives the harness against a group that changes while it is
+# cleaned: the soft signal reaches the leader, the leader makes a child in
+# the group, and the child ignores the signal. The cleanup has to end that
+# child too, and the code of the leader is the answer of the wait.
+DYNAMIC_SCRIPT = '''#!/bin/sh
+. "$1"
+WORK=$2
+LEADER=$3
+
+harness_start "$WORK/leader.out" "$WORK/leader.err" sh "$LEADER" "$WORK"
+LEADER_PID=$HARNESS_PID
+echo "$LEADER_PID" >"$WORK/leader.pid"
+
+# The leader is ready: it has installed its handler, so the signal that
+# starts the cleanup finds it.
+while [ ! -f "$WORK/leader.ready" ]; do
+	sleep 0.02
+done
+
+# The child of the group is made by the handler of the signal, so it is not
+# there before the cleanup starts.
+if [ -f "$WORK/child.pid" ]; then
+	echo "before=yes"
+else
+	echo "before=no"
+fi
+
+# The cleanup of the group: the soft signal, the grace, and the kill that
+# cannot be refused.
+echo "state=$(harness_group kill "$LEADER_PID" TERM "$HARNESS_GRACE")"
+
+# The code of the leader is the answer of the wait: the cleanup of the group
+# does not take it away.
+code=0
+wait "$LEADER_PID" || code=$?
+echo "code=$code"
+
+# The child the leader made while the group was cleaned is ended with the
+# group: the cleanup does not return before it is gone.
+if [ -f "$WORK/child.pid" ]; then
+	child=$(cat "$WORK/child.pid")
+	if harness_runs "$child"; then
+		echo "child=alive"
+	else
+		echo "child=gone"
+	fi
+else
+	echo "child=none"
+fi
+
+# The wait above reaped the leader, so it is not a child of the harness any
+# more and its pid is not the harness to signal.
+harness_forget "$LEADER_PID"
+harness_kill_all
+echo "all=$?"
+'''
 
 
 def state_of(pid):
@@ -614,6 +702,130 @@ class UnstoppedGroupTest(unittest.TestCase):
         self.assertTrue(unstopped, "the groups that survived are not named: %s" % lines)
         self.assertIn("/4242", unstopped[0], "the group of the child is not named: %s" % lines)
         self.assertIn("/4242", unstopped[-1], "the groups of the cleanup are not named: %s" % lines)
+
+
+class DynamicGroupTest(unittest.TestCase):
+    """A group that changes while it is cleaned is cleaned as it is now.
+
+    The leader of the group handles the soft signal: it makes a child in the
+    group of the leader and ends by itself. The child ignores the soft signal,
+    so the only thing that can end it is the kill that cannot be refused. A
+    mechanism that watches the members it found before the signal never sees
+    that child, calls the group finished and leaves it running.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.work = self.directory.name
+        # The group of the leader is ended when the test is over: a test that
+        # fails leaves the child of the leader behind, and the next run of the
+        # suite meets it.
+        self.addCleanup(self.end_the_group)
+        self.script = os.path.join(self.work, "dynamic.sh")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(DYNAMIC_SCRIPT)
+        os.chmod(self.script, 0o755)
+        self.leader = os.path.join(self.work, "leader.sh")
+        with open(self.leader, "w", encoding="utf-8") as handle:
+            handle.write(DYNAMIC_LEADER)
+        os.chmod(self.leader, 0o755)
+        self.spawner = os.path.join(self.work, "spawner.sh")
+        with open(self.spawner, "w", encoding="utf-8") as handle:
+            handle.write(DYNAMIC_SPAWNER)
+        os.chmod(self.spawner, 0o755)
+        self.child_file = os.path.join(self.work, "child.pid")
+
+    def end_the_group(self):
+        """The group of the leader is ended, whatever the test did."""
+        path = os.path.join(self.work, "leader.pid")
+        if not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8") as handle:
+            group = int(handle.read().strip())
+        for member in self.members_of(group):
+            try:
+                os.kill(member, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def run_script(self):
+        # The grace of a second: the cleanup has to end the group without it,
+        # and the run of the test stays short.
+        return subprocess.run(
+            [self.script, HARNESS, self.work, self.leader],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+            env=dict(os.environ, HARNESS_GRACE="1"),
+        )
+
+    def lines(self, process):
+        return [line.strip() for line in process.stdout.splitlines() if line.strip()]
+
+    def test_a_member_that_appears_after_the_signal_is_ended(self):
+        process = self.run_script()
+        lines = self.lines(process)
+        # The child of the group was made by the handler of the signal, so it
+        # appeared while the group was cleaned.
+        self.assertIn("before=no", lines, "the child was there before the cleanup: %s" % lines)
+        self.assertTrue(
+            os.path.exists(self.child_file), "the leader made no child: %s" % lines
+        )
+        with open(self.child_file, encoding="utf-8") as handle:
+            child = int(handle.read().strip())
+        # The child ran: it wrote its own event before it waited for the
+        # signal it ignores.
+        self.assertTrue(
+            os.path.exists(os.path.join(self.work, "child.ready")),
+            "the child of the group never ran: %s" % lines,
+        )
+        # The group was ended: the member that ignored the soft signal was
+        # ended by the kill that cannot be refused - it ignores the soft
+        # signal and never ends by itself.
+        self.assertIn("state=gone", lines, "the group was not ended: %s" % lines)
+        self.assertIn("child=gone", lines, "the child outlived the cleanup: %s" % lines)
+        self.assertFalse(running(child), "the child of the group is still running")
+        # The exit code of the leader is the answer of the wait: the cleanup
+        # of the group does not take it away, and the leader ended by itself.
+        self.assertIn("code=42", lines, "the code of the leader was lost: %s" % lines)
+        # The cleanup ended before the wait: the harness did not leave the
+        # group behind and did not end before the group was ended.
+        self.assertLess(
+            lines.index("state=gone"),
+            lines.index("code=42"),
+            "the harness ended before the cleanup was over: %s" % lines,
+        )
+        # The harness owns no group that it could not end.
+        self.assertIn("all=0", lines, "the cleanup of the harness failed: %s" % lines)
+
+    def test_no_process_of_the_group_is_left(self):
+        process = self.run_script()
+        lines = self.lines(process)
+        with open(os.path.join(self.work, "leader.pid"), encoding="utf-8") as handle:
+            group = int(handle.read().strip())
+        self.assertIn("state=gone", lines, "the group was not ended: %s" % lines)
+        self.assertEqual(
+            self.members_of(group), [], "a process of the group outlived the cleanup"
+        )
+
+    def members_of(self, group):
+        """The processes of the group that still run."""
+        members = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, encoding="utf-8") as handle:
+                    fields = handle.read().rsplit(") ", 1)[-1].split()
+            except OSError:
+                continue
+            if not fields or fields[0] == "Z":
+                continue
+            if int(fields[2]) == group:
+                members.append(int(entry))
+        return members
 
 
 class HarnessGraceTest(unittest.TestCase):

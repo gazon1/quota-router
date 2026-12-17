@@ -785,17 +785,41 @@ scripts/verify.sh
 ```
 
 One entry point runs the gates of the CI in the order the CI runs them: the
-job `checks` (the build, gofmt, go vet, sqlc, the tests, the race detector,
-the module of the gateway, staticcheck, govulncheck) and the job `shim` (the
-tests of the Python of the deployment). The jobs that pull a pinned image or
-that need a browser stay the jobs of the CI: they need the images and the
-network of the CI.
+job `build`, the job `checks` (gofmt, go vet, sqlc, the tests, the race
+detector, the module of the gateway, staticcheck, govulncheck), the job
+`proofs` (the locked environment of the proofs and the tests of the proofs),
+the job `shim` (the tests of the Python of the deployment), the local gates
+of the job `bifrost-contract` (the contract of the two sides of the boundary,
+the harness of the proofs of the image and the agreement of the reports of the
+proofs with the fixtures) and the job `bifrost-path` (shellcheck and the
+rendered deployment).
+
+The jobs that need something a machine does not have are the jobs of the CI,
+and the reason is named:
+
+| job of the CI | why it stays in the CI |
+| --- | --- |
+| `deployment-filter` | the pinned image of LiteLLM (`docker pull`) |
+| `alias-slice-request-scope` | the pinned image of LiteLLM (`docker pull`) |
+| `deployment-backup` | the image of the controller and the pinned image of the gateway (`docker build`, `docker pull`) |
+| `codex-router-hook` | the checkout of the pinned revision of the Codex Router and the pinned image of LiteLLM |
+| `ui` | the browser of the smoke test (playwright) |
+
+Two gates of the job `bifrost-contract` are the gates of the CI as well: the
+race detector of the embedded module runs in the job `checks` already, and the
+pinned revision of the Codex Router is a checkout of another repository. The CI
+pins the version of the linter (v0.10.0) and downloads it; the local run uses
+the linter of the machine, so a finding of another version is a finding of the
+local run and not of the CI.
 
 The exit code of every step is printed when the step is over and is written to
 `verify-results.txt` (one line per step: the name of the step, a tab and the
 exit code). The file is written as the run goes, so a run that is interrupted
-still leaves the result of the steps that were done on disk. The run fails as
-a whole when a step failed, and it names the steps that failed.
+still leaves the result of the steps that were done on disk. A step that failed
+does not stop the other steps, the run fails as a whole when a step failed, and
+it names the steps that failed. The summary is the result of the run: when it
+cannot be created or cannot be written, the run stops with a non-zero exit
+code instead of reporting a success it cannot prove.
 
 ### Typed queries (sqlc)
 
