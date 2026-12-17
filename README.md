@@ -217,36 +217,6 @@ admits a request is [#173](https://github.com/gazon1/quota-router/issues/173);
 the domain and the persistence layer are
 [docs/daily-request-budgets.md](./docs/daily-request-budgets.md).
 
-## MiniMax Code (MCode)
-
-MCode is the client an operator actually runs, and it is not a Go program: it
-cannot speak the route request and it cannot report usage. Two pieces bridge
-that gap:
-
-- **A launcher**, [deploy/mcode/run-mcode-route.sh](./deploy/mcode/run-mcode-route.sh):
-  asks the controller for one route, writes MCode a private configuration that
-  points at the proxy with the chosen alias, and runs `mcode exec --model`. It
-  fails closed on a controller outage, a `409` and a malformed answer, and the
-  model is chosen once per run, so a run cannot switch routes in the middle.
-  The configuration declares no context limit: the launcher has no verified
-  number to declare, and the catalogue holds the verified ones.
-- **The proxy-origin usage channel**, opened by
-  `QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode`: one usage
-  row per request MCode makes, with the decision relayed from the
-  `x-quota-router-decision-id` header the launcher sets.
-
-The launcher writes a **usage correlation** header, not an enforcement
-contract: it lets the usage row of the attempt name the decision that led to
-it. It does not make the LiteLLM path enforce the decision, and it does not
-make the launcher compatible with the enforced Bifrost path — the gateway
-that enforces a decision reads the identity of the decision from its own
-headers and refuses a request that carries none. The compatibility of the
-launcher with the enforced path is a separate finding
-([#196](https://github.com/gazon1/quota-router/issues/196)).
-
-The measured capabilities, the acceptance matrix, the verdict and the runbook:
-[docs/mcode-byok-verification.md](./docs/mcode-byok-verification.md).
-
 ## Routing request contract
 
 [internal/routing](./internal/routing) defines the versioned agent-to-router
@@ -777,6 +747,74 @@ CGO_ENABLED=0 go build ./...
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these on every push and every pull request and fails when any of them fails; that run is the authoritative check.
+
+### The local verification
+
+```sh
+scripts/verify.sh
+```
+
+One entry point runs the gates of the CI in the order the CI runs them: the
+job `build`, the job `checks` (gofmt, go vet, sqlc, the tests, the race
+detector, the module of the gateway, staticcheck, govulncheck), the job
+`proofs` (the locked environment of the proofs and the tests of the proofs),
+the job `shim` (the tests of the Python of the deployment), the local gates
+of the job `bifrost-contract` (the contract of the two sides of the boundary,
+the harness of the proofs of the image and the agreement of the reports of the
+proofs with the fixtures) and the job `bifrost-path` (shellcheck and the
+rendered deployment).
+
+The jobs that need something a machine does not have are the jobs of the CI,
+and the reason is named:
+
+| job of the CI | why it stays in the CI |
+| --- | --- |
+| `deployment-filter` | the pinned image of LiteLLM (`docker pull`) |
+| `alias-slice-request-scope` | the pinned image of LiteLLM (`docker pull`) |
+| `deployment-backup` | the image of the controller and the pinned image of the gateway (`docker build`, `docker pull`) |
+| `codex-router-hook` | the checkout of the pinned revision of the Codex Router and the pinned image of LiteLLM |
+| `ui` | the browser of the smoke test (playwright) |
+
+Two gates of the job `bifrost-contract` are the gates of the CI as well: the
+race detector of the embedded module runs in the job `checks` already, and the
+pinned revision of the Codex Router is a checkout of another repository. The CI
+pins the version of the linter (v0.10.0) and downloads it; the local run uses
+the linter of the machine, so a finding of another version is a finding of the
+local run and not of the CI.
+
+The local run and the CI run the same commands in the same directories, but not
+in the same environment. The CI pins its tools and the local run uses the tools
+of the machine of the operator:
+
+| tool | the CI | the local run |
+| --- | --- | --- |
+| `uv` | installed with pip as `uv==0.13.0` | the `uv` of the machine, which can be another version |
+| Python | 3.13 | the `python3` of the machine, which can be another version |
+| ShellCheck | v0.10.0, downloaded by the job | the linter of the machine, so a finding of another version is a finding of the local run and not of the CI |
+
+The local run installs nothing and changes nothing of the machine: it needs the
+tools of the machine, and the environment of the proofs is installed from the
+lockfile by `uv sync --frozen`. So the local run is the same gates and not the
+same environment as the CI: the CI is the authoritative check.
+
+The exit code of every step is printed when the step is over and is written to
+the summary of the run (one line per step: the name of the step, a tab and the
+exit code). Every run has a summary of its own, named `verify-results.XXXXXX` in
+the root of the repository and printed when the run is over, so two runs at the
+same time do not write over each other. The file is written as the run goes, so
+a run that is interrupted still leaves the result of the steps that were done on
+disk. A step that failed does not stop the other steps, the run fails as a
+whole when a step failed, and it names the steps that failed. The summary is the
+result of the run: when it cannot be created or cannot be written, the run stops
+with a non-zero exit code instead of reporting a success it cannot prove.
+
+The agreement between the local run and the CI is proved by
+[`deploy/test_verify.py`](./deploy/test_verify.py): every step of the script is
+a gate of the job of the CI it names, the CI runs that gate with the same
+command and in the same directory, every gate of the CI that is not run locally
+is written down with its reason, every job of the CI is either a local gate or
+an exclusion with a reason, and the tests run the script itself and see which
+commands it really ran.
 
 ### Typed queries (sqlc)
 

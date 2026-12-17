@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""The controller's database, as the acceptance matrix reads it.
+"""The controller's database, as a reader of a running deployment reads it.
 
 The database lives in the controller's volume, so a read takes a snapshot of it
 first: the controller's own backup tool writes a consistent copy (VACUUM INTO)
 inside the container, the copy is brought to the host, and the copy is checked
 there. Every snapshot has a path of its own inside the container, so two
-acceptance runs that share the container do not overwrite or delete each
-other's copy. A snapshot that could not be taken is a failed read - never an
+reads that share the container do not overwrite or delete each other's copy. A snapshot that could not be taken is a failed read - never an
 empty database, which would read as a controller that lost its rows.
 
 The wait for a row is bounded by one deadline and says what it saw: every
@@ -21,7 +20,7 @@ snapshot failed at all.
 The container is named by id, never by name: a name is not an identity, and
 between the check and the read the name can point at another container. Every
 read checks the compose labels of that very id before it copies anything, so
-the database of a container that is not the acceptance controller is never
+the database of a container that is not the controller of the project is never
 read (issue #127).
 
 Usage:
@@ -60,13 +59,13 @@ CONTROLLER_BIN = "/usr/local/bin/quota-controller"
 TARGET_DIR = "/var/lib/quota-router"
 
 # Every docker call is bounded. A daemon that accepts a command and never
-# answers must not hold the acceptance run forever, and a call that timed out
+# answers must not hold a reader forever, and a call that timed out
 # is a failed read - never an empty database.
 DOCKER_TIMEOUT = int(os.environ.get("QUOTA_ROUTER_DOCKER_TIMEOUT", "60"))
 
 
 def container_helper():
-    """The sibling helper that knows what the acceptance controller is.
+    """The sibling helper that knows what the controller of the project is.
 
     The rules of the ownership check live in one place: the helper that stops
     the container checks the same labels, so a reader of the database cannot
@@ -80,7 +79,7 @@ def container_helper():
 
 
 def verify_container(container, deadline=None):
-    """Whether the container id names the acceptance controller.
+    """Whether the container id names the controller of the project.
 
     Returns (ok, reason). The labels are read from that very id, so a
     container of another project is refused - and so is a name, because a name
@@ -119,7 +118,7 @@ def verify_container(container, deadline=None):
         code = helper.check_labels(entry, container, project, service)
     if code != 0:
         lines = [line.strip() for line in captured.getvalue().splitlines() if line.strip()]
-        detail = lines[-1] if lines else "it is not the acceptance controller"
+        detail = lines[-1] if lines else "it is not the controller of the project"
         return False, "the container %s is refused: %s" % (container, detail)
     return True, ""
 
@@ -127,9 +126,8 @@ def verify_container(container, deadline=None):
 def snapshot_target(out):
     """The path of one snapshot inside the container.
 
-    Every snapshot gets its own path: two acceptance runs that share the
-    container must not overwrite each other's copy, and must not delete it
-    either. The name of the host file is part of it, so a snapshot that is
+    Every snapshot gets its own path: two reads that share the container must
+    not overwrite each other's copy, and must not delete it either. The name of the host file is part of it, so a snapshot that is
     looked at in the container is traceable to the file it came from.
     """
     name = os.path.basename(out) or "snapshot"
@@ -230,8 +228,8 @@ def take_snapshot(container, db, out, controller_bin=CONTROLLER_BIN, deadline=No
     again on every way out - a copy that failed to reach the host leaves
     nothing behind, and the removal never touches the copy of another run.
 
-    The container is checked before anything is copied: only the acceptance
-    controller's own database is read.
+    The container is checked before anything is copied: only the database of the
+    controller of the project is read.
 
     Every docker call gets the time that is left until the deadline, so a
     snapshot that runs into the deadline does not push the wait that asked for

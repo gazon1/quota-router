@@ -265,8 +265,8 @@ the pinned proxy, not what a provider's documentation advertises:
 
 So the shipped example is honest rather than optimistic, and the conservative rule
 above means an unmeasured model is simply never selected for a job it cannot prove
-it does. The MiniMax measurements are reproducible through
-[docs/mcode-byok-verification.md](./mcode-byok-verification.md).
+it does. The MiniMax measurements are in
+[docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
 
 ## Limitations
 

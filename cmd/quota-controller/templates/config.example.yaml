@@ -43,13 +43,12 @@ litellm:
   # are what docs/litellm-provider-compatibility.md actually measured, not what a
   # provider documents: claim no more than that.
   model_aliases:
-    # Full form: measured through LiteLLM with MiniMax Code (MCode) as the
-    # client and the Token Plan key, on 2026-12-01 (issue #121). A streaming
-    # agent turn and a tool call (a file write) both returned a finished
-    # answer; structured output was never verified, so it is unsupported
-    # rather than assumed. The proxy reports no max_input_tokens for this
-    # model, so no context limit is claimed. See
-    # docs/mcode-byok-verification.md.
+    # Full form: measured through LiteLLM with an agent client and the Token
+    # Plan key, on 2026-12-01 (issue #121). A streaming agent turn and a tool
+    # call (a file write) both returned a finished answer; structured output
+    # was never verified, so it is unsupported rather than assumed. The proxy
+    # reports no max_input_tokens for this model, so no context limit is
+    # claimed. See docs/litellm-provider-compatibility.md.
     fast:
       model: minimax/MiniMax-M2.7
       # LiteLLM serves this deployment under litellm_params.model

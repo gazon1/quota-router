@@ -1,14 +1,18 @@
-"""The controller's database, as the acceptance matrix reads it.
+"""The controller's database, as a reader of it waits for a row.
 
-The matrix has to wait for the usage row of a request it made: the proxy
-posts the report in the background, so the row of a request can arrive after
-the request itself is over. A reader that looks once calls that a failure.
+A reader has to wait for the usage row of a request: the proxy posts the
+report in the background, so the row of a request can arrive after the
+request itself is over. A reader that looks once calls that a failure.
 
 The docker of these tests is a stub: it serves one SQLite file as if it were
 the controller's database, and it can be told to write the row only on its
 third snapshot - the delayed write the wait has to survive.
+
+The stub is a shell script: a docker call of the wait starts a program every
+time, and a program that has to be started is slow on a busy machine - slow
+enough to eat the deadline of the wait. The wait would then fail because of
+the speed of the machine and not because of what the helper did.
 """
-import json
 import os
 import subprocess
 import sqlite3
@@ -18,7 +22,7 @@ import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HELPER = os.path.join(REPO, "deploy", "mcode", "controller-db.py")
+HELPER = os.path.join(REPO, "deploy", "controller-db.py")
 
 # The container is named by id: a name is not an identity, and the reader
 # checks the compose labels of that very id before it copies anything.
@@ -26,118 +30,128 @@ CONTAINER = "c" * 64
 
 # The docker of the test: it serves one database file as if it were the
 # controller's, and it counts its own snapshots.
-STUB = '''#!/usr/bin/env python3
-import json
-import os
-import shutil
-import sqlite3
-import sys
-import time
+STUB = '''#!/bin/sh
+STATE="$STUB_STATE"
+DB="$STATE/db.sqlite"
+# The database of the controller once the row has arrived. The stub serves
+# this one instead of the empty one, so the row arrives late without the stub
+# writing to a database.
+DB_ROW="$STATE/db-with-row.sqlite"
+LOG="$STUB_LOG"
 
-STATE = os.environ["STUB_STATE"]
-DB = os.path.join(STATE, "db.sqlite")
-LOG = os.environ.get("STUB_LOG")
+# The number of calls of a kind, in COUNT. Zero when there were none.
+count() {
+	COUNT=0
+	if [ -f "$STATE/$1" ]; then
+		read -r COUNT <"$STATE/$1" || true
+		[ -n "$COUNT" ] || COUNT=0
+	fi
+}
 
-arguments = sys.argv[1:]
-if LOG:
-    with open(LOG, "a", encoding="utf-8") as handle:
-        handle.write(" ".join(arguments) + "\\n")
+# The value is read before the file is opened for writing: opening it
+# truncates it, and a count read afterwards would always be zero.
+bump() {
+	count "$1"
+	COUNT=$((COUNT + 1))
+	echo "$COUNT" >"$STATE/$1"
+}
 
+if [ -n "$LOG" ]; then
+	echo "$*" >>"$LOG"
+fi
 
-def count(name="calls"):
-    path = os.path.join(STATE, name)
-    if not os.path.exists(path):
-        return 0
-    with open(path, encoding="utf-8") as handle:
-        return int(handle.read().strip() or "0")
+command=$1
+shift
 
-
-def bump(name="calls"):
-    # The value is read before the file is opened for writing: opening it
-    # truncates it, and a count read afterwards would always be zero.
-    value = count(name) + 1
-    with open(os.path.join(STATE, name), "w", encoding="utf-8") as handle:
-        handle.write(str(value))
-
-
-if arguments[0] == "inspect":
-    # The ownership check reads the compose labels of the container id itself.
-    container = arguments[-1]
-    bump("inspects")
-    delay = os.environ.get("STUB_INSPECT_DELAY")
-    # The delay can start at a given inspection: a wait whose last
-    # inspection is cut short by its deadline needs a fast inspection first
-    # and a slow one after it, and the speed of the machine must not decide
-    # whether the test is about the deadline.
-    from_inspection = int(os.environ.get("STUB_INSPECT_DELAY_FROM", "0") or "0")
-    if delay and count("inspects") >= from_inspection:
-        time.sleep(float(delay))
-    print(json.dumps([{
-        "Id": os.environ.get("STUB_INSPECT_ID", container),
-        "Config": {"Labels": {
-            "com.docker.compose.project": os.environ.get(
-                "STUB_PROJECT", "quota-router-acceptance"),
-            "com.docker.compose.service": os.environ.get(
-                "STUB_SERVICE", "quota-controller"),
-        }},
-        "State": {"Running": True},
-    }]))
-    sys.exit(0)
-if arguments[0] == "exec":
-    container = arguments[1]
-    if "backup" in arguments:
-        if os.environ.get("STUB_HANG"):
-            # A docker that accepts the command and never answers it.
-            time.sleep(300)
-        bump()
-        delay = os.environ.get("STUB_BACKUP_DELAY")
-        # The delay can start at a given backup: a wait whose last snapshot
-        # is cut short by its deadline needs a fast snapshot first and a
-        # slow one after it, and the speed of the machine must not decide
-        # whether the test is about the deadline.
-        from_snapshot = int(os.environ.get("STUB_BACKUP_DELAY_FROM", "0") or "0")
-        if delay and count() >= from_snapshot:
-            # A snapshot that takes most of the time the wait has.
-            time.sleep(float(delay))
-        after = os.environ.get("STUB_INSERT_AFTER")
-        if after and count() >= int(after):
-            row = json.loads(os.environ["STUB_ROW"])
-            connection = sqlite3.connect(DB)
-            connection.execute(
-                "insert into usage_records (request_id, attempt, provider, model, "
-                "source, outcome, decision_id, received_at) values (?, 1, ?, ?, ?, ?, ?, ?)",
-                (
-                    row["request_id"], row["provider"], row["model"], row["source"],
-                    row["outcome"], row.get("decision_id"), row["received_at"],
-                ),
-            )
-            connection.commit()
-            connection.close()
-        target = arguments[-1]
-        path = os.path.join(STATE, "container", target.lstrip("/"))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if os.environ.get("STUB_CORRUPT"):
-            with open(path, "wb") as handle:
-                handle.write(b"this is not a database")
-        else:
-            shutil.copyfile(DB, path)
-        sys.exit(0)
-    if "rm" in arguments:
-        target = arguments[-1]
-        path = os.path.join(STATE, "container", target.lstrip("/"))
-        if os.path.exists(path):
-            os.remove(path)
-        sys.exit(0)
-    sys.exit(1)
-if arguments[0] == "cp":
-    container, _, inner = arguments[1].partition(":")
-    if os.environ.get("STUB_CP_FAIL"):
-        sys.stderr.write("the copy failed\\n")
-        sys.exit(1)
-    path = os.path.join(STATE, "container", inner.lstrip("/"))
-    shutil.copyfile(path, arguments[2])
-    sys.exit(0)
-sys.exit(1)
+case "$command" in
+inspect)
+	container=$1
+	bump inspects
+	delay="$STUB_INSPECT_DELAY"
+	# The delay can start at a given inspection: a wait whose last
+	# inspection is cut short by its deadline needs a fast inspection first
+	# and a slow one after it, and the speed of the machine must not decide
+	# whether the test is about the deadline.
+	if [ -n "$delay" ]; then
+		count inspects
+		from=${STUB_INSPECT_DELAY_FROM:-0}
+		if [ "$COUNT" -ge "$from" ]; then
+			sleep "$delay"
+		fi
+	fi
+	printf '[{"Id": "%s", "Config": {"Labels": {"com.docker.compose.project": "%s", "com.docker.compose.service": "%s"}}, "State": {"Running": true}}]\n' \
+		"${STUB_INSPECT_ID:-$container}" \
+		"${STUB_PROJECT:-quota-router-acceptance}" \
+		"${STUB_SERVICE:-quota-controller}"
+	exit 0
+	;;
+exec)
+	# The action is the word in the command: the backup of the controller or
+	# the removal of the copy. The target is the last argument.
+	action=""
+	target=""
+	for argument in "$@"; do
+		if [ "$argument" = "backup" ]; then
+			action=backup
+		elif [ "$argument" = "rm" ] && [ -z "$action" ]; then
+			action=rm
+		fi
+		target=$argument
+	done
+	if [ "$action" = "backup" ]; then
+		if [ -n "$STUB_HANG" ]; then
+			# A docker that accepts the command and never answers it.
+			sleep 300
+		fi
+		bump calls
+		delay="$STUB_BACKUP_DELAY"
+		# The delay can start at a given backup: a wait whose last snapshot
+		# is cut short by its deadline needs a fast snapshot first and a
+		# slow one after it, and the speed of the machine must not decide
+		# whether the test is about the deadline.
+		if [ -n "$delay" ]; then
+			count calls
+			from=${STUB_BACKUP_DELAY_FROM:-0}
+			if [ "$COUNT" -ge "$from" ]; then
+				sleep "$delay"
+			fi
+		fi
+		source=$DB
+		if [ -n "$STUB_INSERT_AFTER" ]; then
+			count calls
+			if [ "$COUNT" -ge "$STUB_INSERT_AFTER" ]; then
+				source=$DB_ROW
+			fi
+		fi
+		path="$STATE/container/${target#/}"
+		mkdir -p "${path%/*}"
+		if [ -n "$STUB_CORRUPT" ]; then
+			printf 'this is not a database' >"$path"
+		else
+			cp "$source" "$path"
+		fi
+		# The event of the snapshot: the test watches it instead of the clock.
+		echo written >>"$STATE/snapshots-written"
+		exit 0
+	fi
+	if [ "$action" = "rm" ]; then
+		path="$STATE/container/${target#/}"
+		rm -f "$path"
+		exit 0
+	fi
+	exit 1
+	;;
+cp)
+	inner=${1#*:}
+	if [ -n "$STUB_CP_FAIL" ]; then
+		echo "the copy failed" >&2
+		exit 1
+	fi
+	cp "$STATE/container/${inner#/}" "$2"
+	exit 0
+	;;
+esac
+exit 1
 '''
 
 SCHEMA = """
@@ -174,8 +188,6 @@ class ControllerDbTest(unittest.TestCase):
         connection.executescript(SCHEMA)
         connection.commit()
         connection.close()
-        self.snapshot = os.path.join(self.directory.name, "snapshot.db")
-        self.log = os.path.join(self.state, "docker.log")
         self.row = {
             "request_id": "proxy-call-1",
             "provider": "minimax",
@@ -185,29 +197,76 @@ class ControllerDbTest(unittest.TestCase):
             "decision_id": "5e0224dc5a8fa62cb6e82aaf",
             "received_at": "2026-12-01T19:05:54Z",
         }
+        # The database of the controller once the row has arrived. The stub
+        # serves this one instead of the empty one from the snapshot the row
+        # is due on, so the row arrives late without the stub writing to a
+        # database.
+        self.database_with_row = os.path.join(self.state, "db-with-row.sqlite")
+        connection = sqlite3.connect(self.database_with_row)
+        connection.executescript(SCHEMA)
+        connection.execute(
+            "insert into usage_records (request_id, attempt, provider, model, "
+            "source, outcome, decision_id, received_at) values (?, 1, ?, ?, ?, ?, ?, ?)",
+            (
+                self.row["request_id"], self.row["provider"], self.row["model"],
+                self.row["source"], self.row["outcome"], self.row["decision_id"],
+                self.row["received_at"],
+            ),
+        )
+        connection.commit()
+        connection.close()
+        self.snapshot = os.path.join(self.directory.name, "snapshot.db")
+        self.log = os.path.join(self.state, "docker.log")
 
-    def run_helper(self, *arguments, insert_after=None, row=None, corrupt=False, cp_fail=False,
-                   extra=None):
+    def helper_environment(self, insert_after=None, corrupt=False, cp_fail=False,
+                           extra=None):
         environment = dict(os.environ)
         environment["PATH"] = self.directory.name + os.pathsep + environment["PATH"]
         environment["STUB_STATE"] = self.state
         environment["STUB_LOG"] = self.log
         if insert_after is not None:
             environment["STUB_INSERT_AFTER"] = str(insert_after)
-        if row is not None:
-            environment["STUB_ROW"] = json.dumps(row)
         if corrupt:
             environment["STUB_CORRUPT"] = "1"
         if cp_fail:
             environment["STUB_CP_FAIL"] = "1"
         environment.update(extra or {})
+        return environment
+
+    def run_helper(self, *arguments, insert_after=None, corrupt=False, cp_fail=False,
+                   extra=None):
         return subprocess.run(
             [HELPER] + list(arguments),
-            env=environment,
+            env=self.helper_environment(
+                insert_after=insert_after, corrupt=corrupt, cp_fail=cp_fail, extra=extra
+            ),
             capture_output=True,
             text=True,
             timeout=120,
         )
+
+    def start_helper(self, *arguments, insert_after=None, corrupt=False, extra=None):
+        """The helper as a child of the test, so the test can watch it."""
+        process = subprocess.Popen(
+            [HELPER] + list(arguments),
+            env=self.helper_environment(
+                insert_after=insert_after, corrupt=corrupt, extra=extra
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop_helper, process)
+        return process
+
+    def stop_helper(self, process):
+        """The child of the test ends with it."""
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
 
     def snapshot_arguments(self, out=None):
         return (
@@ -245,6 +304,21 @@ class ControllerDbTest(unittest.TestCase):
         with open(os.path.join(self.state, "calls"), encoding="utf-8") as handle:
             return int(handle.read().strip() or "0")
 
+    def snapshot_event(self, seconds=30):
+        """Whether the stub wrote a snapshot.
+
+        The stub records the event of every snapshot it writes, so the test
+        waits for the event instead of guessing from the elapsed time when
+        the wait has seen the snapshot.
+        """
+        path = os.path.join(self.state, "snapshots-written")
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return True
+            time.sleep(0.05)
+        return False
+
     def test_a_snapshot_is_a_copy_of_the_database(self):
         run = self.run_helper(*self.snapshot_arguments())
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -263,7 +337,7 @@ class ControllerDbTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.snapshot))
 
     def test_the_count_holds_the_filters(self):
-        self.run_helper(*self.snapshot_arguments(), insert_after=1, row=self.row)
+        self.run_helper(*self.snapshot_arguments(), insert_after=1)
         run = self.run_helper("count", "--file", self.snapshot, "--decision", self.row["decision_id"])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "1")
@@ -277,7 +351,7 @@ class ControllerDbTest(unittest.TestCase):
         self.assertEqual(run.stdout.strip(), "0")
 
     def test_the_max_id_names_the_rows_that_came_after_it(self):
-        self.run_helper(*self.snapshot_arguments(), insert_after=1, row=self.row)
+        self.run_helper(*self.snapshot_arguments(), insert_after=1)
         run = self.run_helper("max-id", "--file", self.snapshot)
         self.assertEqual(run.stdout.strip(), "1")
         run = self.run_helper("count", "--file", self.snapshot, "--after-id", "1")
@@ -288,7 +362,7 @@ class ControllerDbTest(unittest.TestCase):
         # again, and it has to find the row it was waiting for.
         run = self.run_helper(
             *self.await_arguments("--decision", self.row["decision_id"]),
-            insert_after=3, row=self.row,
+            insert_after=3,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "1")
@@ -298,7 +372,7 @@ class ControllerDbTest(unittest.TestCase):
         # No row ever arrives: the wait is bounded, and it says so.
         run = self.run_helper(
             *self.await_arguments("--decision", self.row["decision_id"]),
-            insert_after=1000, row=self.row,
+            insert_after=1000,
         )
         self.assertEqual(run.returncode, 1)
         self.assertIn("no matching row", run.stderr)
@@ -306,11 +380,16 @@ class ControllerDbTest(unittest.TestCase):
         self.assertEqual(run.stdout.strip(), "")
 
     def test_the_wait_reports_a_snapshot_that_failed(self):
-        run = self.run_helper(
+        # The wait takes a snapshot again and again until its deadline. The
+        # test watches the event of the snapshot that failed instead of
+        # guessing from the elapsed time when the wait has seen it.
+        process = self.start_helper(
             *self.await_arguments("--decision", self.row["decision_id"]), corrupt=True
         )
-        self.assertEqual(run.returncode, 1)
-        self.assertIn("not readable", run.stderr)
+        self.assertTrue(self.snapshot_event(), "the wait never took a snapshot")
+        _, stderr = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("not readable", stderr)
 
     def test_the_wait_reports_the_reason_of_a_snapshot_that_the_deadline_cut_short(self):
         # Every command of a snapshot gets the time that is left until the
@@ -366,7 +445,7 @@ class ControllerDbTest(unittest.TestCase):
         started = time.monotonic()
         run = self.run_helper(
             *self.await_arguments("--decision", self.row["decision_id"], timeout=5),
-            insert_after=2, row=self.row,
+            insert_after=2,
             extra={"STUB_BACKUP_DELAY": "4.5"},
         )
         elapsed = time.monotonic() - started

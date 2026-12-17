@@ -603,9 +603,9 @@ class ReportTest(unittest.TestCase):
 def proxy_payload(**overrides):
     """One measured payload of a request that carried no metadata of its own.
 
-    This is what MCode sends: no request id, no decision id, no task class -
-    only the headers of the client, which the proxy keeps for the guardrails
-    and the audit trail.
+    This is what a client that names nothing sends: no request id, no decision
+    id, no task class - only the headers of the client, which the proxy keeps
+    for the guardrails and the audit trail.
     """
     base = payload(**overrides)
     base["model"] = "openai/MiniMax-M2.7"
@@ -618,9 +618,9 @@ def proxy_payload(**overrides):
 class ProxyOriginTest(unittest.TestCase):
     """The proxy-origin channel (issue #123).
 
-    A client that names nothing - MCode, for one - is missing from the
-    accounting unless a deployment opens the channel. The channel names the
-    aliases it serves and the provider each one belongs to.
+    A client that names nothing is missing from the accounting unless a
+    deployment opens the channel. The channel names the aliases it serves and
+    the provider each one belongs to.
     """
 
     def setUp(self):
