@@ -2,6 +2,7 @@ package deploymentbackup
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -45,6 +46,23 @@ func TestAManifestOfAVersionThisBuildDoesNotSpeakIsRefusedWithItsReason(t *testi
 			assert.Contains(t, err.Error(), tc.reason, "the refusal does not name the reason")
 		})
 	}
+}
+
+// The restore is a path of its own, and it reads the manifest of the
+// archive like the verification does: an archive of a version this build
+// does not speak is refused there as well, and nothing is written out of it.
+func TestARestoreOfAnArchiveOfAVersionThisBuildDoesNotSpeakIsRefused(t *testing.T) {
+	db := []byte("the database")
+	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+	writeArchiveWithRawManifest(t, archive, manifestOfVersion(t, CurrentManifestVersion+1, db),
+		[]archiveFile{{ControllerPath, db}})
+	out := filepath.Join(t.TempDir(), "staged")
+
+	_, err := Restore(archive, out)
+	require.Error(t, err, "a manifest of a version this build does not speak is restored")
+	assert.Contains(t, err.Error(), "newer controller", "the refusal does not name the reason")
+	_, err = os.Stat(out)
+	require.Error(t, err, "the refused restore wrote something out")
 }
 
 // The version of this build is read: the shape of the manifest is the one

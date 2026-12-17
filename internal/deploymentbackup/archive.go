@@ -105,12 +105,14 @@ type Manifest struct {
 	// SpoolPresent says whether the deployment the backup was taken from had
 	// a gateway, and therefore a usage spool.
 	//
-	// The field is optional: an archive written before it existed tells the
-	// presence of the spool by its files. It is not a convenience: a spool
-	// that holds nothing and a deployment that has no gateway at all look
-	// the same in the files of an archive, and a restore that cannot tell
-	// them apart either drops the records that arrived after the backup or
-	// publishes a spool into a deployment that has no gateway.
+	// The manifest of the current version has to carry the field: an archive
+	// that does not say whether the deployment had a gateway is refused, and
+	// it is never read with a rule of its own. The field is a pointer so that
+	// the absence of it is told apart from a false: a spool that holds
+	// nothing and a deployment that has no gateway at all look the same in
+	// the files of an archive, and a restore that cannot tell them apart
+	// either drops the records that arrived after the backup or publishes a
+	// spool into a deployment that has no gateway (issue #265).
 	SpoolPresent *bool `json:"spool_present,omitempty"`
 }
 

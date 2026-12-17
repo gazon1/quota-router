@@ -9,7 +9,13 @@ import (
 // nothing, with the kernel that introduced the support. The list is the way
 // out of a refusal: the operator points the directory of the staged restore
 // at one of them.
-const supportedFilesystems = "ext4 (kernel 3.15 and later), btrfs (kernel 4.9 and later), xfs (kernel 4.0 and later) and tmpfs (kernel 4.9 and later)"
+//
+// The versions are the ones the manual of renameat2(2) names: ext4 since
+// Linux 3.15, btrfs and tmpfs since Linux 3.17, xfs since Linux 4.0, and
+// many other filesystems since Linux 4.9. A version that is not the minimal
+// one of its filesystem sends an operator to a kernel that is older than the
+// one it already has.
+const supportedFilesystems = "ext4 (kernel 3.15 and later), btrfs (kernel 3.17 and later), xfs (kernel 4.0 and later) and tmpfs (kernel 3.17 and later)"
 
 // The way out of a refused publication on Linux: the staged restore is
 // written through the bind mount of $stage, and the directory of the stage is

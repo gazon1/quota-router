@@ -632,6 +632,55 @@ func TestThePayloadNamesTheEligibilityOfTheCatalogue(t *testing.T) {
 	if _, ok := entry["operator_enabled"]; !ok {
 		t.Errorf("the payload names no operator_enabled: %s", raw)
 	}
+	// The two answers of the two questions are always in the payload, even
+	// when they are false: a field that is missing and a field that is false
+	// are two different answers of a client (issue #262).
+	if _, ok := entry["entitlement_confirmed"]; !ok {
+		t.Errorf("the payload names no entitlement_confirmed: %s", raw)
+	}
+}
+
+// The payload names the two answers of the two questions even when they are
+// false: a field that is missing and a field that is false are two different
+// answers of a client, and a client that cannot tell them apart guesses
+// (issue #262).
+func TestThePayloadNamesTheTwoAnswersEvenWhenTheyAreFalse(t *testing.T) {
+	st := observedStore(t)
+	// The catalogue of the operator does not name the model and the
+	// entitlement of the account was never declared: both answers are
+	// false.
+	cat := settings.Catalogue{}
+	models := []string{"fast"}
+	server := listingOf(t, &models)
+	service := NewService(st, nil, cat, Options{}, []Target{
+		{Provider: "p", Fetcher: fetcher(server)},
+	})
+	if err := service.Refresh(context.Background(), Target{Provider: "p", Fetcher: fetcher(server)}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	raw, err := json.Marshal(service.Status())
+	if err != nil {
+		t.Fatalf("marshal the snapshot: %v", err)
+	}
+	var decoded struct {
+		Providers []struct {
+			Observed []map[string]any `json:"observed"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode the snapshot: %v", err)
+	}
+	if len(decoded.Providers) != 1 || len(decoded.Providers[0].Observed) != 1 {
+		t.Fatalf("the payload holds no observed model: %s", raw)
+	}
+	entry := decoded.Providers[0].Observed[0]
+	if value, ok := entry["catalogue_eligible"]; !ok || value != false {
+		t.Errorf("the payload names no catalogue_eligible of false: %v", value)
+	}
+	if value, ok := entry["entitlement_confirmed"]; !ok || value != false {
+		t.Errorf("the payload names no entitlement_confirmed of false: %v", value)
+	}
 }
 
 // The payload of a model whose permission nobody established says so: the

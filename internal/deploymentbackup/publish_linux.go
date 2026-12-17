@@ -20,24 +20,44 @@ import (
 // meantime, and a restore would destroy what is not its own.
 func publishDir(tmp, outDir string) error {
 	err := unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, outDir, unix.RENAME_NOREPLACE)
-	switch {
-	case err == nil:
+	if err == nil {
 		return nil
-	case errors.Is(err, unix.EEXIST):
+	}
+	return publicationError(outDir, err)
+}
+
+// publicationError is the error of a publication that the kernel refused.
+//
+// The refusal of the kernel is read as it is: the name is taken by somebody
+// else, the filesystem or the kernel does not know the publication that
+// replaces nothing, or the kernel refused for a reason of its own. There is
+// no fallback to a plain rename in any of them: a plain rename would replace
+// a file that another process put there in the meantime, and a restore would
+// destroy what is not its own.
+func publicationError(outDir string, cause error) error {
+	switch {
+	case errors.Is(cause, unix.EEXIST):
 		return destinationTaken(outDir)
-	case errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EINVAL),
-		errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.ENOTSUP):
+	case errors.Is(cause, unix.ENOSYS):
+		// The kernel does not know the syscall at all: no filesystem of the
+		// host can do the publication, and another filesystem would not help
+		// either. The refusal says so, so that the operator does not look for
+		// a filesystem that is not the cause.
+		return publicationRefusal(outDir, cause,
+			"the kernel of the host does not know a publication that replaces nothing")
+	case errors.Is(cause, unix.EINVAL), errors.Is(cause, unix.EOPNOTSUPP),
+		errors.Is(cause, unix.ENOTSUP):
 		// The filesystem does not know the flag. A plain rename would replace
 		// a file that another process put there in the meantime, and a
 		// restore would destroy what is not its own: the publication is
 		// refused instead of being emulated with steps that are not atomic.
 		// The refusal keeps the reason of the kernel: an operator who is
-		// told that the filesystem does not support the publication cannot
-		// tell a filesystem that does not know the flag from a kernel that
-		// does not know it either.
-		return publicationRefusal(outDir, err)
+		// told that the filesystem does not support the publication sees the
+		// refusal of the kernel beside it.
+		return publicationRefusal(outDir, cause,
+			"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process")
 	default:
-		return fmt.Errorf("publish the restored directory %s: %w", outDir, err)
+		return fmt.Errorf("publish the restored directory %s: %w", outDir, cause)
 	}
 }
 
@@ -47,10 +67,12 @@ func publishDir(tmp, outDir string) error {
 // It names the cause, the refusal of the kernel, the filesystem, the kernel,
 // the filesystems that do support the publication and the way of asking for
 // one of them: a refusal that only explains the principle leaves the
-// operator without a next step.
-func publicationRefusal(outDir string, cause error) error {
+// operator without a next step. The cause is said in the words of the case
+// that refused: the filesystem does not know the flag, or the kernel does
+// not know the syscall at all.
+func publicationRefusal(outDir string, cause error, reason string) error {
 	return noSafePublication(outDir,
-		"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process",
+		reason,
 		fmt.Sprintf("the kernel refused the publication: %v", cause),
 		filesystemOf(outDir),
 		kernelOf(),
@@ -70,7 +92,7 @@ func filesystemOf(outDir string) string {
 	if err := unix.Statfs(dir, &stat); err != nil {
 		return fmt.Sprintf("the filesystem of the destination %s could not be read: %v", dir, err)
 	}
-	return fmt.Sprintf("the destination %s is on a %s filesystem", dir, filesystemName(stat.Type))
+	return fmt.Sprintf("the destination %s is on a %s filesystem", dir, filesystemName(int64(stat.Type)))
 }
 
 // filesystemName names the type of a filesystem by its magic number. A

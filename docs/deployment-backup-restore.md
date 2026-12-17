@@ -228,10 +228,13 @@ atomic: a restore that destroys the content of another process is worse than
 a restore that did not happen. The refusal names the way out of it: the
 reason the kernel gave, the filesystem of the destination, the kernel of the
 host, the filesystems that do support the publication (ext4 with kernel 3.15
-and later, btrfs with kernel 4.9 and later, xfs with kernel 4.0 and later,
-tmpfs with kernel 4.9 and later) and the directory of the stage, which
+and later, btrfs with kernel 3.17 and later, xfs with kernel 4.0 and later,
+tmpfs with kernel 3.17 and later) and the directory of the stage, which
 `QUOTA_ROUTER_RESTORE_DIR` chooses. The refusal is the default on every
 platform, and there is no fallback that replaces an existing destination.
+A kernel that does not know the publication at all is told apart from a
+filesystem that does not know the flag: the first one is not fixed by another
+filesystem, the second one is.
 
 An archive that is incomplete or corrupt is refused at the first step, before
 anything is written: a missing file, a file whose checksum does not match, a
@@ -337,7 +340,7 @@ provider for anything.
 
 | Requirement | Why |
 |---|---|
-| A destination on a filesystem that supports the atomic publication that replaces nothing (ext4 with kernel 3.15 and later, btrfs with kernel 4.9 and later, xfs with kernel 4.0 and later, tmpfs with kernel 4.9 and later) | the publication of the staged restore is one atomic step that replaces nothing. A filesystem without it (FUSE, sshfs, virtiofs, an old kernel) refuses the publication and names the filesystem, the kernel and the way out: point `QUOTA_ROUTER_RESTORE_DIR` at a directory of a filesystem that supports it. |
+| A destination on a filesystem that supports the atomic publication that replaces nothing (ext4 with kernel 3.15 and later, btrfs with kernel 3.17 and later, xfs with kernel 4.0 and later, tmpfs with kernel 3.17 and later) | the publication of the staged restore is one atomic step that replaces nothing. A filesystem without it (FUSE, sshfs, virtiofs, an old kernel) refuses the publication and names the filesystem, the kernel and the way out: point `QUOTA_ROUTER_RESTORE_DIR` at a directory of a filesystem that supports it. |
 | A destination that supports hard links | the publication of the archive is a hard link, so it never replaces another archive. A filesystem without hard links publishes nothing and keeps the verified archive under its temporary name, and the operator moves it into place by hand. |
 | Free space for one full copy of the database and of the spool | the archive holds both. The snapshot of the database is written twice: once into the volume by `VACUUM INTO`, once into the archive. |
 | Permission to run `docker compose` | the script drives the containers of the deployment. It needs no root on the host: the containers run as root for the file operations, and the archive is handed to the operator afterwards. |

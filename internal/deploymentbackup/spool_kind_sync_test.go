@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,6 +36,12 @@ import (
 // early, that branches before it and that classifies a record in a second
 // switch would compare half of the classification with the backup and would
 // keep passing while the two sides drifted apart.
+//
+// The cases are read in the order the gateway tests them, and the
+// classification of a file is the one of the first case that matches its
+// name: two prefixes of the gateway may overlap, and then the order of the
+// cases decides which of them classifies the file. A reader that kept one
+// case per prefix would report a classification the gateway does not make.
 
 // gatewaySource is the directory of the source of the embedded gateway.
 var gatewaySource = filepath.Join("..", "..", "deploy", "bifrost-spike", "embedded", "quota_decision")
@@ -45,23 +52,41 @@ var gatewaySource = filepath.Join("..", "..", "deploy", "bifrost-spike", "embedd
 func TestTheBackupAndTheGatewayClassifyTheRecordsOfTheSpoolTheSameWay(t *testing.T) {
 	files := parseGatewaySources(t, gatewayFiles(t))
 	prefixes := gatewayPrefixes(t, files)
-	kinds := gatewayKinds(t, files)
+	cases := gatewayCases(t, files)
 
-	for constName, kind := range kinds {
-		prefix, ok := prefixes[constName]
-		require.True(t, ok, "the gateway names the prefix %s and does not define it", constName)
+	mismatches := compareClassifications(prefixes, cases)
+	assert.Empty(t, mismatches, "the backup and the gateway do not classify the records of the spool the same way")
+}
+
+// compareClassifications compares the classification of the gateway with the
+// classification of the backup for a file of every prefix of the gateway, and
+// it returns the names the two sides do not call the same way.
+//
+// The name of the file is the name of the prefix with a suffix: the gateway
+// classifies the names of the files, and the suffix is the part of the name
+// that the prefix does not decide.
+//
+// The classification of the gateway is the one of the first case that
+// matches the name, in the order the gateway tests the cases: two prefixes
+// of the gateway may overlap, and then the order decides which of them
+// classifies the file.
+func compareClassifications(prefixes map[string]string, cases []gatewayCase) []string {
+	mismatches := []string{}
+	for _, prefix := range prefixes {
 		name := prefix + "record.json"
-		assert.Equal(t, kind, spoolKind(name), "the backup and the gateway call %s differently", name)
-		assert.True(t, isRecordKind(kind), "the gateway calls %s a %s record, which is not a kind of record of the spool", name, kind)
-	}
-
-	for constName, prefix := range prefixes {
-		if _, ok := kinds[constName]; ok {
-			continue
+		kind := classify(cases, name)
+		backup := spoolKind(name)
+		switch {
+		case kind == "" && isRecordKind(backup):
+			mismatches = append(mismatches, fmt.Sprintf("%s: the backup counts it as a %s record and the gateway does not", name, backup))
+		case kind != "" && !isRecordKind(kind):
+			mismatches = append(mismatches, fmt.Sprintf("%s: the gateway calls it a %s, which is not a kind of record of the spool", name, kind))
+		case kind != "" && kind != backup:
+			mismatches = append(mismatches, fmt.Sprintf("%s: the gateway calls it a %s and the backup a %s", name, kind, backup))
 		}
-		name := prefix + "record.json"
-		assert.False(t, isRecordKind(spoolKind(name)), "the backup counts %s as a record of the spool and the gateway does not", name)
 	}
+	sort.Strings(mismatches)
+	return mismatches
 }
 
 // The reading of the classification of the gateway is closed: a case that
@@ -151,7 +176,7 @@ func adminKind(name string) string {
 		t.Run(tc.name, func(t *testing.T) {
 			files, err := parseSources(map[string]string{"admin.go": tc.source})
 			require.NoError(t, err)
-			_, err = readGatewayKinds(files)
+			_, err = readGatewayCases(files)
 			require.Error(t, err, "a classification this reader does not understand is read")
 			assert.Contains(t, err.Error(), tc.reason, "the error does not name the reason")
 		})
@@ -366,7 +391,7 @@ func hasCorruptPrefix(name string) bool {
 		t.Run(tc.name, func(t *testing.T) {
 			files, err := parseSources(map[string]string{"admin.go": tc.source})
 			require.NoError(t, err)
-			_, err = readGatewayKinds(files)
+			_, err = readGatewayCases(files)
 			require.Error(t, err, "a classification of a shape this reader does not know is read")
 			assert.Contains(t, err.Error(), tc.reason, "the error does not name the reason")
 		})
@@ -377,8 +402,89 @@ func hasCorruptPrefix(name string) bool {
 // the gateway of today.
 func TestTheClassificationOfTheGatewayIsRead(t *testing.T) {
 	files := parseGatewaySources(t, gatewayFiles(t))
-	kinds := gatewayKinds(t, files)
-	assert.NotEmpty(t, kinds, "the classification of the gateway names no kind of record")
+	cases := gatewayCases(t, files)
+	assert.NotEmpty(t, cases, "the classification of the gateway names no kind of record")
+}
+
+// The order of the cases of the gateway decides the classification of a file
+// when two prefixes of the gateway overlap, and the reader keeps that order:
+// a reader that kept one case per prefix would report a classification the
+// gateway does not make, and the comparison would pass while the two sides
+// had drifted apart.
+//
+// The prefixes of the gateway of today do not overlap, so the comparison of
+// the gateway and the backup does not depend on the order of the cases. The
+// reader is proved on prefixes that do overlap, because a gateway that adds
+// one has to be read with the order in mind (issue #263).
+func TestTheOrderOfTheCasesOfTheGatewayDecidesTheClassification(t *testing.T) {
+	const head = `package quota_decision
+
+import "strings"
+
+const (
+	armPrefix       = "arm-"
+	armFailedPrefix = "arm-failed-"
+)
+
+`
+	const broad = `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, armPrefix):
+		return "pending"
+	case strings.HasPrefix(name, armFailedPrefix):
+		return "dead"
+	default:
+		return ""
+	}
+}
+`
+	const narrow = `func adminKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, armFailedPrefix):
+		return "dead"
+	case strings.HasPrefix(name, armPrefix):
+		return "pending"
+	default:
+		return ""
+	}
+}
+`
+	broadCases := casesOfSource(t, head+broad)
+	narrowCases := casesOfSource(t, head+narrow)
+
+	// The file of the longer prefix is classified by the first case that
+	// matches it, and the two orders classify it differently.
+	name := "arm-failed-record.json"
+	assert.Equal(t, "pending", classify(broadCases, name),
+		"the first case that matches the name decides, as it does in the gateway")
+	assert.Equal(t, "dead", classify(narrowCases, name),
+		"the order of the cases decides the classification of the file")
+
+	// The backup calls the file a marker, so the two sides do not agree
+	// about it: the comparison sees the difference, whichever order the
+	// gateway tests its cases in.
+	prefixes, err := readPrefixConstants(parseSourcesOf(t, head+broad))
+	require.NoError(t, err)
+	mismatches := compareClassifications(prefixes, broadCases)
+	assert.NotEmpty(t, mismatches,
+		"the comparison of the gateway and the backup does not see that the two sides call the file differently")
+}
+
+// casesOfSource reads the cases of the classification of a source of the
+// gateway.
+func casesOfSource(t *testing.T, source string) []gatewayCase {
+	t.Helper()
+	cases, err := readGatewayCases(parseSourcesOf(t, source))
+	require.NoError(t, err, "the classification of the gateway cannot be read")
+	return cases
+}
+
+// parseSourcesOf parses a source of the gateway.
+func parseSourcesOf(t *testing.T, source string) map[string]*ast.File {
+	t.Helper()
+	files, err := parseSources(map[string]string{"admin.go": source})
+	require.NoError(t, err)
+	return files
 }
 
 // gatewayFiles lists the source files of the gateway, without the tests.
@@ -469,16 +575,44 @@ func readPrefixConstants(files map[string]*ast.File) (map[string]string, error) 
 	return prefixes, nil
 }
 
-// gatewayKinds reads the kinds of the records of the spool from the
-// classification of the gateway's own tool.
-func gatewayKinds(t *testing.T, files map[string]*ast.File) map[string]string {
+// gatewayCases reads the cases of the classification of the gateway's own
+// tool, in the order the gateway tests them.
+func gatewayCases(t *testing.T, files map[string]*ast.File) []gatewayCase {
 	t.Helper()
-	kinds, err := readGatewayKinds(files)
+	cases, err := readGatewayCases(files)
 	require.NoError(t, err, "the classification of the gateway cannot be read")
-	return kinds
+	return cases
 }
 
-// readGatewayKinds reads the classification of the gateway: the prefix of
+// gatewayCase is one case of the classification of the gateway: the prefix
+// of the names of the files it classifies and the kind of record it calls
+// them.
+type gatewayCase struct {
+	// prefix is the prefix of the names of the files of the case.
+	prefix string
+	// kind is the kind of record the gateway calls those files.
+	kind string
+}
+
+// classify returns the kind the gateway calls a file of the spool.
+//
+// The cases are read in the order the gateway tests them, and the first one
+// that matches the name of the file decides: it is what the switch of the
+// gateway does. The order is kept for that reason: two prefixes of the
+// gateway may overlap, and then the order decides which of them classifies
+// the file. A reader that kept only one case per prefix would report a
+// classification the gateway does not make, and the comparison would pass
+// while the two sides had drifted apart.
+func classify(cases []gatewayCase, name string) string {
+	for _, c := range cases {
+		if strings.HasPrefix(name, c.prefix) {
+			return c.kind
+		}
+	}
+	return ""
+}
+
+// readGatewayCases reads the classification of the gateway: the prefix of
 // the name of a file of the spool and the kind of the record it holds.
 //
 // The reading is closed over the whole path of the execution of the
@@ -489,7 +623,7 @@ func gatewayKinds(t *testing.T, files map[string]*ast.File) map[string]string {
 // reader does not know is an error: a classification the reader does not
 // know is a classification the backup does not check, and the test would
 // keep passing while the two sides drifted apart.
-func readGatewayKinds(files map[string]*ast.File) (map[string]string, error) {
+func readGatewayCases(files map[string]*ast.File) ([]gatewayCase, error) {
 	prefixes, err := readPrefixConstants(files)
 	if err != nil {
 		return nil, err
@@ -524,7 +658,7 @@ func readGatewayKinds(files map[string]*ast.File) (map[string]string, error) {
 		return nil, err
 	}
 
-	kinds := map[string]string{}
+	var cases []gatewayCase
 	for _, item := range switcher.Body.List {
 		clause, ok := item.(*ast.CaseClause)
 		if !ok {
@@ -554,16 +688,17 @@ func readGatewayKinds(files map[string]*ast.File) (map[string]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, ok := prefixes[name]; !ok {
+			prefix, ok := prefixes[name]
+			if !ok {
 				return nil, fmt.Errorf("the classification of the gateway uses the prefix %s, and the gateway does not define it", name)
 			}
-			kinds[name] = kind
+			cases = append(cases, gatewayCase{prefix: prefix, kind: kind})
 		}
 	}
-	if len(kinds) == 0 {
+	if len(cases) == 0 {
 		return nil, errors.New("the classification of the gateway names no kind of record")
 	}
-	return kinds, nil
+	return cases, nil
 }
 
 // functionNamed returns the function of the given name, if the sources hold
