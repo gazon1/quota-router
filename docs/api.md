@@ -211,6 +211,12 @@ no longer lists (they stay in the catalogue). A deployment without a
 discovery answers an empty snapshot. See
 [model-discovery.md](./model-discovery.md).
 
+The `observed` entries of a provider carry the observed catalogue: the
+entitlement of the account, its confirmation (`entitlement_confirmed`), the
+policy of the operator (`operator_enabled`, `catalogue_eligible`) and the
+reason of what is not confirmed. The two policy fields are two answers of two
+questions, and neither of them is the answer of the routing (issue #262).
+
 ### `POST /v1/route` / `POST /v1/routing/select`
 
 Auth required. Body is the versioned route request (`version: 1`, session id,

@@ -138,14 +138,12 @@ func TestARefreshWritesTheObservationAndNothingElse(t *testing.T) {
 	}
 }
 
-// The eligibility of a model needs an explicitly granted entitlement: an
-// unknown entitlement is the honest state of a permission nobody established,
-// and it is never a positive confirmation (issue #232). The report of the
-// discovery is therefore stricter than the routing gate of the controller,
-// which refuses an explicitly denied entitlement and leaves the other models
-// to the checks of the controller: the report must not present an unknown
-// permission as a confirmed eligibility.
-func TestAnUnknownEntitlementIsNotEligible(t *testing.T) {
+// An unknown entitlement is never a confirmation of the permission of the
+// account: it is the honest state of a fact nobody established (issue
+// #262). The model keeps its place in the policy of the operator, because an
+// unknown permission is not a prohibition, and the report says in its own
+// field that the permission was not confirmed.
+func TestAnUnknownEntitlementIsNotConfirmed(t *testing.T) {
 	st := observedStore(t)
 	listing := []string{"fast"}
 	server := listingOf(t, &listing)
@@ -164,11 +162,14 @@ func TestAnUnknownEntitlementIsNotEligible(t *testing.T) {
 	if entry.Entitlement != settings.EntitlementUnknown {
 		t.Fatalf("entitlement = %q, want unknown", entry.Entitlement)
 	}
-	if entry.CatalogueEligible {
-		t.Errorf("an unknown entitlement is not a confirmed eligibility: eligible = true")
+	if entry.EntitlementConfirmed {
+		t.Errorf("an unknown entitlement confirms nothing: entitlement_confirmed = true")
+	}
+	if !entry.CatalogueEligible {
+		t.Errorf("an unknown permission does not forbid the model: catalogue_eligible = false")
 	}
 	if entry.Reason == "" {
-		t.Errorf("a model that is not eligible says why")
+		t.Errorf("a model whose permission was not confirmed says why")
 	}
 }
 
@@ -194,6 +195,9 @@ func TestAGrantedEntitlementMakesAnEnabledModelEligible(t *testing.T) {
 	entry := observedOf(t, service.Status(), "p", "fast")
 	if !entry.CatalogueEligible {
 		t.Errorf("an enabled model with a granted entitlement is eligible: eligible = false, reason = %q", entry.Reason)
+	}
+	if !entry.EntitlementConfirmed {
+		t.Errorf("a granted entitlement confirms the permission of the account: entitlement_confirmed = false")
 	}
 	if entry.Reason != "" {
 		t.Errorf("an eligible model says nothing against it: reason = %q", entry.Reason)
@@ -482,8 +486,8 @@ func TestTheAbsenceOfAModelSurvivesARestart(t *testing.T) {
 	if !absent.Absent {
 		t.Fatalf("the provider no longer lists the model: absent = false")
 	}
-	if absent.CatalogueEligible {
-		t.Errorf("a model the provider no longer lists is not eligible in the catalogue")
+	if absent.Reason == "" {
+		t.Errorf("a model the provider no longer lists says why")
 	}
 
 	// The controller restarts before the grace of the absence passes.
@@ -544,10 +548,10 @@ func contains(names []string, name string) bool {
 	return false
 }
 
-// A stale observation says nothing about the model now, so it is not
-// eligible in the catalogue either: the freshness of the observation is one
-// of the conditions of the report.
-func TestAStaleObservationIsNotEligibleInTheCatalogue(t *testing.T) {
+// A stale observation says nothing about the model now, and the report says
+// so: the observation is reported as stale and the reason names it. The
+// policy of the operator is not touched by the freshness of an observation.
+func TestAStaleObservationIsReportedAsStale(t *testing.T) {
 	st := observedStore(t)
 	cat := operatorCatalogue()
 	cat.Entitlements = map[string]map[string]settings.Entitlement{
@@ -572,11 +576,8 @@ func TestAStaleObservationIsNotEligibleInTheCatalogue(t *testing.T) {
 	if !entry.Stale {
 		t.Fatalf("the observation is older than the freshness bound: stale = false")
 	}
-	if entry.CatalogueEligible {
-		t.Errorf("a stale observation is not eligible in the catalogue")
-	}
 	if entry.Reason == "" {
-		t.Errorf("a model that is not eligible says why")
+		t.Errorf("a model with a stale observation says why")
 	}
 }
 
@@ -631,11 +632,61 @@ func TestThePayloadNamesTheEligibilityOfTheCatalogue(t *testing.T) {
 	if _, ok := entry["operator_enabled"]; !ok {
 		t.Errorf("the payload names no operator_enabled: %s", raw)
 	}
+	// The two answers of the two questions are always in the payload, even
+	// when they are false: a field that is missing and a field that is false
+	// are two different answers of a client (issue #262).
+	if _, ok := entry["entitlement_confirmed"]; !ok {
+		t.Errorf("the payload names no entitlement_confirmed: %s", raw)
+	}
 }
 
-// An unknown entitlement is never a positive confirmation, so the payload
-// of a model whose permission nobody established says so.
-func TestThePayloadOfAnUnknownEntitlementIsNotEligibleInTheCatalogue(t *testing.T) {
+// The payload names the two answers of the two questions even when they are
+// false: a field that is missing and a field that is false are two different
+// answers of a client, and a client that cannot tell them apart guesses
+// (issue #262).
+func TestThePayloadNamesTheTwoAnswersEvenWhenTheyAreFalse(t *testing.T) {
+	st := observedStore(t)
+	// The catalogue of the operator does not name the model and the
+	// entitlement of the account was never declared: both answers are
+	// false.
+	cat := settings.Catalogue{}
+	models := []string{"fast"}
+	server := listingOf(t, &models)
+	service := NewService(st, nil, cat, Options{}, []Target{
+		{Provider: "p", Fetcher: fetcher(server)},
+	})
+	if err := service.Refresh(context.Background(), Target{Provider: "p", Fetcher: fetcher(server)}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	raw, err := json.Marshal(service.Status())
+	if err != nil {
+		t.Fatalf("marshal the snapshot: %v", err)
+	}
+	var decoded struct {
+		Providers []struct {
+			Observed []map[string]any `json:"observed"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode the snapshot: %v", err)
+	}
+	if len(decoded.Providers) != 1 || len(decoded.Providers[0].Observed) != 1 {
+		t.Fatalf("the payload holds no observed model: %s", raw)
+	}
+	entry := decoded.Providers[0].Observed[0]
+	if value, ok := entry["catalogue_eligible"]; !ok || value != false {
+		t.Errorf("the payload names no catalogue_eligible of false: %v", value)
+	}
+	if value, ok := entry["entitlement_confirmed"]; !ok || value != false {
+		t.Errorf("the payload names no entitlement_confirmed of false: %v", value)
+	}
+}
+
+// The payload of a model whose permission nobody established says so: the
+// policy of the operator and the confirmation of the account are two
+// answers of two questions (issue #262).
+func TestThePayloadOfAnUnknownEntitlementIsNotConfirmed(t *testing.T) {
 	st := observedStore(t)
 	models := []string{"fast"}
 	server := listingOf(t, &models)
@@ -659,8 +710,11 @@ func TestThePayloadOfAnUnknownEntitlementIsNotEligibleInTheCatalogue(t *testing.
 		t.Fatalf("decode the snapshot: %v", err)
 	}
 	entry := decoded.Providers[0].Observed[0]
-	if value, ok := entry["catalogue_eligible"]; !ok || value != false {
-		t.Errorf("an unknown entitlement is not eligible in the catalogue: catalogue_eligible = %v", value)
+	if value, ok := entry["catalogue_eligible"]; !ok || value != true {
+		t.Errorf("an unknown permission does not forbid the model: catalogue_eligible = %v", value)
+	}
+	if value, ok := entry["entitlement_confirmed"]; !ok || value != false {
+		t.Errorf("an unknown entitlement confirms nothing: entitlement_confirmed = %v", value)
 	}
 	if entry["entitlement"] != string(settings.EntitlementUnknown) {
 		t.Errorf("entitlement = %v, want unknown", entry["entitlement"])
@@ -672,20 +726,26 @@ func TestThePayloadOfAnUnknownEntitlementIsNotEligibleInTheCatalogue(t *testing.
 // are three different facts, and every row of the matrix says what the
 // catalogue reports and what the routing may use.
 //
-// The rows are the whole contract of issue #232:
+// The rows are the whole contract of issue #232 and of issue #262: the
+// catalogue reports the policy of the operator and the confirmation of the
+// account in two fields, and neither of them is the answer of the routing.
 //
-//	operator	entitlement	observed		catalogue_eligible	routing candidate
-//	enabled		granted		fresh		true				true
-//	enabled		denied		fresh		false				false
-//	enabled		explicit unknown	fresh	false				false
-//	disabled	granted		fresh		false				false
-//	enabled		granted		absent		false				true (the routing does not see the absence)
-//	enabled		granted		stale		false				true (the routing does not see the staleness)
-//	not configured	granted	fresh		false				false
+//	operator	entitlement	observed		catalogue_eligible	entitlement_confirmed	routing candidate
+//	enabled		granted		fresh		true				true			true
+//	enabled		denied		fresh		false				false			false
+//	enabled		explicit unknown	fresh	true				false			false
+//	disabled	granted		fresh		false				true			false
+//	enabled		granted		absent		true				true			true (the routing does not see the absence)
+//	enabled		granted		stale		true				true			true (the routing does not see the staleness)
+//	not configured	granted	fresh		false				true			false
+//	enabled		undeclared	fresh		true				false			true
 //
-// The last row is the one of a model the operator never declared: the
-// discovery observes it, but the discovery never enables a model, so it
-// never becomes a routing candidate by itself.
+// The row of a model the operator never declared is the one of a discovered
+// model: the discovery observes it, but the discovery never enables a model,
+// so it never becomes a routing candidate by itself. The row of an
+// undeclared entitlement is the one of a catalogue that predates the
+// entitlement: the absence of the declaration is not a statement about the
+// account, and the model keeps its place.
 func TestTheMatrixOfTheEligibilityOfTheCatalogue(t *testing.T) {
 	yes := true
 	no := false
@@ -701,16 +761,17 @@ func TestTheMatrixOfTheEligibilityOfTheCatalogue(t *testing.T) {
 		vanish          bool
 		stale           bool
 		expectEligible  bool
+		expectConfirmed bool
 		expectCandidate bool
 	}{
-		{name: "an enabled model with a granted entitlement is eligible", configured: true, enabled: &yes, entitlement: &granted, expectEligible: true, expectCandidate: true},
+		{name: "an enabled model with a granted entitlement is eligible", configured: true, enabled: &yes, entitlement: &granted, expectEligible: true, expectConfirmed: true, expectCandidate: true},
 		{name: "an enabled model with a denied entitlement is not eligible", configured: true, enabled: &yes, entitlement: &denied},
-		{name: "an enabled model with an explicitly unknown entitlement is not eligible", configured: true, enabled: &yes, entitlement: &unknown},
-		{name: "a disabled model with a granted entitlement is not eligible", configured: true, enabled: &no, entitlement: &granted},
-		{name: "an enabled model with a granted entitlement that disappeared is not eligible", configured: true, enabled: &yes, entitlement: &granted, vanish: true, expectCandidate: true},
-		{name: "an enabled model with a granted entitlement and a stale observation is not eligible", configured: true, enabled: &yes, entitlement: &granted, stale: true, expectCandidate: true},
-		{name: "a model the operator never declared is not a routing candidate", configured: false, entitlement: &granted},
-		{name: "a model whose entitlement nobody declared keeps the behaviour of the old catalogues", configured: true, enabled: &yes, expectCandidate: true},
+		{name: "an enabled model with an explicitly unknown entitlement is not confirmed", configured: true, enabled: &yes, entitlement: &unknown, expectEligible: true},
+		{name: "a disabled model with a granted entitlement is not eligible", configured: true, enabled: &no, entitlement: &granted, expectConfirmed: true},
+		{name: "an enabled model with a granted entitlement that disappeared keeps the policy of the operator", configured: true, enabled: &yes, entitlement: &granted, vanish: true, expectEligible: true, expectConfirmed: true, expectCandidate: true},
+		{name: "an enabled model with a granted entitlement and a stale observation keeps the policy of the operator", configured: true, enabled: &yes, entitlement: &granted, stale: true, expectEligible: true, expectConfirmed: true, expectCandidate: true},
+		{name: "a model the operator never declared is not a routing candidate", configured: false, entitlement: &granted, expectConfirmed: true},
+		{name: "a model whose entitlement nobody declared keeps the behaviour of the old catalogues", configured: true, enabled: &yes, expectEligible: true, expectCandidate: true},
 	}
 
 	for _, tc := range cases {
@@ -752,6 +813,9 @@ func TestTheMatrixOfTheEligibilityOfTheCatalogue(t *testing.T) {
 			entry := observedOf(t, service.Status(), "p", "fast")
 			if entry.CatalogueEligible != tc.expectEligible {
 				t.Errorf("catalogue_eligible = %v, want %v (reason %q)", entry.CatalogueEligible, tc.expectEligible, entry.Reason)
+			}
+			if entry.EntitlementConfirmed != tc.expectConfirmed {
+				t.Errorf("entitlement_confirmed = %v, want %v", entry.EntitlementConfirmed, tc.expectConfirmed)
 			}
 			candidates := cat.Candidates(settings.Requirements{})
 			got := contains(candidates, "fast")

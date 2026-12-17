@@ -86,10 +86,11 @@ func TestDiscoveryNamesTheEligibilityOfTheCatalogue(t *testing.T) {
 			Provider: "commandcode",
 			State:    discovery.StateOK,
 			Observed: []discovery.ObservedModel{{
-				ModelID:           "stealth/glyph-cluster:free",
-				Entitlement:       settings.EntitlementGranted,
-				OperatorEnabled:   true,
-				CatalogueEligible: true,
+				ModelID:              "stealth/glyph-cluster:free",
+				Entitlement:          settings.EntitlementGranted,
+				EntitlementConfirmed: true,
+				OperatorEnabled:      true,
+				CatalogueEligible:    true,
 			}},
 		}},
 	}}})
@@ -112,6 +113,8 @@ func TestDiscoveryNamesTheEligibilityOfTheCatalogue(t *testing.T) {
 		"the route names an eligibility the discovery does not decide")
 	assert.Equal(t, true, entry["catalogue_eligible"],
 		"the route names no eligibility of the catalogue")
+	assert.Equal(t, true, entry["entitlement_confirmed"],
+		"the route names no confirmation of the permission of the account")
 }
 
 // The route answers a wrong method like every other route.

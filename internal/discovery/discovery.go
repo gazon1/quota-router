@@ -344,14 +344,22 @@ type ObservedModel struct {
 	// listing establishes that a model was seen, not that the account may
 	// use it.
 	Entitlement settings.Entitlement `json:"entitlement"`
+	// EntitlementConfirmed reports whether the permission of the account for
+	// the model was explicitly confirmed. Only a granted entitlement confirms
+	// it: an unknown entitlement is the honest state of a fact nobody
+	// established, and it never confirms anything (issue #262).
+	//
+	// It is the answer of the account and nothing else. It is not the
+	// eligibility of the catalogue and not the eligibility of the routing:
+	// the two are reported by their own fields, so that a reader never has to
+	// guess what a false means.
+	EntitlementConfirmed bool `json:"entitlement_confirmed"`
 	// OperatorEnabled reports whether the operator's catalogue enables the
 	// model. The discovery never writes it: a refresh cannot enable or
 	// disable a model.
 	OperatorEnabled bool `json:"operator_enabled"`
-	// CatalogueEligible reports whether the model passes the checks the
-	// catalogue itself can make: the operator enabled it, the permission of
-	// the account is explicitly granted, the provider still lists it and the
-	// observation is fresh.
+	// CatalogueEligible reports the policy of the operator for the model: it
+	// is enabled and it is not forbidden by a denied entitlement.
 	//
 	// It is the eligibility of the catalogue and nothing else. It is not the
 	// routing eligibility: the quota, the admission, the capability and the
@@ -360,17 +368,16 @@ type ObservedModel struct {
 	// called "eligible" would be read as the answer of the routing (issue
 	// #232).
 	//
-	// The check is stricter than the gate of the routing on purpose. The gate
-	// refuses an explicitly denied entitlement and leaves the other models to
-	// the checks of the controller, while the report asks for a positive
-	// confirmation, so that an unknown permission is never presented as a
-	// confirmed eligibility. It is never read from a discovery payload
-	// either.
+	// The confirmation of the permission of the account is not part of it: it
+	// is reported by EntitlementConfirmed, so that a model whose permission
+	// nobody established is not presented as a forbidden model (issue #262).
+	// The field is never read from a discovery payload either.
 	CatalogueEligible bool `json:"catalogue_eligible"`
-	// Reason names why the model is not eligible in the catalogue: the
-	// operator disabled it, the operator's catalogue does not name it, the
-	// provider no longer lists it, the observation is stale, the permission
-	// of the account is unknown, or the permission of the account is denied.
+	// Reason names what is not confirmed about the model: the operator's
+	// catalogue does not name it, the operator disabled it, the permission of
+	// the account is denied, the permission of the account is unknown, the
+	// provider no longer lists it, or the observation is stale. It is empty
+	// when everything about the model is confirmed.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -809,21 +816,19 @@ func (s *Service) observed(provider string) ([]ObservedModel, error) {
 		// whether the operator declared it at all.
 		verdict := s.catalogue.EntitlementVerdict(provider, entry.ModelID)
 		model.Entitlement = verdict.State
+		// The confirmation of the account is its own answer: only an
+		// explicitly granted entitlement confirms it, and the confirmation is
+		// not the eligibility of the catalogue (issue #262).
+		model.EntitlementConfirmed = verdict.Authorizes()
 		model.OperatorEnabled, model.Reason = s.operatorPolicy(provider, entry.ModelID)
-		// The eligibility of the catalogue needs an explicitly granted
-		// entitlement: an unknown permission is the honest state of a fact
-		// nobody established, and it is never a positive confirmation. The
-		// report is therefore stricter than the gate of the routing, which
-		// refuses an explicitly denied entitlement and leaves the rest to the
-		// checks of the controller: the report must not present an unknown
-		// permission as a confirmed eligibility (issue #232).
-		//
-		// A model the provider no longer lists and a model whose observation
-		// is stale are not eligible either: the catalogue says nothing about
-		// them now, and the routing eligibility of such a model is a question
-		// for the controller.
-		model.CatalogueEligible = model.OperatorEnabled && verdict.Authorizes() && !model.Absent && !model.Stale
-		if !model.CatalogueEligible && model.Reason == "" {
+		// The eligibility of the catalogue is the policy of the operator: the
+		// model is enabled and it is not forbidden. The permission of the
+		// account is reported by its own fields, so that a model whose
+		// entitlement nobody established is not presented as a model the
+		// account may not use, while it is never presented as a confirmed one
+		// either (issue #262).
+		model.CatalogueEligible = model.OperatorEnabled && !verdict.Forbids()
+		if model.Reason == "" {
 			switch {
 			case model.Absent:
 				model.Reason = "the provider no longer lists the model"
@@ -831,7 +836,7 @@ func (s *Service) observed(provider string) ([]ObservedModel, error) {
 				model.Reason = "the observation of the model is stale"
 			case model.Entitlement.Denies():
 				model.Reason = "the entitlement of the account is denied"
-			default:
+			case !model.EntitlementConfirmed:
 				model.Reason = "the entitlement of the account is unknown"
 			}
 		}

@@ -23,11 +23,12 @@ package settings
 // an unknown entitlement means for a model is the decision of the consumer,
 // and every consumer says which one it makes: the observed catalogue of the
 // discovery asks for an explicit confirmation and therefore reports no
-// eligibility for an unknown entitlement, and the routing policy of the
-// catalogue lets a model with an explicitly unknown entitlement out of the
-// routing as well (see EntitlementVerdict.Allows). The entitlement nobody
-// declared at all is a different fact, and it keeps the models of the
-// catalogues that predate the entitlement.
+// confirmation for an unknown entitlement, and it reports the policy of the
+// operator in a field of its own, while the routing policy of the catalogue
+// lets a model with an explicitly unknown entitlement out of the routing as
+// well (see EntitlementVerdict.Allows). The entitlement nobody declared at
+// all is a different fact, and it keeps the models of the catalogues that
+// predate the entitlement.
 type Entitlement string
 
 const (
@@ -114,8 +115,8 @@ func (v EntitlementVerdict) Forbids() bool {
 // merged: Allows asks what the entitlement permits in the routing, and
 // Authorizes asks what the entitlement confirms about the account. The
 // observed catalogue of the discovery asks for an explicit confirmation and
-// reports no eligibility for a model whose entitlement is unknown, declared
-// or not.
+// reports no confirmation for a model whose entitlement is unknown, declared
+// or not, and it reports the policy of the operator in a field of its own.
 func (v EntitlementVerdict) Allows() bool {
 	if !v.Declared {
 		// A catalogue that predates the entitlement keeps its models: the

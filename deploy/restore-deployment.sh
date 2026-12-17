@@ -284,10 +284,11 @@ $DC run --rm --no-deps --user 0 -v "$dir:/backup:ro" -e RESTORE_STEP=verify-arch
 
 # 1a. The presence of the spool of the gateway in the archive. The manifest
 #     of the archive is read by the controller binary, which knows the rule:
-#     the new archives say it in so many words, and an archive of the old
-#     format tells it by the files it carries. The script does not read the
-#     manifest itself: a second reader of the manifest is a second rule, and
-#     the two rules may disagree about the same archive.
+#     the manifest of an archive carries its version and says in so many
+#     words whether the deployment had a gateway, and an archive of an older
+#     controller is refused with the reason of the refusal. The script does
+#     not read the manifest itself: a second reader of the manifest is a
+#     second rule, and the two rules may disagree about the same archive.
 #
 #     The answer is asked for once and is used by every step of the
 #     procedure, so the steps cannot disagree about what the archive holds.
