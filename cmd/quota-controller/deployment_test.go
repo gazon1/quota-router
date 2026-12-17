@@ -1,8 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gazon1/quota-router/internal/budget"
+	"github.com/gazon1/quota-router/internal/deploymentbackup"
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 )
@@ -321,4 +327,125 @@ func TestTheVerificationAnswersWhetherTheArchiveCarriesTheSpool(t *testing.T) {
 	code = deploymentCmd([]string{"verify-deployment-backup", archive}, &out, &errOut)
 	require.Equal(t, 0, code, "stderr: %s", errOut.String())
 	assert.Contains(t, out.String(), "gateway spool yes")
+}
+
+// The shell of the restore asks the binary, and the binary reads the rule
+// from the one place that has it: the effective presence of the spool of the
+// gateway is decided in exactly one place in Go. The two answers are
+// compared here over the fixtures of the archive, so that they cannot drift
+// apart (issue #265).
+func TestTheAnswerOfTheShellAndTheAnswerOfTheManifestAreTheSame(t *testing.T) {
+	db, _ := deploymentStore(t)
+	spool := deploymentSpool(t)
+	empty := filepath.Join(t.TempDir(), "usage-outbox")
+	require.NoError(t, os.MkdirAll(empty, 0o700))
+
+	cases := []struct {
+		name     string
+		spoolDir string
+		want     bool
+	}{
+		{name: "a deployment with a gateway", spoolDir: spool, want: true},
+		{name: "a deployment without a gateway", want: false},
+		{name: "a deployment with an empty spool", spoolDir: empty, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+			args := []string{"backup-deployment", "--controller-db", db, "--out", archive}
+			if tc.spoolDir != "" {
+				args = append(args, "--spool", tc.spoolDir)
+			}
+			var out, errOut bytes.Buffer
+			code := deploymentCmd(args, &out, &errOut)
+			require.Equal(t, 0, code, "stderr: %s", errOut.String())
+
+			manifest, err := deploymentbackup.Verify(archive)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, manifest.HasSpool(), "the manifest and the answer of the shell disagree")
+
+			out.Reset()
+			errOut.Reset()
+			code = deploymentCmd([]string{"verify-deployment-backup", "--spool-presence", archive}, &out, &errOut)
+			require.Equal(t, 0, code, "stderr: %s", errOut.String())
+			want := "no\n"
+			if tc.want {
+				want = "yes\n"
+			}
+			assert.Equal(t, want, out.String(), "the answer of the shell and the answer of the manifest differ")
+		})
+	}
+}
+
+// An archive that the build cannot read is refused with a message that
+// names the reason: the shell of the restore asks the binary, and the
+// refusal of the binary is the refusal of the shell (issue #265).
+func TestAnArchiveOfAnOlderControllerIsRefusedWithItsReason(t *testing.T) {
+	db := []byte("the database")
+	sum := sha256.Sum256(db)
+	files := []deploymentbackup.FileEntry{{
+		Path:   deploymentbackup.ControllerPath,
+		Size:   int64(len(db)),
+		SHA256: hex.EncodeToString(sum[:]),
+	}}
+	old := &deploymentbackup.Manifest{
+		BackupID:   "backup-1",
+		CreatedAt:  "2026-12-16T00:00:00Z",
+		Controller: deploymentbackup.ControllerInfo{Revision: "r", SchemaVersion: 1},
+		Files:      files,
+	}
+	noVersion := *old
+	present := true
+	withPresence := noVersion
+	withPresence.SpoolPresent = &present
+	versionedWithoutPresence := noVersion
+	versionedWithoutPresence.ManifestVersion = deploymentbackup.CurrentManifestVersion
+
+	cases := []struct {
+		name     string
+		manifest *deploymentbackup.Manifest
+		reason   string
+	}{
+		{name: "an archive of the old format", manifest: old, reason: "carries no version"},
+		{name: "an archive without a version", manifest: &withPresence, reason: "carries no version"},
+		{name: "an archive without the presence of the spool", manifest: &versionedWithoutPresence, reason: "gateway"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.manifest)
+			require.NoError(t, err)
+			archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
+			deploymentArchiveWithManifest(t, archive, string(raw),
+				map[string][]byte{deploymentbackup.ControllerPath: db})
+
+			var out, errOut bytes.Buffer
+			code := deploymentCmd([]string{"verify-deployment-backup", "--spool-presence", archive}, &out, &errOut)
+			assert.Equal(t, 1, code, "the archive of an older controller is read")
+			assert.Contains(t, errOut.String(), tc.reason, "the refusal does not name the reason")
+			assert.Empty(t, out.String(), "the refusal answers the question of the shell")
+		})
+	}
+}
+
+// deploymentArchiveWithManifest writes an archive whose manifest is the given
+// text and whose files are the given ones. The fixtures of the version of the
+// manifest are archives of an older controller, and the code of this build
+// cannot write them.
+func deploymentArchiveWithManifest(t *testing.T, path, manifest string, files map[string][]byte) {
+	t.Helper()
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	require.NoError(t, err)
+	defer out.Close()
+	gz := gzip.NewWriter(out)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: deploymentbackup.ManifestName, Mode: 0o600, Size: int64(len(manifest))}))
+	_, err = tw.Write([]byte(manifest))
+	require.NoError(t, err)
+	for name, body := range files {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(body))}))
+		_, err = tw.Write(body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
 }

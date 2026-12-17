@@ -5,6 +5,7 @@ package deploymentbackup
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -30,9 +31,70 @@ func publishDir(tmp, outDir string) error {
 		// a file that another process put there in the meantime, and a
 		// restore would destroy what is not its own: the publication is
 		// refused instead of being emulated with steps that are not atomic.
-		return noSafePublication(outDir,
-			"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process")
+		return publicationRefusal(outDir)
 	default:
 		return fmt.Errorf("publish the restored directory %s: %w", outDir, err)
 	}
+}
+
+// publicationRefusal is the refusal of a publication that the filesystem of
+// the destination cannot do atomically.
+//
+// It names the cause, the filesystem, the kernel, the filesystems that do
+// support the publication and the way of asking for one of them: a refusal
+// that only explains the principle leaves the operator without a next step.
+func publicationRefusal(outDir string) error {
+	return noSafePublication(outDir,
+		"the filesystem does not support a publication that replaces nothing, and a plain rename would replace the content of another process",
+		filesystemOf(outDir),
+		kernelOf(),
+		"the filesystems that support the publication are "+supportedFilesystems,
+		restoreDirWayOut)
+}
+
+// filesystemOf names the filesystem of the destination, so that a refusal
+// says where it happens and not only that it happens.
+//
+// The destination does not exist yet: it is the name the restore is
+// published under. The filesystem of the directory that holds it is the one
+// that would carry the publication.
+func filesystemOf(outDir string) string {
+	dir := filepath.Dir(outDir)
+	var stat unix.Statfs_t
+	if err := unix.Statfs(dir, &stat); err != nil {
+		return fmt.Sprintf("the filesystem of the destination %s could not be read: %v", dir, err)
+	}
+	return fmt.Sprintf("the destination %s is on a %s filesystem", dir, filesystemName(stat.Type))
+}
+
+// filesystemName names the type of a filesystem by its magic number. A
+// filesystem this build does not know is named by its number, because the
+// name of a filesystem nobody knows is not a diagnosis.
+func filesystemName(magic int64) string {
+	switch magic {
+	case unix.EXT4_SUPER_MAGIC:
+		return "ext4"
+	case unix.BTRFS_SUPER_MAGIC:
+		return "btrfs"
+	case unix.XFS_SUPER_MAGIC:
+		return "xfs"
+	case unix.TMPFS_MAGIC:
+		return "tmpfs"
+	case unix.OVERLAYFS_SUPER_MAGIC:
+		return "overlayfs"
+	case unix.FUSE_SUPER_MAGIC:
+		return "fuse"
+	default:
+		return fmt.Sprintf("filesystem of the type 0x%x", magic)
+	}
+}
+
+// kernelOf names the kernel of the host, because the support of the
+// publication is a fact of the kernel as well as of the filesystem.
+func kernelOf() string {
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		return fmt.Sprintf("the kernel of the host could not be read: %v", err)
+	}
+	return fmt.Sprintf("the kernel of the host is %s", unix.ByteSliceToString(uts.Release[:]))
 }

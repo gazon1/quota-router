@@ -44,6 +44,16 @@ const (
 	SpoolPath = "bifrost/usage-outbox"
 )
 
+// CurrentManifestVersion is the version of the manifest this build writes.
+//
+// The version names the shape of the manifest, so that a reader never has to
+// guess it: a versioned manifest carries the explicit presence of the spool,
+// and the files of the archive never decide it. An archive without a version
+// was made by an older controller, and it is refused with a message that
+// names the reason instead of being read with a rule of its own (issue
+// #265).
+const CurrentManifestVersion = 2
+
 // The bounds of the content of an archive.
 //
 // The archive of a deployment holds a database and the records of a spool.
@@ -73,6 +83,10 @@ const (
 // secret and no request payload: the revision of a deployment and the
 // checksum of a file say nothing about the traffic that went through it.
 type Manifest struct {
+	// ManifestVersion is the version of the shape of the manifest. It is
+	// additive: it describes the manifest and it holds no fact of the
+	// deployment.
+	ManifestVersion int `json:"manifest_version,omitempty"`
 	// BackupID identifies the backup. It is unique per backup and is the
 	// name the archive is published under.
 	BackupID string `json:"backup_id"`
@@ -103,22 +117,16 @@ type Manifest struct {
 // HasSpool reports whether the archive carries the usage spool of the
 // gateway.
 //
-// The archive of a new backup says so in its manifest. An archive of the
-// old format tells it by its files: an archive with a file of the spool has
-// a spool, and an archive without one has none.
+// The answer is the explicit field of the manifest: the manifest of a
+// versioned archive says whether the deployment had a gateway, and the files
+// of the archive never decide it. The files of the archive and the shell
+// that reads them are the two readers of the old rule, and they are the two
+// that drifted apart before (issue #265).
 func (m *Manifest) HasSpool() bool {
-	if m == nil {
+	if m == nil || m.SpoolPresent == nil {
 		return false
 	}
-	if m.SpoolPresent != nil {
-		return *m.SpoolPresent
-	}
-	for _, f := range m.Files {
-		if strings.HasPrefix(f.Path, SpoolPath+"/") {
-			return true
-		}
-	}
-	return false
+	return *m.SpoolPresent
 }
 
 // ControllerInfo describes the controller of the deployment.
@@ -283,8 +291,9 @@ func Create(ctx context.Context, opts Options) (*Manifest, error) {
 	// them apart.
 	spoolPresent := opts.SpoolDir != ""
 	manifest := &Manifest{
-		BackupID:  backupID,
-		CreatedAt: created.Format(time.RFC3339),
+		ManifestVersion: CurrentManifestVersion,
+		BackupID:        backupID,
+		CreatedAt:       created.Format(time.RFC3339),
 		Controller: ControllerInfo{
 			Revision:      opts.ControllerRevision,
 			SchemaVersion: info.Version,
@@ -1060,6 +1069,16 @@ func rejectDuplicateKeys(raw []byte) error {
 }
 
 func validateManifest(manifest *Manifest) error {
+	// The version of the manifest names its shape, so that the reader does
+	// not have to guess it. A manifest without a version was made by an older
+	// controller: it is refused with a message that names the reason and the
+	// way out, instead of being read with a rule of its own (issue #265).
+	switch {
+	case manifest.ManifestVersion == 0:
+		return errors.New("the manifest carries no version: the archive was made by an older controller; recreate the backup with the current controller, or upgrade the controller")
+	case manifest.ManifestVersion > CurrentManifestVersion:
+		return fmt.Errorf("the manifest carries the version %d; this build speaks the version %d: the archive is of a newer controller", manifest.ManifestVersion, CurrentManifestVersion)
+	}
 	if manifest.BackupID == "" {
 		return errors.New("the manifest names no backup")
 	}
@@ -1104,10 +1123,15 @@ func validateManifest(manifest *Manifest) error {
 	if controllers != 1 {
 		return fmt.Errorf("the archive is not a backup of the deployment: the manifest names %s %d times, and it has to name %s once", ControllerPath, controllers, ControllerPath)
 	}
+	// A manifest of a versioned shape says whether the deployment had a
+	// gateway: the reader does not derive it from the files of the archive.
+	if manifest.SpoolPresent == nil {
+		return fmt.Errorf("the manifest of the version %d does not say whether the deployment had a gateway", manifest.ManifestVersion)
+	}
 	// A manifest that says the deployment had no gateway cannot name a file
 	// of the spool of the gateway: it describes an archive that cannot be
 	// read in one way only.
-	if manifest.SpoolPresent != nil && !*manifest.SpoolPresent {
+	if !*manifest.SpoolPresent {
 		for _, f := range manifest.Files {
 			if strings.HasPrefix(f.Path, SpoolPath+"/") {
 				return fmt.Errorf("the manifest says the deployment had no gateway, and it names %s, which is a file of the spool of the gateway", f.Path)

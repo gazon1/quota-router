@@ -186,12 +186,15 @@ The rules that keep them apart:
   list.
 - The operator's policy survives a successful refresh, a failed refresh, the
   disappearance of a model and a restart of the controller.
-- The eligibility of the catalogue is derived from the operator's policy, the
-  entitlement, the absence and the freshness of the observation. It is
-  reported as `catalogue_eligible`, and it is never read from a discovery
-  payload. The quota, the admission, the capability and the availability
-  checks stay mandatory immediately before the dispatch, and they are the
-  only answer to the routing eligibility.
+- The policy of the operator is reported as `catalogue_eligible`: the model
+  is enabled and it is not forbidden. The confirmation of the account is
+  reported as `entitlement_confirmed`: the permission of the account was
+  explicitly established. The two answers are two fields, because a single
+  field cannot say that an unconfirmed permission is a prohibition. Neither
+  of them is ever read from a discovery payload. The quota, the admission,
+  the capability and the availability checks stay mandatory immediately
+  before the dispatch, and they are the only answer to the routing
+  eligibility.
 
 The entitlement is declared by the operator, per provider and upstream model
 id:
@@ -234,12 +237,12 @@ discovery cannot turn one into one. The two mechanisms do not read the
 absence of a declaration the same way. Routing uses `Allows()`: an explicitly
 declared `denied` or `unknown` blocks the route, while a model with no
 declaration keeps its place for backward compatibility. Discovery uses
-`Authorizes()`: `catalogue_eligible` requires an explicitly granted
-entitlement, so neither a declared `unknown` nor a missing declaration counts
-as confirmed. The routing asks what the entitlement permits; the report asks
-what the entitlement confirms. The routing of a request is decided by the
-controller and by the checks it applies immediately before the dispatch, and
-never by either of the two reports.
+`Authorizes()`: `entitlement_confirmed` is true only for an explicitly
+granted entitlement, so neither a declared `unknown` nor a missing
+declaration counts as confirmed. The routing asks what the entitlement
+permits; the report asks what the entitlement confirms. The routing of a
+request is decided by the controller and by the checks it applies immediately
+before the dispatch, and never by either of the two reports.
 
 ## The stale and grace policy
 
@@ -267,11 +270,12 @@ model_discovery:
 The grace is about the observation only. The operator's entry of the model is
 never touched by the discovery, whatever the grace is.
 
-An absent model and a stale observation are not eligible in the catalogue
-either: the catalogue says nothing about a model the provider no longer
-lists, and it says nothing fresh about a model it listed long ago. The
-controller still decides the routing on its own, with the checks it applies
-to every other model.
+An absent model and a stale observation do not change the policy of the
+operator, and they are reported by their own fields: `absent`, `absent_since`
+and `stale`. The catalogue says nothing about a model the provider no longer
+lists, and it says nothing fresh about a model it listed long ago, and the
+reason of the entry says so. The controller still decides the routing on its
+own, with the checks it applies to every other model.
 
 ## The status
 
@@ -297,8 +301,9 @@ provider names the models an account may call.
           "first_seen_at": "2026-01-01T09:00:00Z",
           "last_seen_at": "2026-01-02T03:04:05Z",
           "entitlement": "unknown",
+          "entitlement_confirmed": false,
           "operator_enabled": true,
-          "catalogue_eligible": false,
+          "catalogue_eligible": true,
           "reason": "the entitlement of the account is unknown"
         }
       ]
@@ -318,21 +323,46 @@ provider names the models an account may call.
 - `observed` is the observed catalogue of the provider: one entry per model
   the provider was seen to list, with the moment of the first and the last
   sighting, the absence and its grace, the entitlement of the account, the
-  operator's policy and the eligibility of the catalogue. It is a report: the
-  routing asks the controller, and the controller asks the operator's
-  catalogue and the quota — never this list.
-- `catalogue_eligible` is the eligibility of the catalogue and nothing else:
-  the operator enabled the model, the permission of the account is
-  explicitly granted, the provider still lists the model and the observation
-  is fresh. It is not the routing eligibility — the controller decides that,
-  with its quota, its admission and its capability checks, immediately
-  before the dispatch. The field is named after what it answers, because a
-  field called `eligible` would be read as the answer of the routing
-  (issue #232).
-- `reason` names why a model is not eligible in the catalogue: the operator
-  disabled it, the operator's catalogue does not name it, the provider no
-  longer lists it, the observation is stale, the permission of the account is
-  unknown, or the permission of the account is denied.
+  confirmation of the permission of the account, the operator's policy and
+  the eligibility of the catalogue. It is a report: the routing asks the
+  controller, and the controller asks the operator's catalogue and the
+  quota — never this list.
+- `catalogue_eligible` is the policy of the operator and nothing else: the
+  model is enabled and it is not forbidden by a denied entitlement. It is not
+  the routing eligibility — the controller decides that, with its quota, its
+  admission and its capability checks, immediately before the dispatch. The
+  field is named after what it answers, because a field called `eligible`
+  would be read as the answer of the routing (issue #232).
+- `entitlement_confirmed` is the answer of the account: the permission of the
+  account for the model was explicitly established. Only a `granted`
+  entitlement confirms it, so an `unknown` entitlement is never a positive
+  confirmation (issue #262).
+- `reason` names what is not confirmed about the model: the operator's
+  catalogue does not name it, the operator disabled it, the permission of the
+  account is denied, the permission of the account is unknown, the provider no
+  longer lists it, or the observation is stale. It is empty when everything
+  about the model is confirmed.
+
+### The change of the response (issue #262)
+
+The response of the discovery changed its shape once: it is a public
+contract, and a client that reads it has to know it.
+
+- Before: one field, `catalogue_eligible`, answered two questions. A model
+  whose entitlement nobody established was reported as `false`, while the
+  routing kept it as a candidate. A reader could conclude that the model was
+  not used, while it was.
+- Now: `catalogue_eligible` is the policy of the operator, and
+  `entitlement_confirmed` is the confirmation of the account. An `unknown`
+  entitlement yields `catalogue_eligible: true` and
+  `entitlement_confirmed: false`, and a `denied` entitlement yields
+  `catalogue_eligible: false` and `entitlement_confirmed: false`.
+
+The migration of a client is one line: a client that wants the confirmation
+of the account reads `entitlement_confirmed` instead of reading
+`catalogue_eligible`, and a client that wants the policy of the operator
+keeps reading `catalogue_eligible`. A client that reads neither is not
+affected by the change.
 
 ## What the discovery never does
 

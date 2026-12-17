@@ -47,6 +47,13 @@ func rawTarHeader(name string, size int64) []byte {
 // library insists on the content it announced.
 func writeArchiveOfSizes(t *testing.T, path string, manifest *Manifest, sizes []int64) {
 	t.Helper()
+	if manifest.ManifestVersion == 0 {
+		manifest.ManifestVersion = CurrentManifestVersion
+	}
+	if manifest.SpoolPresent == nil {
+		present := len(sizes) > 1
+		manifest.SpoolPresent = &present
+	}
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	require.NoError(t, err)
 	defer out.Close()

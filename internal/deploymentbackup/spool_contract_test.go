@@ -2,6 +2,7 @@ package deploymentbackup
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -113,37 +114,46 @@ func TestARestoreOfAnArchiveWithoutASpoolCarriesNoSpool(t *testing.T) {
 	require.Error(t, err, "the restore of a deployment without a gateway carries a spool")
 }
 
-// An archive of the old format, whose manifest does not say whether it has
-// a spool, tells the presence of the spool by its files.
-func TestAnArchiveOfTheOldFormatTellsTheSpoolByItsFiles(t *testing.T) {
+// An archive of the old format, whose manifest carries no version, is
+// refused with a message that names the reason and the way out: the archive
+// was made by an older controller, and the reader of an archive does not
+// guess the shape of a manifest it does not know (issue #265).
+func TestAnArchiveOfTheOldFormatIsRefused(t *testing.T) {
 	db := []byte("the database")
-	record := []byte("{}")
 	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
-	writeArchiveOf(t, archive, &Manifest{BackupID: "backup-1",
+	raw, err := json.Marshal(&Manifest{BackupID: "backup-1",
+		CreatedAt:  "2026-12-16T00:00:00Z",
+		Controller: ControllerInfo{Revision: "r", SchemaVersion: 1},
 		Files: []FileEntry{
 			entry(ControllerPath, db),
-			entry(SpoolPath+"/event-1.json", record),
 		},
-		Spool: map[string]int{"pending": 1},
-	}, 1, []archiveFile{{ControllerPath, db}, {SpoolPath + "/event-1.json", record}})
+	})
+	require.NoError(t, err)
+	writeArchiveWithRawManifest(t, archive, string(raw), []archiveFile{{ControllerPath, db}})
 
-	manifest, err := Verify(archive)
-	require.NoError(t, err, "an archive of the old format is refused")
-	assert.Nil(t, manifest.SpoolPresent, "the manifest of the old format says something about the spool")
-	assert.True(t, manifest.HasSpool(), "the archive of the old format does not tell the spool by its files")
+	_, err = Verify(archive)
+	require.Error(t, err, "an archive of the old format is refused")
+	assert.Contains(t, err.Error(), "carries no version", "the refusal does not name the reason")
+	assert.Contains(t, err.Error(), "older controller", "the refusal does not name the way out")
 }
 
-// An archive of the old format without a file of the spool has no spool.
-func TestAnArchiveOfTheOldFormatWithoutFilesHasNoSpool(t *testing.T) {
+// A manifest of the version of this build that does not say whether the
+// deployment had a gateway is refused as well: the reader does not derive
+// the presence of the spool from the files of the archive (issue #265).
+func TestAManifestWithoutTheExplicitPresenceOfTheSpoolIsRefused(t *testing.T) {
 	db := []byte("the database")
 	archive := filepath.Join(t.TempDir(), "deployment.tar.gz")
-	writeArchiveOf(t, archive, &Manifest{BackupID: "backup-1", Files: []FileEntry{
-		entry(ControllerPath, db),
-	}}, 1, []archiveFile{{ControllerPath, db}})
-
-	manifest, err := Verify(archive)
+	raw, err := json.Marshal(&Manifest{ManifestVersion: CurrentManifestVersion, BackupID: "backup-1",
+		CreatedAt:  "2026-12-16T00:00:00Z",
+		Controller: ControllerInfo{Revision: "r", SchemaVersion: 1}, Files: []FileEntry{
+			entry(ControllerPath, db),
+		}})
 	require.NoError(t, err)
-	assert.False(t, manifest.HasSpool(), "an archive without a file of the spool has a spool")
+	writeArchiveWithRawManifest(t, archive, string(raw), []archiveFile{{ControllerPath, db}})
+
+	_, err = Verify(archive)
+	require.Error(t, err, "a manifest without the presence of the spool is refused")
+	assert.Contains(t, err.Error(), "gateway", "the refusal does not name what the manifest does not say")
 }
 
 // A manifest that says the deployment had no gateway and that names a file

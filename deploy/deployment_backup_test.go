@@ -464,20 +464,24 @@ verify-deployment-backup)
 			exit 0
 		fi
 		# The answer of the binary: the manifest says it, and an archive of
-		# the old format tells it by the files it carries.
+		# an older controller is refused with the reason of the refusal.
 		manifest=$(tar -xzOf "$file" manifest.json)
+		case "$manifest" in
+		*'"manifest_version"'*)
+			;;
+		*)
+			echo "the manifest carries no version: the archive was made by an older controller" >&2
+			exit 1
+			;;
+		esac
 		case "$manifest" in
 		*'"spool_present": true'*) echo yes; exit 0 ;;
 		*'"spool_present":true'*) echo yes; exit 0 ;;
 		*'"spool_present": false'*) echo no; exit 0 ;;
 		*'"spool_present":false'*) echo no; exit 0 ;;
 		esac
-		if tar -tzf "$file" | grep -q '^bifrost/usage-outbox/'; then
-			echo yes
-		else
-			echo no
-		fi
-		exit 0
+		echo "the manifest does not say whether the deployment had a gateway" >&2
+		exit 1
 	fi
 	;;
 restore-deployment)
@@ -549,6 +553,7 @@ backup-deployment)
 	fi
 	{
 		echo '{'
+		echo '  "manifest_version": 2,'
 		echo '  "backup_id": "stub",'
 		echo '  "created_at": "2026-12-16T00:00:00Z",'
 		echo '  "controller": {"revision": "stub", "schema_version": 0},'
@@ -798,12 +803,16 @@ func (h *restoreHarness) writeArchiveOf(t *testing.T, kind archiveKind) {
 		sum := sha256.Sum256([]byte(e.body))
 		parts = append(parts, fmt.Sprintf(`{"path": %q, "size": %d, "sha256": %q}`, e.path, len(e.body), hex.EncodeToString(sum[:])))
 	}
-	manifest := `{"backup_id":"stub","files":[` + strings.Join(parts, ",") + `]}`
+	manifest := `{"manifest_version":2,"backup_id":"stub","files":[` + strings.Join(parts, ",") + `]`
 	switch kind {
 	case archiveWithoutSpool:
 		manifest += `,"spool_present":false`
 	case archiveWithSpool, archiveWithEmptySpool:
 		manifest += `,"spool_present":true`
+	case archiveWithSpoolOfTheOldFormat:
+		// The archive of an older controller: it carries no version and it
+		// does not say whether the deployment had a gateway.
+		manifest = `{"backup_id":"stub","files":[` + strings.Join(parts, ",") + `]`
 	}
 	manifest += "}"
 	write("manifest.json", manifest)

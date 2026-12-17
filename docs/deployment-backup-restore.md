@@ -134,6 +134,7 @@ The manifest names:
 
 | Field | Meaning |
 |---|---|
+| `manifest_version` | the version of the shape of the manifest. It is written in every archive of this build, and it names the fields the reader may rely on. |
 | `backup_id`, `created_at` | the identity and the moment of the backup |
 | `controller.revision` | the commit the controller was built from |
 | `controller.schema_version` | the schema version of the database |
@@ -148,11 +149,24 @@ with a gateway whose spool holds no record and a deployment without a gateway
 look the same in the files of an archive, and a restore that cannot tell them
 apart either refuses a restore it should publish or publishes a spool into a
 deployment that has no gateway. The manifest says it in so many words
-(`spool_present`), and an archive of the old format, whose manifest has no
-such field, tells it by the files it carries: an archive with a file of the
-spool has a spool, and an archive without one has none. A manifest that says
-the deployment had no gateway and that names a file of the spool is refused:
-it describes two archives at once.
+(`spool_present`). A manifest that says the deployment had no gateway and
+that names a file of the spool is refused: it describes two archives at
+once.
+
+The version of the manifest names its shape, so that the reader never has to
+guess it. An archive whose manifest carries no version was made by an older
+controller, and it is refused with a message that names the reason and the
+way out: recreate the backup with the current controller, or upgrade the
+controller. The same is true of a manifest of this version that does not say
+whether the deployment had a gateway: the reader does not derive it from the
+files of the archive, and an archive of the gateway and an archive of a
+deployment without one are told apart by the field, never by a guess.
+
+The presence of the spool is therefore decided in exactly one place in Go,
+in the manifest of the archive, and the shell of the restore asks the
+controller binary about it instead of reading the manifest itself. The two
+answers are compared over the fixtures of the archive in the tests, so that
+they cannot drift apart.
 
 The manifest carries no secret and no request payload. A configuration file
 carries the keys of the providers, so the configuration goes into the manifest
@@ -181,7 +195,13 @@ the content of another process is never removed. Where the filesystem cannot
 publish a directory under a name that replaces nothing, the publication is
 refused rather than emulated with a sequence of steps that only looks
 atomic: a restore that destroys the content of another process is worse than
-a restore that did not happen.
+a restore that did not happen. The refusal names the way out of it: the
+filesystem of the destination, the kernel of the host, the filesystems that
+do support the publication (ext4 with kernel 3.15 and later, btrfs with kernel
+4.9 and later, xfs with kernel 4.0 and later, tmpfs with kernel 4.9 and
+later) and the directory of the stage, which `QUOTA_ROUTER_RESTORE_DIR`
+chooses. The refusal is the default on every platform, and there is no
+fallback that replaces an existing destination.
 
 An archive that is incomplete or corrupt is refused at the first step, before
 anything is written: a missing file, a file whose checksum does not match, a
@@ -285,6 +305,7 @@ provider for anything.
 
 | Requirement | Why |
 |---|---|
+| A destination on a filesystem that supports the atomic publication that replaces nothing (ext4 with kernel 3.15 and later, btrfs with kernel 4.9 and later, xfs with kernel 4.0 and later, tmpfs with kernel 4.9 and later) | the publication of the staged restore is one atomic step that replaces nothing. A filesystem without it (FUSE, sshfs, virtiofs, an old kernel) refuses the publication and names the filesystem, the kernel and the way out: point `QUOTA_ROUTER_RESTORE_DIR` at a directory of a filesystem that supports it. |
 | A destination that supports hard links | the publication of the archive is a hard link, so it never replaces another archive. A filesystem without hard links publishes nothing and keeps the verified archive under its temporary name, and the operator moves it into place by hand. |
 | Free space for one full copy of the database and of the spool | the archive holds both. The snapshot of the database is written twice: once into the volume by `VACUUM INTO`, once into the archive. |
 | Permission to run `docker compose` | the script drives the containers of the deployment. It needs no root on the host: the containers run as root for the file operations, and the archive is handed to the operator afterwards. |
@@ -294,6 +315,7 @@ provider for anything.
 
 | Failure | What is left | What to do |
 |---|---|---|
+| the archive carries no version | nothing was staged and nothing was published; the message names that the archive was made by an older controller | recreate the backup with the current controller, or upgrade the controller |
 | the backup fails | the deployment is running again on the state it had; nothing was published | fix the cause and run it again |
 | the archive does not verify | nothing was published under a name; the temporary file is removed | take another backup; the cause is in the message |
 | the restore fails while it prepares | the live stores are untouched and the deployment is running | fix the cause and run it again |

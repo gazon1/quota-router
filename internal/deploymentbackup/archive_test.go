@@ -102,7 +102,9 @@ func writeArchiveWith(t *testing.T, path string, files []string) {
 	defer out.Close()
 	gz := gzip.NewWriter(out)
 	tw := tar.NewWriter(gz)
-	raw, err := json.Marshal(&Manifest{BackupID: "backup-1", CreatedAt: "2026-12-16T00:00:00Z"})
+	no := false
+	raw, err := json.Marshal(&Manifest{ManifestVersion: CurrentManifestVersion, BackupID: "backup-1",
+		CreatedAt: "2026-12-16T00:00:00Z", SpoolPresent: &no})
 	require.NoError(t, err)
 	require.NoError(t, tw.WriteHeader(&tar.Header{Name: ManifestName, Mode: 0o600, Size: int64(len(raw))}))
 	_, err = tw.Write(raw)
@@ -141,6 +143,24 @@ func writeArchiveOf(t *testing.T, path string, manifest *Manifest, manifests int
 		// fixtures below are about another rule, so they carry a moment of
 		// their own and the rule is proved by its own test.
 		manifest.CreatedAt = "2026-12-16T00:00:00Z"
+	}
+	if manifest != nil {
+		// The fixtures below are about another rule, so they carry the shape
+		// of a manifest of this build: the version of the manifest and the
+		// explicit presence of the spool. The fixtures of the version itself
+		// are written with writeArchiveWithRawManifest.
+		if manifest.ManifestVersion == 0 {
+			manifest.ManifestVersion = CurrentManifestVersion
+		}
+		if manifest.SpoolPresent == nil {
+			present := false
+			for _, f := range files {
+				if strings.HasPrefix(f.name, SpoolPath+"/") {
+					present = true
+				}
+			}
+			manifest.SpoolPresent = &present
+		}
 	}
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	require.NoError(t, err)
@@ -231,7 +251,7 @@ func TestAManifestThatCarriesAKeyTwiceIsRefused(t *testing.T) {
 		SHA256: hex.EncodeToString(sum[:]),
 	}})
 	require.NoError(t, err)
-	manifest := `{"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z",` +
+	manifest := `{"manifest_version":2,"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z",` +
 		`"controller":{"revision":"r","schema_version":1},` +
 		`"files":` + string(files) + `,` +
 		`"spool_present":true,"spool_present":false}`
@@ -286,7 +306,7 @@ func TestAManifestThatCarriesEveryKeyOnceIsAccepted(t *testing.T) {
 		SHA256: hex.EncodeToString(sum[:]),
 	}})
 	require.NoError(t, err)
-	manifest := `{"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z",` +
+	manifest := `{"manifest_version":2,"backup_id":"backup-1","created_at":"2026-12-16T00:00:00Z",` +
 		`"controller":{"revision":"r","schema_version":1},` +
 		`"bifrost":{"image":"i","digest":"d"},"config":{"revision":"c"},` +
 		`"files":` + string(files) + `,"spool":{},"spool_present":false}`
