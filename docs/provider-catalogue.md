@@ -25,7 +25,7 @@ Command Code serves the native Responses surface, but not the native Responses
 stream: its stream corrupts the tool echo of a real Codex CLI request, so the
 gateway adapts the upstream Chat Completions stream instead. MiniMax serves no
 Responses surface that was measured - the support of the Responses surface of
-MiniMax is unverified ([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md)),
+MiniMax is unverified ([docs/provider-compatibility.md](./provider-compatibility.md)),
 and the documented OpenAI-compatible surface is the chat completion and the
 model listing ([docs/minimax-api-verification.md](./minimax-api-verification.md)) -
 so a Responses request of a client is translated into the chat completion the
@@ -59,7 +59,7 @@ every model of that provider does.
 | Kind | Where | What it says |
 |---|---|---|
 | Provider capability | `providers.<id>.capabilities.model_discovery`, `providers.<id>.capabilities.quota_api` | what the provider itself documents |
-| Model capability | `litellm.model_aliases.<alias>.capabilities.*` | what one upstream model supports |
+| Model capability | `catalogue.aliases.<alias>.capabilities.*` | what one upstream model supports |
 | Gateway capability | `providers.<id>.gateway.allowed_requests` | what the gateway adapter can carry |
 
 ```yaml
@@ -144,7 +144,7 @@ file that carries one. Each provider has one environment variable:
 |---|---|---|
 | MiniMax Token Plan | `QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY` | the Token Plan subscription key (`sk-cp-…`) |
 | Command Code | `QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` | the Command Code Provider API key |
-| LiteLLM proxy | `LITELLM_MASTER_KEY` | the master key of the proxy (a LiteLLM deployment, not the Bifrost one) |
+| Gateway | `BIFROST_VIRTUAL_KEY` | the virtual key the inference endpoint of the gateway is authenticated with |
 
 `quota-controller setup` reports a missing credential by name and never
 prints its value. The list it reports is derived from the configuration: the
@@ -166,7 +166,7 @@ Two ways, neither of which touches a tracked file:
    `QUOTA_ROUTER_PROVIDERS__MYPROVIDER__BASE_URL=https://api.example.test/v1`
    and `QUOTA_ROUTER_PROVIDERS__MYPROVIDER__API_KEY=…`. A name with a hyphen
    is written `_H_` (the `free-coding` alias is
-   `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL`). The setup
+   `QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL`). The setup
    reports a missing credential under the name the loader reads, so a
    provider named `my-provider` is reported as
    `QUOTA_ROUTER_PROVIDERS__MY_H_PROVIDER__API_KEY`.

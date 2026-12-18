@@ -27,54 +27,51 @@ server:
   write_timeout: 10s
   idle_timeout: 60s
 
-litellm:
-  base_url: http://127.0.0.1:4000
-  # dashboard_url: https://litellm.example.com
-  # model_aliases is the model catalogue: a routing alias to the entry LiteLLM
-  # serves under that name. The model id is LiteLLM's model_name, exactly
-  # "<provider>/<model>"; the provider is its prefix and the alias is the key, so
-  # neither is repeated. Nothing is discovered at runtime, so set
-  # QUOTA_ROUTER_LITELLM__API_KEY and startup checks every id against GET
-  # /v1/models; an alias LiteLLM does not serve is then a startup error.
+catalogue:
+  # aliases is the model catalogue: a routing alias to the entry it resolves
+  # to. The model id is the canonical id, exactly "<provider>/<model>"; the
+  # provider is its prefix and the alias is the key, so neither is repeated.
+  # Nothing is discovered at runtime: the catalogue is the only source of the
+  # model ids of the deployment.
+  #
+  # The deployment is the identity the gateway dispatches to:
+  # "<provider>-account-<account>/<model>". One instance is one account and one
+  # key, so the account is part of the identity.
   #
   # Every field except model is optional, and an absent one claims nothing. A
-  # capability is `supported`, `unsupported`, or absent = unverified, and only
-  # an explicit `supported` satisfies a request that needs it. The values below
-  # are what docs/litellm-provider-compatibility.md actually measured, not what a
-  # provider documents: claim no more than that.
-  model_aliases:
-    # Full form: measured through LiteLLM with an agent client and the Token
-    # Plan key, on 2026-12-01 (issue #121). A streaming agent turn and a tool
-    # call (a file write) both returned a finished answer; structured output
-    # was never verified, so it is unsupported rather than assumed. The proxy
-    # reports no max_input_tokens for this model, so no context limit is
-    # claimed. See docs/litellm-provider-compatibility.md.
+  # capability is supported, unsupported, or absent = unverified, and only an
+  # explicit supported satisfies a request that needs it.
+  aliases:
+    # Full form: measured with an agent client and the Token Plan key, on
+    # 2026-12-01 (issue #121). A streaming agent turn and a tool call (a file
+    # write) both returned a finished answer; structured output was never
+    # verified, so it is unsupported rather than assumed. No max_input_tokens
+    # was reported for this model, so no context limit is claimed.
     fast:
       model: minimax/MiniMax-M2.7
-      # LiteLLM serves this deployment under litellm_params.model
-      # `openai/MiniMax-M2.7`; the alias-slice plugin compares that exact
-      # deployment identity, not the public model name above.
-      deployment: openai/MiniMax-M2.7
+      # The gateway deployment identity of this alias: the provider instance
+      # and the model the gateway dispatches to.
+      deployment: minimax-account-a/MiniMax-M2.7
       capabilities:
         streaming: supported
         tool_calling: supported
         structured_output: unsupported
       tasks: [coding]
-    # Full form: measured through LiteLLM. Chat completions, SSE streaming and
-    # tool calls returned 200; structured output was never verified, so it is
-    # unsupported rather than assumed. 256000 is the max_input_tokens value
-    # GET /v1/models reports for it.
+    # Full form: chat completions, SSE streaming and tool calls returned 200;
+    # structured output was never verified, so it is unsupported rather than
+    # assumed. 256000 is the max_input_tokens the provider reports for it.
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
-      # LiteLLM's deployment identity for this alias. The plugin's candidates
-      # are litellm_params.model values, so the two must match exactly.
-      deployment: openai/stealth/glyph-cluster:free
+      # The gateway deployment identity of this alias: the provider instance
+      # and the model the gateway dispatches to.
+      deployment: commandcode-account-a/stealth/glyph-cluster:free
       context_limit: 256000
       capabilities:
         streaming: supported
         tool_calling: supported
         structured_output: unsupported
       tasks: [coding]
+
       # Optional recurring local-time windows during which routing must not
       # select this model: a hard constraint, enforced before affinity and
       # override, so neither can reach it. `timezone` is a required IANA name
@@ -99,12 +96,12 @@ litellm:
     # Anthropic-shaped (/messages).
     retired:
       model: commandcode/deepseek-v4.1-flash
-      deployment: anthropic/deepseek/deepseek-v4.1-flash
+      deployment: commandcode-account-a/deepseek-v4.1-flash
       enabled: false
 
 providers:
   # Provider base URLs are quota surfaces read by the Controller, never inference
-  # endpoints: LiteLLM owns inference. MiniMax serves quota from www.minimax.io
+  # endpoints: the gateway owns inference. MiniMax serves quota from www.minimax.io
   # while inference lives on api.minimax.io, so pointing this at the inference
   # host silently polls nothing.
   minimax:
@@ -165,7 +162,7 @@ providers:
         responses_stream: false
         list_models: true
     # api_key: set QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY to the Token Plan
-    # subscription key (sk-cp-...), the same credential litellm uses.
+    # subscription key (sk-cp-...), the same credential the gateway uses.
   # A provider that documents no quota API is listed without a base_url and
   # without a credential: its adapter calls nothing and records that no quota
   # source exists. Without the entry the provider stays "not observed", and an
@@ -207,7 +204,7 @@ providers:
         responses_stream: false
         list_models: true
     # api_key: set QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY to the
-    # Command Code Provider API key, the same credential litellm uses.
+    # Command Code Provider API key, the same credential the gateway uses.
 
   # A provider that a gateway fronts also names the two things the gateway
   # needs and the Controller does not: where the inference requests go, and
@@ -394,8 +391,8 @@ sqlite:
 auth:
   # Bearer token for the controller's own HTTP API: POST /v1/usage requires it,
   # and an unset token refuses every report (docs/request-usage.md). When set,
-  # the request-scoped alias decision endpoint also requires it, so the LiteLLM
-  # alias-slice plugin must send the same value as ALIAS_GO_TOKEN
+  # the request-scoped decision endpoint requires it too, so a client that asks
+  # for a decision sends the same value as a bearer token
   # (deploy/compose.yaml wires it from this variable).
 
   # token: set QUOTA_ROUTER_AUTH__TOKEN instead

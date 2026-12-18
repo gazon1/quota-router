@@ -45,13 +45,8 @@ on:
       # the proof of the overlay is a gate of the run.
       - deploy/bifrost-image.env
       # The deployment that the proof of the overlay composes is an input of
-      # the proof as well: the compose files, the configuration of the proxy
-      # and the shim of the usage are what the proof brings up.
+      # the proof as well: the compose file is what the proof brings up.
       - deploy/compose.yaml
-      - deploy/compose.bifrost.override.yaml
-      - deploy/litellm-config.yaml
-      - deploy/custom_callbacks.py
-      - deploy/litellm-alias-slice/plugin/**
       # The configuration of the gateway is generated: the generator and the
       # catalogue it projects are the inputs of the document, so a change of
       # them has to run the check of the image like a change of the document
@@ -1106,16 +1101,16 @@ jobs:
           BIFROST_DIGEST=${{ steps.digest.outputs.digest }}
           BIFROST_SOURCE_COMMIT=${{ github.sha }}
           EOF
-      - name: Pin the digest in the deployment overlay
-        # The overlay and the record name the same artifact: a deployment
-        # runs the bytes the record names, and the file and the overlay
+      - name: Pin the digest in the deployment
+        # The deployment and the record name the same artifact: a deployment
+        # runs the bytes the record names, and the file and the deployment
         # cannot drift apart.
         id: pin-overlay
         run: |
           set -eu
           sed -i "s|^    image: .*quota-router-bifrost:.*|    image: ${{ steps.digest.outputs.image }}|" \
-            deploy/compose.bifrost.override.yaml
-          grep -q "${{ steps.digest.outputs.digest }}" deploy/compose.bifrost.override.yaml
+            deploy/compose.yaml
+          grep -q "${{ steps.digest.outputs.digest }}" deploy/compose.yaml
       - name: The plan of the deployment pin
         # The decision of the repository: one branch for the pin, and the
         # pull requests of the older publications are closed. The script of
@@ -1166,10 +1161,10 @@ jobs:
             - image: ${{ steps.digest.outputs.image }}
             - digest: ${{ steps.digest.outputs.digest }}
 
-            The deployment overlay pins this digest. The proof of the
+            The deployment pins this digest. The proof of the
             published digest is the report of this run.
           commit-message: "chore(bifrost): pin the image digest ${{ steps.digest.outputs.digest }}"
           add-paths: |
             deploy/bifrost-image.env
-            deploy/compose.bifrost.override.yaml
+            deploy/compose.yaml
           delete-branch: true

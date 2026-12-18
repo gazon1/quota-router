@@ -134,8 +134,8 @@ func TestTheRehearsalRunsTheProcedureAgainstADeploymentOfItsOwn(t *testing.T) {
 	// The rehearsal runs against the whole managed deployment: the volume
 	// of the spool of the gateway is the real one, so the shell path of the
 	// copy and of the publication of the spool is the one that ships.
-	assert.Contains(t, body, "compose.bifrost.override.yaml",
-		"the rehearsal must run against the gateway of the deployment")
+	assert.Contains(t, body, "-f compose.yaml",
+		"the rehearsal must run against the deployment of the operator")
 }
 
 // The procedure of the deployment is a procedure of a shell script, so it is

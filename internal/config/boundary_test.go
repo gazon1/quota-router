@@ -16,9 +16,9 @@ func TestCatalogueBoundary(t *testing.T) {
 	cleanEnv(t)
 	cfg, err := Load()
 	require.NoError(t, err)
-	cat := cfg.Catalogue()
+	cat := cfg.RuntimeCatalogue()
 	assert.Equal(t, cfg.Routing.LowQuotaThreshold, cat.Routing.LowQuotaThreshold)
-	assert.Len(t, cat.ModelAliases, len(cfg.LiteLLM.ModelAliases))
+	assert.Len(t, cat.ModelAliases, len(cfg.Catalogue.Aliases))
 	// The runtime catalogue is the tag-free shape routing reads, so it is not
 	// assignable from the configuration DTOs.
 	var _ settings.Secret = cfg.Auth.Token

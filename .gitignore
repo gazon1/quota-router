@@ -16,10 +16,6 @@ node_modules/
 dist/
 *.tsbuildinfo
 
-# The partial report of a SPIKE_ONLY run; the committed fixture is the full one.
-docs/fixtures/litellm-spike/spike-report-partial.json
-docs/fixtures/litellm-alt/alt-report-partial.json
-
 # The environment of the Python proofs: the locked dependencies of
 # deploy/bifrost_proofs are installed into it with `uv sync --frozen`.
 .venv/

@@ -5,8 +5,7 @@
   "pinned": {
     "codex_router_revision": "eb47686d2a7304232b3a74913eeec271ee19beb7",
     "codex_router_version": "0.6.0",
-    "codex_client_version": "0.174.0",
-    "litellm_image": "ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3"
+    "codex_client_version": "0.174.0"
   },
   "architecture": {
     "target_path": "Codex CLI -> Codex-compatible adapter (TBD); adapter requests routing decision from Go Controller; adapter sends inference request + decision_id/session_id to selected inference gateway (TBD) -> Provider",
@@ -25,7 +24,7 @@
       "alias": "fast",
       "provider": "minimax",
       "model": "minimax/MiniMax-M2.7",
-      "deployment": "openai/MiniMax-M2.7",
+      "deployment": "minimax-account-a/MiniMax-M2.7",
       "base_url": "https://api.minimax.io/v1",
       "protocol_family": "openai-compatible"
     },
@@ -33,7 +32,7 @@
       "alias": "free-coding",
       "provider": "commandcode",
       "model": "commandcode/stealth/glyph-cluster:free",
-      "deployment": "openai/stealth/glyph-cluster:free",
+      "deployment": "commandcode-account-a/stealth/glyph-cluster:free",
       "base_url": "https://api.commandcode.ai/provider/v1",
       "protocol_family": "openai-compatible"
     }
@@ -154,7 +153,7 @@
     {
       "id": "provider_fast_chat_transport",
       "class": "provider_model",
-      "feature": "minimax_fast_transport_through_central_litellm",
+      "feature": "minimax_fast_transport_through_the_bifrost_gateway",
       "fast": "partial",
       "free-coding": "unknown",
       "upstream": "real",
@@ -165,7 +164,7 @@
     {
       "id": "provider_freecoding_chat_transport",
       "class": "provider_model",
-      "feature": "commandcode_free_coding_transport_through_central_litellm",
+      "feature": "commandcode_free_coding_transport_through_the_bifrost_gateway",
       "fast": "unknown",
       "free-coding": "partial",
       "upstream": "real",
@@ -176,14 +175,14 @@
     {
       "id": "provider_deployment_identity",
       "class": "provider_model",
-      "feature": "deployment_identity_matches_litellm_candidate",
+      "feature": "deployment_identity_matches_the_gateway_instance",
       "fast": "supported",
       "free-coding": "supported",
       "upstream": "config_test",
       "evidence": [
         "internal/config/deployment_identity_test.go",
         "config.example.yaml",
-        "deploy/litellm-config.yaml"
+        "deploy/bifrost-config.source.yaml"
       ]
     },
     {
@@ -195,7 +194,7 @@
       "upstream": "config_docs",
       "evidence": [
         "config.example.yaml",
-        "docs/litellm-provider-compatibility.md"
+        "docs/provider-catalogue.md"
       ]
     },
     {
@@ -207,8 +206,8 @@
       "upstream": "local_tests",
       "evidence": [
         "internal/agent/agent.go",
-        "deploy/litellm-alias-slice/e2e/request_scope_test.go",
-        "docs/litellm-alias-slice-handoff.md"
+        "deploy/bifrost-spike/embedded/quota_decision/decision.go",
+        "docs/agent-integration.md"
       ]
     },
     {
@@ -219,8 +218,8 @@
       "free-coding": "supported",
       "upstream": "local_tests",
       "evidence": [
-        "deploy/litellm-alias-slice/plugin/alias_slice_plugin.py",
-        "deploy/litellm-alias-slice/e2e/request_scope_test.go"
+        "deploy/bifrost-spike/embedded/quota_decision/plugin.go",
+        "deploy/bifrost-spike/embedded/quota_decision/decision.go"
       ]
     },
     {
@@ -243,8 +242,8 @@
       "free-coding": "supported",
       "upstream": "code_tests",
       "evidence": [
-        "deploy/litellm-alias-slice/plugin/alias_slice_plugin.py",
-        "docs/litellm-alias-slice-handoff.md"
+        "deploy/bifrost-spike/embedded/quota_decision/plugin.go",
+        "docs/agent-integration.md"
       ]
     },
     {

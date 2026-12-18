@@ -1,5 +1,5 @@
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       deployment: commandcode/stealth/glyph-cluster:free

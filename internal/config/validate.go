@@ -169,8 +169,8 @@ func formatValidationError(fe validator.FieldError) error {
 	path := fieldPath(fe)
 	switch fe.Tag() {
 	case "required":
-		if path == "litellm.model_aliases" {
-			return fmt.Errorf("litellm.model_aliases must not contain an empty alias")
+		if path == "catalogue.aliases" {
+			return fmt.Errorf("catalogue.aliases must not contain an empty alias")
 		}
 		if strings.HasSuffix(path, ".days") {
 			return fmt.Errorf("%s must name at least one weekday (monday..sunday)", path)
@@ -252,8 +252,8 @@ func formatValidationError(fe validator.FieldError) error {
 		return fmt.Errorf("%s must be a provider id of lowercase letters, digits and hyphens (a-z, 0-9, -), got %q: the id is a segment of the name of the variable that holds the credential, so it must be addressable from the environment", path, fe.Value())
 	case "alias_name":
 		if strings.TrimSpace(fmt.Sprint(fe.Value())) == "" {
-			if strings.HasPrefix(path, "litellm.model_aliases") {
-				return fmt.Errorf("litellm.model_aliases must not contain an empty alias")
+			if strings.HasPrefix(path, "catalogue.aliases") {
+				return fmt.Errorf("catalogue.aliases must not contain an empty alias")
 			}
 			return fmt.Errorf("%s must not be empty", path)
 		}
@@ -451,9 +451,9 @@ func validateRoutingCatalogue(c Config) []error {
 		return nil
 	}
 	var errs []error
-	cat := c.Catalogue()
+	cat := c.RuntimeCatalogue()
 	byProvider := map[string][]string{}
-	for _, alias := range sortedAliases(c.LiteLLM.ModelAliases) {
+	for _, alias := range sortedAliases(c.Catalogue.Aliases) {
 		m := cat.ModelAliases[alias]
 		if m.Enabled != nil && !*m.Enabled {
 			continue
@@ -510,19 +510,19 @@ func validateRoutingCatalogue(c Config) []error {
 	return errs
 }
 
-// validateDeploymentIdentity reports every enabled catalogue alias that cannot
-// name the LiteLLM deployment it routes to. The request-scoped alias handoff
-// compares chosen_deployment with litellm_params.model; a missing value would
-// otherwise fail only at the first real routing request.
+// validateDeploymentIdentity reports every enabled catalogue alias that
+// cannot name the gateway deployment it routes to. The gateway dispatches to
+// the deployment identity the alias carries; a missing value would otherwise
+// fail only at the first real routing request.
 func validateDeploymentIdentity(c Config) []error {
 	var errs []error
-	for _, alias := range sortedAliases(c.LiteLLM.ModelAliases) {
-		m := c.LiteLLM.ModelAliases[alias]
+	for _, alias := range sortedAliases(c.Catalogue.Aliases) {
+		m := c.Catalogue.Aliases[alias]
 		if m.Enabled != nil && !*m.Enabled {
 			continue
 		}
 		if strings.TrimSpace(m.Deployment) == "" {
-			errs = append(errs, fmt.Errorf("litellm.model_aliases.%s.deployment must be set for an enabled alias to the LiteLLM deployment's litellm_params.model", alias))
+			errs = append(errs, fmt.Errorf("catalogue.aliases.%s.deployment must be set for an enabled alias to the gateway deployment it routes to", alias))
 		}
 	}
 	return errs
@@ -536,7 +536,7 @@ func validateUnknownQuotaOptIn(c Config) []error {
 	if len(c.Routing.UnknownQuotaOptIn) == 0 {
 		return nil
 	}
-	cat := c.Catalogue()
+	cat := c.RuntimeCatalogue()
 	providers := map[string]bool{}
 	models := map[string]bool{}
 	for _, m := range cat.ModelAliases {
@@ -572,7 +572,7 @@ func validateBudgets(c Config) []error {
 	if len(c.Budgets.Providers) == 0 && len(c.Budgets.Models) == 0 {
 		return errs
 	}
-	cat := c.Catalogue()
+	cat := c.RuntimeCatalogue()
 	providers := map[string]bool{}
 	models := map[string]bool{}
 	for _, m := range cat.ModelAliases {

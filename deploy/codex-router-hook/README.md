@@ -55,20 +55,17 @@ gateway: the upstream here plays the gateway's role and reads the decision
 itself.
 
 The real gateway is proved in
-[../litellm-alias-slice/e2e/codex_router_hook_test.go](../litellm-alias-slice/e2e/codex_router_hook_test.go):
-the real router, the real controller and the pinned LiteLLM image with the
-alias-slice plugin. It proves that the gateway uses the deployment the
+[../bifrost-e2e/managed-path.py](../bifrost-e2e/managed-path.py): the real
+gateway image of the deployment, the real controller and a provider double
+with its own credential. It proves that the gateway uses the deployment the
 decision names and that a substituted decision, a foreign session and a
 replayed decision are refused before the provider is called. The gateway
-runs with `ALIAS_CONSUME_DECISION=1`, so the controller records the
-consumption of a decision and a decision of one dispatch cannot be used by
-another request — not by a replay, not by a restarted gateway and not by a
-second gateway process.
+consumes the decision, so the controller records the consumption of a decision
+and a decision of one dispatch cannot be used by another request — not by a
+replay, not by a restarted gateway and not by a second gateway process.
 
 ~~~sh
-CODEX_ROUTER_SRC=/tmp/codex-router \
-go test -tags e2e ./deploy/litellm-alias-slice/e2e/ \
-  -run TestCodexRouterHookEnforcesTheDecisionAtTheGateway -count=1 -v
+python3 deploy/bifrost-e2e/managed-path.py
 ~~~
 
 ## The hook configuration

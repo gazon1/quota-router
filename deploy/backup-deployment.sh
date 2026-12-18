@@ -33,9 +33,6 @@ mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
 
 DC="docker compose -f compose.yaml"
-if [ -f compose.bifrost.override.yaml ]; then
-	DC="$DC -f compose.bifrost.override.yaml"
-fi
 # A rehearsal runs the procedure against a deployment of its own: it names the
 # compose files of that deployment and its own project, so the deployment of
 # the operator is never read and never written.
@@ -83,7 +80,7 @@ if [ -f bifrost-image.env ]; then
 	digest=${BIFROST_DIGEST:-$digest}
 fi
 config_files=""
-for f in compose.yaml compose.bifrost.override.yaml bifrost-config.source.yaml; do
+for f in compose.yaml bifrost-config.source.yaml; do
 	if [ -f "$f" ]; then
 		config_files="$config_files $f"
 	fi

@@ -3,7 +3,7 @@
 Issue: [gazon1/quota-router#11](https://github.com/gazon1/quota-router/issues/11)
 Gate: [gazon1/quota-router#4](https://github.com/gazon1/quota-router/issues/4) — **closed, negative on quota visibility**
 Code: [internal/provider/commandcode](../internal/provider/commandcode)
-Evidence: [compatibility matrix](./litellm-provider-compatibility.md#command-code-quota-alpha-routes)
+Evidence: [compatibility matrix](./provider-compatibility.md#command-code-quota-alpha-routes)
 
 ## Outcome
 
@@ -35,13 +35,13 @@ Base: https://api.commandcode.ai/provider/v1
 POST /chat/completions   POST /responses   POST /messages   GET /models
 ```
 
-Every one of those is a LiteLLM/inference integration endpoint. None reports
+Every one of those is an inference integration endpoint. None reports
 remaining subscription entitlement, so an adapter that called one and inferred
 quota from the answer would be inventing the number that routing depends on.
 
 The `/alpha` routes were probed as #4 evidence and did answer `200` with a quota
 shape (`windowLimits.fiveHour` / `.weekly` with `used`, `cap`, `resetAt`). They
-are recorded in [the matrix](./litellm-provider-compatibility.md#command-code-quota-alpha-routes)
+are recorded in [the matrix](./provider-compatibility.md#command-code-quota-alpha-routes)
 and **deliberately not implemented**:
 
 | Reason | Consequence |

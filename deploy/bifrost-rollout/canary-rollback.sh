@@ -2,17 +2,18 @@
 # The demonstration of the canary and of the rollback of the Bifrost gateway
 # (issue #182).
 #
-# The script brings the deployment up with the production overlay, sends one
+# The script brings the deployment up, sends one
 # managed request through the gateway and takes the gateway away again. It
 # proves three things that a file cannot prove:
 #
-#   1. the overlay really starts: the gateway comes up next to the Controller
+#   1. the deployment really starts: the gateway comes up next to the Controller
 #      and answers with its virtual key, and refuses without it;
 #   2. the managed path works: the gateway asks the Controller for one
 #      decision, the attempt is reported once, and the spool of the usage
 #      events drains;
-#   3. the rollback is cheap: stopping the gateway returns the traffic to
-#      LiteLLM and leaves the Controller and the data untouched.
+#   3. the rollback is cheap: stopping the gateway and starting it again
+#      leaves the Controller and the data untouched, and the gateway
+#      recovers its records from the volume.
 #
 # The credentials come from the environment and from deploy/.env. Nothing is
 # written into the report: only the statuses, the counts and the digests.
@@ -47,19 +48,17 @@ project="quota-router-canary-$$-$(date +%s)"
 # the rollback must not take the data of the gateway away with it.
 volume="${project}_bifrost-data"
 # The host ports of the demonstration. The gateway keeps the port of the
-# overlay (127.0.0.1:8081); the Controller and LiteLLM move to other ports,
-# because the ports of the deployment are often taken by other services of
-# the host.
+# deployment (127.0.0.1:8081); the Controller moves to another port, because
+# the ports of the deployment are often taken by other services of the host.
 controller_port=${CONTROLLER_PORT:-18080}
-litellm_port=${LITELLM_PORT:-14000}
 alias=free-coding
 virtual_key=${BIFROST_VIRTUAL_KEY:-sk-bf-canary-0000000000000000000000000}
-# The overlay reads the virtual key from the environment of the compose, so
+# The deployment reads the virtual key from the environment of the compose, so
 # the value of the demonstration is exported: a gateway without a virtual key
 # refuses every request, and a refusal of an unauthenticated request must not
 # look like a refusal of an authenticated one.
 export BIFROST_VIRTUAL_KEY="$virtual_key"
-# The overlay reads the key of the provider instance from the environment. One
+# The deployment reads the key of the provider instance from the environment. One
 # instance is one account and one key: the key of the demonstration is the
 # key of the account A.
 export COMMANDCODE_API_KEY_A="${COMMANDCODE_API_KEY_A:-$COMMANDCODE_API_KEY}"
@@ -74,7 +73,7 @@ bifrost_image=$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)
 if [ -n "${CANARY_BIFROST_IMAGE:-}" ]; then bifrost_image=$CANARY_BIFROST_IMAGE; fi
 
 cleanup() {
-  docker compose -p "$project" -f deploy/compose.yaml -f deploy/compose.bifrost.override.yaml -f "$override" down -v >/dev/null 2>&1 || true
+  docker compose -p "$project" -f deploy/compose.yaml -f "$override" down -v >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -87,8 +86,8 @@ if [ ! -f deploy/.env ]; then
   exit 1
 fi
 
-# The demonstration runs the real overlay. The only thing it adds is another
-# host port for the Controller and LiteLLM, and the canonical catalogue as
+# The demonstration runs the real deployment. The only thing it adds is another
+# host port for the Controller, and the canonical catalogue as
 # the configuration of the Controller, so that the decision of the managed
 # path comes from the same source as the configuration of the gateway.
 cat > "$override" <<EOF
@@ -103,13 +102,10 @@ services:
     environment:
       QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "${COMMANDCODE_API_KEY:-}"
-  litellm:
-    ports: !override
-      - "127.0.0.1:$litellm_port:4000"
 EOF
 
 compose() {
-  docker compose -p "$project" -f deploy/compose.yaml -f deploy/compose.bifrost.override.yaml -f "$override" "$@"
+  docker compose -p "$project" -f deploy/compose.yaml -f "$override" "$@"
 }
 
 wait_for() {
@@ -127,7 +123,7 @@ ask_decision() {
   "$PYTHON" "$PROBE" get "$controller/v1/routing/select"   --method POST --header "authorization: Bearer $token" --header 'content-type: application/json'   --data "$payload"   | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("decision") or d).get("decision_id",""))'
 }
 
-echo "bringing the deployment up with the overlay"
+echo "bringing the deployment up"
 # The Controller is built from the source of this repository: an image that is
 # older than the source is a Controller that does not know the catalogue.
 compose build quota-controller >/dev/null
@@ -135,13 +131,10 @@ compose up -d >/dev/null
 
 controller="http://127.0.0.1:$controller_port"
 gateway="http://127.0.0.1:8081"
-litellm="http://127.0.0.1:$litellm_port"
 token=$(sed -n 's/^QUOTA_ROUTER_AUTH__TOKEN=//p' deploy/.env | head -1)
-master_key=$(sed -n 's/^LITELLM_MASTER_KEY=//p' deploy/.env | head -1)
 
 wait_for "$controller/health" || { echo "the controller did not become healthy" >&2; exit 1; }
 wait_for "$gateway/health" || { echo "the gateway did not become healthy" >&2; exit 1; }
-wait_for "$litellm/health/liveliness" || { echo "the litellm baseline did not become healthy" >&2; exit 1; }
 
 # The spool of the usage events: the backlog is the health of the usage path.
 # The contract of the state is the aggregated one: a backlog, a dead letter
@@ -200,8 +193,7 @@ echo "the canary: one managed request through the gateway"
 # refused request and the served request cannot share one.
 decision_id=$(ask_decision canary-managed)
 unauth_decision_id=$(ask_decision canary-unauthenticated)
-rollback_decision_id=$(ask_decision canary-rollback)
-if [ -z "$decision_id" ] || [ -z "$unauth_decision_id" ] || [ -z "$rollback_decision_id" ]; then
+if [ -z "$decision_id" ] || [ -z "$unauth_decision_id" ]; then
   echo "the controller did not answer a decision" >&2
   exit 1
 fi
@@ -256,7 +248,7 @@ print(len(d or []))')
 # carries the rows of every request of the deployment.
 usage_for_decision=$(printf '%s' "$usage" | python3 deploy/bifrost-rollout/usage-rows.py "$decision_id")
 
-echo "the rollback: the gateway goes away, LiteLLM takes the traffic"
+echo "the rollback: the gateway goes away, the traffic returns to the client"
 # The state of the volume before the rollback: the files of the spool and the
 # records among them. The rollback is proved by the volume itself, so the
 # state of the volume is recorded before the gateway is stopped and read
@@ -305,50 +297,6 @@ volume_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usag
 records_before=$(docker run --rm -v "$volume:/data" alpine:3 sh -c 'ls /data/usage-outbox 2>/dev/null | grep -E "^(event|dead|resv|corrupt)-" | sort' 2>/dev/null || echo "")
 compose stop bifrost >/dev/null
 gateway_after=$("$PYTHON" "$PROBE" get "$gateway/health" --status --out /dev/null --timeout 5)
-litellm_after=$("$PYTHON" "$PROBE" get "$litellm/health/liveliness" --status --out /dev/null --timeout 10)
-# The LiteLLM baseline answers the request of the alias on its own. The
-# provider may refuse it; what matters is that the proxy answers.
-#
-# The baseline is configured with the alias slice plugin: it fails closed
-# without the metadata of a decision of the Controller, so a request without
-# the metadata is answered with a proxy error ("no deployments left after
-# routing-plugin filtering"). Such an answer proves nothing about the
-# baseline, so the request carries the metadata of a decision of its own and
-# reaches the provider the way the traffic of the deployment reaches it.
-litellm_request=$("$PYTHON" "$PROBE" get "$litellm/v1/chat/completions"   --method POST --header 'content-type: application/json' --header "authorization: Bearer $master_key"   --data '{"model":"'"$alias"'","messages":[{"role":"user","content":"ping"}],"metadata":{"decision_id":"'"$rollback_decision_id"'","session_id":"canary-rollback"}}'   --status --out "$work/litellm.json" --timeout 60)
-# The outcome of the baseline is classified the way the outcome of the
-# managed request is: a served answer, a refusal of the provider or a fault
-# of the deployment. Only the class of the answer is kept.
-litellm_outcome=$(python3 -c '
-import json, sys
-status, path = int(sys.argv[1]), sys.argv[2]
-try:
-    with open(path) as handle:
-        body = json.load(handle)
-except Exception:
-    body = {}
-if 200 <= status < 300:
-    kind = "served"
-else:
-    error = body.get("error") or {}
-    kind = str(error.get("type") or "")
-    message = str(error.get("message") or "")
-if kind == "rate_limit_error" or status == 429:
-    kind = "refused_by_the_provider"
-elif kind == "quota_decision_rejected":
-    kind = "rejected_by_the_gateway"
-elif "routing-plugin filtering" in message:
-    # The refusal of the routing contract of the baseline: the alias slice
-    # plugin (issue #146) only lets a request through with a published
-    # decision whose deployment names the deployment of LiteLLM. The
-    # catalogue of a Bifrost deployment names the instance of the gateway
-    # instead, so the baseline refuses the alias request by its own contract.
-    # That is a refusal of the deployment, not a fault of the proxy, and it
-    # is told apart from a fault of the proxy by the message of LiteLLM.
-    kind = "refused_by_the_routing_contract"
-elif not kind:
-    kind = "unknown"
-print(kind)' "$litellm_request" "$work/litellm.json")
 controller_after=$("$PYTHON" "$PROBE" get "$controller/health" --status --out /dev/null --timeout 10)
 # The data of the gateway survives the rollback: the volume keeps its content
 # and its records after the gateway is gone.
@@ -414,9 +362,6 @@ export CANARY_GATEWAY_HEALTH="$health"
 export CANARY_USAGE_ROWS="$usage_rows"
 export CANARY_USAGE_FOR_DECISION="$usage_for_decision"
 export CANARY_GATEWAY_AFTER="$gateway_after"
-export CANARY_LITELLM_AFTER="$litellm_after"
-export CANARY_LITELLM_REQUEST="$litellm_request"
-export CANARY_LITELLM_OUTCOME="$litellm_outcome"
 export CANARY_CONTROLLER_AFTER="$controller_after"
 export CANARY_VOLUME_FILES="$volume_files"
 export CANARY_VOLUME_PROBE="$probe"

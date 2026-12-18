@@ -87,7 +87,7 @@ func TestApplyAfterRollbackUsesUniqueRevision(t *testing.T) {
 func TestConfigFromOperatorDoesNotMutateBase(t *testing.T) {
 	base := baseConfigWithProvider()
 	enabled := true
-	base.LiteLLM.ModelAliases = map[string]config.Model{
+	base.Catalogue.Aliases = map[string]config.Model{
 		"m": {
 			Model:        "p/m",
 			Enabled:      &enabled,
@@ -111,8 +111,8 @@ func TestConfigFromOperatorDoesNotMutateBase(t *testing.T) {
 	})
 	require.NotNil(t, cfg.Providers["p"].Enabled)
 	assert.False(t, *cfg.Providers["p"].Enabled)
-	require.NotNil(t, cfg.LiteLLM.ModelAliases["m"].Enabled)
-	assert.False(t, *cfg.LiteLLM.ModelAliases["m"].Enabled)
+	require.NotNil(t, cfg.Catalogue.Aliases["m"].Enabled)
+	assert.False(t, *cfg.Catalogue.Aliases["m"].Enabled)
 
 	after, err := json.Marshal(base)
 	require.NoError(t, err)
@@ -217,12 +217,12 @@ func TestConfigResponseJSONUsesSnakeCase(t *testing.T) {
 		`"crash_durability_confirmed"`, `"fingerprint"`, `"active_fingerprint"`,
 		`"provenance"`, `"config"`,
 		`"routing"`, `"low_quota_threshold"`, `"reserve_fraction"`,
-		`"model_aliases"`, `"api_key_configured"`,
+		`"catalogue"`, `"aliases"`,
 	} {
 		assert.Contains(t, string(data), key)
 	}
 	assert.NotContains(t, string(data), `"DesiredRevision"`)
-	assert.NotContains(t, string(data), `"LiteLLM"`)
+	assert.NotContains(t, string(data), `"litellm"`)
 }
 
 func TestWireDTOsHaveExactSnakeCaseShape(t *testing.T) {
@@ -237,8 +237,6 @@ func TestWireDTOsHaveExactSnakeCaseShape(t *testing.T) {
 	exact(AuditResponse{Revisions: []int{0, 1}}, `{"revisions":[0,1]}`)
 	exact(ValidateResponse{Valid: false, Errors: []string{"bad"}}, `{"valid":false,"errors":["bad"]}`)
 	exact(ValidateResponse{Valid: true, Errors: []string{}}, `{"valid":true,"errors":[]}`)
-	exact(LiteLLMIntegrationResponse{Configured: true, DashboardURL: "https://litellm.example"},
-		`{"configured":true,"dashboard_url":"https://litellm.example"}`)
 
 	data, err := json.Marshal(ConfigResponse{})
 	require.NoError(t, err)
@@ -257,7 +255,7 @@ func TestWireDTOsHaveExactSnakeCaseShape(t *testing.T) {
 
 func TestConfigViewEmitsEmptyArrays(t *testing.T) {
 	cfg := config.Default()
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"m": {Model: "p/m", Deployment: "p/m"},
 	}
 	data, err := json.Marshal(configView(cfg))
@@ -273,7 +271,6 @@ func TestConfigViewNeverExposesSecretValues(t *testing.T) {
 	base.Providers["p"] = p
 	base.Auth.Token = config.Secret("agent-token")
 	base.Admin.Token = config.Secret("admin-token")
-	base.LiteLLM.APIKey = config.Secret("litellm-key")
 
 	view := configView(base)
 	data, err := json.Marshal(view)
@@ -282,7 +279,6 @@ func TestConfigViewNeverExposesSecretValues(t *testing.T) {
 		assert.NotContains(t, string(data), secret)
 	}
 	assert.True(t, view.Providers["p"].APIKeyConfigured)
-	assert.True(t, view.LiteLLM.APIKeyConfigured)
 	assert.True(t, view.Admin.TokenConfigured)
 }
 

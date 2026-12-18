@@ -25,7 +25,6 @@ var configEnvKeys = []string{
 	"QUOTA_ROUTER_SERVER__READ_TIMEOUT",
 	"QUOTA_ROUTER_SERVER__WRITE_TIMEOUT",
 	"QUOTA_ROUTER_SERVER__IDLE_TIMEOUT",
-	"QUOTA_ROUTER_LITELLM__BASE_URL",
 	"QUOTA_ROUTER_POLLING__INTERVAL",
 	"QUOTA_ROUTER_POLLING__REQUEST_TIMEOUT",
 	"QUOTA_ROUTER_ROUTING__LOW_QUOTA_THRESHOLD",
@@ -50,7 +49,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, want.Routing.ReserveFraction, cfg.Routing.ReserveFraction)
 	assert.Equal(t, want.Routing.Providers, cfg.Routing.Providers)
 	assert.Equal(t, want.SQLite, cfg.SQLite)
-	assert.Equal(t, want.LiteLLM.BaseURL, cfg.LiteLLM.BaseURL)
+	assert.Equal(t, want.Catalogue, cfg.Catalogue)
 	assert.Equal(t, "info", cfg.Observability.Level)
 	assert.Equal(t, "127.0.0.1:9100", cfg.Observability.MetricsAddr)
 }
@@ -84,7 +83,7 @@ func TestLoadFileSetsNestedAndMapValues(t *testing.T) {
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	assert.Equal(t, "minimax/MiniMax-M2.7", cfg.LiteLLM.ModelAliases["fast"].Model, "want the fast alias")
+	assert.Equal(t, "minimax/MiniMax-M2.7", cfg.Catalogue.Aliases["fast"].Model, "want the fast alias")
 	assert.Equal(t, "https://api.minimax.io/v1", cfg.Providers["minimax"].BaseURL, "want minimax from the file")
 }
 
@@ -146,12 +145,12 @@ func TestLoadEnvSetsProvider(t *testing.T) {
 
 func TestLoadEnvSetsModelAlias(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_CATALOGUE__ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_CATALOGUE__ALIASES__FAST__DEPLOYMENT", "openai/MiniMax-M2.7")
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	assert.Equal(t, "minimax/MiniMax-M2.7", cfg.LiteLLM.ModelAliases["fast"].Model, "want the fast alias from the environment")
+	assert.Equal(t, "minimax/MiniMax-M2.7", cfg.Catalogue.Aliases["fast"].Model, "want the fast alias from the environment")
 }
 
 func TestLoadMissingConfigFileFails(t *testing.T) {
@@ -203,15 +202,9 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		}, "server.addr must not be empty"},
 		{"zero idle timeout", setEnv("QUOTA_ROUTER_SERVER__IDLE_TIMEOUT", "0s"), "idle_timeout must be > 0"},
 		{"negative shutdown timeout", setEnv("QUOTA_ROUTER_SERVER__SHUTDOWN_TIMEOUT", "-1s"), "shutdown_timeout must be > 0"},
-		{"relative litellm url", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "litellm:4000"), "litellm.base_url"},
-		{"non-http litellm url", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "ftp://litellm"), "litellm.base_url"},
-		{"bad model alias", setEnv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST", "no-slash"), "litellm.model_aliases"},
+		{"bad model alias", setEnv("QUOTA_ROUTER_CATALOGUE__ALIASES__FAST", "no-slash"), "catalogue.aliases"},
+		{"non-http provider url", setEnv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "ftp://api.minimax.io"), "providers.minimax.base_url"},
 		{"relative provider url", setEnv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "api.minimax.io/v1"), "providers.minimax.base_url"},
-		{"litellm query string", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "https://litellm.example.com?token=abc"), "litellm.base_url: must not contain a query string"},
-		{"litellm bare query", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "https://litellm.example.com?"), "litellm.base_url: must not contain a query string"},
-		{"litellm fragment", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "https://litellm.example.com#section"), "litellm.base_url: must not contain a fragment"},
-		{"litellm bare fragment", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "https://litellm.example.com/x#"), "litellm.base_url: must not contain a fragment"},
-		{"litellm credentials", setEnv("QUOTA_ROUTER_LITELLM__BASE_URL", "https://user:pass@litellm.example.com"), "litellm.base_url: must not embed credentials"},
 		{"provider query string", setEnv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "https://api.minimax.io/v1?token=abc"), "providers.minimax.base_url: must not contain a query string"},
 		{"provider fragment", setEnv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "https://api.minimax.io/v1#frag"), "providers.minimax.base_url: must not contain a fragment"},
 		{"zero poll interval", setEnv("QUOTA_ROUTER_POLLING__INTERVAL", "0s"), "polling.interval must be > 0"},
@@ -397,7 +390,7 @@ func TestSecretFileRejectsNonSecretSetting(t *testing.T) {
 
 func TestValidationURLErrorHidesCredentials(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__BASE_URL", "http://user:hunter2@example.com")
+	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "http://user:hunter2@example.com")
 
 	_, err := Load()
 	require.Error(t, err, "a URL with userinfo must be rejected, not accepted and later logged")
@@ -405,7 +398,7 @@ func TestValidationURLErrorHidesCredentials(t *testing.T) {
 	assert.NotContains(t, err.Error(), "hunter2", "leaked a URL credential")
 
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__BASE_URL", "user:hunter2@example.com/relative")
+	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__BASE_URL", "user:hunter2@example.com/relative")
 	_, err = Load()
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "hunter2", "leaked a URL credential")
@@ -423,8 +416,8 @@ func TestExampleConfigLoads(t *testing.T) {
 
 	cfg, err := Load()
 	require.NoError(t, err, "the shipped config.example.yaml must load")
-	assert.Equal(t, "openai/MiniMax-M2.7", cfg.LiteLLM.ModelAliases["fast"].Deployment)
-	assert.Equal(t, "openai/stealth/glyph-cluster:free", cfg.LiteLLM.ModelAliases["free-coding"].Deployment)
+	assert.Equal(t, "minimax-account-a/MiniMax-M2.7", cfg.Catalogue.Aliases["fast"].Deployment)
+	assert.Equal(t, "commandcode-account-a/stealth/glyph-cluster:free", cfg.Catalogue.Aliases["free-coding"].Deployment)
 }
 
 func writeConfig(t *testing.T, body string) string {

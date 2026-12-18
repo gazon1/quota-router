@@ -13,7 +13,7 @@ canonical model. It is not a provider subscription quota, not a spend budget and
 not a token limit, and it never subtracts anything from a provider's quota.
 
 The ledger of admissions is the authority for the cap. The usage rows are
-observational telemetry: the LiteLLM callback is best-effort, it drops reports
+observational telemetry: the gateway outbox is best-effort, it drops reports
 when the controller is down, and a missing usage row never means zero
 requests.
 

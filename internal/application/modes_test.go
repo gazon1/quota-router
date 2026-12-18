@@ -38,7 +38,7 @@ func TestDefaultDeploymentDoesNotRouteAutomatically(t *testing.T) {
 	cfg := config.Default()
 	require.Equal(t, settings.RoutingModeManual, cfg.Routing.Mode, "the default mode is not the safe one")
 
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free"},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
@@ -46,7 +46,7 @@ func TestDefaultDeploymentDoesNotRouteAutomatically(t *testing.T) {
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -62,7 +62,7 @@ func TestManualModeAuditsTheRefusal(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeManual
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -91,7 +91,7 @@ func TestShadowModeRoutesAndRecordsTheEvaluation(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeShadow
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 	t.Cleanup(svc.Close)
 	// The shadow branch is made to disagree with the live decision. Without a
 	// difference the two are the same call and the record proves nothing: this
@@ -129,7 +129,7 @@ func TestShadowModeRecordsTheReasonOfANoRouteEvaluation(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeShadow
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 	t.Cleanup(svc.Close)
 	svc.shadowSelect = func(routing.RouteRequest, routing.SelectState) routing.Decision {
 		return routing.Decision{
@@ -157,7 +157,7 @@ func TestActiveModeRoutesWithoutAnEvaluation(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeActive
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 	t.Cleanup(svc.Close)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
@@ -175,7 +175,7 @@ func TestManualModeRoutesTheExplicitOverride(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeManual
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, modeState(), aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, modeState(), aff, dec)
 
 	req := routeReq("s1")
 	req.Override = &routing.ManualOverride{Provider: "minimax", ModelAlias: "mm-fast"}
@@ -200,7 +200,7 @@ func TestNoRouteWhenBothProvidersAreUnavailable(t *testing.T) {
 			"minimax":     time.Now().UTC(),
 		},
 	}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -224,7 +224,7 @@ func TestNoRouteWhenBothProvidersAreHealthUnavailable(t *testing.T) {
 			"minimax":     time.Now().UTC(),
 		},
 	}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -242,7 +242,7 @@ func TestRollbackToManualPreservesHistoryAndStopsRouting(t *testing.T) {
 	state := modeState()
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	active := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	active := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	got, err := active.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -251,7 +251,7 @@ func TestRollbackToManualPreservesHistoryAndStopsRouting(t *testing.T) {
 
 	// The rollback: the same deployment, the same stores, manual mode.
 	cfg.Routing.Mode = settings.RoutingModeManual
-	rolled := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	rolled := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	after, err := rolled.Route(context.Background(), routeReq("s2"))
 	require.NoError(t, err)
@@ -285,7 +285,7 @@ func TestRollbackToManualKeepsTheQuotaHistory(t *testing.T) {
 	cfg.Routing.Mode = settings.RoutingModeActive
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	active := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
+	active := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, st, aff, dec)
 
 	got, err := active.Route(ctx, routeReq("s1"))
 	require.NoError(t, err)
@@ -293,7 +293,7 @@ func TestRollbackToManualKeepsTheQuotaHistory(t *testing.T) {
 
 	// The rollback: manual mode on the same database.
 	cfg.Routing.Mode = settings.RoutingModeManual
-	rolled := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
+	rolled := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, st, aff, dec)
 
 	after, err := rolled.Route(ctx, routeReq("s2"))
 	require.NoError(t, err)

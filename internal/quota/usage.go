@@ -11,7 +11,7 @@ const (
 	// ProviderReported means the provider returned the figure itself.
 	ProviderReported UsageOrigin = "PROVIDER_REPORTED"
 	// LocallyObserved means this installation counted it from requests it saw,
-	// for example LiteLLM callbacks or agent usage reports.
+	// for example gateway callbacks or agent usage reports.
 	LocallyObserved UsageOrigin = "LOCALLY_OBSERVED"
 	// Estimated means the figure was derived, for example from token counting.
 	Estimated UsageOrigin = "ESTIMATED"

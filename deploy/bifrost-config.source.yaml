@@ -12,9 +12,8 @@
 server:
   addr: ":8080"
 
-litellm:
-  base_url: http://litellm:4000
-  model_aliases:
+catalogue:
+  aliases:
     # The MiniMax Token Plan model of the deployment. The deployment
     # identity names the provider instance the gateway dispatches to.
     fast:
@@ -110,7 +109,7 @@ providers:
       # truncates the JSON of an event and starts the next event inside it
       # for the large tool echo of a real Codex CLI request. The gateway
       # adapts the upstream Chat Completions stream back into a Responses
-      # stream instead, which is the capability the LiteLLM baseline uses
+      # stream instead, which is the capability the gateway uses
       # as well.
       allowed_requests:
         chat_completion: true

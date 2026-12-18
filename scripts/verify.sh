@@ -15,19 +15,16 @@
 #   build             the job "build" of the workflow
 #   checks            the job "checks" of the workflow
 #   proofs            the job "proofs" of the workflow
-#   shim              the job "shim" of the workflow
 #   bifrost-contract  the local gates of the job "bifrost-contract"
 #   bifrost-path      the job "bifrost-path" of the workflow
 #
 # The jobs that need something this machine does not have are the jobs of the
 # CI, and the reason is named here:
 #
-#   deployment-filter           the pinned image of LiteLLM (docker pull)
-#   alias-slice-request-scope   the pinned image of LiteLLM (docker pull)
 #   deployment-backup           the image of the controller and the pinned
 #                               image of the gateway (docker build, docker pull)
 #   codex-router-hook           the checkout of the pinned revision of the
-#                               Codex Router and the pinned image of LiteLLM
+#                               Codex Router
 #   ui                          the browser of the smoke test (playwright)
 #
 # The local run of the job "bifrost-contract" leaves out the two gates that
@@ -154,18 +151,6 @@ run_step "the environment of the proofs" "." \
 run_step "the tests of the proofs" "deploy/bifrost_proofs" \
 	.venv/bin/python -m pytest -q
 
-# The gates of the job "shim" of the CI: the tests of the Python of the
-# deployment. The discovery does not recurse into a directory that is not a
-# package, so the directories are named one by one.
-run_step "the usage callback shim's tests" "." \
-	sh -c 'python3 -m unittest discover -s deploy -p "test_*.py"'
-run_step "the tests of the filter (litellm-fit)" "." \
-	sh -c 'python3 -m unittest discover -s deploy/litellm-fit -p "test_*.py"'
-run_step "the tests of the filter (litellm-filter)" "." \
-	sh -c 'python3 -m unittest discover -s deploy/litellm-filter -p "test_*.py"'
-run_step "the tests of the spike (litellm-spike)" "." \
-	sh -c 'python3 -m unittest discover -s deploy/litellm-spike -p "test_*.py"'
-
 # The gates of the job "bifrost-contract" of the CI that run on this machine:
 # the contract of the two sides of the boundary, the harness of the proofs of
 # the image and the agreement of the reports of the proofs with the fixtures.
@@ -196,6 +181,8 @@ run_step "shellcheck" "." shellcheck \
 	deploy/rehearse-deployment-restore.sh
 run_step "the rendered deployment" "." \
 	go test ./deploy/ -count=1 -run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'
+run_step "the tests of the deployment" "." \
+	sh -c 'python3 -m unittest discover -s deploy -p "test_*.py"'
 
 # The summary is the result of the run: a run whose summary does not hold
 # every step did not report what it did, so it does not pass.

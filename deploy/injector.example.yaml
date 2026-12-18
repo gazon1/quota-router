@@ -1,0 +1,38 @@
+# The decision injector of the Bifrost path (issue #275).
+#
+# The injector sits between a generic OpenAI-compatible client and the
+# gateway: it asks the controller for one decision per request and hands the
+# request to the gateway with the identity of that decision. It selects no
+# route and has no fallback, so a request it cannot send is refused.
+#
+# The credentials are not in this file: they are read from the environment of
+# the process (QUOTA_ROUTER_AUTH__TOKEN and BIFROST_VIRTUAL_KEY), so this file
+# holds no secret and can be committed.
+#
+#   QUOTA_ROUTER_AUTH__TOKEN=... BIFROST_VIRTUAL_KEY=... \
+#     quota-inject -config deploy/injector.example.yaml
+#
+# The client then talks to the injector instead of to the gateway:
+#
+#   curl http://127.0.0.1:8082/v1/chat/completions \
+#     -H 'content-type: application/json' \
+#     -d '{"model":"fast","messages":[{"role":"user","content":"ping"}]}'
+
+# The root of the controller of the deployment.
+controller_url: http://127.0.0.1:8080
+
+# The root of the gateway of the deployment.
+gateway_url: http://127.0.0.1:8081
+
+# The address the injector answers on. The loopback is the default and the
+# only address the injector accepts: the injector holds the credentials of
+# the deployment and it asks the controller for a decision on its own, so an
+# address that is not the loopback of the host is refused before the
+# listener is opened. The host must be the literal of a loopback IP
+# (127.0.0.1 or ::1); a hostname is refused, and 0.0.0.0 is refused.
+listen: 127.0.0.1:8082
+
+# The session of the requests that carry no session of their own. A client
+# may name its own session with the x-qr-session header; that header is read
+# here and never forwarded to the gateway.
+session_id: local-injector

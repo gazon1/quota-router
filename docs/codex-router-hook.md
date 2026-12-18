@@ -163,14 +163,14 @@ The session-scoped path of the same plugin keeps its own contract, where one
 decision of a session may serve several requests of that session, so the
 consumption is off unless the deployment asks for it.
 
-The plugin's own suite runs in CI in the pinned LiteLLM image, because
-the routing context of LiteLLM is its own type: the unit tests must pass
+The plugin's own suite runs in CI against the pinned gateway image, because
+the routing context of the gateway is its own type: the unit tests must pass
 against the image the gateway runs, not against a stand-in of it.
 
 ### What is still open
 
 The durable single-winner guarantee that
-[codex-router-adapter.md](./codex-router-adapter.md) describes is implemented:
+[codex-router-hook.md](./codex-router-hook.md) describes is implemented:
 the controller keeps a time-bounded consumption record whose primary key is
 the decision id, `POST /v1/alias/decisions/{decision_id}/consume` writes it in
 one transaction and answers `409` for a decision that was already consumed,
@@ -194,11 +194,11 @@ release, and the pinned commit is replaced by a released tag or commit then.
 |---|---|---|
 | The controller answers the two calls of the hook, binds the decision to its session and refuses a route request that carries content | The contract of the controller side | [internal/server/codex_router_hook_test.go](../internal/server/codex_router_hook_test.go) |
 | The transport proof | The decision identity travels on the outbound request, one decision per dispatch, concurrent dispatches and concurrent turns of one session keep their own decisions, a refused decision stops the dispatch before the upstream | [deploy/codex-router-hook](../deploy/codex-router-hook) |
-| The gateway proof | The real gateway resolves the deployment the decision names, and a substituted decision, a foreign session or a replayed decision is refused before the provider is called | [deploy/litellm-alias-slice/e2e/codex_router_hook_test.go](../deploy/litellm-alias-slice/e2e/codex_router_hook_test.go) |
+| The gateway proof | The real gateway resolves the deployment the decision names, and a substituted decision, a foreign session or a replayed decision is refused before the provider is called | [deploy/bifrost-e2e/managed-path.py](../deploy/bifrost-e2e/managed-path.py) |
 
 The transport proof is not a proof of the gateway. Its upstream plays the
 role of the gateway and reads the decision from the request; only the gateway
-proof runs the real alias-slice plugin on the pinned LiteLLM image.
+proof runs the real gateway image with the configuration the deployment runs.
 
 The evidence of that run is recorded in
 [fixtures/codex-router/hook-e2e-report.json](./fixtures/codex-router/hook-e2e-report.json).

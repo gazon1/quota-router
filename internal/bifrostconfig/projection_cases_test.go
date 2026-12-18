@@ -16,7 +16,7 @@ import (
 func catalogueWith(providers map[string]config.Provider, aliases map[string]config.Model) config.Config {
 	cfg := config.Default()
 	cfg.Providers = providers
-	cfg.LiteLLM.ModelAliases = aliases
+	cfg.Catalogue.Aliases = aliases
 	return cfg
 }
 

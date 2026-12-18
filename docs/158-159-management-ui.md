@@ -9,7 +9,6 @@ The controller exposes a loopback-only, operator-token-protected management surf
 - `POST /v1/admin/config/validate`
 - `POST /v1/admin/config/preview`
 - `POST /v1/admin/config/apply`
-- `GET /v1/admin/integrations/litellm`
 - `GET /v1/admin/providers`
 - `PATCH /v1/admin/providers/{id}`
 - `GET /v1/admin/models`
@@ -39,10 +38,8 @@ The effective response distinguishes **desired** from **active**: after a succes
 Management responses use explicit DTOs, never `config.Config` directly, so the JSON contract is stable and cannot accidentally expose a secret or a loader-only field:
 
 - `ConfigResponse { desired_revision, active_revision, restart_required, crash_durability_confirmed, fingerprint, active_fingerprint, provenance, config }`
-- `config` contains `server`, `litellm`, `providers`, `polling`, `routing`, `performance`, `shadow`, `sqlite`, `observability`, `admin`. Provider and LiteLLM credentials appear only as `api_key_configured`; `admin.token` appears only as `token_configured`.
+- `config` contains `server`, `catalogue`, `providers`, `polling`, `routing`, `performance`, `shadow`, `sqlite`, `observability`, `admin`. Provider credentials appear only as `api_key_configured`; `admin.token` appears only as `token_configured`.
 - All field names are lower snake case; `internal/admin` and `internal/server` tests assert the exact serialized keys.
-
-The LiteLLM integration descriptor reports whether LiteLLM is configured and returns `dashboard_url` only when it is set to an absolute HTTP(S) URL without credentials.
 
 ### Provider disablement
 
@@ -50,7 +47,7 @@ The LiteLLM integration descriptor reports whether LiteLLM is configured and ret
 
 - `Selector.initialCandidates` eliminates every alias of a disabled provider with the stable `provider_disabled` reason code before capabilities, availability, affinity, quota/unknown-quota opt-in, cooldown and manual override.
 - `deployment.Eligible`/`Filter` keep the provider map in the narrow selector catalogue, so a disabled provider is refused even with fresh quota/health.
-- `deployment.Publish` omits disabled providers from the published snapshot, so a LiteLLM plugin never sees them as candidates.
+- `deployment.Publish` omits disabled providers from the published snapshot, so the gateway plugin never sees them as candidates.
 
 Polling still skips disabled providers. Re-enabling does not revive stale observations: the existing freshness contract still applies.
 
@@ -63,7 +60,6 @@ Polling still skips disabled providers. Re-enabling does not revive stale observ
 - The Dashboard shows `crash_durability_confirmed` and warns when a published revision could not confirm directory durability.
 - The API client normalizes JSON errors into `ApiError` and surfaces `409` revision conflicts and `403` authorization failures instead of rendering stale config as a successful mutation.
 - Provider/model changes confirm first, use the desired revision as the `expected_revision`, and rely on the server-side validation/apply path. The UI shows desired vs active revision and `restart_required`.
-- The Dashboard exposes the LiteLLM Dashboard link only when the management API returns a valid `dashboard_url`, and opens it in a new tab without forwarding credentials.
 - Non-embedded paths are not invented by the server: the build references exactly the hashed assets committed under `internal/server/static/assets`.
 
 Rebuild assets with:

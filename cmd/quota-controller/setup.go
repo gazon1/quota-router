@@ -495,15 +495,32 @@ func requiredCredentials(cfg config.Config, document map[string]any) []providerC
 			continue
 		}
 		out = append(out, providerCredential{
-			// The name is the one the configuration loader reads: a hyphen
-			// inside the id of a provider is written with the escape the
-			// loader decodes, so the report names the variable that really
-			// holds the credential.
-			Variable: config.EnvProviderAPIKeyName(name),
+			// The name is the canonical one: the name the operator writes
+			// into the secrets file. The deployment maps it to the name the
+			// configuration loader reads and to the name the gateway reads,
+			// so one name is enough to find the credential.
+			Variable: config.CanonicalProviderKeyName(name, "a"),
 			Provider: name,
 		})
 	}
 	out = append(out, gatewayCredentials(document)...)
+	return dedupeCredentials(out)
+}
+
+// dedupeCredentials removes the credentials that are named twice. The
+// controller and the gateway read the same key of the first account of a
+// provider, so the report names it once.
+func dedupeCredentials(required []providerCredential) []providerCredential {
+	seen := make(map[string]bool, len(required))
+	var out []providerCredential
+	for _, credential := range required {
+		if seen[credential.Variable] {
+			continue
+		}
+		seen[credential.Variable] = true
+		out = append(out, credential)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Variable < out[j].Variable })
 	return out
 }
 
@@ -526,24 +543,22 @@ func invalidProviderIDs(cfg config.Config) []string {
 	return out
 }
 
-// gatewayCredentials returns the keys of the account instances of the
-// generated configuration. The generated document names them as environment
-// references, so the report names the variable the gateway reads.
+// gatewayCredentials returns the canonical names of the keys of the account
+// instances of the generated configuration. The instance is one account of a
+// provider, and the account is part of its identity, so the name of the
+// credential follows from the identity.
 func gatewayCredentials(document map[string]any) []providerCredential {
 	providers, _ := document["providers"].(map[string]any)
 	var out []providerCredential
-	for instance, raw := range providers {
-		instanceConfig, _ := raw.(map[string]any)
-		keys, _ := instanceConfig["keys"].([]any)
-		for _, rawKey := range keys {
-			key, _ := rawKey.(map[string]any)
-			value, _ := key["value"].(string)
-			name, ok := strings.CutPrefix(value, "env.")
-			if !ok || name == "" {
-				continue
-			}
-			out = append(out, providerCredential{Variable: name, Provider: instance})
+	for instance := range providers {
+		provider, account, ok := strings.Cut(instance, "-account-")
+		if !ok || provider == "" || account == "" {
+			continue
 		}
+		out = append(out, providerCredential{
+			Variable: config.CanonicalProviderKeyName(provider, account),
+			Provider: provider,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Variable < out[j].Variable })
 	return out

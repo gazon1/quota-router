@@ -35,7 +35,7 @@
   },
   "pinned_in": [
     "deploy/bifrost-image.env",
-    "deploy/compose.bifrost.override.yaml"
+    "deploy/compose.yaml"
   ],
   "digest_history": [
     {

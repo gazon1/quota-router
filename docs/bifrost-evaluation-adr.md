@@ -2,7 +2,15 @@
 
 Issue: [gazon1/quota-router#168](https://github.com/gazon1/quota-router/issues/168)
 Date checked: **2026-12-12**
-Status: **GO with constraints for the Bifrost HTTP gateway.** Production rollout is still gated; LiteLLM remains the current baseline and rollback.
+Status: **GO with constraints for the Bifrost HTTP gateway.** Production rollout is still gated.
+
+> **History note (2026-12-17, #189).** The baseline proxy this evaluation
+> measured Bifrost against, and the in-repo rollback it offered, were removed
+> with the operator decision of 2026-12-17. The decision of this record — Bifrost
+> as the gateway (#168) — and the NO-GO verdict for the managed path in
+> production stand. The mentions of the baseline below are the record of the
+> evaluation, not a part of the deployment; the rollback of a deployment is a git
+> tag and a backup restore. See [bifrost-activation.md](./bifrost-activation.md).
 
 This is an architecture decision plus a spike, not a production migration. No
 Compose file, default routing mode, credential or production traffic is changed.
@@ -18,8 +26,9 @@ Bifrost's HTTP gateway is the primary candidate for the target integration:
   enforcement hook embedded in the binary.
 - One Bifrost provider instance represents one account and contains exactly one
   key. Go selects the instance through the deployment identity.
-- LiteLLM remains the current working baseline and the rollback path until the
-  full Codex E2E and rollout gates pass.
+- The baseline proxy was the working baseline and the rollback path of the
+  evaluation. It was removed on 2026-12-17 with it, so the rollback of a
+  deployment is now a git tag and a backup restore (#189).
 
 The earlier NO-GO was based on two limitations that now have simpler engineering
 answers:
@@ -91,7 +100,7 @@ source of truth.
 |---|---|---|
 | Bifrost HTTP gateway + embedded hook | **GO with constraints** | Preserves the HTTP inference endpoint, supports streaming and provider instances, and can apply the exact Go decision without dynamic plugin loading. |
 | Bifrost Go SDK embedded in quota-controller | **NO-GO** | Not an HTTP gateway for Codex Router. Serving Codex Router would require a new HTTP transport/adapter owned by quota-router. |
-| Keep LiteLLM | **Current baseline / rollback** | Already passes the request-scoped LiteLLM E2E; remains the safe production path until the Bifrost gates pass. |
+| Keep the baseline proxy | **Removed 2026-12-17** | It was the safe production path while the Bifrost gates passed. The gates did not pass, and the proxy was removed with the baseline (#189). |
 
 Bifrost Relays are for non-LLM HTTP APIs and are not an LLM protocol adapter.
 Bifrost custom providers are configurations over supported base protocols, not a
@@ -253,7 +262,7 @@ decision, checks it, consumes it and only then dispatches:
 3. the dispatch to the provider.
 
 The answers of the consumption are read as
-[`docs/codex-router-adapter.md`](./codex-router-adapter.md) states them:
+[`docs/codex-router-hook.md`](./codex-router-hook.md) states them:
 
 | Answer of the Controller | Meaning | The gateway |
 |---|---|---|
@@ -781,12 +790,11 @@ whole answer and the container exits 0.
 
 ### The deployment (#182)
 
-The production overlay is
-[`deploy/compose.bifrost.override.yaml`](../deploy/compose.bifrost.override.yaml).
-It adds one service next to the Controller and changes nothing else: the
-routing mode stays manual, the catalogue stays the only source of truth and
-LiteLLM keeps serving the traffic that is not managed. The rules the overlay
-holds:
+The production overlay became
+[`deploy/compose.yaml`](../deploy/compose.yaml): the Controller and the
+gateway, and nothing else. The routing mode stays manual, the catalogue stays
+the only source of truth and the traffic that is not managed has no second
+gateway behind it any more. The rules the deployment holds:
 
 | Rule | How the overlay holds it |
 |---|---|
@@ -867,13 +875,14 @@ events and 8 MiB, without a second database and without a broker.
 
 Production is not changed by this ADR. The rollout sequence is:
 
-1. **Keep LiteLLM as the production gateway.** Manual routing remains the safe
-   default. LiteLLM is the rollback path.
+1. **The baseline gateway was the production gateway.** (History: it was
+   removed on 2026-12-17, so the rollback path is a git tag and a backup
+   restore, not a second gateway in the repository.)
 2. **Full Codex E2E gate.** The per-dispatch hook and the complete streaming
    Codex path are proven. The remaining rollout work is to upstream the hook,
    then exercise parallel sessions, tool continuation, cancellation, no direct
    bypass, no hidden retries/fallback and a performance/resource comparison
-   against LiteLLM.
+   against the baseline of the evaluation.
 3. **Generated configuration.** Generate/check Bifrost provider/model instances
    from the Go catalogue (#157). Do not let the Bifrost UI/API become a second
    editable routing truth.
@@ -885,7 +894,7 @@ Production is not changed by this ADR. The rollout sequence is:
    that retries until the Controller accepts the event, and a health check
    that fails while the backlog is not empty (#182).
 5. **Canary and rollback.** Move managed traffic to Bifrost only after the E2E
-   gate; keep the LiteLLM alias-slice path available for immediate rollback.
+   gate; keep the rollback of the deployment available for immediate restore.
 
 ## Acceptance criteria
 

@@ -150,7 +150,7 @@ func performanceReport(args []string, stdout, stderr io.Writer, now time.Time) i
 	}
 	truncated := len(recs) >= limit
 
-	catalogue := cfg.Catalogue()
+	catalogue := cfg.RuntimeCatalogue()
 	report := performance.Analyze(application.PerformanceObservations(recs, catalogue), performance.Options{
 		Now:        now,
 		Window:     f.window,

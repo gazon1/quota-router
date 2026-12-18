@@ -247,7 +247,7 @@ Only after all of the following hold:
 - every provider the policy may select has a documented, permitted quota
   source — a provider whose quota cannot be read stays `UNKNOWN` and is not
   selectable as if it were healthy
-  ([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md));
+  ([docs/provider-compatibility.md](./provider-compatibility.md));
 - the catalogue lists every alias the policy may choose, with its tasks and
   capabilities ([docs/model-catalogue.md](./model-catalogue.md));
 - the operator knows what the fail-closed answer looks like: when no
@@ -262,7 +262,7 @@ Rollback is a configuration edit and a restart. It deletes nothing.
 This is the **routing rollback**, and it is not the same operation as the
 **gateway rollback**. The routing rollback moves the controller back to
 `manual`; the gateway rollback stops the Bifrost gateway so the traffic goes
-back to LiteLLM. They are separate operations, they have separate owners, and
+back to the gateway. They are separate operations, they have separate owners, and
 neither one does the other: stopping the gateway does not change the routing
 mode, and moving the mode to `manual` does not stop the gateway. Both are in
 [bifrost-activation.md](./bifrost-activation.md#6-does-something-need-to-go-back).
@@ -297,7 +297,7 @@ report still reads the evidence that was collected.
 ## Session affinity and in-flight turns
 
 A mode change does not switch a model in the middle of a turn. The controller
-answers a route request; the agent calls the gateway directly — LiteLLM on the
+answers a route request; the agent calls the gateway directly — the gateway on the
 baseline path, the Bifrost gateway on the managed path. The controller is
 not in the streaming path, so nothing it decides can interrupt bytes that are
 already being streamed.
@@ -340,7 +340,7 @@ curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
 | Controller does not start after a mode change | The mode spelling: `routing.mode must be manual, shadow or active, got "…"` names the offending value. |
 | Controller does not start after upgrading from a pre-mode release | `shadow.enabled` was removed. Remove it and set `routing.mode`. |
 | Every request answers `409 manual_mode_no_route` | The controller is in manual mode and the request names no route. Either send an override or move the mode to shadow/active. |
-| A request answers `409 override_target_unknown` | The alias is not in the catalogue. Compare with `litellm.model_aliases` in the configuration. |
+| A request answers `409 override_target_unknown` | The alias is not in the catalogue. Compare with `catalogue.aliases` in the configuration. |
 | A request answers `409 override_provider_mismatch` | The provider does not serve that alias. Drop `provider` from the override. |
 | A request answers `409 override_affinity_conflict` | The session holds a viable lease on another alias. Release it at a safe turn boundary: `POST /v1/sessions/{id}/release`. |
 | The wrong route was selected | Read the decision: `selected_reason_code`, the `rejected` list with its stage and code, `configured_priority`, `affinity_influenced` and `routing_mode` say why. |

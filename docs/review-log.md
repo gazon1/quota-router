@@ -11,6 +11,11 @@ Roles: **A** = correctness, regressions, security, edge cases. **B** =
 architecture, maintainability, compatibility, scope discipline. Each role runs in
 a fresh conversation and never sees the other's answers.
 
+> **History note (2026-12-17, #189).** This log is the record of a past review
+> of the proxy baseline. The baseline and the probe it names were removed with
+> the operator decision of 2026-12-17; see the git history and #189. The names
+> below are the record of that review, not a part of the deployment.
+
 ## Round 1 — head `7e9c121`
 
 | Role | Verdict | Findings |

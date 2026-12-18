@@ -1,6 +1,5 @@
-litellm:
-  base_url: https://litellm.example.com
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: minimax/MiniMax-M2.7

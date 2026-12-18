@@ -51,7 +51,7 @@ func TestProviderCapabilitiesAreIndependent(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := Default()
 			cfg.Providers = map[string]Provider{"p": {Capabilities: tt.capabilities}}
-			cat := cfg.Catalogue()
+			cat := cfg.RuntimeCatalogue()
 			got := cat.ProviderCapability("p")
 			assert.Equal(t, tt.wantDiscovery, got.SupportsModelDiscovery(), "model discovery")
 			assert.Equal(t, tt.wantQuotaAPI, got.SupportsQuotaAPI(), "quota API")
@@ -66,10 +66,10 @@ func TestProviderCapabilitiesAreNotInheritedByItsModels(t *testing.T) {
 	cfg.Providers = map[string]Provider{
 		"p": {Capabilities: ProviderCapabilities{ModelDiscovery: CapabilitySupported, QuotaAPI: CapabilitySupported}},
 	}
-	cfg.LiteLLM.ModelAliases = map[string]Model{
+	cfg.Catalogue.Aliases = map[string]Model{
 		"plain": {Model: "p/plain"},
 	}
-	cat := cfg.Catalogue()
+	cat := cfg.RuntimeCatalogue()
 	assert.Empty(t, cat.Candidates(Requirements{Streaming: true}),
 		"a model of a provider with capabilities must not inherit them")
 	assert.Equal(t, []string{"plain"}, cat.Candidates(Requirements{}))
@@ -86,10 +86,10 @@ func TestGatewayCapabilityDoesNotProveUpstreamSupport(t *testing.T) {
 			"chat_completion_stream": true,
 		}}},
 	}
-	cfg.LiteLLM.ModelAliases = map[string]Model{
+	cfg.Catalogue.Aliases = map[string]Model{
 		"plain": {Model: "p/plain"},
 	}
-	cat := cfg.Catalogue()
+	cat := cfg.RuntimeCatalogue()
 	assert.True(t, cat.GatewayCapability("p").Carries("chat_completion_stream"),
 		"the adapter carries the request")
 	assert.Empty(t, cat.Candidates(Requirements{Streaming: true}),
@@ -100,9 +100,8 @@ func TestGatewayCapabilityDoesNotProveUpstreamSupport(t *testing.T) {
 func TestProviderCapabilitiesSurviveTheLoader(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  base_url: http://127.0.0.1:4000
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -124,14 +123,14 @@ providers:
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	cap := cfg.Catalogue().ProviderCapability("minimax")
+	cap := cfg.RuntimeCatalogue().ProviderCapability("minimax")
 	assert.Equal(t, CapabilitySupported, cap.ModelDiscovery)
 	assert.Equal(t, CapabilitySupported, cap.QuotaAPI)
 	assert.True(t, cap.SupportsModelDiscovery())
 	assert.True(t, cap.SupportsQuotaAPI())
 	// The literal "unknown" of a model capability is the unknown state and
 	// not a fourth value.
-	assert.Equal(t, CapabilityUnknown, cfg.Catalogue().ModelAliases["fast"].Capabilities.ToolCalling)
+	assert.Equal(t, CapabilityUnknown, cfg.RuntimeCatalogue().ModelAliases["fast"].Capabilities.ToolCalling)
 }
 
 // A configuration that predates the capability block keeps working: the
@@ -139,9 +138,8 @@ providers:
 func TestAConfigurationWithoutCapabilitiesMigrates(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  base_url: http://127.0.0.1:4000
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -157,7 +155,7 @@ providers:
 
 	cfg, err := Load()
 	require.NoError(t, err, "an existing configuration must keep loading")
-	cap := cfg.Catalogue().ProviderCapability("minimax")
+	cap := cfg.RuntimeCatalogue().ProviderCapability("minimax")
 	assert.Equal(t, CapabilityUnknown, cap.ModelDiscovery)
 	assert.Equal(t, CapabilityUnknown, cap.QuotaAPI)
 	assert.False(t, cap.SupportsModelDiscovery())
@@ -279,7 +277,7 @@ providers:
 
 			cfg, err := Load()
 			require.NoError(t, err)
-			cap := cfg.Catalogue().ProviderCapability("p")
+			cap := cfg.RuntimeCatalogue().ProviderCapability("p")
 			assert.Equal(t, tt.modelDiscovery, cap.ModelDiscovery)
 			assert.Equal(t, tt.quotaAPI, cap.QuotaAPI)
 			// The capability is never the enablement of the operator: the
@@ -295,9 +293,8 @@ providers:
 func TestLoadRejectsAProviderCapabilityOnAModel(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  base_url: http://127.0.0.1:4000
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7

@@ -2,7 +2,7 @@
 
 Issue: [gazon1/quota-router#10](https://github.com/gazon1/quota-router/issues/10)
 Code: [internal/provider/minimax](../internal/provider/minimax)
-Evidence: [compatibility matrix](./litellm-provider-compatibility.md), [API verification](./minimax-api-verification.md)
+Evidence: [compatibility matrix](./provider-compatibility.md), [API verification](./minimax-api-verification.md)
 
 ## Key type
 
@@ -35,8 +35,8 @@ alternative, for tests and a local interposer.
 The host matters: quota lives on `www.minimax.io`, while inference lives on
 `api.minimax.io` (OpenAI-compatible at `/v1`, Anthropic-compatible at
 `/anthropic`). `providers.<name>.base_url` configures the quota surface and
-LiteLLM's `api_base` configures inference; the quota URL must never be set as a
-LiteLLM `api_base`, and vice versa. `Snapshot.Source` is the fixed documented
+`providers.<name>.inference_base_url` configures inference; the quota URL must
+never be set as an inference base URL, and vice versa. `Snapshot.Source` is the fixed documented
 endpoint string, so a misconfigured base URL does not fake a plausible source:
 the answer never parses into a quota report, so the snapshot is `UNKNOWN`.
 

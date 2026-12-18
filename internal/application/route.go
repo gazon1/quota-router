@@ -15,7 +15,6 @@ import (
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 
-	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/budget"
 )
 
@@ -81,8 +80,6 @@ type RouteService struct {
 	// apart and that the live route never comes from the branch.
 	shadowSelect func(req routing.RouteRequest, state routing.SelectState) routing.Decision
 	log          *slog.Logger
-	// aliasPublisher publishes the latest alias decision doc for LiteLLM plugin consumption (HTTP handoff).
-	aliasPublisher *aliasstate.Publisher
 	// outcome commits the whole routing outcome atomically when the store
 	// supports it. Nil keeps the separate writes.
 	outcome RouteOutcomeCommitter
@@ -165,12 +162,6 @@ func (s *RouteService) SetObserver(o Observer) {
 	s.observer = o
 }
 
-// SetAliasPublisher attaches a publisher for alias decision docs (for LiteLLM alias-slice plugin).
-// Optional: nil disables publishing.
-func (s *RouteService) SetAliasPublisher(p *aliasstate.Publisher) {
-	s.aliasPublisher = p
-}
-
 // WithRouteOutcome attaches the transactional committer. It is optional: when
 // the store cannot commit the outcome atomically, the separate writes are used.
 func (s *RouteService) WithRouteOutcome(c RouteOutcomeCommitter) *RouteService {
@@ -246,10 +237,6 @@ func (s *RouteService) decide(ctx context.Context, req routing.RouteRequest) (ro
 		// The performance hysteresis is separate and best effort here: the
 		// preference is soft, so a failed write must not fail a decided request.
 		s.savePerformanceState(ctx, req.SessionID, decision)
-		if err := s.publishAliasDecisionDoc(ctx, decision, state); err != nil {
-			s.observeDecision(req, "error", "", "", time.Since(started))
-			return routing.Decision{}, routing.SelectState{}, err
-		}
 	}
 	outcome := "no_route"
 	if decision.SelectedAlias != "" {
@@ -279,18 +266,6 @@ func (s *RouteService) commitOutcome(ctx context.Context, req routing.RouteReque
 		}
 	}
 	outcome.Performance = performanceState(req.SessionID, decision)
-	if s.aliasPublisher != nil {
-		doc, err := s.aliasDecisionDoc(decision)
-		if err != nil {
-			return err
-		}
-		_, err = s.aliasPublisher.PublishWith(ctx, doc, func(d aliasstate.DecisionDoc, canonical string) error {
-			outcome.AliasState = canonical
-			outcome.AliasUpdatedAt = d.ObservedAt
-			return s.outcome.CommitRouteOutcome(ctx, outcome)
-		})
-		return err
-	}
 	return s.outcome.CommitRouteOutcome(ctx, outcome)
 }
 
@@ -335,7 +310,7 @@ func (s *RouteService) observeSwitch(state routing.SelectState, d routing.Decisi
 // not in the catalogue has no provider, and a switch cannot be counted
 // without one.
 func (s *RouteService) aliasProvider(alias string) (string, bool) {
-	m, ok := s.cfg.Catalogue().Model(alias)
+	m, ok := s.cfg.RuntimeCatalogue().Model(alias)
 	if !ok {
 		return "", false
 	}
@@ -727,65 +702,20 @@ func providerStateFromStore(h store.HealthRecord) quota.ProviderState {
 	return st
 }
 
-// publishAliasDecisionDoc publishes the latest decision as a narrow DecisionDoc
-// for the LiteLLM alias-slice plugin (HTTP handoff). This is opt-in via SetAliasPublisher:
-// without a publisher it does nothing. With one, a publication failure is
-// returned, because the decision would otherwise be reported as success while
-// LiteLLM keeps enforcing the previous doc.
-func (s *RouteService) publishAliasDecisionDoc(ctx context.Context, d routing.Decision, st routing.SelectState) error {
-	if s.aliasPublisher == nil {
-		return nil
-	}
-	doc, err := s.aliasDecisionDoc(d)
-	if err != nil {
-		return err
-	}
-	return s.aliasPublisher.Publish(ctx, doc)
-}
-
-// aliasDecisionDoc builds the request-scoped handoff document for one decision.
-// chosen_deployment is the selected LiteLLM deployment identity
-// (litellm_params.model), recorded in the decision's SelectedDeployment. It is
-// not the public model ID or the routing alias.
-func (s *RouteService) aliasDecisionDoc(d routing.Decision) (aliasstate.DecisionDoc, error) {
-	chosen, err := s.selectedDeployment(d)
-	if err != nil {
-		return aliasstate.DecisionDoc{}, err
-	}
-	doc := aliasstate.DecisionDoc{
-		DocumentVersion:  aliasstate.DecisionDocumentVersion,
-		ObservedAt:       time.Now().UTC(),
-		MaxAgeSeconds:    int(staleAfter(s.cfg.Polling.Interval).Seconds()),
-		ChosenDeployment: chosen,
-		DecisionID:       d.DecisionID,
-		SessionID:        d.Request.SessionID,
-		SelectedReason:   string(d.SelectedReasonCode),
-		NoRouteReason:    string(d.NoRouteReasonCode),
-	}
-	if doc.MaxAgeSeconds <= 0 {
-		doc.MaxAgeSeconds = 600
-	}
-	if doc.ChosenDeployment == "" {
-		doc.ChosenDeployment = "__no_route__"
-	}
-	return doc, nil
-}
-
 // selectedDeployment resolves the deployment identity chosen for one decision.
-// RoutingContext.candidate_models is built from litellm_params.model, so the
-// catalogue's explicit Deployment field is the identity the request-scoped
-// handoff must enforce. It is captured in the decision record at decision time
-// so a later catalogue edit cannot change what that request is allowed to use.
+// The catalogue's explicit Deployment field is the identity the gateway
+// dispatches to. It is captured in the decision record at decision time so a
+// later catalogue edit cannot change what that request is allowed to use.
 func (s *RouteService) selectedDeployment(d routing.Decision) (string, error) {
 	if d.SelectedAlias == "" {
 		return "", nil
 	}
-	m, ok := s.cfg.Catalogue().Model(d.SelectedAlias)
+	m, ok := s.cfg.RuntimeCatalogue().Model(d.SelectedAlias)
 	if !ok {
-		return "", fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its LiteLLM deployment identity", d.SelectedAlias)
+		return "", fmt.Errorf("selected alias %q is not in the catalogue; cannot derive its deployment identity", d.SelectedAlias)
 	}
 	if m.Deployment == "" {
-		return "", fmt.Errorf("model alias %q has no LiteLLM deployment identity; set litellm.model_aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
+		return "", fmt.Errorf("model alias %q has no deployment identity; set catalogue.aliases.%s.deployment", d.SelectedAlias, d.SelectedAlias)
 	}
 	return m.Deployment, nil
 }

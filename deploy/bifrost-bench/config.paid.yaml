@@ -9,9 +9,8 @@
 server:
   addr: ":8080"
 
-litellm:
-  base_url: http://litellm:4000
-  model_aliases:
+catalogue:
+  aliases:
     # The paid model of CommandCode. The upstream id is the one the provider
     # lists ("deepseek/deepseek-v4.1-flash"); the provider refuses any other
     # name with "model is not supported on this endpoint".

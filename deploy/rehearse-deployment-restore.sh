@@ -49,18 +49,28 @@ token=rehearsal-token
 COMPOSE_PROJECT_NAME=$project
 export COMPOSE_PROJECT_NAME
 # The rehearsal runs the whole managed deployment: the controller and the
-# gateway of the overlay, so the volume of the spool of the gateway is the
-# real one and the shell path of the copy and of the publication of the spool
-# is the one that ships.
-QUOTA_ROUTER_COMPOSE_FILES="-f compose.yaml -f compose.bifrost.override.yaml"
+# gateway, so the volume of the spool of the gateway is the real one and the
+# shell path of the copy and of the publication of the spool is the one that
+# ships.
+QUOTA_ROUTER_COMPOSE_FILES="-f compose.yaml"
 export QUOTA_ROUTER_COMPOSE_FILES
 QUOTA_ROUTER_AUTH__TOKEN=$token
 export QUOTA_ROUTER_AUTH__TOKEN
+# The controller of a deployment refuses to start without the credential of a
+# provider it polls, and the deployment of the repository names one provider
+# per account. The rehearsal proves the backup and the restore of the stores,
+# not the providers, so it carries a credential of its own: the credential of
+# the operator is never read by the rehearsal, and the rehearsal never calls
+# a provider with it.
+MINIMAX_API_KEY=rehearsal-key
+export MINIMAX_API_KEY
+COMMANDCODE_API_KEY=rehearsal-key
+export COMMANDCODE_API_KEY
 # An empty published port asks the daemon for a free one.
 QUOTA_ROUTER_CONTROLLER_PORT=
 export QUOTA_ROUTER_CONTROLLER_PORT
 
-DC="docker compose -f compose.yaml -f compose.bifrost.override.yaml"
+DC="docker compose -f compose.yaml"
 work=$(mktemp -d)
 cleanup() {
 	# The deployment of the rehearsal is thrown away with its volumes: a

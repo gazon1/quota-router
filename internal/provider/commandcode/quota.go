@@ -7,7 +7,7 @@
 // subscription-quota endpoint, so issue #11 requires UNKNOWN with
 // UnsupportedNoQuotaAPI instead of a speculative client.
 //
-// The /alpha routes recorded in docs/litellm-provider-compatibility.md answered
+// The /alpha routes recorded in docs/provider-compatibility.md answered
 // 200 when probed, but they are undocumented and were not confirmed as permitted
 // for automated polling. No quota client aims at them.
 //

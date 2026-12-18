@@ -53,8 +53,6 @@ def run_report(**overrides):
         "CANARY_USAGE_FOR_DECISION": json.dumps(USAGE),
         "CANARY_GATEWAY_AFTER": "0",
         "CANARY_GATEWAY_HEALTH": "healthy",
-        "CANARY_LITELLM_AFTER": "200",
-        "CANARY_LITELLM_REQUEST": "200",
         "CANARY_CONTROLLER_AFTER": "200",
         "CANARY_VOLUME_FILES": "1",
         "CANARY_VOLUME_PROBE": "1",
@@ -99,27 +97,6 @@ class CanaryReportTest(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(document["verdict"], "NO-GO")
                 self.assertIn("the managed request was dispatched", document["failed_conditions"])
-
-    def test_the_baseline_must_answer(self):
-        for status in (401, 404, 500):
-            with self.subTest(status=status):
-                code, document = run_report(CANARY_LITELLM_REQUEST=status)
-                self.assertEqual(code, 1)
-                self.assertIn("the litellm baseline answers the alias request after the stop", document["failed_conditions"])
-
-    def test_the_baseline_outcome_is_closed(self):
-        # The baseline is asked with the metadata of a decision, so its answer
-        # is the answer of the provider. A served answer and a refusal of the
-        # provider pass; a fault of the proxy fails.
-        for outcome in ("served", "refused_by_the_provider", "refused_by_the_routing_contract"):
-            with self.subTest(outcome=outcome):
-                code, document = run_report(CANARY_LITELLM_OUTCOME=outcome, CANARY_LITELLM_REQUEST="200")
-                self.assertEqual(code, 0, document.get("failed_conditions"))
-        for outcome in ("internal_server_error", "rejected_by_the_gateway", "", "something_new"):
-            with self.subTest(outcome=outcome):
-                code, document = run_report(CANARY_LITELLM_OUTCOME=outcome, CANARY_LITELLM_REQUEST="500")
-                self.assertEqual(code, 1)
-                self.assertIn("the litellm baseline answers the alias request after the stop", document["failed_conditions"])
 
     def test_a_quarantined_file_fails(self):
         spool = dict(SPOOL)

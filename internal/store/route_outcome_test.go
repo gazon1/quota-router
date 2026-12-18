@@ -28,12 +28,10 @@ func outcomeFixture() RouteOutcome {
 		Performance: &PerformanceSessionState{
 			SessionID: "s1", Route: "cc-coding", UpdatedAt: now,
 		},
-		AliasState:     `{"version":1}`,
-		AliasUpdatedAt: now,
 	}
 }
 
-// The four writes of one routing outcome land together.
+// The three writes of one routing outcome land together.
 func TestCommitRouteOutcomeWritesEverything(t *testing.T) {
 	s, _ := openMigrated(t)
 	ctx := context.Background()
@@ -64,13 +62,9 @@ func TestCommitRouteOutcomeWritesEverything(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "cc-coding", perf.Route)
 
-	raw, ok, err := s.ControllerState(ctx, "alias_state")
-	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, `{"version":1}`, raw)
 }
 
-// A failure inside the outcome rolls back every part of it: none of the four
+// A failure inside the outcome rolls back every part of it: none of the three
 // writes survives. The failure is a candidate row that violates its CHECK
 // constraint, which the transaction hits after the decision row was inserted.
 func TestCommitRouteOutcomeIsAtomic(t *testing.T) {

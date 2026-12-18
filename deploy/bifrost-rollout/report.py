@@ -83,19 +83,6 @@ def record_identity_ok(record):
 # unknown answer is not evidence of a working path.
 ALLOWED_MANAGED_OUTCOMES = ("served", "refused_by_the_provider")
 
-# The outcomes of the baseline of the rollback that the deployment knows:
-# the request was served, the provider refused it in the way the deployment
-# knows, or the baseline refused it by its own routing contract (the alias
-# slice plugin of issue #146 lets a request through only with a published
-# decision whose deployment names a deployment of LiteLLM). A proxy error - an
-# unknown model, a rejected key, a server error of the proxy - is a fault of
-# the deployment, not a refusal, and it fails the demonstration.
-ALLOWED_BASELINE_OUTCOMES = (
-    "served",
-    "refused_by_the_provider",
-    "refused_by_the_routing_contract",
-)
-
 # The state of the spool is written by the background cycle of the spool. A
 # state file that is older than this is the state of a gateway that stopped
 # reporting, and it is not the state of the spool: a backlog that appeared
@@ -124,18 +111,6 @@ def spool_is_fresh(spool, now=None):
     return -60 <= age <= MAX_SPOOL_AGE_SECONDS
 
 
-def litellm_served(status):
-    """Tell whether the baseline answered the request of the alias.
-
-    A successful answer proves the baseline works. A rate limit is the
-    documented refusal of the provider of the free tier, so it proves the
-    proxy works too. Every other answer - an authentication error, an
-    unknown model, a server error of the proxy - is a fault of the
-    deployment, not a refusal of the provider.
-    """
-    return (200 <= status < 300) or status == 429
-
-
 def main():
     report = os.environ["CANARY_REPORT"]
     spool = document_of("CANARY_SPOOL")
@@ -144,9 +119,6 @@ def main():
     unauthenticated = number("CANARY_UNAUTHENTICATED")
     managed = number("CANARY_MANAGED")
     gateway_after = number("CANARY_GATEWAY_AFTER")
-    litellm_after = number("CANARY_LITELLM_AFTER")
-    litellm_request = number("CANARY_LITELLM_REQUEST")
-    litellm_outcome = os.environ.get("CANARY_LITELLM_OUTCOME", "")
     controller_after = number("CANARY_CONTROLLER_AFTER")
     volume_files = number("CANARY_VOLUME_FILES")
     probe = number("CANARY_VOLUME_PROBE")
@@ -203,17 +175,6 @@ def main():
         # The rollback: the gateway is gone, the rest of the deployment
         # answers and the data of the gateway stays on the volume.
         "the gateway is gone after the stop": gateway_after == 0,
-        "the litellm baseline answers after the stop": litellm_after == 200,
-        # The baseline is asked with the metadata of a decision of the
-        # Controller, so the answer is the answer of the proxy about a
-        # request it knows. The class of the answer decides: an answer the
-        # deployment does not know is a fault of the proxy, not a proof that
-        # the baseline works.
-        "the litellm baseline answers the alias request after the stop": (
-            litellm_outcome in ALLOWED_BASELINE_OUTCOMES
-            if litellm_outcome
-            else litellm_served(litellm_request)
-        ),
         "the controller answers after the stop": controller_after == 200,
         # The data of the gateway survives the rollback. The volume is read
         # before the gateway is stopped and read again after it, and the
@@ -273,7 +234,7 @@ def main():
         "verdict": "GO" if not failed else "NO-GO",
         "failed_conditions": failed,
         "conditions": conditions,
-        "gate": "the overlay starts, the managed path works, and the rollback to LiteLLM costs one stop",
+        "gate": "the deployment starts, the managed path works, and the rollback costs one stop and one start",
         "image": os.environ.get("CANARY_IMAGE", ""),
         "digest": os.environ.get("CANARY_DIGEST", ""),
         "canary": {
@@ -289,9 +250,6 @@ def main():
         },
         "rollback": {
             "gateway_after_the_stop": gateway_after,
-            "litellm_after_the_stop": litellm_after,
-            "litellm_request_after_the_stop": litellm_request,
-            "outcome_of_the_litellm_request": litellm_outcome,
             "controller_after_the_stop": controller_after,
             "files_of_the_spool_on_the_volume": volume_files,
             "probe_of_the_rollback": probe,

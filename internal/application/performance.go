@@ -61,7 +61,7 @@ type performanceEvidence struct {
 // reported as truncated and may not be compared, so the decision keeps the
 // route it has and waits for a complete read.
 func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass string, now time.Time) performanceEvidence {
-	policy := s.cfg.Catalogue().Performance
+	policy := s.cfg.RuntimeCatalogue().Performance
 	if !policy.Enabled || s.performance == nil {
 		return performanceEvidence{}
 	}
@@ -84,7 +84,7 @@ func (s *RouteService) loadPerformance(ctx context.Context, sessionID, taskClass
 		evidence.Truncated = true
 		s.warnf("performance evidence read was truncated", "limit", limit, "window", policy.Window)
 	} else {
-		recs, groupsTruncated := performanceRecords(records, s.cfg.Catalogue(), policy, now)
+		recs, groupsTruncated := performanceRecords(records, s.cfg.RuntimeCatalogue(), policy, now)
 		if groupsTruncated {
 			// The analysis dropped groups, so the evidence set is not the
 			// window: an alias whose group was cut off has no record, and the

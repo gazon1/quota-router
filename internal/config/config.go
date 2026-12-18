@@ -29,7 +29,8 @@ import (
 
 // EnvPrefix prefixes every environment variable the loader reads. EnvDelim
 // separates YAML nesting levels in a variable name, so a single underscore stays
-// available inside field names: QUOTA_ROUTER_LITELLM__BASE_URL -> litellm.base_url.
+// available inside field names: QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY ->
+// providers.minimax.api_key.
 const (
 	EnvPrefix     = "QUOTA_ROUTER_"
 	EnvDelim      = "__"
@@ -43,8 +44,11 @@ const (
 
 // Config is the whole runtime configuration.
 type Config struct {
-	Server  Server  `koanf:"server"`
-	LiteLLM LiteLLM `koanf:"litellm"`
+	Server Server `koanf:"server"`
+	// Catalogue is the model catalogue of the deployment: the routing aliases
+	// and the entries they resolve to. It is the only registry of models, and
+	// the gateway configuration is a projection of it.
+	Catalogue Catalogue `koanf:"catalogue"`
 	// An empty provider entry is not refused here: a provider that documents
 	// no quota API has nothing to configure. A provider that does need a URL
 	// or a credential is refused at startup, by its own adapter.
@@ -106,21 +110,13 @@ type Server struct {
 	IdleTimeout       time.Duration `koanf:"idle_timeout" validate:"gt=0"`
 }
 
-// LiteLLM locates the proxy the controller routes through.
-type LiteLLM struct {
-	// BaseURL is the proxy root, for example http://127.0.0.1:4000; model
-	// requests go to /v1/... below it.
-	BaseURL string `koanf:"base_url" validate:"required,http_url"`
-	// DashboardURL is an optional browser-facing LiteLLM UI URL. It must be
-	// absolute HTTP(S) without credentials; the management API returns it
-	// only when configured.
-	DashboardURL string `koanf:"dashboard_url" validate:"omitempty,http_url"`
-	// APIKey is the proxy's master key, used only to verify the catalogue
-	// against GET /v1/models. Unset skips that verification.
-	APIKey Secret `koanf:"api_key"`
-	// ModelAliases is the model catalogue: a routing alias to the entry the
-	// proxy serves under that name.
-	ModelAliases map[string]Model `koanf:"model_aliases" validate:"dive,keys,alias_name,endkeys,required"`
+// Catalogue is the model catalogue of the deployment: a routing alias to the
+// entry it resolves to. It is the neutral namespace the controller and the
+// gateway projection read; the proxy it replaced had a namespace of its own,
+// and nothing of that belongs here any more.
+type Catalogue struct {
+	// Aliases maps a routing alias to the entry the alias resolves to.
+	Aliases map[string]Model `koanf:"aliases" validate:"dive,keys,alias_name,endkeys,required"`
 }
 
 // Provider is one quota provider the controller polls directly.
@@ -309,7 +305,7 @@ func Default() Config {
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		},
-		LiteLLM:   LiteLLM{BaseURL: "http://127.0.0.1:4000", APIKey: "", ModelAliases: map[string]Model{}},
+		Catalogue: Catalogue{Aliases: map[string]Model{}},
 		Providers: map[string]Provider{},
 		// The budget period is a local calendar day in UTC until an operator
 		// names another zone. No cap is configured, so nothing is limited.
@@ -497,6 +493,15 @@ func load(src []string, path string) (Config, error) {
 		return Config{}, errors.New(`configuration: shadow.enabled was replaced by routing.mode; set routing.mode to "shadow" to keep the shadow evaluation, to "active" to keep the policy route without the evaluation, or to "manual" to make no automatic selection`)
 	}
 
+	// The litellm namespace belonged to the proxy that was removed with the
+	// LiteLLM baseline. A configuration that still sets it is refused with the
+	// migration instruction instead of being silently reinterpreted: the
+	// catalogue moved to a neutral namespace, and the proxy settings it also
+	// carried are gone.
+	if k.Exists("litellm") {
+		return Config{}, errors.New(`configuration: the litellm namespace was removed with the LiteLLM baseline; move litellm.model_aliases to catalogue.aliases, drop litellm.base_url, litellm.api_key and litellm.dashboard_url, and unset QUOTA_ROUTER_LITELLM__*`)
+	}
+
 	// Decoding into the defaults keeps every value the file and environment do
 	// not set. ErrorUnused turns a misspelled setting into an error.
 	var errs []error
@@ -512,14 +517,14 @@ func load(src []string, path string) (Config, error) {
 	}
 	// Tasks is the one list an operator sets from the environment, where a value
 	// cannot be a YAML sequence: accept "coding,reasoning" as two classes.
-	for alias, m := range cfg.LiteLLM.ModelAliases {
+	for alias, m := range cfg.Catalogue.Aliases {
 		if len(m.Tasks) == 1 {
 			m.Tasks = strings.Split(m.Tasks[0], ",")
 		}
 		for i := range m.Tasks {
 			m.Tasks[i] = strings.TrimSpace(m.Tasks[i])
 		}
-		cfg.LiteLLM.ModelAliases[alias] = m
+		cfg.Catalogue.Aliases[alias] = m
 	}
 	// The unknown-quota opt-in is a list too: accept "commandcode,other/model"
 	// as several entries, the way the task classes accept a comma-separated
@@ -552,7 +557,7 @@ var legacyEnvKeys = map[string]string{
 }
 
 // cataloguePath is where the model catalogue lives in the configuration.
-const cataloguePath = "litellm.model_aliases"
+const cataloguePath = "catalogue.aliases"
 
 // envVar is one environment variable after the loader has normalized its name.
 type envVar struct {
@@ -672,6 +677,24 @@ func EnvProviderAPIKeyName(provider string) string {
 	return EnvPrefix + "PROVIDERS" + EnvDelim + segment + EnvDelim + "API_KEY"
 }
 
+// CanonicalProviderKeyName returns the canonical name of the credential of
+// one account of a provider: the name the operator writes into the secrets
+// file of the deployment.
+//
+// One provider has one credential, so the name of the first account is the
+// name of the provider (MINIMAX_API_KEY). Every further account of the same
+// provider has its own name, and the account is part of it
+// (MINIMAX_API_KEY_B).
+func CanonicalProviderKeyName(provider, account string) string {
+	// A hyphen inside the id of a provider becomes an underscore, so the
+	// name is a name a shell can export.
+	name := strings.ToUpper(strings.ReplaceAll(provider, "-", "_")) + "_API_KEY"
+	if account != "" && !strings.EqualFold(account, "a") {
+		name += "_" + strings.ToUpper(account)
+	}
+	return name
+}
+
 // ValidProviderID reports whether the id of a provider is one the
 // environment can address.
 //
@@ -739,7 +762,7 @@ func catalogueAliases(k *koanf.Koanf, vars []envVar) map[string]bool {
 		}
 	}
 	for _, v := range vars {
-		if len(v.path) > 2 && v.path[0] == "litellm" && v.path[1] == "model_aliases" {
+		if len(v.path) > 2 && v.path[0] == "catalogue" && v.path[1] == "aliases" {
 			known[v.path[2]] = true
 		}
 	}

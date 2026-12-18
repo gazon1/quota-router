@@ -140,7 +140,7 @@ type TokenProvenance string
 const (
 	// TokenProviderReported is the provider's own accounting.
 	TokenProviderReported TokenProvenance = "provider_reported"
-	// TokenProxyReported is a count the proxy (LiteLLM) reported.
+	// TokenProxyReported is a count the gateway reported.
 	TokenProxyReported TokenProvenance = "proxy_reported"
 	// TokenAgentReported is a count the agent reported.
 	TokenAgentReported TokenProvenance = "agent_reported"

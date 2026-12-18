@@ -97,7 +97,7 @@ type instance struct {
 // that cannot be projected is an error: a configuration that is wrong in a
 // way nobody notices is worse than one that is refused.
 func Generate(cfg config.Config, opts Options) (map[string]any, error) {
-	cat := cfg.Catalogue()
+	cat := cfg.RuntimeCatalogue()
 	instances := map[string]*instance{}
 
 	for _, alias := range settings.SortedAliases(cat.ModelAliases) {

@@ -90,69 +90,6 @@ jobs:
         working-directory: deploy/bifrost_proofs
         run: .venv/bin/python -m pytest -q
 
-  shim:
-    # The usage callback shim (issue #69) is Python and runs inside the proxy
-    # image, so its tests run here: the standard library alone, no install.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: the usage callback shim's tests
-        # Discovery does not recurse into a directory that is not a package,
-        # so the spikes' own test directories are named one by one.
-        run: |
-          python3 -m unittest discover -s deploy -p "test_*.py"
-          python3 -m unittest discover -s deploy/litellm-fit -p "test_*.py"
-          python3 -m unittest discover -s deploy/litellm-filter -p "test_*.py"
-          python3 -m unittest discover -s deploy/litellm-spike -p "test_*.py"
-
-  deployment-filter:
-    # The deployment filter (issue #138) runs inside the LiteLLM proxy, so
-    # the integration with the real proxy - the hook, the routing context, the
-    # narrowed candidate list and the upstream call count - is only proven by
-    # the pinned-image probe. The unit tests prove the policy; this job
-    # proves the integration, on every change instead of in a saved report.
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: The deployment filter against the pinned LiteLLM image
-        # The script pulls the pinned digest and fails when the pull fails:
-        # an image that cannot be fetched is a broken gate, never a silent
-        # pass. The probe fails the job when a case fails.
-        run: sh deploy/litellm-filter/run-filter.sh
-      - name: The probe report
-        # Kept for the diagnosis of a failed run. It is a report of this run,
-        # not the fixture the repository carries.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: litellm-filter-probe-report
-          path: docs/fixtures/litellm-filter/probe-report.json
-          if-no-files-found: warn
-
-  alias-slice-request-scope:
-    # The alias-slice plugin reads the decision id and session id from LiteLLM
-    # request metadata. This proves that wiring on the pinned image, including
-    # two sessions choosing different deployments and fail-closed invalid pairs.
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - name: Request-scoped alias handoff on the pinned LiteLLM image
-        run: sh deploy/litellm-alias-slice/run-request-scoped-e2e.sh
-
   bifrost-contract:
     # The Bifrost spike ships a reference Codex Router hook and an embedded
     # gateway hook. The two sides share one identity contract, so both are
@@ -253,6 +190,11 @@ jobs:
         # and a deployment that Compose itself would refuse fails the job
         # instead of the terminal of the operator.
         run: go test ./deploy/ -count=1 -run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'
+      - name: The tests of the deployment
+        # The Python of the deployment: the report of the canary is a gate,
+        # and a gate that accepts every answer it does not understand is not
+        # a gate. The tests drive the report itself.
+        run: python3 -m unittest discover -s deploy -p "test_*.py"
 
   deployment-backup:
     # The backup and the restore of the whole deployment (issue #229) are
@@ -287,7 +229,6 @@ jobs:
     env:
       CODEX_ROUTER_REVISION: c2b371388acb9d77850087407863bde19254a427
       CODEX_ROUTER_SRC: /tmp/codex-router
-      LITELLM_IMAGE: ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -333,25 +274,6 @@ jobs:
           name: codex-router-hook-report
           path: /tmp/hook-e2e-report.json
           if-no-files-found: warn
-      - name: The pinned LiteLLM image
-        run: docker pull "$LITELLM_IMAGE"
-      - name: The alias-slice plugin's own suite on the pinned image
-        # The plugin resolves a decision and consumes it in the controller
-        # before it dispatches. Its suite runs in the pinned image, because
-        # the routing context of LiteLLM is its own type: the unit tests must
-        # pass against the image the gateway runs, not against a stand-in of
-        # it.
-        run: |
-          docker run --rm --entrypoint /app/.venv/bin/python \
-            -v "$PWD:/repo" -w /repo/deploy/litellm-alias-slice \
-            -e PYTHONPATH=plugin -e LITELLM_LOCAL_MODEL_COST_MAP=True "$LITELLM_IMAGE" \
-            -m unittest discover -s tests -p 'test_*.py'
-      - name: The gateway enforces the decision on the pinned image
-        # The transport proof above shows the decision on the request. This
-        # one shows the real gateway: the alias-slice plugin resolves the
-        # deployment the decision names and refuses a substituted identity
-        # before the provider is called.
-        run: go test -tags e2e -count=1 -timeout 10m ./deploy/litellm-alias-slice/e2e/ -run TestCodexRouterHookEnforcesTheDecisionAtTheGateway -v
 
   ui:
     # The operator UI is served from assets embedded in the Go binary, so the

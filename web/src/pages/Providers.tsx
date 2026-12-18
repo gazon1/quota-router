@@ -51,7 +51,7 @@ export default function Providers() {
         <Table.Tbody>
           {Object.entries(providers.data).map(([id, provider]) => {
             const effective = typed[id] as ProviderView | undefined;
-            const models = Object.entries(config.data!.config.litellm.model_aliases)
+            const models = Object.entries(config.data!.config.catalogue.aliases)
               .filter(([, model]) => model.provider === id)
               .map(([alias]) => alias);
             return (

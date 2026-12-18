@@ -21,7 +21,6 @@ type runtimeCompatMatrix struct {
 		CodexRouterRevision string `json:"codex_router_revision"`
 		CodexRouterVersion  string `json:"codex_router_version"`
 		CodexClientVersion  string `json:"codex_client_version"`
-		LiteLLMImage        string `json:"litellm_image"`
 	} `json:"pinned"`
 	Architecture struct {
 		TargetPath                   string   `json:"target_path"`
@@ -70,10 +69,8 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 	assert.Equal(t, jsonString(t, spike, "pinned", "codex_router", "revision"), matrix.Pinned.CodexRouterRevision)
 	assert.Equal(t, jsonString(t, spike, "pinned", "codex_router", "version"), matrix.Pinned.CodexRouterVersion)
 	assert.Equal(t, jsonString(t, spike, "pinned", "codex_client"), matrix.Pinned.CodexClientVersion)
-	assert.Equal(t, jsonString(t, spike, "pinned", "litellm_image"), matrix.Pinned.LiteLLMImage)
 	assert.Equal(t, matrix.Pinned.CodexRouterRevision, jsonString(t, custom, "pinned", "codex_router", "revision"))
 	assert.Equal(t, matrix.Pinned.CodexClientVersion, jsonString(t, custom, "pinned", "codex_client"))
-	assert.Equal(t, matrix.Pinned.LiteLLMImage, jsonString(t, custom, "pinned", "litellm_image"))
 
 	// Architecture invariants.
 	assert.Equal(t, "go-controller", matrix.Architecture.RouteOwner)
@@ -93,19 +90,16 @@ func TestRuntimeCompatibilityContractFixture(t *testing.T) {
 
 	// The contract only covers the selected managed aliases and their real deployment identities.
 	catalogue := readControllerCatalogue(t, filepath.Join(root, "config.example.yaml"))
-	liteLLMModels := readLiteLLMDeployments(t, filepath.Join(root, "deploy", "litellm-config.yaml"))
 	require.Len(t, matrix.Models, 2)
 	seenAliases := map[string]bool{}
 	for _, m := range matrix.Models {
 		require.NotEmpty(t, m.Alias)
 		require.False(t, seenAliases[m.Alias], "duplicate alias %s", m.Alias)
 		seenAliases[m.Alias] = true
-		entry, ok := catalogue.LiteLLM.ModelAliases[m.Alias]
+		entry, ok := catalogue.Catalogue.Aliases[m.Alias]
 		require.True(t, ok, "catalogue missing alias %s", m.Alias)
 		assert.Equal(t, entry.Model, m.Model)
 		assert.Equal(t, entry.Deployment, m.Deployment)
-		assert.Equal(t, entry.Deployment, liteLLMModels[m.Alias])
-		assert.Equal(t, entry.Deployment, liteLLMModels[entry.Model])
 		switch m.Alias {
 		case "fast":
 			assert.Equal(t, "minimax", m.Provider)

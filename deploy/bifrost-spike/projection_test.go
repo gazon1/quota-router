@@ -26,12 +26,12 @@ func TestProjectDeployment(t *testing.T) {
 func TestBifrostConfigIsAProjectionOfCanonicalCatalogue(t *testing.T) {
 	root := filepath.Join("..", "..")
 	var canonical struct {
-		LiteLLM struct {
-			ModelAliases map[string]struct {
+		Catalogue struct {
+			Aliases map[string]struct {
 				Model   string `yaml:"model"`
 				Enabled *bool  `yaml:"enabled"`
-			} `yaml:"model_aliases"`
-		} `yaml:"litellm"`
+			} `yaml:"aliases"`
+		} `yaml:"catalogue"`
 	}
 	data, err := os.ReadFile(filepath.Join(root, "cmd", "quota-controller", "templates", "config.example.yaml"))
 	require.NoError(t, err)
@@ -56,7 +56,7 @@ func TestBifrostConfigIsAProjectionOfCanonicalCatalogue(t *testing.T) {
 	require.Contains(t, instances, "commandcode-account-b")
 
 	enabled := 0
-	for alias, entry := range canonical.LiteLLM.ModelAliases {
+	for alias, entry := range canonical.Catalogue.Aliases {
 		if entry.Enabled != nil && !*entry.Enabled {
 			continue
 		}

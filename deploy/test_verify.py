@@ -179,30 +179,6 @@ GATES = (
         ".venv/bin/python -m pytest -q",
     ),
     (
-        "the usage callback shim's tests",
-        "shim",
-        ".",
-        "sh -c 'python3 -m unittest discover -s deploy -p \"test_*.py\"'",
-    ),
-    (
-        "the tests of the filter (litellm-fit)",
-        "shim",
-        ".",
-        "sh -c 'python3 -m unittest discover -s deploy/litellm-fit -p \"test_*.py\"'",
-    ),
-    (
-        "the tests of the filter (litellm-filter)",
-        "shim",
-        ".",
-        "sh -c 'python3 -m unittest discover -s deploy/litellm-filter -p \"test_*.py\"'",
-    ),
-    (
-        "the tests of the spike (litellm-spike)",
-        "shim",
-        ".",
-        "sh -c 'python3 -m unittest discover -s deploy/litellm-spike -p \"test_*.py\"'",
-    ),
-    (
         "the cross-boundary contract",
         "bifrost-contract",
         ".",
@@ -236,6 +212,12 @@ GATES = (
         "go test ./deploy/ -count=1 "
         "-run 'TestBifrostOverlayContract|TestTheDeploymentHasNoFloatingImageTag'",
     ),
+    (
+        "the tests of the deployment",
+        "bifrost-path",
+        ".",
+        "sh -c 'python3 -m unittest discover -s deploy -p \"test_*.py\"'",
+    ),
 )
 
 # The steps of the verification, by name.
@@ -245,11 +227,6 @@ STEPS = tuple(gate[0] for gate in GATES)
 # them. A job of the CI that is neither a local gate nor in this list is a job
 # nobody decided about, and the tests fail.
 CI_ONLY = (
-    ("deployment-filter", "the pinned image of LiteLLM (docker pull)"),
-    (
-        "alias-slice-request-scope",
-        "the pinned image of LiteLLM (docker pull)",
-    ),
     (
         "deployment-backup",
         "the image of the controller and the pinned image of the gateway "
@@ -257,8 +234,7 @@ CI_ONLY = (
     ),
     (
         "codex-router-hook",
-        "the checkout of the pinned revision of the Codex Router and the pinned "
-        "image of LiteLLM",
+        "the checkout of the pinned revision of the Codex Router",
     ),
     ("ui", "the browser of the smoke test (playwright)"),
 )

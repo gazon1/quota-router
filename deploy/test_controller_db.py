@@ -192,7 +192,7 @@ class ControllerDbTest(unittest.TestCase):
             "request_id": "proxy-call-1",
             "provider": "minimax",
             "model": "fast",
-            "source": "litellm.proxy",
+            "source": "bifrost.quota_decision",
             "outcome": "SUCCESS",
             "decision_id": "5e0224dc5a8fa62cb6e82aaf",
             "received_at": "2026-12-01T19:05:54Z",
