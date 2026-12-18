@@ -91,7 +91,7 @@ func TestUnavailableValidation(t *testing.T) {
 			}
 			require.Error(t, err, "Load() error = nil, want validation error")
 			assert.ErrorContains(t, err, tt.want)
-			assert.ErrorContains(t, err, "litellm.model_aliases.free-coding.unavailable", "want it to name the unavailable setting path")
+			assert.ErrorContains(t, err, "catalogue.aliases.free-coding.unavailable", "want it to name the unavailable setting path")
 		})
 	}
 }
@@ -101,8 +101,8 @@ func TestUnavailableValidation(t *testing.T) {
 func TestUnavailableIsFileConfigured(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       deployment: commandcode/stealth/glyph-cluster:free
@@ -118,7 +118,7 @@ litellm:
 `))
 	cfg, err := Load()
 	require.NoError(t, err)
-	u := cfg.LiteLLM.ModelAliases["free-coding"].Unavailable
+	u := cfg.Catalogue.Aliases["free-coding"].Unavailable
 	require.NotNil(t, u)
 	assert.Equal(t, "Asia/Yerevan", u.Timezone)
 	assert.Len(t, u.Windows, 2)
@@ -130,7 +130,7 @@ litellm:
 	// The schedule survives the conversion to the runtime catalogue, where
 	// routing reads it: Friday 16:00 in Yerevan is outside both windows, and
 	// Monday 14:00 is inside one.
-	runtime := cfg.Catalogue().ModelAliases["free-coding"].Unavailable
+	runtime := cfg.RuntimeCatalogue().ModelAliases["free-coding"].Unavailable
 	require.NotNil(t, runtime, "the runtime catalogue lost the unavailable schedule")
 	_, ok := runtime.WindowAt(time.Date(2026, time.November, 27, 12, 0, 0, 0, time.UTC))
 	assert.False(t, ok, "friday 16:00 Yerevan must not be restricted")
@@ -141,8 +141,8 @@ litellm:
 func TestLoadRejectsInvalidUnavailable(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       unavailable:
@@ -153,15 +153,15 @@ litellm:
 `))
 	_, err := Load()
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "litellm.model_aliases.free-coding.unavailable", "want it to name the unavailable setting path")
+	assert.ErrorContains(t, err, "catalogue.aliases.free-coding.unavailable", "want it to name the unavailable setting path")
 }
 
 // The documented "file only" claim, asserted: an attempt to encode the nested
 // list through the environment is a startup error, not a silently ignored value.
 func TestLoadRejectsEnvEncodedWindows(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
-	t.Setenv("QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FAST__UNAVAILABLE__WINDOWS", "saturday 02:00-06:00")
+	t.Setenv("QUOTA_ROUTER_CATALOGUE__ALIASES__FAST__MODEL", "minimax/MiniMax-M2.7")
+	t.Setenv("QUOTA_ROUTER_CATALOGUE__ALIASES__FAST__UNAVAILABLE__WINDOWS", "saturday 02:00-06:00")
 	_, err := Load()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "unavailable.windows", "want it to reject the environment-encoded window list")
@@ -172,8 +172,8 @@ func TestLoadRejectsEnvEncodedWindows(t *testing.T) {
 func TestLoadRejectsUnknownUnavailableSetting(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       unavailable:

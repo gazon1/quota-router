@@ -9,8 +9,8 @@ import "strings"
 // counter.
 //
 // The identity is not a display name and not a client alias: "fast" is an
-// alias, "minimax/MiniMax-M2.7" is LiteLLM's model name and
-// "openai/MiniMax-M2.7" is a deployment identity. The provider and the
+// alias, "minimax/MiniMax-M2.7" is the canonical model id and
+// "minimax-account-a/MiniMax-M2.7" is a deployment identity. The provider and the
 // upstream model are the two stable ids the controller counts against.
 type Identity struct {
 	// Provider is the canonical provider id: the prefix of the model name.
@@ -20,7 +20,7 @@ type Identity struct {
 }
 
 // Key returns the canonical key of the identity, "<provider>/<model>". It is
-// the LiteLLM model name the catalogue entry already carries, so a
+// the canonical model id the catalogue entry already carries, so a
 // configuration names a model with the id it knows.
 func (i Identity) Key() string {
 	if i.Model == "" {

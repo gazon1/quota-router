@@ -17,12 +17,12 @@ type Capabilities struct {
 // Model is one configured catalogue entry: the model an alias resolves to and
 // what was verified about it.
 type Model struct {
-	// Model is LiteLLM's model_name, exactly "<provider>/<model>".
+	// Model is the canonical model id, exactly "<provider>/<model>".
 	Model string `koanf:"model" validate:"required,model_id"`
-	// Deployment is the deployment's litellm_params.model, the identity LiteLLM
-	// puts in RoutingContext.candidate_models. It differs from Model when the
-	// proxy serves the same deployment under a routing alias. The alias
-	// publisher rejects an enabled entry without it.
+	// Deployment is the identity the gateway dispatches to, exactly
+	// "<provider>-account-<account>/<model>". It differs from Model when the
+	// deployment serves an upstream model under a routing alias. An enabled
+	// entry without it is refused at startup.
 	Deployment string `koanf:"deployment" validate:"omitempty,model_id"`
 	// Enabled reports whether routing may use this entry. Absent means enabled.
 	Enabled *bool `koanf:"enabled"`

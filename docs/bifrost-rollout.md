@@ -3,7 +3,7 @@
 Issues: [gazon1/quota-router#180](https://github.com/gazon1/quota-router/issues/180),
 [#181](https://github.com/gazon1/quota-router/issues/181),
 [#182](https://github.com/gazon1/quota-router/issues/182)
-Code: [deploy/compose.bifrost.override.yaml](../deploy/compose.bifrost.override.yaml),
+Code: [deploy/compose.yaml](../deploy/compose.yaml),
 [internal/bifrostconfig](../internal/bifrostconfig),
 [deploy/bifrost-spike/embedded/quota_decision](../deploy/bifrost-spike/embedded/quota_decision)
 Decision: [bifrost-evaluation-adr.md](./bifrost-evaluation-adr.md)
@@ -21,14 +21,14 @@ page is the how; those two pages are the whether.
 
 ## What the deployment is
 
-The gateway is an **overlay**, not a replacement:
+The gateway is one of the two services of the deployment:
 
 ```text
-docker compose -f compose.yaml -f compose.bifrost.override.yaml up -d
+docker compose up -d
 ```
 
-The base Compose file keeps LiteLLM and the Controller exactly as they are.
-The overlay adds one service, `bifrost`, and mounts a generated configuration:
+The Compose file brings up the Controller and the gateway, and mounts the
+generated configuration of the gateway:
 
 | Part | Where it comes from | Who owns it |
 |---|---|---|
@@ -52,25 +52,30 @@ go run ./cmd/bifrost-config \
 fails when they differ. The CI runs exactly that check, so a hand-edited
 gateway configuration cannot reach a deployment.
 
-The overlay reads three credentials from the environment of Compose, and
-Compose reads them from `deploy/.env`:
+The deployment reads its credentials from the environment of Compose, and
+Compose reads them from `deploy/.env`. Every credential has one canonical
+name in that file, and the deployment maps it to the name each container reads
+([docs/canonical-registry.md](./canonical-registry.md#the-credentials-are-named-once)):
 
-| Variable | What it is |
+| Variable in `deploy/.env` | What it is |
 |---|---|
 | `BIFROST_VIRTUAL_KEY` | the key the inference endpoint of the gateway is authenticated with |
-| `COMMANDCODE_API_KEY_A` | the key of the Command Code instance of the catalogue |
-| `MINIMAX_API_KEY_A` | the key of the MiniMax instance of the catalogue |
+| `COMMANDCODE_API_KEY` | the key of the first Command Code account |
+| `MINIMAX_API_KEY` | the key of the first MiniMax account |
+| `COMMANDCODE_API_KEY_B` | the key of the second Command Code account |
+| `MINIMAX_API_KEY_B` | the key of the second MiniMax account |
 
-They are the keys of the **gateway**, not the keys of LiteLLM: LiteLLM reads
-`COMMAND_CODE_API_KEY` and `MINIMAX_TOKEN_PLAN_KEY`. One instance is one
-account and one key, so the names of the gateway carry the suffix `_A`. The
+The gateway reads the key of an account as `<PROVIDER>_API_KEY_A` and
+`<PROVIDER>_API_KEY_B`, and the Controller reads the key of the provider as
+`QUOTA_ROUTER_PROVIDERS__<PROVIDER>__API_KEY`. One instance is one account and
+one key, so the names of the gateway carry the suffix of the instance. The
 placeholders are in [deploy/.env.example](../deploy/.env.example); a gateway
 without a virtual key refuses every request, and a refusal of an
 unauthenticated request must not look like a refusal of an authenticated one.
 
 ## The rules that are not negotiable
 
-1. **Manual routing stays the default.** The overlay does not change
+1. **Manual routing stays the default.** The deployment does not change
    `routing.mode`. A request reaches the Bifrost path only when the Codex
    Router is pointed at it explicitly, and the Go controller still makes the
    choice of the account. The gateway never chooses a provider itself.
@@ -131,7 +136,7 @@ unauthenticated request must not look like a refusal of an authenticated one.
     the network of the deployment are **not** boundaries: the port is
     published on the loopback of the host, and the network named `internal`
     is a plain bridge network, so every container of the deployment can
-    reach the gateway and talk to its port. The proof of the overlay
+    reach the gateway and talk to its port. The proof of the deployment
     measures both at runtime: the binding of the port, and the refusal of a
     request from a second container of the network without the key.
 12. **Every provider of the catalogue is proved on its own.** A success of
@@ -153,7 +158,8 @@ unauthenticated request must not look like a refusal of an authenticated one.
 The canary is a slice of the Codex Router traffic, not a slice of the
 deployment. The steps are deliberately small:
 
-1. **Bring the gateway up** with the overlay. It publishes itself on the
+1. **Bring the gateway up.** It is the `bifrost` service of the
+   deployment. It publishes itself on the
    loopback only (`127.0.0.1:8081`) and requires the virtual key. It depends
    on a healthy Controller, so it cannot serve a request before the Controller
    can answer a decision.
@@ -161,7 +167,7 @@ deployment. The steps are deliberately small:
 
    ```sh
    curl -fsS http://127.0.0.1:8081/health
-   docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost \
+   docker compose exec bifrost \
      cat /app/data/usage-outbox/status.json
    ```
 
@@ -206,8 +212,8 @@ Alert when `usage_outbox_dead_letter > 0`, `usage_outbox_corrupt > 0`,
 
 ## The rollback
 
-The rollback has two levels, and both are cheap because the gateway is an
-overlay:
+The rollback has two levels, and both are cheap because the gateway is a
+service of its own:
 
 Both levels are the **gateway rollback**. It is not the **routing rollback**:
 the routing rollback moves the controller to `routing.mode: manual` and is a
@@ -217,22 +223,22 @@ gateway does not change the routing mode, and moving the mode does not stop
 the gateway. Both together are in
 [docs/bifrost-activation.md](./bifrost-activation.md#6-does-something-need-to-go-back).
 
-**Level 1 - stop the gateway.** The Codex Router path goes back to LiteLLM
-without a change of the deployment:
+**Level 1 - stop the gateway.** The path fails closed: no request reaches a
+provider, and the client sees the refusal.
 
 ```sh
-docker compose -f compose.yaml -f compose.bifrost.override.yaml stop bifrost
+docker compose stop bifrost
 ```
 
-Nothing else changes: the Controller, the catalogue, the routing mode and
-LiteLLM are untouched. The spool of the usage events stays on the volume, and
-the events that were not delivered are still there after the restart.
+Nothing else changes: the Controller, the catalogue and the routing mode are
+untouched. The spool of the usage events stays on the volume, and the events
+that were not delivered are still there after the restart.
 
 **Level 2 - go back to the previous digest.** Pin the previous digest in
-`deploy/bifrost-image.env` and in the overlay, then:
+`deploy/bifrost-image.env` and in `deploy/compose.yaml`, then:
 
 ```sh
-docker compose -f compose.yaml -f compose.bifrost.override.yaml up -d bifrost
+docker compose up -d bifrost
 ```
 
 The image is pulled by digest, so the previous bytes are what runs. The
@@ -241,7 +247,7 @@ digest history below names every published digest.
 ## The demonstration of the canary and of the rollback
 
 The steps above are a runbook; the demonstration is a script that runs them
-against the real overlay and writes down what it saw:
+against the real deployment and writes down what it saw:
 
 ```sh
 COMMANDCODE_API_KEY=... sh deploy/bifrost-rollout/canary-rollback.sh
@@ -252,10 +258,10 @@ ignored by git) and the key of the provider in the environment. Every run
 gets a compose project of its own, so two runs on one host never fight over
 the same containers and the cleanup of one run never removes the volume of
 another run. It brings the
-overlay up with the production files, asks the Controller for two decisions,
+deployment up with the production files, asks the Controller for two decisions,
 sends one request without the virtual key and one managed request, waits for
-the spool of the usage events to drain, stops the gateway and checks that
-LiteLLM and the Controller still answer. The result is written to
+the spool of the usage events to drain, stops the gateway and checks that the
+Controller still answers. The result is written to
 `docs/fixtures/bifrost/canary-rollback-report.json`; the report holds the
 statuses, the counts and the digests, and no prompt, no answer of the
 provider and no credential.
@@ -272,7 +278,7 @@ volume and waits for recovery to turn the reservation into exactly one
 `AMBIGUOUS` usage event for its recovery decision. The plain volume probe
 remains a separate check for the volume itself.
 
-## The proof of the overlay in CI
+## The proof of the deployment in CI
 
 The demonstration above is the operator's proof of the real path: it needs a
 credential of the provider and the keys of the deployment. The proof in CI is
@@ -282,7 +288,7 @@ the deterministic one, and it needs neither:
 python3 deploy/bifrost-rollout/overlay-check.py   "$(sed -n 's/^BIFROST_IMAGE=//p' deploy/bifrost-image.env)" --report overlay-report.json
 ```
 
-The proof brings the **real** overlay of the repository up on a compose
+The proof brings the **real** deployment of the repository up on a compose
 project of its own, with a fresh volume and no leftover container of an
 earlier run, and with the upstream double of the spike
 (`deploy/bifrost-spike/stub.py`) as the provider. It needs no `deploy/.env`
@@ -298,9 +304,9 @@ when a condition does not hold:
   produces exactly one usage event with the attempt `1` in the Controller,
   and the spool drains afterwards;
 - the published port of the gateway is bound to the loopback of the host
-  (`docker inspect`, at runtime, not in the text of the overlay);
-- the rollback is one stop: the gateway is gone, the baseline of LiteLLM
-  answers, the Controller stays healthy, the records of the spool survive on
+  (`docker inspect`, at runtime, not in the text of the deployment file);
+- the rollback is one stop: the gateway is gone, the Controller stays healthy,
+  the records of the spool survive on
   the volume, and the gateway that starts again on the same volume recovers
   them and delivers them to the Controller exactly once.
 
@@ -311,18 +317,18 @@ against, and it stores no prompt, no answer of the provider and no
 credential.
 
 The two proofs answer two different questions and neither replaces the other:
-the CI proof proves that the overlay behaves, and the canary proves that the
+the CI proof proves that the deployment behaves, and the canary proves that the
 real path works with the real provider.
 
 ## The fixtures of the proofs
 
-The proofs of the image and of the overlay leave a fixture behind:
+The proofs of the image and of the deployment leave a fixture behind:
 
 | Fixture | The proof it describes |
 |---|---|
 | `docs/fixtures/bifrost/e2e-image-summary.json` | the checks of the image |
 | `docs/fixtures/bifrost/cancellation-summary.json` | the checks of the cancellation |
-| `docs/fixtures/bifrost/overlay-summary.json` | the checks of the overlay of the deployment |
+| `docs/fixtures/bifrost/overlay-summary.json` | the checks of the deployment |
 
 A fixture is the **contract** of a proof: the set of its checks and the
 verdict of each one. The CI compares the report of a run with the fixture in
@@ -400,9 +406,9 @@ reviewed, and the CI of the next run will say so again.
 The embedded module also builds `cmd/outbox-admin`:
 
 ```sh
-docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin list --dir /app/data/usage-outbox
-docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin export --dir /app/data/usage-outbox --name dead-req-1-1-0123abcd.json --out /tmp/record.json
-docker compose -f compose.yaml -f compose.bifrost.override.yaml exec bifrost /app/outbox-admin archive --dir /app/data/usage-outbox --name resv-req-1-1-0123abcd.json
+docker compose exec bifrost /app/outbox-admin list --dir /app/data/usage-outbox
+docker compose exec bifrost /app/outbox-admin export --dir /app/data/usage-outbox --name dead-req-1-1-0123abcd.json --out /tmp/record.json
+docker compose exec bifrost /app/outbox-admin archive --dir /app/data/usage-outbox --name resv-req-1-1-0123abcd.json
 ```
 
 Host-side operation without a shell in the container runs the shipped
@@ -437,8 +443,8 @@ The script is a test, not only a collector. Every acceptance condition of the
 canary is checked explicitly - the unauthorised request is refused with
 `401`, the managed request reaches the provider, exactly one usage row lands
 in the Controller for the decision of the canary with the attempt `1`, the
-spool is empty and healthy, the gateway is gone after the stop and LiteLLM and
-the Controller still answer - and the script ends with a non-zero exit code
+spool is empty and healthy, the gateway is gone after the stop and the
+Controller still answers - and the script ends with a non-zero exit code
 when a condition fails. The report says so as well: `status` is `passed` or
 `failed`, `verdict` names the outcome and `failed_conditions` lists what
 broke. A failed report is written too: the diagnosis is worth more than a
@@ -448,42 +454,40 @@ The answers that count as a proof are closed. The managed request must be
 `served` or `refused_by_the_provider`; every other answer - a refusal of
 the gateway, an unknown error, an empty answer - is a NO-GO, because an
 answer the deployment does not know is not evidence of a working path. The
-LiteLLM baseline is asked with the metadata of a decision of the Controller,
-and its answer is classified the same way: `served`,
-`refused_by_the_provider` (the documented rate limit of the free tier) or
-`refused_by_the_routing_contract`. The last one is the refusal of the alias
-slice plugin of issue #146: the plugin lets a request through only with a
-published decision whose deployment names a deployment of LiteLLM, while
-the catalogue of a Bifrost deployment names the instance of the gateway, so
-the baseline refuses the alias request by its own contract. LiteLLM names
-that refusal itself, so it is told apart from a fault of the proxy: an
-authentication error, an unknown model and a server error of the proxy stay
-faults of the deployment and fail the demonstration.
+answer of a request without a decision is classified the same way:
+`served`, `refused_by_the_provider` (the documented rate limit of the free
+tier) or `refused_by_the_routing_contract`. The last one is the refusal of
+the plugin of the gateway: it lets a request through only with a published
+decision whose deployment names an instance of the gateway, so a request
+without a decision is refused by its own contract. An authentication error, an
+unknown model and a server error stay faults of the deployment and fail the
+demonstration.
 
 The image of the demonstration is the pinned digest, or the image the caller
 names with `CANARY_BIFROST_IMAGE`. The report names the image that ran, and
 a demonstration of a local build carries no digest: a proof of a local build
 is never presented as a proof of the published artifact.
 
-The demonstration is also the place where the overlay is proved: it found
+The demonstration is also the place where the deployment is proved: it found
 that a gateway with `read_only: true` and without a writable `/tmp` does not
 start at all, because the migration of the config store of the gateway needs
-a temporary file. The overlay mounts a bounded `tmpfs` on `/tmp` now, and the
-test of the overlay asserts it, so the fault cannot come back unnoticed.
+a temporary file. The deployment mounts a bounded `tmpfs` on `/tmp` now, and
+the proof asserts it, so the fault cannot come back unnoticed.
 
 ## The digest history
 
 | Date | Digest | Source | What it proves |
 |---|---|---|---|
-| 2026-12-15 | `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` | the published image of the merge commit `59e9842` (`ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded`) | the artifact the overlay pins; the publish job proved the image, spool, crash matrix, overlay, conformance and managed path against the digest, verified its provenance and SBOM, and pulled it anonymously |
-| 2026-12-12 | `sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109` | the published image of the branch `180-181-182` (`ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299`) | the artifact the overlay pins; it was pulled by its digest without a credential and carries its provenance and its SBOM |
+| 2026-12-15 | `sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` | the published image of the merge commit `59e9842` (`ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded`) | the artifact the deployment pins; the publish job proved the image, spool, crash matrix, deployment, conformance and managed path against the digest, verified its provenance and SBOM, and pulled it anonymously |
+| 2026-12-12 | `sha256:eb0768e27ac2b56d947b9f5400fe661ed4c39315fdbd12ae83511ee4621cd109` | the published image of the branch `180-181-182` (`ghcr.io/gazon1/quota-router-bifrost:sha-48e9e6b7b17e63652d7ed1548bfe278c3e382299`) | the artifact the deployment pins; it was pulled by its digest without a credential and carries its provenance and its SBOM |
 | 2026-12-12 | `sha256:1d97c6bc23c15da0b1a8a1cf983b05b3cfa8082fbbabd455b13714d10817b5a9` | an earlier publication of the same branch | the publication itself; superseded by the digest above |
 | 2026-12-12 | `sha256:a75a6f99a96e383a4df9d896cb15389a096b355b5f3435ccfb33e85e3ecbe9f6` | a local build | the stream-lifecycle classification; not a published artifact |
 
 The published digest of the current source is written by the publication
 workflow into `deploy/bifrost-image.env` and into the pull request it opens.
 The table above is updated with it. The digest of the current deployment is
-the first row: it is the one in `deploy/bifrost-image.env` and in the overlay.
+the first row: it is the one in `deploy/bifrost-image.env` and in
+`deploy/compose.yaml`.
 The workflow publishes on a merge into `main`, so every published digest
 belongs to a reviewed commit: the table grows with the merges and the pin
 names one of them. The pin is what a deployment runs, and every other
@@ -804,7 +808,7 @@ workflow:
    (`docs/fixtures/bifrost/e2e-image-summary.json` and
    `docs/fixtures/bifrost/cancellation-summary.json`) and publishes the
    reports as the artifacts of the run;
-8. proves the overlay of the deployment against the pinned digest, and
+8. proves the deployment against the pinned digest, and
    against the digest of the run before the pin is written;
 9. writes `deploy/bifrost-image.env` and opens a pull request with the digest.
 

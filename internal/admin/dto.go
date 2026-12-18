@@ -13,7 +13,7 @@ import (
 // browser-facing response.
 type ConfigView struct {
 	Server        ServerView              `json:"server"`
-	LiteLLM       LiteLLMView             `json:"litellm"`
+	Catalogue     CatalogueView           `json:"catalogue"`
 	Providers     map[string]ProviderView `json:"providers"`
 	Polling       PollingView             `json:"polling"`
 	Routing       RoutingView             `json:"routing"`
@@ -33,11 +33,8 @@ type ServerView struct {
 	IdleTimeout       string `json:"idle_timeout"`
 }
 
-type LiteLLMView struct {
-	BaseURL          string               `json:"base_url"`
-	DashboardURL     string               `json:"dashboard_url,omitempty"`
-	APIKeyConfigured bool                 `json:"api_key_configured"`
-	ModelAliases     map[string]ModelView `json:"model_aliases"`
+type CatalogueView struct {
+	Aliases map[string]ModelView `json:"aliases"`
 }
 
 type ProviderView struct {
@@ -142,8 +139,8 @@ func configView(c config.Config) ConfigView {
 			APIKeyConfigured: p.APIKey != "",
 		}
 	}
-	models := make(map[string]ModelView, len(c.LiteLLM.ModelAliases))
-	for id, m := range c.LiteLLM.ModelAliases {
+	models := make(map[string]ModelView, len(c.Catalogue.Aliases))
+	for id, m := range c.Catalogue.Aliases {
 		models[id] = modelView(m)
 	}
 	routingProviders := make(map[string]ProviderRoutingView, len(c.Routing.Providers))
@@ -163,12 +160,7 @@ func configView(c config.Config) ConfigView {
 			WriteTimeout:      duration(c.Server.WriteTimeout),
 			IdleTimeout:       duration(c.Server.IdleTimeout),
 		},
-		LiteLLM: LiteLLMView{
-			BaseURL:          c.LiteLLM.BaseURL,
-			DashboardURL:     c.LiteLLM.DashboardURL,
-			APIKeyConfigured: c.LiteLLM.APIKey != "",
-			ModelAliases:     models,
-		},
+		Catalogue: CatalogueView{Aliases: models},
 		Providers: providers,
 		Polling: PollingView{
 			Interval:       duration(c.Polling.Interval),

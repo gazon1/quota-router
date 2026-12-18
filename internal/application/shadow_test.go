@@ -103,7 +103,7 @@ func newShadowService(t *testing.T, enabled bool) (*RouteService, *fakeShadowDec
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeShadowDecisions{fakeDecisions: &fakeDecisions{}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 	t.Cleanup(svc.Close)
 	return svc, dec, aff
 }
@@ -505,14 +505,14 @@ func noRouteDecision(t *testing.T) routing.Decision {
 	t.Helper()
 	cfg := config.Default()
 	off := false
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &off},
 	}
 	cfg.Routing.Providers = map[string]config.ProviderRouting{
 		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
 	}
 	cfg.Routing.Mode = settings.RoutingModeActive
-	selector := routing.Selector{Catalogue: cfg.Catalogue(), Mode: settings.RoutingModeActive}
+	selector := routing.Selector{Catalogue: cfg.RuntimeCatalogue(), Mode: settings.RoutingModeActive}
 	return selector.Select(
 		routing.RouteRequest{Version: 1, SessionID: "s1", Capabilities: &routing.RequiredCapabilities{}},
 		routing.SelectState{},
@@ -571,7 +571,7 @@ func shadowOverrideFixture(t *testing.T, id, alias, provider string, at time.Tim
 // with: the evidence of a window has to match the configuration that is
 // deployed.
 func shadowFingerprint() string {
-	return routing.ConfigFingerprint(shadowConfig().Catalogue())
+	return routing.ConfigFingerprint(shadowConfig().RuntimeCatalogue())
 }
 
 func shadowConfig() config.Config {

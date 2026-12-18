@@ -49,7 +49,7 @@ export default function Models() {
         </Table.Thead>
         <Table.Tbody>
           {Object.entries(models.data).map(([id, model]) => {
-            const view = config.data!.config.litellm.model_aliases[id];
+            const view = config.data!.config.catalogue.aliases[id];
             return (
               <Table.Tr key={id}>
                 <Table.Td>{id}</Table.Td>

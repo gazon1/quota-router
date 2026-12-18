@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Prove the deployment overlay of the Bifrost gateway (issue #198).
+"""Prove the deployment of the Bifrost gateway (issue #198).
 
-The proof brings the overlay of the deployment up on a compose project of
+The proof brings the deployment up on a compose project of
 its own, with the upstream double of the spike as the provider, and it
 proves what the overlay promises:
 
@@ -12,9 +12,9 @@ proves what the overlay promises:
   * a managed request is dispatched exactly once, its usage event reaches
     the Controller, and the spool drains afterwards;
   * the published port of the gateway is bound to the loopback of the host;
-  * the rollback is one stop: the LiteLLM baseline answers, the Controller
-    stays healthy, the records of the volume survive the stop, and the
-    gateway recovers them when it starts again on the same volume.
+  * the rollback is one stop and one start: the Controller stays healthy,
+    the records of the volume survive the stop, and the gateway recovers
+    them when it starts again on the same volume.
 
 The proof needs no credential of a provider and no deploy/.env: the keys of
 the run are generated, and the provider of the run is the double of the
@@ -31,7 +31,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import secrets
 import shutil
 import signal
@@ -57,10 +56,8 @@ from bifrost_proofs.signals import stop_on_signals  # noqa: E402
 from bifrost_proofs.waiting import wait_for, wait_for_url  # noqa: E402
 
 COMPOSE_FILE = os.path.join(DEPLOY, "compose.yaml")
-OVERLAY_FILE = os.path.join(DEPLOY, "compose.bifrost.override.yaml")
 GATEWAY_CONFIG = os.path.join(DEPLOY, "bifrost-config.json")
 CONTROLLER_CONFIG = os.path.join(DEPLOY, "bifrost-config.source.yaml")
-LITELLM_CONFIG = os.path.join(DEPLOY, "litellm-config.yaml")
 STUB = os.path.join(DEPLOY, "bifrost-spike", "stub.py")
 USAGE_ROWS = os.path.join(DEPLOY, "bifrost-rollout", "usage-rows.py")
 
@@ -73,7 +70,6 @@ USAGE_ROWS = os.path.join(DEPLOY, "bifrost-rollout", "usage-rows.py")
 # read from the files of the deployment.
 GATEWAY_SERVICE_PORT = 8080
 CONTROLLER_SERVICE_PORT = 8080
-LITELLM_SERVICE_PORT = 4000
 STUB_SERVICE_PORT = 8099
 # The image of the double of the provider. It carries the locked
 # environment of the proofs, so the double of every run is the same double
@@ -121,7 +117,6 @@ EXPECTED_CHECKS = (
     "overlay: Docker bound every published port to the loopback",
     "overlay: the controller becomes healthy",
     "overlay: the gateway becomes healthy",
-    "overlay: the baseline becomes healthy",
     "overlay: the health check of the gateway is healthy",
     "overlay: the spool of the usage events is healthy",
     "overlay: the spool of the usage events is empty",
@@ -153,8 +148,6 @@ EXPECTED_CHECKS = (
     "rollback: the gateway is gone after the stop",
     "rollback: Docker republished the controller on loopback",
     "rollback: the controller answers after the stop",
-    "rollback: the baseline answers after the stop",
-    "rollback: the baseline answers the request of the alias",
     "rollback: exactly the expected event survives the stop",
     "rollback: the surviving event keeps its full identity",
     "rollback: Docker republished the gateway on loopback",
@@ -212,35 +205,6 @@ def parse_published_ports(document: Any, allow_dynamic: bool = False) -> List[Di
     return found
 
 
-def classify_baseline(status: int, body: bytes) -> str:
-    """The class of the answer of the baseline.
-
-    The baseline of the deployment carries the alias-slice plugin, and the
-    plugin compares the deployment of the decision with the deployment of
-    LiteLLM. The catalogue of a Bifrost deployment names the instance of
-    the gateway, so the baseline refuses the alias request by its own
-    routing contract. Such an answer proves that the proxy is up and
-    enforcing its contract, and it is told apart from a fault of the proxy
-    by the message of the proxy.
-    """
-    if status == 0:
-        return "no_answer"
-    if 200 <= status < 300:
-        return "served"
-    try:
-        document = json.loads(body or b"{}")
-    except ValueError:
-        document = {}
-    error = document.get("error") or {}
-    message = str(error.get("message") or "")
-    kind = str(error.get("type") or "")
-    if kind == "rate_limit_error" or status == 429:
-        return "refused_by_the_provider"
-    if "routing-plugin filtering" in message:
-        return "refused_by_the_routing_contract"
-    return "unknown"
-
-
 class Proof:
     """The run of the proof of the overlay."""
 
@@ -253,9 +217,7 @@ class Proof:
         self.volume = "%s_bifrost-data" % self.project
         self.virtual_key = "sk-bf-overlay-%s" % secrets.token_hex(12)
         self.token = "overlay-token-%s" % secrets.token_hex(12)
-        self.master_key = "sk-litellm-overlay-%s" % secrets.token_hex(12)
         self.override = os.path.join(self.work, "overlay-proof.yaml")
-        self.config_override = os.path.join(self.work, "config-env-proof.yaml")
         # The ports of the host the run publishes on. They are read from
         # Docker after the project is up, so a proof that runs next to
         # another one never fights for a port.
@@ -278,11 +240,11 @@ class Proof:
         return bool(ok)
 
     def compose(self, *args: Any) -> List[str]:
-        return docker.compose(self.project, [COMPOSE_FILE, OVERLAY_FILE, self.override], *args)
+        return docker.compose(self.project, [COMPOSE_FILE, self.override], *args)
 
     def deployment_compose(self, *args: Any) -> List[str]:
         """Compose of the committed deployment, without the proof override."""
-        return docker.compose(self.project, [COMPOSE_FILE, OVERLAY_FILE, self.config_override], *args)
+        return docker.compose(self.project, [COMPOSE_FILE], *args)
 
     def service_url(self, service: str, path: str = "") -> str:
         """The address of a service of the run on the loopback of the host."""
@@ -296,13 +258,9 @@ class Proof:
         environment = dict(os.environ)
         environment.update({
             "BIFROST_VIRTUAL_KEY": self.virtual_key,
-            "COMMANDCODE_API_KEY_A": "overlay-proof-key",
-            "MINIMAX_API_KEY_A": "overlay-proof-key",
+            "COMMANDCODE_API_KEY": "overlay-proof-key",
+            "MINIMAX_API_KEY": "overlay-proof-key",
             "QUOTA_ROUTER_AUTH__TOKEN": self.token,
-            "LITELLM_MASTER_KEY": self.master_key,
-            "COMMAND_CODE_API_KEY": "overlay-proof-key",
-            "MINIMAX_TOKEN_PLAN_KEY": "overlay-proof-key",
-            "QUOTA_ROUTER_SELF_REPORTED_SECRET": "",
         })
         return environment
 
@@ -330,8 +288,8 @@ class Proof:
     async def start_project(self) -> None:
         """Bring the overlay project up, retrying a transient registry pull.
 
-        The only image the run fetches from a registry is the pinned LiteLLM
-        image; a hosted runner pull can fail on a transient network, rate
+        The only image the run fetches from a registry is the pinned image of
+        the gateway; a hosted runner pull can fail on a transient network, rate
         limit or registry answer (issue #239). `up -d` is declarative and
         idempotent, so it is safe to run again. A persistent failure prints
         the full redacted compose answer and the runner state: the truncated
@@ -581,9 +539,7 @@ print(json.dumps(events))
         return await wait_for(calls, timeout=timeout, interval=0.5)
 
     # The files of the run: the configuration of the gateway with the double
-    # of the provider as its upstream, the configuration of the baseline with
-    # the same upstream, the environment of the run and the override of the
-    # compose project.
+    # of the provider as its upstream and the override of the compose project.
     def write_files(self) -> None:
         with open(GATEWAY_CONFIG) as handle:
             document = json.load(handle)
@@ -595,38 +551,12 @@ print(json.dumps(events))
         with open(gateway_config, "w") as handle:
             json.dump(document, handle, indent=2)
 
-        with open(LITELLM_CONFIG) as handle:
-            litellm = handle.read()
-        # The baseline of the proof talks to the double as well: the proof
-        # measures the deployment, not the provider of the deployment.
-        litellm = re.sub(r"https://api\.commandcode\.ai/provider(/v1)?", upstream + r"\1", litellm)
-        litellm_config = os.path.join(self.work, "litellm-config.yaml")
-        with open(litellm_config, "w") as handle:
-            handle.write(litellm)
-
-        env_file = os.path.join(self.work, ".env")
-        with open(env_file, "w") as handle:
-            handle.write("LITELLM_MASTER_KEY=%s\n" % self.master_key)
-            handle.write("COMMAND_CODE_API_KEY=overlay-proof-key\n")
-            handle.write("MINIMAX_TOKEN_PLAN_KEY=overlay-proof-key\n")
-
-        # The committed Compose file names deploy/.env. The proof supplies an
-        # environment of its own so Compose can resolve the committed overlay
-        # without reading a deploy/.env from the machine.
-        with open(self.config_override, "w") as handle:
-            handle.write("""services:
-  litellm:
-    env_file: !override
-      - %s
-""" % env_file)
-
-        plugin = os.path.join(DEPLOY, "litellm-alias-slice", "plugin")
         with open(self.override, "w") as handle:
-            handle.write("""# The override of the proof of the overlay (issue #198).
+            handle.write("""# The override of the proof of the deployment (issue #198).
 #
 # It changes the addresses and the files of the run and nothing else: the
-# overlay of the deployment is the overlay of the repository, and the
-# services of the run are the services of the deployment.
+# deployment of the repository is the deployment of the run, and the services
+# of the run are the services of the deployment.
 services:
   bifrost:
     image: %s
@@ -649,16 +579,6 @@ services:
       # so the run of the proof gives both of them the key of the proof.
       QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: "overlay-proof-key"
       QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: "overlay-proof-key"
-  litellm:
-    ports: !override
-      - "127.0.0.1::%d"
-    env_file: !override
-      - %s
-    volumes:
-      - %s:/app/config.yaml:ro
-      - %s:/app/custom_callbacks.py:ro
-      - %s:/app/alias_slice_plugin.py:ro
-      - %s:/app/alias_slice_policy.py:ro
   upstream:
     image: %s
     command: ["python3", "/app/stub.py"]
@@ -672,11 +592,6 @@ services:
       STUB_HOST: "0.0.0.0"
 """ % (self.image, GATEWAY_SERVICE_PORT, gateway_config,
        CONTROLLER_SERVICE_PORT, CONTROLLER_CONFIG,
-       LITELLM_SERVICE_PORT, env_file,
-       litellm_config,
-       os.path.join(DEPLOY, "custom_callbacks.py"),
-       os.path.join(plugin, "alias_slice_plugin.py"),
-       os.path.join(plugin, "alias_slice_policy.py"),
        STUB_IMAGE,
        STUB_SERVICE_PORT,
        STUB, STUB_SERVICE_PORT))
@@ -953,16 +868,12 @@ services:
             return False
 
         controller = self.service_url("quota-controller")
-        litellm = self.service_url("litellm")
 
         self.check("overlay: the controller becomes healthy",
                    await wait_for_url(self.http, controller + "/health"), controller + "/health")
         self.check("overlay: the gateway becomes healthy",
                    await wait_for_url(self.http, self.gateway_url() + "/health"),
                    self.gateway_url() + "/health")
-        self.check("overlay: the baseline becomes healthy",
-                   await wait_for_url(self.http, litellm + "/health/liveliness"),
-                   litellm + "/health/liveliness")
         health = await self.wait_for_health("bifrost")
         self.check("overlay: the health check of the gateway is healthy",
                    health == "healthy", health)
@@ -1130,8 +1041,8 @@ services:
                         expected_event.get("request_id"), str(expected_event.get("attempt")),
                         expected_event.get("attempt_id"), expected_event.get("outcome"))
 
-                    # The rollback: the gateway goes away. The Controller comes back
-                    # and stays healthy, and the baseline answers again.
+                    # The rollback: the gateway goes away. The Controller comes
+                    # back and stays healthy.
                     previous_spool_update = (await self.spool_state()).get("updated_at_unix")
                     if not isinstance(previous_spool_update, int):
                         self.check("rollback: the spool status before the stop has a timestamp", False,
@@ -1150,31 +1061,10 @@ services:
                     self.check("rollback: Docker republished the controller on loopback",
                                self.running_on_loopback(["quota-controller"]), "%s" % self.bindings)
                     await self.check_runtime_ports("rollback controller",
-                                                   ["quota-controller", "litellm", "upstream"])
+                                                   ["quota-controller", "upstream"])
                     self.check("rollback: the controller answers after the stop",
                                await wait_for_url(self.http, self.service_url("quota-controller", "/health")),
                                "the health of the controller")
-                    try:
-                        response = await self.http.get(self.service_url("litellm", "/health/liveliness"),
-                                                       timeout=30)
-                        status = response.status_code
-                    except httpx.HTTPError:
-                        status = 0
-                    self.check("rollback: the baseline answers after the stop", status == 200,
-                               "status %d" % status)
-
-                    baseline_decision = await self.ask_decision("overlay-rollback")
-                    response = await self.http.post(
-                        self.service_url("litellm", "/v1/chat/completions"),
-                        json={"model": ALIAS,
-                              "messages": [{"role": "user", "content": "ping"}],
-                              "metadata": {"decision_id": baseline_decision,
-                                           "session_id": "overlay-rollback"}},
-                        headers={"authorization": "Bearer " + self.master_key}, timeout=60)
-                    baseline = classify_baseline(response.status_code, response.content)
-                    self.check("rollback: the baseline answers the request of the alias",
-                               baseline in ("served", "refused_by_the_routing_contract"),
-                               "%s (status %d)" % (baseline, response.status_code))
 
                     survived, after_stop = await wait_for(
                         lambda: self.volume_events_matching(expected), timeout=30)
@@ -1194,7 +1084,7 @@ services:
                     await self.compose_run("up", "-d", "bifrost", timeout=180)
                     await self.read_ports()
                     self.check("rollback: Docker republished the gateway on loopback",
-                               self.running_on_loopback(["bifrost", "quota-controller", "litellm"]),
+                               self.running_on_loopback(["bifrost", "quota-controller"]),
                                "%s" % self.bindings)
                     await self.check_runtime_ports("rollback gateway")
                     self.check("rollback: the gateway starts again",

@@ -32,8 +32,8 @@ implemented in the selector but no observation store feeds them yet.
 ## Example
 
 ```yaml
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
     free-coding:

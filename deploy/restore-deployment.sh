@@ -61,9 +61,6 @@ dir=$(dirname "$file")
 base=$(basename "$file")
 
 DC="docker compose -f compose.yaml"
-if [ -f compose.bifrost.override.yaml ]; then
-	DC="$DC -f compose.bifrost.override.yaml"
-fi
 # A rehearsal runs the procedure against a deployment of its own: it names the
 # compose files of that deployment and its own project, so the deployment of
 # the operator is never read and never written.

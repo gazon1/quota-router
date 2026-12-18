@@ -104,10 +104,10 @@ repository, with or without the opt-in:
   (`UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`), because no documented, permitted
   quota API was established;
 - the free-tier models additionally carry a provider-side daily request cap
-  (see [litellm-provider-compatibility.md](./litellm-provider-compatibility.md)),
+  (see [provider-compatibility.md](./provider-compatibility.md)),
   which is a provider limit, not a subscription quota reading;
 - opting `commandcode` in makes `free-coding` eligible **at the quota stage**.
-  The alias is then served by LiteLLM directly until the controller can route
+  The alias is then served by the gateway directly until the controller can route
   it, and it is selected by the controller only if every other hard constraint
   passes too.
 
@@ -124,7 +124,7 @@ separate observation, and it is no longer empty for Command Code:
 The probe is `GET https://api.commandcode.ai/provider/v1/models` with the
 Provider API key: the catalogue endpoint, with no inference, no model call and
 no balance read
-([docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md#command-code-health-probe)).
+([docs/provider-compatibility.md](./provider-compatibility.md#command-code-health-probe)).
 It is **opt-in by configuration**. Without
 `QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` nothing is probed, the health
 stays `UNKNOWN` (`NOT_PROBED`) and the candidate is eliminated as before:

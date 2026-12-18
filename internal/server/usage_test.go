@@ -92,7 +92,7 @@ func TestUsageAcceptsProviderReportedAttempt(t *testing.T) {
 		"input_tokens": 120,
 		"output_tokens": 0,
 		"provenance": "reported",
-		"source": "litellm.callback",
+		"source": "bifrost.quota_decision",
 		"outcome": "PARTIAL_STREAM",
 		"decision_id": "dec-9"
 	}`)
@@ -242,7 +242,7 @@ func TestUsageAcceptsCanonicalEventFields(t *testing.T) {
 		"input_provenance": "provider_reported",
 		"output_tokens": 34,
 		"output_provenance": "proxy_reported",
-		"source": "litellm.callback",
+		"source": "bifrost.quota_decision",
 		"outcome": "PARTIAL_STREAM",
 		"error_class": "network",
 		"stream_state": "interrupted",
@@ -463,7 +463,7 @@ func TestUsageHistoryFilters(t *testing.T) {
 		{RequestID: "r-1", Attempt: 1, Provider: "minimax", Model: "mm-fast", TaskClass: "coding",
 			Source: "agent", Outcome: store.OutcomeSuccess, DecisionID: "dec-1", ObservedAt: base},
 		{RequestID: "r-2", Attempt: 1, Provider: "commandcode", Model: "cc-fast", TaskClass: "routine",
-			Source: "litellm.callback", Outcome: store.OutcomePartialStream, ErrorClass: store.ErrorNetwork,
+			Source: "bifrost.quota_decision", Outcome: store.OutcomePartialStream, ErrorClass: store.ErrorNetwork,
 			DecisionID: "dec-2", ObservedAt: base.Add(time.Minute)},
 		{RequestID: "r-3", Attempt: 1, Provider: "minimax", Model: "mm-slow", TaskClass: "coding",
 			Source: "agent", Outcome: store.OutcomeUnknown, ObservedAt: base.Add(2 * time.Minute)},
@@ -625,7 +625,7 @@ func TestUsageHistoryReadErrors(t *testing.T) {
 func TestUsageHistoryResponseHidesInternalIDAndMissingValues(t *testing.T) {
 	srv, st := newUsageHistoryServer(t)
 	require.NoError(t, st.SaveUsageRecord(context.Background(), store.UsageRecord{
-		RequestID: "req-null", Attempt: 1, Provider: "minimax", Source: "litellm.callback",
+		RequestID: "req-null", Attempt: 1, Provider: "minimax", Source: "bifrost.quota_decision",
 		Outcome: store.OutcomeUnknown, ObservedAt: time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC),
 	}), "SaveUsageRecord")
 
@@ -730,10 +730,10 @@ func TestUsageHistoryPreservesProvenanceForBothSources(t *testing.T) {
 			name:      "callback",
 			requestID: "callback-prov",
 			body: `{"request_id":"callback-prov","attempt":1,"provider":"minimax",` +
-				`"source":"litellm.callback","outcome":"PARTIAL_STREAM",` +
+				`"source":"bifrost.quota_decision","outcome":"PARTIAL_STREAM",` +
 				`"stream_state":"interrupted","ttft_ms":250,"latency_ms":1900,"input_tokens":11,` +
 				`"input_provenance":"proxy_reported","output_tokens":12,"output_provenance":"provider_reported"}`,
-			source: "litellm.callback", outcome: "PARTIAL_STREAM", streamState: "interrupted",
+			source: "bifrost.quota_decision", outcome: "PARTIAL_STREAM", streamState: "interrupted",
 			inputProv: "proxy_reported", outputProv: "provider_reported",
 			inputTokens: 11, outputTokens: 12, ttftMS: 250, latencyMS: 1900,
 		},

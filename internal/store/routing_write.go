@@ -13,21 +13,15 @@ import (
 )
 
 // RouteOutcome is everything one routing request commits: the decision audit
-// record, the session pin, the optional performance hysteresis and the alias
-// handoff document.
+// record, the session pin and the optional performance hysteresis.
 type RouteOutcome struct {
 	Decision    RoutingDecisionRecord
 	Affinity    *SessionAffinity
 	Performance *PerformanceSessionState
-	// AliasState is the canonical JSON of the alias DecisionDoc, or empty when
-	// no publisher is attached.
-	AliasState     string
-	AliasUpdatedAt time.Time
 }
 
 // CommitRouteOutcome writes the whole routing outcome in one transaction: the
-// decision, the pin, the hysteresis and the alias state are committed together
-// or not at all. A caller that reports success can then rely on every part
+// decision, the pin and the hysteresis are committed together or not at all. A caller that reports success can then rely on every part
 // being durable, and a failure leaves no half-applied routing state.
 func (s *Store) CommitRouteOutcome(ctx context.Context, o RouteOutcome) error {
 	if err := o.Decision.Validate(); err != nil {
@@ -56,16 +50,6 @@ func (s *Store) CommitRouteOutcome(ctx context.Context, o RouteOutcome) error {
 		if o.Performance != nil {
 			if err := upsertPerformanceSession(ctx, q, *o.Performance); err != nil {
 				return err
-			}
-		}
-		if o.AliasState != "" {
-			err := q.UpsertControllerState(ctx, sqlc.UpsertControllerStateParams{
-				Key:       "alias_state",
-				Value:     o.AliasState,
-				UpdatedAt: ts(o.AliasUpdatedAt),
-			})
-			if err != nil {
-				return classify(err)
 			}
 		}
 		return nil

@@ -196,7 +196,7 @@ func startController(t *testing.T, ctx context.Context) *controller {
 
 	cfg := config.Default()
 	on := true
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		managedAlias: {
 			Model:        "commandcode/glyph:free",
 			Deployment:   deployment,

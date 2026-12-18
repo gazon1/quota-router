@@ -13,12 +13,12 @@ func TestCatalogueKeepsModelsForDisabledProvider(t *testing.T) {
 		"p": {Enabled: &disabled},
 		"q": {},
 	}
-	cfg.LiteLLM.ModelAliases = map[string]Model{
+	cfg.Catalogue.Aliases = map[string]Model{
 		"off": {Model: "p/off"},
 		"on":  {Model: "q/on"},
 	}
 
-	cat := cfg.Catalogue()
+	cat := cfg.RuntimeCatalogue()
 	assert.Contains(t, cat.ModelAliases, "on")
 	assert.Contains(t, cat.ModelAliases, "off")
 	assert.False(t, cat.ProviderEnabled("p"))

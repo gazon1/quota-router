@@ -1,8 +1,12 @@
 name: quota-router
 
-# Home-host deployment: two independent containers, no dependency edge between
-# them. LiteLLM serves LLM traffic on its own; the Controller is a sidecar that
-# can be stopped, restarted or upgraded without interrupting the proxy.
+# Home-host deployment: the Controller and the Bifrost gateway. Two
+# containers, one network, and no proxy in between: the Controller owns the
+# routing decisions and the gateway enforces them before every dispatch.
+#
+# The gateway asks the Controller for a decision before it dispatches, so it
+# starts after the Controller is healthy. Both are published on the loopback
+# of the host only.
 services:
   quota-controller:
     build:
@@ -13,7 +17,7 @@ services:
     read_only: true
     # Measurement target from issue #6: measured VmHWM 14 MiB at 5.5k req/s of
     # /health. With SQLite (issue #12) idle VmHWM is 10.2 MiB, so 128 MiB keeps
-    # ~12x headroom; that was measured without quota polling enabled — re-measure
+    # ~12x headroom; that was measured without quota polling enabled - re-measure
     # with polling on before relying on the number.
     mem_limit: 128m
     cpus: 0.5
@@ -42,11 +46,17 @@ services:
     # read_only stays true because the volume is mounted read-write on its own.
     volumes:
       - controller-db:/var/lib/quota-router
+      # The canonical catalogue of the deployment. It is mounted read-only:
+      # the Controller reads it and never edits it.
+      - ./bifrost-config.source.yaml:/etc/quota-router/config.yaml:ro
       # Optional shared token file, mounted only when ALIAS_TOKEN_SECRET is set
       # (see the top of this file). Both services read the same file.
       - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
     environment:
       QUOTA_ROUTER_SQLITE__PATH: /var/lib/quota-router/quota-router.db
+      # The canonical configuration of the deployment: the same file the
+      # gateway configuration is projected from (deploy/bifrost-config.json).
+      QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml
       # File mode only: the plain token above wins when it is set, so this reads
       # the mounted secret only when QUOTA_ROUTER_AUTH__TOKEN is empty. Without
       # ALIAS_TOKEN_SECRET the mount is /dev/null and the file is empty.
@@ -61,83 +71,97 @@ services:
       # docs/routing-modes.md.
       QUOTA_ROUTER_ROUTING__MODE: manual
       # The bearer token of the API, and with it of the usage reports. The
-      # proxy reports its attempts under the same token (issue #69), so both
-      # services read it from the same .env file.
+      # gateway asks the Controller for a decision and reports the usage of
+      # every attempt with the same token.
       QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      # The credentials of the providers. The operator fills one canonical
+      # name per provider in .env (MINIMAX_API_KEY, COMMANDCODE_API_KEY) and
+      # Compose maps it to the name each container reads: the Controller
+      # polls the quota of the provider with it, the gateway dispatches to
+      # the account of the provider with it.
+      QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY: ${MINIMAX_API_KEY:-}
+      QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY: ${COMMANDCODE_API_KEY:-}
       # The Prometheus endpoint binds the container's loopback by default. Uncomment
       # to let a scraper on the internal network reach it; keep the port off the
       # host (docs/metrics.md).
       # QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR: 0.0.0.0:9100
     networks: [internal]
 
-  litellm:
-    # Pinned by tag and digest. v1.110.0 is a Python 3.13 proxy that ships a
-    # compiled Rust core; per its route table, chat_completions is PYTHON_ONLY,
-    # so this deployment's request path is Python. Never use latest/stable.
-    # See docs/deployment.md for the measured route matrix.
-    image: ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3
+  bifrost:
+    # Pinned by tag and digest. The tag names the release and the digest
+    # names the bytes: a deployment runs the artifact the digest names, even
+    # when the tag moves. The digest is the one the publication workflow
+    # recorded in deploy/bifrost-image.env.
+    image: ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af
     restart: unless-stopped
-    command: ["--config", "/app/config.yaml"]
-    env_file: [.env]
-    # Measured VmHWM 666 MiB idle with one model configured; 1 GiB gives room
-    # for request load. Tune from `docker stats`, not from this comment.
+    read_only: true
+    # The root filesystem of the gateway is read-only, but its SQLite store
+    # needs a temporary file for a schema change. Without a writable /tmp the
+    # gateway cannot even start: the migration of the config store fails with
+    # a read-only file system. The temporary files live in memory and are
+    # bounded, so they never reach the disk of the host.
+    tmpfs:
+      - /tmp:size=64m
     mem_limit: 1g
     cpus: 2
+    # The gateway asks the Controller for a decision before every dispatch,
+    # so it must not serve a request before the Controller answers.
+    depends_on:
+      quota-controller:
+        condition: service_healthy
     volumes:
-      - ./litellm-config.yaml:/app/config.yaml:ro
-      # The usage callback shim (issue #69). The proxy loads it as a custom
-      # callback from the file next to its config, so it is mounted under the
-      # name the config names it by.
-      - ./custom_callbacks.py:/app/custom_callbacks.py:ro
-      # Alias-slice plugin (issue #146, path A): enforces controller-published
-      # DecisionDoc. Fails closed when ALIAS_GO_URL is unset/unreachable.
-      - ./litellm-alias-slice/plugin/alias_slice_plugin.py:/app/alias_slice_plugin.py:ro
-      - ./litellm-alias-slice/plugin/alias_slice_policy.py:/app/alias_slice_policy.py:ro
-      # The controller's token file, when a mounted secret is used.
-      - ${ALIAS_TOKEN_SECRET:-/dev/null}:/run/secrets/quota-router-token:ro
+      # The durable spool of the usage events lives on a volume, so the
+      # events of an attempt that the Controller did not accept survive a
+      # restart of the gateway.
+      - bifrost-data:/app/data
+      # The gateway reads its configuration from the app dir. The file is
+      # mounted read-only: the gateway does not edit it.
+      - ./bifrost-config.json:/app/data/config.json:ro
     environment:
-      # The controller's bearer token, so the shim's reports are accepted.
-      QUOTA_ROUTER_AUTH__TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
-      # Where the shim posts its reports. The default is the controller
-      # service of this deployment.
-      QUOTA_ROUTER_USAGE_URL: http://quota-controller:8080/v1/usage
-      # The credential a client has to present for the proxy to stay silent
-      # for an attempt it reports itself. Empty means the proxy trusts
-      # nobody, so every request it serves is accounted by the proxy-origin
-      # channel. A deployment that runs the agent has to set the same value
-      # in the agent's configuration, or the agent's attempt is on record
-      # twice (docs/request-usage.md).
-      QUOTA_ROUTER_SELF_REPORTED_SECRET: ${QUOTA_ROUTER_SELF_REPORTED_SECRET:-}
-      # Go decision publisher endpoint (HTTP, controller path A, issue #146).
-      # The plugin fetches GET /v1/alias/decisions/<decision_id> once per proxy
-      # request, using the decision_id and session_id in request metadata. It
-      # never falls back to a global latest state; unavailable or stale state
-      # fails closed.
-      ALIAS_GO_URL: ${ALIAS_GO_URL:-http://quota-controller:8080}
-      # The controller's bearer token, so the plugin can read the decision.
-      # The endpoint refuses requests when no token is configured, so this
-      # integration needs a token shared by both services. A deployment that
-      # loads the token from a file sets ALIAS_GO_TOKEN_FILE to the same file.
-      ALIAS_GO_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
-      # The same mounted file the controller reads, so both use one source.
-      ALIAS_GO_TOKEN_FILE: /run/secrets/quota-router-token
-      # Per-request controller timeout. Bounded, with no automatic retries:
-      # a controller that does not answer makes the request fail closed.
-      ALIAS_GO_TIMEOUT_SECONDS: ${ALIAS_GO_TIMEOUT_SECONDS:-5}
-
-      ALIAS_AUDIT_FILE: /tmp/alias-slice-audit.jsonl
-      ALIAS_READS_FILE: /tmp/alias-slice-reads.jsonl
-      ALIAS_CURRENT_FILE: /tmp/alias-slice-current.json
+      # The token of the Controller: the gateway asks it for a decision and
+      # reports the usage of every attempt.
+      QUOTA_ROUTER_TOKEN: ${QUOTA_ROUTER_AUTH__TOKEN:-}
+      # The key of the account of the provider instance. One instance is one
+      # account and one key. The canonical name of the account A is the name
+      # of the provider (MINIMAX_API_KEY); the account B has its own name.
+      COMMANDCODE_API_KEY_A: ${COMMANDCODE_API_KEY:-}
+      COMMANDCODE_API_KEY_B: ${COMMANDCODE_API_KEY_B:-}
+      MINIMAX_API_KEY_A: ${MINIMAX_API_KEY:-}
+      MINIMAX_API_KEY_B: ${MINIMAX_API_KEY_B:-}
+      # The virtual key the inference endpoint is authenticated with.
+      BIFROST_VIRTUAL_KEY: ${BIFROST_VIRTUAL_KEY:-}
     ports:
-      # Localhost only by default. Use "4000:4000" to serve the LAN.
-      - "127.0.0.1:4000:4000"
+      # The client of the gateway runs on the host, so the gateway is published
+      # on the loopback only. The inference endpoint is authenticated as well, so
+      # a process on the host still needs the virtual key.
+      - "127.0.0.1:8081:8080"
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
+      # The gateway answers its health check, and the state of the spool of
+      # the usage events is healthy: no backlog, no dead letter, no
+      # quarantined file and no error of the file system of the spool. The
+      # aggregated state is one field, so the check cannot miss a dead
+      # letter or a failed removal that a single counter would hide.
+      #
+      # The state file must also be fresh, and the marker of a failed write
+      # of the state must be absent: a state file that could not be
+      # refreshed is the state of an earlier moment, and reading it as the
+      # state of the spool would call a gateway that lost its accounting
+      # healthy.
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- http://127.0.0.1:8080/health >/dev/null &&
+          test -f /app/data/usage-outbox/status.json &&
+          test ! -e /app/data/usage-outbox/status.json.failed &&
+          grep -q '"healthy":true' /app/data/usage-outbox/status.json &&
+          find /app/data/usage-outbox -maxdepth 1 -name status.json -mmin -2 | grep -q status.json
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
-      # Cold start to /health/readiness 200 measured at 18s on this host.
-      start_period: 40s
+      start_period: 20s
+    # A stream in flight is drained before the container is stopped, so a
+    # deployment does not truncate the answer of a running request.
+    stop_grace_period: 60s
     networks: [internal]
 
 networks:
@@ -147,3 +171,6 @@ volumes:
   # Backup/restore for this volume is in docs/storage.md. Removing it discards
   # the persisted quota state; the controller re-learns it by polling.
   controller-db:
+  # The durable spool of the usage events of the gateway. It is backed up
+  # with the database of the controller (deploy/backup-deployment.sh).
+  bifrost-data:

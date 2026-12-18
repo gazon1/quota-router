@@ -219,7 +219,7 @@ func (f *fakeDecisions) LatestRoutingDecisions(_ context.Context, limit int) ([]
 func testConfig() config.Config {
 	cfg := config.Default()
 	on := true
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
 		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
 	}
@@ -263,7 +263,7 @@ func newTestService() (*RouteService, *fakeState, *fakeAffinity, *fakeDecisions)
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 	return svc, state, aff, dec
 }
 
@@ -329,7 +329,7 @@ func TestRoutePersistsDecisionBeforeAffinity(t *testing.T) {
 		},
 	}
 	order := &orderStore{fakeAffinity: &fakeAffinity{m: map[string]store.SessionAffinity{}}, fakeDecisions: &fakeDecisions{}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, order, order)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, order, order)
 
 	_, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -399,7 +399,7 @@ func TestRouteSameSessionSerialized(t *testing.T) {
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	done1 := make(chan error, 1)
 	go func() { _, err := svc.Route(context.Background(), routeReq("s1")); done1 <- err }()
@@ -484,7 +484,7 @@ func TestRouteDifferentSessionsConcurrent(t *testing.T) {
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	done1 := make(chan error, 1)
 	go func() { _, err := svc.Route(context.Background(), routeReq("s1")); done1 <- err }()
@@ -583,25 +583,25 @@ func TestRouteMissingDependenciesReturnErrors(t *testing.T) {
 	}{
 		{
 			name: "route missing state",
-			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, nil, aff, dec),
+			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, nil, aff, dec),
 			call: func(s *RouteService) error { _, err := s.Route(context.Background(), routeReq("s1")); return err },
 			want: "routing state unavailable",
 		},
 		{
 			name: "route missing affinity",
-			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, nil, dec),
+			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, nil, dec),
 			call: func(s *RouteService) error { _, err := s.Route(context.Background(), routeReq("s1")); return err },
 			want: "routing state unavailable",
 		},
 		{
 			name: "route missing decisions",
-			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, nil),
+			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, nil),
 			call: func(s *RouteService) error { _, err := s.Route(context.Background(), routeReq("s1")); return err },
 			want: "routing decision audit persistence failed",
 		},
 		{
 			name: "release missing affinity",
-			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, nil, dec),
+			svc:  NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, nil, dec),
 			call: func(s *RouteService) error { _, _, err := s.Release(context.Background(), "s1"); return err },
 			want: "session affinity store unavailable",
 		},
@@ -629,19 +629,19 @@ func TestRouteDependencyFailuresReturnErrors(t *testing.T) {
 
 	t.Run("affinity read failure", func(t *testing.T) {
 		aff := &fakeAffinity{m: map[string]store.SessionAffinity{}, readErr: errors.New("boom")}
-		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, baseState(), aff, &fakeDecisions{})
+		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, baseState(), aff, &fakeDecisions{})
 		_, err := svc.Route(context.Background(), routeReq("s1"))
 		require.Error(t, err)
 		assert.Equal(t, "routing state unavailable", err.Error())
 	})
 	t.Run("affinity delete failure", func(t *testing.T) {
 		aff := &fakeAffinity{m: map[string]store.SessionAffinity{"s1": {SessionID: "s1", Alias: "cc-coding", CreatedAt: time.Now(), UpdatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}}, delErr: errors.New("boom")}
-		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, baseState(), aff, &fakeDecisions{})
+		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, baseState(), aff, &fakeDecisions{})
 		_, _, err := svc.Release(context.Background(), "s1")
 		require.Error(t, err)
 	})
 	t.Run("decision persistence failure", func(t *testing.T) {
-		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, baseState(), &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{err: errors.New("boom")})
+		svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, baseState(), &fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{err: errors.New("boom")})
 		_, err := svc.Route(context.Background(), routeReq("s1"))
 		require.Error(t, err)
 		assert.Equal(t, "routing decision audit persistence failed", err.Error())
@@ -722,7 +722,7 @@ func TestRouteWithoutEligibleCandidateRecordsNoSelection(t *testing.T) {
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	got, err := svc.Route(context.Background(), routeReq("s1"))
 	require.NoError(t, err)
@@ -765,7 +765,7 @@ func TestRoutePersistsCandidateSetInPayload(t *testing.T) {
 func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	cfg := testConfig()
 	on := true
-	cfg.LiteLLM.ModelAliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on}
+	cfg.Catalogue.Aliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on}
 	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
 
 	// The override target is out of quota, so the override cannot be applied
@@ -780,7 +780,7 @@ func TestRoutePersistsSelectedReasonOfTheChosenRoute(t *testing.T) {
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	req := routeReq("s1")
 	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}
@@ -834,7 +834,7 @@ func overrideCodesOf(t *testing.T, payload string) overrideCodes {
 func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 	cfg := testConfig()
 	on := true
-	cfg.LiteLLM.ModelAliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on}
+	cfg.Catalogue.Aliases["mm-general"] = config.Model{Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on}
 	cfg.Routing.Providers["minimax"].Models["mm-general"] = 1
 
 	// Both routes are viable here, so the refusal cannot be a hard
@@ -853,7 +853,7 @@ func TestRoutePersistsSelectedReasonOfTheAffinityRoute(t *testing.T) {
 		"s1": {SessionID: "s1", Alias: "cc-coding", CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Hour)},
 	}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 
 	req := routeReq("s1")
 	req.Override = &routing.ManualOverride{ModelAlias: "mm-general"}

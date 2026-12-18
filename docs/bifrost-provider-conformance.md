@@ -181,9 +181,9 @@ proves that the gateway executes the decision of the Controller, calls the
 provider the decision names, with the model and the credential of the
 catalogue, and accounts the attempt once.
 
-The behaviour of the two providers themselves was measured on the LiteLLM
-baseline, and the evidence is in
-[docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md)
+The behaviour of the two providers themselves was measured directly, and the
+evidence is in
+[docs/provider-compatibility.md](./provider-compatibility.md)
 and [docs/minimax-api-verification.md](./minimax-api-verification.md):
 
 | Provider | The live evidence | The status of the live Bifrost run |

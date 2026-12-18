@@ -25,7 +25,6 @@ import (
 	"github.com/gazon1/quota-router/internal/settings"
 	"github.com/gazon1/quota-router/internal/store"
 
-	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/budget"
 )
 
@@ -111,8 +110,6 @@ type Server struct {
 	// token is the bearer token the API routes require. Empty disables them:
 	// the health route stays open, every other route refuses.
 	token string
-	// aliasPublisher is the in-memory publisher for /v1/alias/state (opt-in).
-	aliasPublisher *aliasstate.Publisher
 	// discovery reports the state of the model discovery. It is nil when the
 	// deployment configures no provider with a listing.
 	discovery DiscoveryReader
@@ -130,20 +127,19 @@ type MetricsObserver interface {
 // the usage route registered but refusing every report. Nil Store/Decisions
 // leave the routing, status and session release routes registered but
 // returning 503: affinity is routing state, so the store that holds it also
-// ends route use. A nil Metrics leaves the observer unset. AliasPublisher is optional.
+// ends route use. A nil Metrics leaves the observer unset.
 type Options struct {
-	Usage          UsageSink
-	UsageReader    UsageReader
-	AuthToken      string
-	Admin          *admin.Service
-	AdminToken     string
-	Config         config.Config
-	AdminPath      string
-	Store          StateStore
-	Decisions      DecisionStore
-	Metrics        MetricsObserver
-	AliasPublisher *aliasstate.Publisher
-	BudgetService  *budget.Service
+	Usage         UsageSink
+	UsageReader   UsageReader
+	AuthToken     string
+	Admin         *admin.Service
+	AdminToken    string
+	Config        config.Config
+	AdminPath     string
+	Store         StateStore
+	Decisions     DecisionStore
+	Metrics       MetricsObserver
+	BudgetService *budget.Service
 	// Discovery reports the state of the model discovery. It is optional:
 	// without it the discovery route reports an empty snapshot.
 	Discovery DiscoveryReader
@@ -155,7 +151,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		log = slog.Default()
 	}
 	cfg := opts.Config
-	if opts.Config.Polling.Interval == 0 && len(opts.Config.LiteLLM.ModelAliases) == 0 && len(opts.Config.Routing.Providers) == 0 {
+	if opts.Config.Polling.Interval == 0 && len(opts.Config.Catalogue.Aliases) == 0 && len(opts.Config.Routing.Providers) == 0 {
 		cfg = config.Default()
 	}
 	// Build the management service before the selector and route service: the
@@ -179,7 +175,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		log:         log,
 		mux:         http.NewServeMux(),
 		cfg:         cfg,
-		selector:    routing.Selector{Catalogue: cfg.Catalogue()},
+		selector:    routing.Selector{Catalogue: cfg.RuntimeCatalogue()},
 		usage:       opts.Usage,
 		usageReader: opts.UsageReader,
 		token:       opts.AuthToken,
@@ -222,17 +218,12 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.metrics = opts.Metrics
 		s.routes.SetObserver(s.metrics)
 	}
-	if opts.AliasPublisher != nil {
-		s.aliasPublisher = opts.AliasPublisher
-		s.routes.SetAliasPublisher(opts.AliasPublisher)
-	}
 	s.budgetService = opts.BudgetService
 	s.discovery = opts.Discovery
 	if ss, ok := opts.Store.(ShadowStore); ok {
 		s.shadowReport = application.NewShadowReportService(cfg, ss, ss).WithWriterStats(s.routes)
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
-	s.mux.HandleFunc("GET /v1/alias/state", s.handleAliasState)
 	s.mux.HandleFunc("GET /v1/alias/decisions/{id}", s.handleAliasDecision)
 	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/consume", s.handleAliasDecisionConsume)
 	s.mux.HandleFunc("POST /v1/alias/decisions/{id}/admit", s.handleAliasDecisionAdmit)
@@ -253,7 +244,6 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.mux.HandleFunc("GET /v1/admin/config", s.handleAdminConfig)
 		s.mux.HandleFunc("POST /v1/admin/config/rollback", s.handleAdminConfigRollback)
 		s.mux.HandleFunc("GET /v1/admin/config/schema", s.handleAdminConfigSchema)
-		s.mux.HandleFunc("GET /v1/admin/integrations/litellm", s.handleAdminLiteLLMIntegration)
 		s.mux.HandleFunc("POST /v1/admin/config/validate", s.handleAdminConfigValidate)
 		s.mux.HandleFunc("POST /v1/admin/config/preview", s.handleAdminConfigPreview)
 		s.mux.HandleFunc("POST /v1/admin/config/apply", s.handleAdminConfigApply)
@@ -823,34 +813,9 @@ func shadowReportBound(value string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-// handleAliasState returns the latest published alias decision doc (HTTP handoff for LiteLLM plugin).
-// This is opt-in: when no publisher is attached, returns 503.
-//
-// It requires the bearer token like every API route except /health. The
-// endpoint carries the chosen deployment, session and decision ids and reason
-// codes, and the server listens on all interfaces by default, so "no token
-// configured" is not the same as "trusted network". A token-less deployment
-// keeps the endpoint refused, exactly as it refuses the other API routes.
-func (s *Server) handleAliasState(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
-		return
-	}
-	if s.aliasPublisher == nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "alias state publisher unavailable", true)
-		return
-	}
-	doc := s.aliasPublisher.Get()
-	if doc == nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, errorCodeUnavailable, "no alias state published", true)
-		return
-	}
-	s.writeJSON(w, http.StatusOK, doc)
-}
-
 // handleAliasDecision returns the one decision named by the request and only
-// when it belongs to the session named in the query. The plugin uses this
-// endpoint on the request path; /v1/alias/state remains diagnostic only.
+// when it belongs to the session named in the query. The gateway reads this
+// endpoint on the request path, before it dispatches.
 func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
 		s.writeError(w, r, http.StatusUnauthorized, errorCodeUnauthorized, "invalid or missing bearer token", false)
@@ -897,8 +862,8 @@ func (s *Server) handleAliasDecision(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusInternalServerError, errorCodeInternal, "stored decision has no id", false)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, aliasstate.DecisionDoc{
-		DocumentVersion:  aliasstate.DecisionDocumentVersion,
+	s.writeJSON(w, http.StatusOK, DecisionDoc{
+		DocumentVersion:  DecisionDocumentVersion,
 		Version:          int(rec.ID),
 		ObservedAt:       rec.CreatedAt,
 		MaxAgeSeconds:    maxAge,

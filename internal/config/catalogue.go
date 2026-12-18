@@ -5,7 +5,7 @@ import (
 	"github.com/gazon1/quota-router/internal/settings"
 )
 
-// Catalogue returns the runtime catalogue view of this config: the configured
+// RuntimeCatalogue returns the runtime catalogue view of this config: the configured
 // entries and policy converted to the tag-free types routing consumes. It is
 // the single conversion point, so nothing downstream reads a koanf tag.
 //
@@ -14,8 +14,8 @@ import (
 // loader runs once at startup and the result is never mutated afterwards, so a
 // deep copy would buy nothing and cost allocations on every call. Treat both
 // Config and its Catalogue as read-only once Load returns.
-func (c Config) Catalogue() settings.Catalogue {
-	models := make(map[string]settings.Model, len(c.LiteLLM.ModelAliases))
+func (c Config) RuntimeCatalogue() settings.Catalogue {
+	models := make(map[string]settings.Model, len(c.Catalogue.Aliases))
 	providers := make(map[string]bool, len(c.Providers))
 	providerCapabilities := make(map[string]settings.ProviderCapabilities, len(c.Providers))
 	gateway := make(map[string]settings.GatewayCapabilities, len(c.Providers))
@@ -32,7 +32,7 @@ func (c Config) Catalogue() settings.Catalogue {
 			entitlements[id] = granted
 		}
 	}
-	for alias, m := range c.LiteLLM.ModelAliases {
+	for alias, m := range c.Catalogue.Aliases {
 		models[alias] = m.runtime()
 	}
 	return settings.Catalogue{

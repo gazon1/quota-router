@@ -2,21 +2,21 @@
 
 Issue: [gazon1/quota-router#15](https://github.com/gazon1/quota-router/issues/15)
 Code: [internal/config/config.go](../internal/config/config.go), [catalogue.go](../internal/config/catalogue.go), [verify.go](../internal/config/verify.go)
-Evidence: [compatibility matrix](./litellm-provider-compatibility.md), [API verification](./minimax-api-verification.md)
+Evidence: [compatibility matrix](./provider-compatibility.md), [API verification](./minimax-api-verification.md)
 
-The catalogue is `litellm.model_aliases`: a routing alias mapped to the entry
-LiteLLM serves under that name. It is the only place model ids come from — the
+The catalogue is `catalogue.aliases`: a routing alias mapped to the entry the
+gateway serves under that name. It is the only place model ids come from — the
 controller never calls a provider's `/models` to discover or invent one. This
 extends the configuration from #7 rather than adding a second source, so
 precedence, secret handling and validation errors are the ones already documented
 in [README.md](../README.md).
 
 ```yaml
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
-      deployment: openai/stealth/glyph-cluster:free
+      deployment: commandcode-account-a/stealth/glyph-cluster:free
       context_limit: 256000
       capabilities:
         streaming: supported
@@ -25,7 +25,7 @@ litellm:
       tasks: [coding]
     fast:
       model: minimax/MiniMax-M2.7
-      deployment: openai/MiniMax-M2.7
+      deployment: minimax-account-a/MiniMax-M2.7
       capabilities:
         streaming: supported
         tool_calling: supported
@@ -35,8 +35,8 @@ litellm:
 
 | Field | Meaning |
 |---|---|
-| `model` | LiteLLM's `model_name`, exactly `<provider>/<model>`. Provider = its prefix, alias = the map key, so neither is repeated. |
-| `deployment` | Required for every enabled alias. The selected deployment's `litellm_params.model`, i.e. the identity LiteLLM puts in `RoutingContext.candidate_models`. It may differ from `model` when LiteLLM serves the same deployment under a routing alias. |
+| `model` | The canonical model id, exactly `<provider>/<model>`. Provider = its prefix, alias = the map key, so neither is repeated. |
+| `deployment` | Required for every enabled alias. The gateway deployment identity, `<provider>-account-<account>/<model>`: the provider instance and the model the gateway dispatches to. It may differ from `model` when the gateway serves the same model under a routing alias. |
 | `enabled` | Default `true`. `false` keeps the entry configured but out of routing. |
 | `context_limit` | Verified input window in tokens. `0` = unverified; a request constraint never relies on it then. |
 | `capabilities.streaming`, `.tool_calling`, `.structured_output` | `supported`, `unsupported`, or absent = unverified. |
@@ -51,8 +51,8 @@ keeps them apart:
 | Namespace | Example | Field |
 |---|---|---|
 | Client alias | `fast` | the map key |
-| LiteLLM model name | `minimax/MiniMax-M2.7` | `model` |
-| LiteLLM deployment identity | `openai/MiniMax-M2.7` | `deployment` |
+| Canonical model id | `minimax/MiniMax-M2.7` | `model` |
+| Gateway deployment identity | `minimax-account-a/MiniMax-M2.7` | `deployment` |
 | Canonical provider id | `minimax` | the prefix of `model` |
 | Canonical upstream model id | `MiniMax-M2.7` | the rest of `model` |
 
@@ -64,30 +64,27 @@ same upstream model share one counter.
 The full identity rules, the disabled-state rules and the consumer projections
 are in [canonical-registry.md](./canonical-registry.md).
 
-## Migration note: explicit deployment identity
+## Explicit deployment identity
 
-The request-scoped alias-slice plugin compares `chosen_deployment` with
-LiteLLM's `candidate_models`, which are built from each deployment's
-`litellm_params.model`. An enabled catalogue alias now **must** set
-`deployment`; the controller rejects the configuration at startup if it is
-missing. A disabled alias may omit it because it cannot be selected.
-
-This is a deliberate breaking validation change, not a fallback:
+The gateway dispatches to a deployment identity, not to a model name, so an
+enabled catalogue alias **must** set `deployment`; the controller rejects the
+configuration at startup if it is missing. A disabled alias may omit it because
+it cannot be selected.
 
 ```yaml
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
-      deployment: openai/MiniMax-M2.7
+      deployment: minimax-account-a/MiniMax-M2.7
 ```
 
 Do not copy `model` into `deployment` automatically: the public model name,
-routing alias and LiteLLM deployment identity are distinct namespaces. The
-`deployment` value must match the corresponding `model_list[].litellm_params.model`
-in the LiteLLM configuration exactly. The shipped `fast` and
+the routing alias and the gateway deployment identity are distinct namespaces.
+The deployment identity names the account the request goes out with, because one
+provider instance is one account and one key. The shipped `fast` and
 `free-coding` pairs are checked by `internal/config/deployment_identity_test.go`
-against `deploy/litellm-config.yaml`.
+against `config.example.yaml`.
 
 Environments cannot hold a YAML sequence, so `...TASKS=coding,reasoning` is split
 on commas. The variable names are in [README.md](../README.md#environment-variables).
@@ -100,8 +97,8 @@ An alias may declare recurring local-time windows during which routing must not
 select it (issue #72). This is a hard constraint, not a preference:
 
 ```yaml
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     free-coding:
       model: commandcode/stealth/glyph-cluster:free
       unavailable:
@@ -154,7 +151,7 @@ inside a window the decision has no route, which `POST /v1/routing/select`
 reports as the existing `409`.
 
 Validation runs at startup and reports every broken window at once, naming the
-setting path (`litellm.model_aliases.<alias>.unavailable.windows[<n>].start`) and
+setting path (`catalogue.aliases.<alias>.unavailable.windows[<n>].start`) and
 never echoing the configured value.
 
 ## Unknown capabilities are conservative
@@ -218,38 +215,27 @@ The discovery never writes the entitlement and never infers it from a model
 listing: a listing says that a model was seen, not that the account may use
 it. See [model-discovery.md](./model-discovery.md).
 
-## Verification against LiteLLM
+## The gateway configuration is a projection of the catalogue
 
-Startup checks every configured id against the model list the proxy itself serves
-(`GET /v1/models`), because an alias LiteLLM does not know fails at request time
-otherwise. Set `litellm.api_key` (the proxy master key) to enable it; unset skips
-the check.
+The model ids of the deployment live in one place. The gateway configuration is
+generated from the catalogue by `cmd/bifrost-config`, not written beside it:
+the generator refuses to write a document that does not match the catalogue it
+read, and its check mode compares the committed file with the projection and
+fails when the two differ.
 
-The two failures are deliberately distinct, because they call for different
-actions:
+```
+go run ./cmd/bifrost-config --config deploy/bifrost-config.source.yaml --out deploy/bifrost-config.json --check
+```
 
-| Outcome | Meaning | Startup |
-|---|---|---|
-| every id served | catalogue matches the proxy | starts |
-| `ErrCatalogueUnavailable` | proxy down, refused, or answered with something that is not a model list | **warns and starts** |
-| any other error | proxy answered, and a configured id is not in its list | **exits 1** |
-
-A mismatch is a configuration fault and cannot work once traffic arrives, so it is
-fatal. An unreachable proxy is not: [compose](../deploy/compose.yaml) deliberately
-has no dependency edge between the two containers, so either may start first, and
-a controller that refuses to start because a sidecar is briefly down would add
-exactly the dependency that design avoids. The warning names the problem, and the
-next restart verifies again.
-
-The check sends the master key as `Authorization: Bearer`, reuses
-`polling.request_timeout` as its bound, caps the answer at 1 MiB and never echoes
-a response body — an error body can carry a credential.
+An alias the gateway does not know therefore cannot exist, and a deployment
+identity that does not match the catalogue is a startup error rather than a
+request-time surprise.
 
 ## What is claimed here, and why it is minimal
 
 Capabilities in [config.example.yaml](../config.example.yaml) are what
-[the compatibility matrix](./litellm-provider-compatibility.md) measured through
-the pinned proxy, not what a provider's documentation advertises:
+[the compatibility matrix](./provider-compatibility.md) measured through
+the pinned gateway, not what a provider's documentation advertises:
 
 - Command Code `stealth/glyph-cluster:free`: chat completions, SSE streaming and
   tool calls returned `200`; `structured_output` was never exercised, so it is
@@ -259,14 +245,15 @@ the pinned proxy, not what a provider's documentation advertises:
 - MiniMax `MiniMax-M2.7`: a streaming agent turn and a tool call (a file write)
   returned a finished answer, both driven by MiniMax Code as the client against
   the Token Plan key, so `streaming` and `tool_calling` are `supported` and
-  `structured_output` stays `unsupported` — it was never exercised. The proxy
-  reports no `max_input_tokens` for this id, so no `context_limit` is claimed
-  either; the documented 1M window belongs to M3.1-Flash/M3, not to this one.
+  `structured_output` stays `unsupported` — it was never exercised. The
+  gateway reports no `max_input_tokens` for this id, so no `context_limit`
+  is claimed either; the documented 1M window belongs to M3.1-Flash/M3, not to
+  this one.
 
 So the shipped example is honest rather than optimistic, and the conservative rule
 above means an unmeasured model is simply never selected for a job it cannot prove
 it does. The MiniMax measurements are in
-[docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
+[docs/provider-compatibility.md](./provider-compatibility.md).
 
 ## Limitations
 
@@ -276,13 +263,10 @@ it does. The MiniMax measurements are in
   keeps the ids the catalogue names, and the catalogue is then the source of truth
   (#228). A discovered id is not routable until an operator puts it in the
   catalogue: the discovery reports, the operator decides.
-- **Verification is opt-in.** With `litellm.api_key` unset an unknown alias is
-  caught at request time, not at startup.
-- **Not wired in the compose stack yet.** The controller container reaches the
-  proxy at `http://litellm:4000`, while the default `litellm.base_url` is
-  loopback. Until #38 connects the two, the shipped deployment runs with the check
-  skipped (no `litellm.api_key`) rather than reporting a permanent false
-  "unavailable".
+- **The catalogue is not checked against a live provider.** The gateway
+  configuration is generated from it and the deployment identities are validated
+  at startup, but nobody asks the gateway which models it serves, so a model the
+  account no longer offers is caught at request time.
 - **No period re-check.** Verification runs at startup only; a health-check
   re-check is a later change.
 - **`tasks` are a free vocabulary at the catalogue layer.** Validation rejects an

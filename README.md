@@ -9,20 +9,25 @@ Minimal Go quota controller bootstrap.
 - Docker Engine **28.0.0** or newer with Compose v2 for the deployment. On an
   older Engine a port published to `127.0.0.1` can still be reached from the
   LAN — see [docs/deployment.md](./docs/deployment.md#prerequisites).
-- A LiteLLM proxy and at least one provider credential for a deployment that
-  routes traffic. A fresh checkout builds and runs without either: the
-  controller starts on defaults with no provider configured.
+- At least one provider credential for a deployment that routes traffic. A
+  fresh checkout builds and runs without one: the controller starts on
+  defaults with no provider configured.
 
-The **target managed gateway is Bifrost**, and LiteLLM is the **baseline and
-the rollback target**. The base Compose file still runs LiteLLM beside the
-controller; the Bifrost gateway is an **opt-in overlay** that adds one
-service ([docs/bifrost-rollout.md](./docs/bifrost-rollout.md)). The
+The **managed gateway is Bifrost**, and the deployment is **controller plus
+Bifrost** ([docs/bifrost-rollout.md](./docs/bifrost-rollout.md)). The
 controller owns the route, the quota, the freshness, the budgets, the leases
 and the audit; the gateway executes the decision the controller made and is
 not a second routing or quota owner. Nothing in this repository turns the
-Bifrost traffic on by itself: the routing mode is `manual` in a fresh
+managed traffic on by itself: the routing mode is `manual` in a fresh
 install, and the activation gates are in
 [docs/bifrost-activation.md](./docs/bifrost-activation.md).
+
+The LiteLLM baseline and its in-repo rollback were **removed on 2026-12-17**
+([#189](https://github.com/gazon1/quota-router/issues/189)). There is no
+in-repo proxy to fall back to: a rollback is a git tag plus a restore of the
+backed-up state ([docs/deployment.md](./docs/deployment.md#backup-and-restore)). The
+managed path is still **NO-GO for production**
+([docs/bifrost-managed-path-go-nogo.md](./docs/bifrost-managed-path-go-nogo.md)).
 
 ## Build
 
@@ -41,8 +46,8 @@ The server listens on `:8080` by default and exposes:
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /health` | none | Liveness, `{"status":"ok"}` |
-| `GET /v1/alias/decisions/{id}?session_id=...` | `QUOTA_ROUTER_AUTH__TOKEN` | Request-scoped alias decision for the LiteLLM alias-slice plugin; bound to the session. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
-| `POST /v1/alias/decisions/{id}/consume` | `QUOTA_ROUTER_AUTH__TOKEN` | Consume one request-scoped decision for one dispatch; the decision is used once. See [docs/litellm-alias-slice-handoff.md](./docs/litellm-alias-slice-handoff.md) |
+| `GET /v1/alias/decisions/{id}?session_id=...` | `QUOTA_ROUTER_AUTH__TOKEN` | Request-scoped alias decision; bound to the session. See [docs/agent-integration.md](./docs/agent-integration.md) |
+| `POST /v1/alias/decisions/{id}/consume` | `QUOTA_ROUTER_AUTH__TOKEN` | Consume one request-scoped decision for one dispatch; the decision is used once. See [docs/agent-integration.md](./docs/agent-integration.md) |
 | `GET /v1/alias/state` | `QUOTA_ROUTER_AUTH__TOKEN` | Diagnostic latest alias decision; not used for plugin enforcement. |
 | `GET /v1/status` | `QUOTA_ROUTER_AUTH__TOKEN` | Latest quota and provider health per provider. See [docs/api.md](./docs/api.md) |
 | `GET /v1/discovery` | `QUOTA_ROUTER_AUTH__TOKEN` | State of the model discovery per provider: the last listing, the models the catalogue confirms and the models that are missing. See [docs/model-discovery.md](./docs/model-discovery.md) |
@@ -56,11 +61,12 @@ The server listens on `:8080` by default and exposes:
 The full controller API contract — endpoints, error envelope, status-code
 mapping — lives in [docs/api.md](./docs/api.md).
 
-[internal/agent](./internal/agent) is the agent-side client for the same
-contract: ask for a route, call LiteLLM directly with the returned alias, report
-the attempt. Only task metadata and a session id reach the controller; the prompt
-and the stream go straight to the proxy. A controller outage fails closed unless
-an operator-configured manual route is set. See
+[internal/agent](./internal/agent) is the **decision injector** for the same
+contract: ask for a route, read the decision back, and dispatch to the gateway
+with the decision id, the session id and the virtual key. Only task metadata
+and a session id reach the controller; the prompt and the stream go straight to
+the gateway. A controller outage fails closed. The command is
+[cmd/quota-inject](./cmd/quota-inject). See
 [docs/agent-integration.md](./docs/agent-integration.md).
 
 ## Domain model
@@ -113,11 +119,12 @@ Three details worth knowing before using the model:
 ## Model catalogue
 
 [internal/config](./internal/config) holds the configured model catalogue:
-`litellm.model_aliases` maps a routing alias to the model LiteLLM serves under
-that name, with the verification status of its context limit, streaming, tool and
-structured-output capabilities, and the task classes it suits. Model ids are
-configuration: the catalogue is the source of truth, and with
-`litellm.api_key` set, startup rejects an alias `GET /v1/models` does not serve.
+`catalogue.aliases` maps a routing alias to the canonical model id
+`<provider>/<model>`, the deployment identity the gateway dispatches to, the
+verification status of its context limit, streaming, tool and structured-output
+capabilities, and the task classes it suits. Model ids are configuration: the
+catalogue is the source of truth, and the gateway configuration is a projection
+of it.
 
 Runtime discovery is not a property of the installation; it is a property of
 the **provider**. A provider with a documented model-list API may have its
@@ -145,20 +152,20 @@ has the fields, the overnight and DST rules, and the decision explanation.
 ## Canonical provider and model registry
 
 The typed configuration is the only source of a provider or model identity.
-`litellm.model_aliases` names every model, the provider id is the prefix of
+`catalogue.aliases` names every model, the provider id is the prefix of
 its model name and the upstream model id is the rest; the client alias, the
-LiteLLM model name and the LiteLLM deployment identity are three different
-names for the same model and are kept apart. No second catalogue exists — the
-proxy `model_list` is a projection of the Go catalogue, checked by a
-deterministic parity test.
+canonical model id and the deployment identity are three different names for
+the same model and are kept apart. No second catalogue exists — the gateway
+configuration is a projection of the Go catalogue, checked by a deterministic
+parity test.
 
-There is **one authoritative file per deployment mode**, and they are not two
-editable registries:
+There is **one authoritative file**, and the gateway configuration is not a
+second editable registry:
 
-| The deployment mode | The authoritative file | What it is |
+| The deployment | The authoritative file | What it is |
 |---|---|---|
-| The LiteLLM baseline (and the rollback target) | `config.yaml` / `config.example.yaml`, the typed configuration of the controller | the catalogue the controller routes with and the proxy `model_list` is projected from |
-| The Bifrost overlay | `deploy/bifrost-config.source.yaml`, projected into `deploy/bifrost-config.json` by `go run ./cmd/bifrost-config` | the same catalogue, projected for the gateway; the file is **generated**, and CI fails when it differs from the projection |
+| Controller and Bifrost | `deploy/bifrost-config.source.yaml`, the typed configuration of the controller | the catalogue the controller routes with |
+| The gateway | `deploy/bifrost-config.json`, projected from the source by `go run ./cmd/bifrost-config` | the same catalogue, projected for the gateway; the file is **generated**, and CI fails when it differs from the projection |
 
 The Go catalogue is the source of both. The Bifrost configuration is a
 projection of it, never a second place to edit a model.
@@ -504,7 +511,7 @@ environment, which is how [deploy/compose.yaml](./deploy/compose.yaml) runs it.
 
 Prefix `QUOTA_ROUTER_`; `__` separates YAML nesting levels, so a single
 underscore stays available inside a field name. A hyphen inside one level is
-written as `_H_`, so `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL`
+written as `_H_`, so `QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL`
 declares the alias `free-coding`. Names are lowercased, and `_H_` is the one
 reserved sequence, so an alias that itself contains `_H_` can only be set from
 a file.
@@ -529,16 +536,15 @@ environment is a startup error too.
 | `QUOTA_ROUTER_SERVER__READ_TIMEOUT` | `5s` | HTTP read timeout |
 | `QUOTA_ROUTER_SERVER__WRITE_TIMEOUT` | `10s` | HTTP write timeout |
 | `QUOTA_ROUTER_SERVER__IDLE_TIMEOUT` | `60s` | HTTP idle timeout |
-| `QUOTA_ROUTER_LITELLM__BASE_URL` | `http://127.0.0.1:4000` | LiteLLM proxy URL |
-| `QUOTA_ROUTER_LITELLM__API_KEY` | unset | LiteLLM master key, used to verify the catalogue (secret) |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__MODEL` | unset | Routing alias → `<provider>/<model>` id. A hyphen in the alias is written as `_H_` (`FREE_H_CODING` for alias `free-coding`). |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__ENABLED` | `true` | `false` keeps the entry out of routing |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__CONTEXT_LIMIT` | `0` | Verified input window in tokens (`0` unverified) |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__CAPABILITIES__STREAMING` | unverified | `supported` or `unsupported` |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__CAPABILITIES__TOOL_CALLING` | unverified | `supported` or `unsupported` |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__CAPABILITIES__STRUCTURED_OUTPUT` | unverified | `supported` or `unsupported` |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__TASKS` | unset | Comma-separated task classes the model suits |
-| `QUOTA_ROUTER_LITELLM__MODEL_ALIASES__<ALIAS>__UNAVAILABLE` | — | **File only.** Recurring unavailability windows nest a list inside a list, so no variable sets it; see [model-catalogue.md](./docs/model-catalogue.md#recurring-unavailability-windows). |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__MODEL` | unset | Routing alias → `<provider>/<model>` id. A hyphen in the alias is written as `_H_` (`FREE_H_CODING` for alias `free-coding`). |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__DEPLOYMENT` | unset | Routing alias → the gateway deployment identity `<provider>-account-<account>/<model>` |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__ENABLED` | `true` | `false` keeps the entry out of routing |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__CONTEXT_LIMIT` | `0` | Verified input window in tokens (`0` unverified) |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__CAPABILITIES__STREAMING` | unverified | `supported` or `unsupported` |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__CAPABILITIES__TOOL_CALLING` | unverified | `supported` or `unsupported` |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__CAPABILITIES__STRUCTURED_OUTPUT` | unverified | `supported` or `unsupported` |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__TASKS` | unset | Comma-separated task classes the model suits |
+| `QUOTA_ROUTER_CATALOGUE__ALIASES__<ALIAS>__UNAVAILABLE` | — | **File only.** Recurring unavailability windows nest a list inside a list, so no variable sets it; see [model-catalogue.md](./docs/model-catalogue.md#recurring-unavailability-windows). |
 | `QUOTA_ROUTER_PROVIDERS__<NAME>__BASE_URL` | unset | Provider API URL |
 | `QUOTA_ROUTER_PROVIDERS__<NAME>__API_KEY` | unset | Provider credential (secret) |
 | `QUOTA_ROUTER_POLLING__INTERVAL` | `30s` | Quota polling interval |
@@ -580,8 +586,8 @@ URL is an ordinary string that a log line or a JSON dump prints in full. Put the
 credential in `api_key` or `auth.token` instead. It must also have no query
 string and no fragment, because the controller appends its own endpoint path to
 the base URL and would otherwise place it inside the query or fragment. A base
-path is allowed: `https://host/litellm` sends model requests to
-`https://host/litellm/v1/models`.
+path is allowed: `https://host/gateway` sends model requests to
+`https://host/gateway/v1/models`.
 
 The six flat server variables this service used before the nested model
 (`QUOTA_ROUTER_ADDR`, `QUOTA_ROUTER_SHUTDOWN_TIMEOUT`,
@@ -596,7 +602,7 @@ Migrate and drop the flat names; they are removed in a later change.
 Secrets are injected at runtime and never committed: they are read from an
 environment variable or, in containers, from a mounted secret file. A `_FILE`
 variable names a file whose trimmed contents become the setting; it works only
-for secret settings (`auth.token`, `litellm.api_key`, `providers.<name>.api_key`),
+for secret settings (`auth.token`, `providers.<name>.api_key`),
 and any other
 `_FILE` is a startup error rather than a silently read path:
 
@@ -624,7 +630,7 @@ a `user:password@host` cannot reach a log. `.env` is loaded only by Docker
 Compose for local development, never by the service.
 
 The config file accepts no credentials: a `Secret` there (`auth.token`,
-`litellm.api_key`, `providers.<name>.api_key`) is a startup error naming the
+`providers.<name>.api_key`) is a startup error naming the
 setting, because the
 file is meant to be copied into a deployment or a repository. Use the
 environment or a mounted secret file.
@@ -677,9 +683,9 @@ cd deploy
 docker compose up -d --build --wait
 ```
 
-LiteLLM listens on `127.0.0.1:4000` and the controller API on `127.0.0.1:8080`;
-both are bound to the loopback, so neither is on the LAN. The routing mode of
-the deployment is named in `deploy/compose.yaml`
+The gateway listens on `127.0.0.1:8081` and the controller API on
+`127.0.0.1:8080`; both are bound to the loopback, so neither is on the LAN. The
+routing mode of the deployment is named in `deploy/compose.yaml`
 (`QUOTA_ROUTER_ROUTING__MODE: manual`) — the safe mode. See
 [docs/deployment.md](./docs/deployment.md) for the first install, the ports, the
 limits, the health checks, the day-to-day commands, the troubleshooting matrix
@@ -690,19 +696,14 @@ the per-request override, the activation checklist and the rollback.
 detail: the fresh install, the rerun, the smoke check, the rotation, the
 backup and the teardown.
 
-### The Bifrost overlay (opt-in)
+### The gateway
 
-```sh
-cd deploy
-docker compose -f compose.yaml -f compose.bifrost.override.yaml up -d
-```
-
-The overlay adds the Bifrost gateway beside the baseline: the image pinned by
-digest, the generated configuration mounted read-only, the loopback binding
+The Compose stack is the controller and the Bifrost gateway: the image pinned
+by digest, the generated configuration mounted read-only, the loopback binding
 and the virtual key of the inference endpoint. It changes no routing mode and
-no traffic of its own — a request reaches it only when the Codex Router is
-pointed at it explicitly, and the controller still owns the choice of the
-account. The runbook is
+no traffic of its own — a request reaches the gateway only when a client that
+carries a decision of the controller is pointed at it, and the controller
+still owns the choice of the account. The runbook is
 [docs/bifrost-rollout.md](./docs/bifrost-rollout.md); the gates that have to
 pass before the traffic moves, and the decision tree of a fresh install, are
 in [docs/bifrost-activation.md](./docs/bifrost-activation.md).
@@ -713,26 +714,21 @@ the gates that are still open, is
 
 ## Smoke test
 
+A deployment that is configured is verified without changing its configuration
+and without restarting anything — one route, one call to the gateway, one usage
+report:
+
 ```sh
-deploy/e2e/run-e2e.sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8081/health
 ```
 
-One command starts the real deployment - the production controller image and the
-pinned LiteLLM image - with a deterministic provider double, drives it through
-the scenarios an agent hits in production (a route, a call and a report, a
+The scripted scenarios of the deployment — a route, a call and a report, a
 controller outage, a manual route, a restart with persisted state, the quota
-and provider failure states, the network boundary) and asserts what happened.
-No provider key is needed. See [docs/smoke-test.md](./docs/smoke-test.md).
-
-A deployment that is already configured can be verified the same way, without
-changing its configuration or restarting anything - one route, one call to the
-proxy, one usage report. The verification writes those two records and spends
-the provider's quota:
-
-```sh
-QUOTA_ROUTER_LIVE_TOKEN=... QUOTA_ROUTER_LIVE_PROXY_KEY=... \
-  deploy/e2e/verify-live.sh
-```
+and provider failure states, the network boundary — live in the proof harness
+of the gateway ([deploy/bifrost-spike](./deploy/bifrost-spike)) and in the
+contract tests of the two sides of the boundary. See
+[docs/smoke-test.md](./docs/smoke-test.md).
 
 ## Development
 
@@ -758,7 +754,7 @@ One entry point runs the gates of the CI in the order the CI runs them: the
 job `build`, the job `checks` (gofmt, go vet, sqlc, the tests, the race
 detector, the module of the gateway, staticcheck, govulncheck), the job
 `proofs` (the locked environment of the proofs and the tests of the proofs),
-the job `shim` (the tests of the Python of the deployment), the local gates
+the tests of the Python of the deployment, the local gates
 of the job `bifrost-contract` (the contract of the two sides of the boundary,
 the harness of the proofs of the image and the agreement of the reports of the
 proofs with the fixtures) and the job `bifrost-path` (shellcheck and the
@@ -769,10 +765,8 @@ and the reason is named:
 
 | job of the CI | why it stays in the CI |
 | --- | --- |
-| `deployment-filter` | the pinned image of LiteLLM (`docker pull`) |
-| `alias-slice-request-scope` | the pinned image of LiteLLM (`docker pull`) |
 | `deployment-backup` | the image of the controller and the pinned image of the gateway (`docker build`, `docker pull`) |
-| `codex-router-hook` | the checkout of the pinned revision of the Codex Router and the pinned image of LiteLLM |
+| `codex-router-hook` | the checkout of the pinned revision of the Codex Router and the pinned image of the gateway |
 | `ui` | the browser of the smoke test (playwright) |
 
 Two gates of the job `bifrost-contract` are the gates of the CI as well: the

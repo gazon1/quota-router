@@ -23,7 +23,7 @@ func main() {
 	enabled := true
 	cfg := config.Default()
 	cfg.Providers = map[string]config.Provider{"p": {}}
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"m": {Model: "p/m", Deployment: "p/m", Enabled: &enabled, ContextLimit: 4096},
 	}
 	if err := cfg.Validate(); err != nil {

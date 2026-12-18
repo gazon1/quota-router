@@ -77,7 +77,7 @@ calls `routing.Selector.Select` again, and the selector is a pure function of
 Because the branch is read-only with respect to live routing:
 
 - the alias returned to the agent is exactly the alias the live path returned;
-- no second LiteLLM or provider request is made, no health probe is run, no
+- no second gateway or provider request is made, no health probe is run, no
   quota is polled and no callback reaches the agent;
 - no affinity pin, lease, cooldown, health state, quota state or configured
   priority is written or renewed;

@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Reproducible provider + LiteLLM compatibility smoke test (issue #8).
+"""Reproducible provider compatibility smoke test (issue #8).
 
-Drives the exact matrix in the issue against the live providers and the pinned
-LiteLLM proxy, and writes sanitized fixtures. No secret, prompt, or raw provider
-payload containing an identity field is written.
+Drives the exact matrix in the issue against the live providers and writes
+sanitized fixtures. No secret, prompt, or raw provider payload containing an
+identity field is written.
 
 Usage:
-  # provider endpoints only
   MINIMAX_TOKEN_PLAN_KEY=... COMMAND_CODE_API_KEY=... \
     python3 docs/fixtures/smoke/probe_providers.py --out docs/fixtures/smoke
-
-  # include the proxy (docker compose up -d first)
-  LITELLM_MASTER_KEY=... python3 docs/fixtures/smoke/probe_providers.py --litellm
 
 Exit code is non-zero when a case that must hold regresses, so this doubles as a
 gate. Authenticated cases are skipped, not failed, when their key is unset.
@@ -45,12 +41,9 @@ CC_OPENAI_MODEL = os.environ.get("CC_OPENAI_MODEL", "stealth/glyph-cluster:free"
 CC_OPENAI_MODEL_2 = os.environ.get("CC_OPENAI_MODEL_2", "recursive/flint-v1.0:free")
 CC_ANTHROPIC_MODEL = os.environ.get("CC_ANTHROPIC_MODEL", "deepseek/deepseek-v4.1-flash")
 # The mismatch cases need a model that is listed on exactly one endpoint, so the
-# proxy cannot serve it on the other. deepseek-v4.1-flash advertises all three,
-# claude-* advertise /messages only.
+# provider cannot serve it on the other. deepseek-v4.1-flash advertises all
+# three, claude-* advertise /messages only.
 CC_MESSAGES_ONLY_MODEL = os.environ.get("CC_MESSAGES_ONLY_MODEL", "claude-sonnet-5")
-# The proxy's model_name for the Anthropic-shaped model; it is the string a
-# client sends and must match deploy/litellm-config.yaml exactly.
-CC_LITELLM_MESSAGES_MODEL = os.environ.get("CC_LITELLM_MESSAGES_MODEL", "commandcode/deepseek-v4.1-flash")
 # Command Code's paid models bill the account's subscription, which has a weekly
 # quota; the free tier is marked by the provider's own ":free" suffix on the
 # model id. A paid model is never driven live unless the operator opts in, so a
@@ -240,12 +233,6 @@ def call(method, url, headers=None, body=None, timeout=60, stream=False):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="docs/fixtures/smoke")
-    ap.add_argument("--litellm", action="store_true",
-                    help="also probe the local proxy at LITELLM_BASE_URL")
-    ap.add_argument("--litellm-invalid", metavar="URL", default="",
-                    help="base URL of a proxy started with a deliberately invalid upstream "
-                         "MiniMax key; runs the 401 -> cooldown regression there. A normal "
-                         "proxy cannot test a rejected provider key: its own key is accepted.")
     ap.add_argument("--cancellation", action="store_true",
                     help="also cancel a live stream (spends a small amount of quota)")
     args = ap.parse_args()
@@ -254,8 +241,6 @@ def main() -> int:
 
     mm_key = os.environ.get("MINIMAX_TOKEN_PLAN_KEY", "")
     cc_key = os.environ.get("COMMAND_CODE_API_KEY", "")
-    master = os.environ.get("LITELLM_MASTER_KEY", "")
-    litellm = os.environ.get("LITELLM_BASE_URL", "http://127.0.0.1:4000").rstrip("/")
 
     results: dict[str, dict] = {}
 
@@ -489,8 +474,8 @@ def main() -> int:
         def catalogue_ok(body) -> bool:
             """Configured models present, each advertises the endpoint we route to."""
             listed = {m.get("id"): m.get("supported_endpoints") or [] for m in body.get("data") or []}
-            # CC_ANTHROPIC_MODEL and the proxy's model_name name the same upstream
-            # id: the proxy prefix is ours, not the provider's.
+            # The provider names its own model id; the provider prefix of the
+            # catalogue ("commandcode/") is ours, not the provider's.
             wanted = {
                 CC_OPENAI_MODEL: "/chat/completions",
                 CC_OPENAI_MODEL_2: "/chat/completions",
@@ -585,86 +570,6 @@ def main() -> int:
             "case": "commandcode_skipped",
             "reason": "COMMAND_CODE_API_KEY not set",
         }, indent=2) + "\n", encoding="utf-8")
-
-    # --- The local proxy: internal auth, alias resolution, no cooldown masking.
-    if args.litellm:
-        if not master:
-            failures.append("litellm: LITELLM_MASTER_KEY is not set")
-        else:
-            h = {"Authorization": f"Bearer {master}"}
-            record("litellm_models", call("GET", f"{litellm}/v1/models", h), expect=200,
-                   need=("a model list", lambda b: bool(b.get("data"))))
-            record("litellm_no_auth",
-                   call("POST", f"{litellm}/v1/chat/completions",
-                        {"Content-Type": "application/json"},
-                        {"model": "unknown", "messages": []}), expect=401)
-            record("litellm_unknown_model",
-                   call("POST", f"{litellm}/v1/chat/completions", h,
-                        {"model": "no-such-model", "messages": [{"role": "user", "content": "x"}]}),
-                   expect=400)
-            chat = {"model": "commandcode/" + CC_OPENAI_MODEL, "max_tokens": 16,
-                    "messages": [{"role": "user", "content": "Reply with exactly: pong"}]}
-            record("litellm_chat",
-                   call("POST", f"{litellm}/v1/chat/completions", h, chat, timeout=90),
-                   allow_refusal=True, need=("choices with usage", lambda b: has_choices(b) and has_usage(b)))
-            record("litellm_chat_stream",
-                   call("POST", f"{litellm}/v1/chat/completions", h,
-                        {**chat, "stream": True, "stream_options": {"include_usage": True}},
-                        timeout=90, stream=True), allow_refusal=True,
-               # Command Code emits usage in the final chunk of a normal stream.
-               need=("a [DONE]-terminated stream carrying final usage",
-                     lambda b: has_stream(b) and has_stream_usage(b)))
-            record("litellm_responses",
-                   call("POST", f"{litellm}/v1/responses", h,
-                        {"model": "commandcode/" + CC_OPENAI_MODEL, "input": "ping"}, timeout=90),
-                   allow_refusal=True,
-                   need=("a responses output", lambda b: bool(b.get("output") or b.get("id"))))
-            refusal = paid_refusal(CC_LITELLM_MESSAGES_MODEL)
-            if refusal:
-                skip("litellm_messages", refusal)
-            else:
-                record("litellm_messages",
-                       call("POST", f"{litellm}/v1/messages", h,
-                            {"model": CC_LITELLM_MESSAGES_MODEL, "max_tokens": 16,
-                             "messages": chat["messages"]}, timeout=90), allow_refusal=True,
-                   need=("a message content block", lambda b: bool(b.get("content"))))
-            for name in list(results):
-                write(name)
-
-    # --- The cooldown regression needs a proxy whose upstream key is rejected.
-    # A 401 from the provider must repeat as 401; with LiteLLM's default router it
-    # becomes a 429 "all deployments in cooldown" on the next attempt, which reads
-    # as rate limiting and misdirects quota accounting.
-    if args.litellm_invalid:
-        if not master:
-            failures.append("litellm-invalid: LITELLM_MASTER_KEY is not set")
-        else:
-            bad = {"Authorization": f"Bearer {master}"}
-            codes = []
-            for i in (1, 2, 3):
-                name = f"litellm_invalid_repeat_{i}"
-                record(name, call("POST", f"{args.litellm_invalid.rstrip('/')}/v1/chat/completions", bad,
-                                  {"model": "minimax/" + MINIMAX_MODEL, "max_tokens": 8,
-                                   "messages": [{"role": "user", "content": "Reply with exactly: pong"}]},
-                                  timeout=90))
-                write(name)
-                codes.append(results[name].get("status"))
-            bodies = [json.dumps(results[f"litellm_invalid_repeat_{i}"].get("body", {})) for i in (1, 2, 3)]
-            problems = []
-            if any("cooldown" in b for b in bodies):
-                problems.append("a cooldown error masked the provider's rejection")
-            if codes != [401, 401, 401]:
-                problems.append(f"repeated rejected-key attempts returned {codes}, "
-                                "expected 401 every time (a 429 means cooldowns are masking it)")
-            if problems:
-                failures.extend(f"litellm-invalid: {m}" for m in problems)
-                # The fixtures are the committed evidence: they must not read as
-                # verified when the assertion over them failed.
-                for i in (1, 2, 3):
-                    name = f"litellm_invalid_repeat_{i}"
-                    results[name]["verdict"] = "FAILED"
-                    write(name)
-            print("litellm rejected-key statuses:", codes)
 
     if args.cancellation and cc_key:
         # A cancelled stream is billed for what was produced; recorded for the

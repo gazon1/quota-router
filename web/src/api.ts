@@ -18,11 +18,8 @@ export interface ConfigView {
     write_timeout: string;
     idle_timeout: string;
   };
-  litellm: {
-    base_url: string;
-    dashboard_url?: string;
-    api_key_configured: boolean;
-    model_aliases: Record<string, ModelView>;
+  catalogue: {
+    aliases: Record<string, ModelView>;
   };
   providers: Record<string, ProviderView>;
   polling: { interval: string; request_timeout: string };
@@ -182,8 +179,6 @@ export const api = {
   providers: () => request<Record<string, Provider>>("/v1/admin/providers"),
   models: () => request<Record<string, Model>>("/v1/admin/models"),
   audit: () => request<AuditResponse>("/v1/admin/audit"),
-  litellm: () =>
-    request<{ configured: boolean; dashboard_url?: string }>("/v1/admin/integrations/litellm"),
   rollback: (revision: number, expectedRevision: number) =>
     request<ConfigResponse>("/v1/admin/config/rollback", {
       method: "POST",

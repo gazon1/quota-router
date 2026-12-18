@@ -219,8 +219,8 @@ the large tool echo of a real Codex CLI request: it truncates an event's JSON
 and starts the next `event:` inside it. The managed streaming route therefore
 sets `responses_stream: false` and lets Bifrost adapt the upstream Chat
 Completions stream back into a Responses stream for Codex. Native non-streaming
-Responses remains enabled. This is the same Chat Completions capability already
-used by the LiteLLM baseline, not a second router or a hidden fallback.
+Responses remains enabled. This is the same Chat Completions capability the
+deployment already uses, not a second router or a hidden fallback.
 
 The outcome of a failed attempt says what is known about it. A refusal that
 the contract of the provider proves is a failure before the first token: the

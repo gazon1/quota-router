@@ -8,8 +8,8 @@ import (
 )
 
 const optInCatalogue = `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -35,7 +35,7 @@ func TestUnknownQuotaOptInIsEmptyByDefault(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Empty(t, cfg.Routing.UnknownQuotaOptIn)
-	assert.Empty(t, cfg.Catalogue().Routing.UnknownQuotaOptIn)
+	assert.Empty(t, cfg.RuntimeCatalogue().Routing.UnknownQuotaOptIn)
 }
 
 func TestUnknownQuotaOptInAcceptsProviderAndModel(t *testing.T) {
@@ -50,9 +50,9 @@ func TestUnknownQuotaOptInAcceptsProviderAndModel(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"commandcode", "minimax/MiniMax-M2.7"}, cfg.Routing.UnknownQuotaOptIn)
-	assert.True(t, cfg.Catalogue().Routing.AllowsUnknownQuota("commandcode", "commandcode/stealth/glyph-cluster:free"))
-	assert.True(t, cfg.Catalogue().Routing.AllowsUnknownQuota("minimax", "minimax/MiniMax-M2.7"))
-	assert.False(t, cfg.Catalogue().Routing.AllowsUnknownQuota("minimax", "minimax/MiniMax-M3"))
+	assert.True(t, cfg.RuntimeCatalogue().Routing.AllowsUnknownQuota("commandcode", "commandcode/stealth/glyph-cluster:free"))
+	assert.True(t, cfg.RuntimeCatalogue().Routing.AllowsUnknownQuota("minimax", "minimax/MiniMax-M2.7"))
+	assert.False(t, cfg.RuntimeCatalogue().Routing.AllowsUnknownQuota("minimax", "minimax/MiniMax-M3"))
 }
 
 func TestUnknownQuotaOptInAcceptsACommaSeparatedEnvironmentValue(t *testing.T) {

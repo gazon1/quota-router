@@ -10,14 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The overlay of the Bifrost gateway pins the published artifact, keeps the
+// The deployment of the Bifrost gateway pins the published artifact, keeps the
 // gateway off the network and makes it depend on a Controller that answers.
 // Each assertion encodes a rule of issue #182 that would otherwise regress
 // silently, and every one of them is made against the rendered deployment:
-// the file of the overlay is an input, the merged document is the
+// the file of the deployment is an input, the rendered document is the
 // deployment.
 func TestBifrostOverlayContract(t *testing.T) {
-	document := renderedCompose(t, "compose.yaml", "compose.bifrost.override.yaml")
+	document := renderedCompose(t, "compose.yaml")
 	gateway := serviceOf(t, document, "bifrost")
 
 	// The image is pinned by a full digest: a truncated digest is an invalid
@@ -29,7 +29,7 @@ func TestBifrostOverlayContract(t *testing.T) {
 		"the gateway is not pinned by a full tag@sha256:<64 hex> digest")
 
 	// The pinned digest is the one the publication workflow recorded, so the
-	// overlay and the record cannot drift apart.
+	// deployment and the record cannot drift apart.
 	assert.Equal(t, readPinnedImage(t), image,
 		"the image of the gateway is not the digest recorded in deploy/bifrost-image.env")
 
@@ -98,7 +98,7 @@ func TestBifrostOverlayContract(t *testing.T) {
 // the rendered document: a tag that no service of the deployment uses is not
 // rendered, and it is still a floating tag.
 func TestTheDeploymentHasNoFloatingImageTag(t *testing.T) {
-	for _, file := range []string{"compose.yaml", "compose.bifrost.override.yaml"} {
+	for _, file := range []string{"compose.yaml"} {
 		raw, err := os.ReadFile(file)
 		require.NoError(t, err, "read %s", file)
 		doc := stripComments(string(raw))

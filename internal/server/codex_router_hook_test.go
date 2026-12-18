@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/store"
 )
 
@@ -149,11 +148,11 @@ func selectField(t *testing.T, w *httptest.ResponseRecorder, field string) strin
 	return value
 }
 
-func aliasDecision(t *testing.T, srv *Server, decisionID, sessionID string) aliasstate.DecisionDoc {
+func aliasDecision(t *testing.T, srv *Server, decisionID, sessionID string) DecisionDoc {
 	t.Helper()
 	w := getAliasDecision(t, srv, decisionID, sessionID)
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
-	var doc aliasstate.DecisionDoc
+	var doc DecisionDoc
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	return doc
 }

@@ -46,7 +46,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
         "input_provenance": "provider_reported",
         "output_tokens": 340,
         "output_provenance": "provider_reported",
-        "source": "litellm.callback",
+        "source": "bifrost.quota_decision",
         "outcome": "SUCCESS",
         "stream_state": "not_streamed",
         "ttft_ms": 320,
@@ -68,11 +68,11 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/usage \
 | `input_provenance` | no | Channel that produced `input_tokens`: `provider_reported`, `proxy_reported`, `agent_reported` or `estimated`. `reported` is accepted for rows written before the per-count fields existed. |
 | `output_provenance` | no | Channel that produced `output_tokens`. The two counts may come from different channels. `reported` is accepted for rows written before the per-count fields existed. |
 | `provenance` | no | Row-level fallback (`reported`/`estimated`) for reporters that do not name a channel per count. The per-count fields win. |
-| `source` | yes | Channel that reported the row, for example `litellm.callback` or `agent.usage_report`. |
+| `source` | yes | Channel that reported the row, for example `bifrost.quota_decision`. The managed path has one writer, so the channel names the gateway. |
 | `outcome` | no | `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`, `CANCELLED`, `AMBIGUOUS`, or `UNKNOWN` when absent. |
 | `error_class` | no | Normalized failure reason: `timeout`, `rate_limited`, `auth`, `invalid_request`, `provider_error`, `network`, `unknown`. A raw provider message is not one of these and is rejected. |
 | `stream_state` | no | `not_streamed`, `complete` or `interrupted`. |
-| `ttft_ms` | no | Time to first token in milliseconds, when the reporting boundary measured it. Absent is not `0`. A whole answer has no first token, so the shim reports it only for a stream that delivered one. |
+| `ttft_ms` | no | Time to first token in milliseconds, when the reporting boundary measured it. Absent is not `0`. A whole answer has no first token, so the gateway reports it only for a stream that delivered one. |
 | `latency_ms` | no | Total duration in milliseconds, when the reporting boundary measured it. Absent is not `0`. |
 | `decision_id` | no | Routing decision that routed the attempt. Routing history owns that record; this only references it. |
 | `observed_at` | no | RFC 3339. Absent means the time the report arrived. |
@@ -138,15 +138,10 @@ The correlation is deliberately one-directional and soft:
 
 **The reporter is not part of this route.** Issue #14 owns the ingestion side —
 identity, provenance, outcomes and idempotency, which is what this endpoint is.
-Turning a channel into actual reports is a deployment integration, and there
-are two of them: the proxy's own callback shim, which the deployment already
-carries ([deploy/custom_callbacks.py](../deploy/custom_callbacks.py), see
-below), and the agent report channel, whose contract belongs to
-[#20](https://github.com/gazon1/quota-router/issues/20). The callback channel
-([#69](https://github.com/gazon1/quota-router/issues/69)) is deployed and
-active: the shim reports every terminal event whose request carries the
-metadata it reads. A request without a `request_id` in the metadata reports
-nothing through that channel and has to be reported by the agent.
+Turning a channel into actual reports is a deployment integration. The managed
+path has exactly one of them: the **gateway**, which writes the usage of every
+dispatch into its durable outbox and delivers it here (see below). There is no
+second writer, so an attempt of the managed path is on record once.
 
 What any reporter must do:
 
@@ -154,7 +149,7 @@ What any reporter must do:
 2. Name the channel that produced each count: `input_provenance` and
    `output_provenance` are `provider_reported` for counts the upstream response
    returned (`usage.prompt_tokens`/`completion_tokens`, or the final stream chunk
-   with `stream_options.include_usage`), `proxy_reported` for counts the proxy
+   with `stream_options.include_usage`), `proxy_reported` for counts a proxy
    reported, `agent_reported` for counts the agent itself observed, and
    `estimated` for a count this installation derived. The row-level
    `provenance` stays as the fallback for reporters that do not name a channel
@@ -170,390 +165,101 @@ What any reporter must do:
 5. Report the task class the request named and where the route came from
    (`route_source`), so the event says what was asked for and how it was routed.
 
-### Why the LiteLLM callback is a deployment file
+### Why the usage of the managed path is written by the gateway
 
-Issue #14's criterion is "supported LiteLLM callbacks/events **or** agent usage
-reports"; the agent report channel satisfies it, and its contract belongs to
-[#20](https://github.com/gazon1/quota-router/issues/20). The callback channel
-([#69](https://github.com/gazon1/quota-router/issues/69)) is separate work, and
-it stays in the deployment for three concrete reasons:
+The managed dispatch has exactly one writer of the usage: the plugin of the
+gateway. It writes the event into the durable spool of the gateway on the
+request path and a background flusher delivers it to this route, so three
+things follow:
 
-- **It is not Go and not in this service.** A `CustomLogger` is a Python file
-  loaded by the proxy (`litellm_settings.callbacks: custom_callbacks.instance`),
-  so it lives with the LiteLLM container and its config, not in this module.
-- **The cheap path is licensed.** LiteLLM's "Custom Callback APIs" — which would
-  let the proxy POST to this route with configuration only — is an Enterprise
-  feature requiring `LITELLM_LICENSE`. Without a license the shim has to be a
-  Python class, which means the payload mapping is our code to maintain.
-- **The payload must be measured, not assumed.** Field names come from LiteLLM's
-  `StandardLoggingPayload`, which changes between releases. The deployment pins
-  `v1.110.0` by digest, so the mapping has to be asserted against that image the
-  way [litellm-provider-compatibility.md](./litellm-provider-compatibility.md)
-  asserts the request path — not copied from the current docs.
+- **The report never delays the answer.** The inference response is answered
+  as usual; the delivery is a background task with its own deadline.
+- **A controller outage does not lose the event.** The event is on the disk of
+  the gateway before it is sent, and the flusher retries until the controller
+  takes it. An outage of any length delays the rows, it does not drop them.
+- **There is no second row.** The identity of the event is
+  `(request_id, attempt)`, and the record is idempotent, so a redelivery
+  writes nothing.
 
-## The proxy channel: the LiteLLM callback shim
+The plugin reads the usage of the attempt from the response of the provider and
+from the timing of the dispatch. It never reads the prompt, the messages or
+the request body.
 
-`deploy/custom_callbacks.py` is the proxy's own reporter. It is mounted into
-the proxy as `/app/custom_callbacks.py`, next to the proxy's config, and named
-by it (`litellm_settings.callbacks: ["custom_callbacks.quota_router_usage"]`).
-LiteLLM resolves that name to the file next to its config and to the instance in
-it, so the file is mounted under the name the config uses.
+## The gateway channel: the durable outbox
 
-It reports **one attempt per terminal event**: a success, a failure or a
-cancellation. Two things follow from that:
+The plugin of the gateway ([deploy/bifrost-spike/embedded/quota_decision](../deploy/bifrost-spike/embedded/quota_decision))
+writes one event per terminal attempt and delivers it to `POST /v1/usage`.
 
-- The **identity is the caller's**. The shim reads the request id, the attempt
-  number and the decision from the request's `metadata` object. Without a
-  request id it reports nothing: a report of its own would be a second row for
-  an attempt somebody else may have reported already. `x-litellm-call-id` names
-  a *call*, not an attempt, so it is never used as an identity — except in the
-  proxy-origin channel below, where the call *is* the attempt.
-- The **duplicate is absorbed**. `(request_id, attempt)` is unique in the store,
-  so a repeated report of the same attempt writes nothing. The report carries no
-  `observed_at`, so the repeat is byte-identical to the first one and the store
-  reads it as the same event rather than as a disagreement.
-
-### The request metadata the shim reads
-
-The metadata travels with the chat request and reaches the shim inside the
-proxy's logging payload; it is not forwarded to the provider.
-
-| Metadata field | Meaning |
-|---|---|
-| `request_id` | The stable identity of the request. **Without it the shim reports nothing.** |
-| `attempt` | The attempt number within the request, 1-based. A retry is the next number, not a repeat of the first. A request that names no attempt — or names `0` — is its first attempt (1), which is what the route means by `0`. An attempt that cannot be a number at all (a negative one, a fraction, one too large for the controller to decode) is refused, and the refusal is logged. |
-| `decision_id` | The routing decision that chose the model. Forwarded when it is there, absent otherwise. A decision id too long for the controller's column is left out: the usage of the attempt matters more than the decision that routed it. |
-| `provider` | The provider that served the attempt. Needed when the served model name is a routing alias (`fast`), because an alias names no provider. |
-| `task_class` | The class of work the request named (`routine`, `coding`, `reasoning`). A class outside that vocabulary is left out — the controller refuses the whole report for it. |
-
-```sh
-curl -fsS -X POST http://127.0.0.1:4000/v1/chat/completions \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H 'content-type: application/json' \
-  -d '{"model":"fast","messages":[{"role":"user","content":"hi"}],
-       "metadata":{"request_id":"req-abc","attempt":1,"decision_id":"dec-7","provider":"minimax"}}'
-```
-
-### The proxy-origin channel
-
-A client that names nothing in its metadata is missing from the accounting
-altogether: the shim stays silent, because it cannot tell a request nobody
-will report from one somebody will. A deployment can open a
-second channel for those requests. It is **closed by default** and opened by
-naming the aliases the proxy serves and the provider each one belongs to:
-
-```sh
-# deploy/.env - the proxy reads it through env_file
-QUOTA_ROUTER_PROXY_ORIGIN=fast=minimax,free-coding=commandcode
-```
-
-The proxy reads the value when it starts, so a change to it needs a restart of
-the proxy: the environment of a running process does not change under it.
-
-The opt-in is either wholly valid or refused. A repeated alias, an empty alias
-or provider, an entry that is not an `alias=provider` pair and a name that is
-not the catalogue's own make the whole opt-in unusable, and the refusal is
-logged as an error. A name is matched **whole**: it is one to 128 characters of
-the catalogue's own alphabet, and a name that holds a newline is not a name. Keeping the first provider of a repeated alias would report
-the usage of one provider under the name of another, and skipping a malformed
-entry would read as an alias nobody named. A refused opt-in **closes the
-channel**, not only the mapping: no proxy-origin row is written for those
-requests at all, not even for a model whose own id names a provider — half a
-channel is not a closed one, and the operator was told that the mapping is
-either wholly valid or refused.
-
-A request that arrives without metadata is then reported under the
-**proxy-origin** channel:
+### What the gateway reports
 
 | Field | Value |
 |---|---|
-| `request_id` | `proxy-<call id>` — the proxy's own call id, prefixed so a proxy-origin row can never be mistaken for a row an agent reported. |
-| `attempt` | `1`. The call is the attempt: the proxy makes one attempt per call, and the number keeps the identity unique in the store. |
-| `provider` | The provider of the name the request was routed under: the provider the deployment named for the alias, or the prefix of a model id that carries one (`minimax/MiniMax-M2.7` → `minimax`). The name is the model group if the proxy set one, and the model otherwise. A request whose provider cannot be named is **not reported** — nothing is guessed. |
-| `model` | The alias the caller asked for. |
-| `source` | `litellm.proxy`, so a deployment can tell the rows the proxy reported from the rows an agent reported. |
-| `decision_id` | **Absent, always.** The proxy never saw the routing decision, so the row says nothing about one. A decision id is never invented. |
-| `route_source` | Absent, for the same reason: the proxy cannot say whether the route came from the controller or was a manual one. |
-
-The provider is read from the name the request was routed under, and the name
-is the **model group** if the proxy set one and the **model** otherwise. The
-callback can read the model when the group is missing, so it has to be able to
-read the provider from the same place: a request of a model that names its own
-provider (`minimax/MiniMax-M2.7`) would otherwise be dropped for a reason that
-does not hold. A name that names no provider — neither through the opt-in nor
-through its own prefix — is still not reported.
-
-Two rules keep the channel from double counting:
-
-- A request whose **client headers carry `X-Quota-Router-Self-Reported`** with
-  the deployment's self-reported secret is left alone. The client says it
-  reports the attempt itself, so a row of the proxy's own would put the same
-  attempt on record twice. The Go agent sets that header on every proxy hop.
-- A request that names its request id in the **metadata** is still reported by
-  the agent channel, exactly as before. The proxy-origin channel is only for the
-  requests that named nothing at all.
-
-#### The self-reported header is a claim, and the secret is the credential
-
-The header alone proves nothing: any client can set it. A client that forges
-it would make the proxy drop its own row of that request, and the usage would
-vanish — the opposite of what the header is for. So the proxy trusts the header
-only when it **carries the secret**:
-
-```sh
-# deploy/.env - the same value on both sides
-QUOTA_ROUTER_SELF_REPORTED_SECRET=<a long random string>
-```
-
-- The proxy compares the header value with `QUOTA_ROUTER_SELF_REPORTED_SECRET`
-  in constant time. The header is trusted only on an exact match.
-- **A forged header is still reported.** A client that sends
-  `X-Quota-Router-Self-Reported: 1`, or names another secret, gets its usage
-  counted by the proxy-origin channel like any other client: the marker is a
-  claim, and a claim that cannot be checked is not a promise.
-- **Without a configured secret, nobody is trusted.** The header is then worth
-  nothing and every request is reported. A deployment that opens the
-  proxy-origin channel *and* runs the Go agent must set the same secret on
-  both sides, or the agent's attempts are counted twice — once by the agent's
-  own channel and once by the proxy-origin channel. The secret is a credential:
-  it belongs in the deployment's secret store, never in the repository, and it
-  is not logged.
-
-A request id in a header is **not** that promise. `X-Request-Id` names the
-request for the audit trail; it says nothing about who reports the attempt. A
-client that names its request and reports nothing is still on the proxy's
-books, so its usage is not lost.
-
-The counts, the outcome and the timings of a proxy-origin row are the same ones
-an agent row carries: a count that was never observed stays missing, a stream's
-counts are the proxy's own accounting, and a failure carries a normalized class
-and never the provider's message. The report still leaves the request path, so
-a controller that is down delays nothing and breaks nothing.
-
-The channel is the **deliberate exception** to the rule that a call id is never
-an identity: here the call *is* the attempt, because the proxy made one. It
-is opt-in per deployment, and a request that reaches the proxy without one
-stays unreported rather than being guessed into a row.
-
-#### A client may name the decision that routed it
-
-A proxy-origin row is uncorrelated by construction: the proxy never saw the
-routing decision, so the row says nothing about one. A client that *does* know
-— a launcher that asked the controller for a route — can say so in a request
-header, and the shim relays the claim:
-
-```
-x-quota-router-decision-id: <decision id>
-```
-
-The row then carries that `decision_id`, and the decision can be found from the
-row the same way it is from an agent row.
-
-Two things stay true:
-
-- **The claim is relayed, never checked.** The proxy has no way to know whether
-  the decision id is real, and it never invents one: no header means no
-  `decision_id`, exactly as before. The id is the client's own statement, and
-  the controller stores it as one — the same trust level as the `decision_id` the
-  agent channel takes from the request metadata.
-- **The row's identity does not change.** A proxy-origin row keeps its
-  `proxy-<call id>` request id and stays exactly one row per request. The
-  header adds a correlation, not a second row.
-
-A client that sets this header on every request it makes gets a row that
-carries the correlation (issue #122).
-
-#### The trust contract of a proxy-origin `decision_id`
-
-A `decision_id` in a proxy-origin row is **a client's statement, never a verified
-link**. The proxy cannot know whether the id names a decision at all, and much
-less whether that decision chose the alias the row carries: any client that can
-reach the proxy can put an id there — a real one, another request's one, or an
-invented one. The shim relays the value and nothing checks it.
-
-The contract that follows from that is three rules:
-
-- **The row is still a row.** A `decision_id` that names no decision, or a
-  decision that chose another alias, does not invalidate the usage: the counts,
-  the outcome and the timings of the attempt are the proxy's own observation and
-  they stand on their own. The claim is dropped only when it cannot be stored
-  (an id too long for the controller's column), and then only the claim is lost.
-- **The correlation is diagnostic only.** Such a row may be *joined* to the
-  decision history — to look at what the controller decided around that time —
-  but the join is a convenience for a human reading the data. It is **not
-  evidence** that this decision routed this request, and it never proves that a
-  given provider, alias or session was chosen by a given decision.
-- **It is not policy telemetry.** No routing decision and no policy-quality
-  judgement may be derived from a proxy-origin `decision_id`: automatic
-  routing, provider selection, quota attribution and any scoring of a policy
-  read quota, health and the session pin, never a usage row — least of all one
-  whose correlation a client wrote. A row that cannot be trusted as a
-  correlation cannot be trusted as a signal either.
-
-Making the correlation *checkable* would take a token the controller signs
-(a signed payload naming the decision id, the alias and an expiry, for
-example), not a header with an id in it. This build has no such token, so the
-header is a claim and the usage row is the only thing that is certain about
-it.
-
-The same limit applies to the `decision_id` the agent channel takes from the
-request metadata: it is the agent's own statement about its own request, one
-step closer to the truth than a proxy header, and still not a check.
-
-### What the shim reports
-
-The mapping was measured against the pinned image `v1.110.0`, not copied from
-LiteLLM's documentation: the field names are the ones of its
-`StandardLoggingPayload`.
-
-| Event | Outcome | Stream state | Counts | Channel |
-|---|---|---|---|---|
-| A response that arrived | `SUCCESS` | `complete` (stream) or `not_streamed` | the response's usage object | `provider_reported`, row `reported` |
-| A response without a usage object | `SUCCESS` | as above | **none** — a missing count, never a zero | — |
-| A streamed response | `SUCCESS` | `complete` | the proxy's own accounting | `proxy_reported`, row `estimated` |
-| A failure before any output | `FAILED_BEFORE_FIRST_TOKEN` | `not_streamed` | **none** | — |
-| A stream that broke after output | `PARTIAL_STREAM` | `interrupted` | the proxy's own accounting — or none, when the attempt carried no counts | `proxy_reported`, row `estimated` |
-| A cancelled attempt | `CANCELLED` | `interrupted` | **none** — a cancelled stream has no usage object | — |
+| `request_id` | the identity of the dispatch, as the gateway saw it |
+| `attempt` | the attempt number of the dispatch, 1-based |
+| `provider` | the provider instance the decision named |
+| `model` | the model of the dispatch |
+| `route_source` | `controller` — the route came from a decision of the controller |
+| `decision_id` | the decision that routed the attempt |
+| `source` | `bifrost.quota_decision` — the channel of the row |
+| `input_tokens` / `output_tokens` | the counts of the provider, when the provider returned them |
+| `input_provenance` / `output_provenance` | `provider_reported` when the provider returned the counts; absent otherwise |
+| `outcome` | `SUCCESS`, `FAILED_BEFORE_FIRST_TOKEN`, `PARTIAL_STREAM`, `CANCELLED` or `AMBIGUOUS` |
+| `stream_state` | `complete`, `not_streamed` or `interrupted` |
+| `error_class` | a normalized class (`timeout`, `rate_limited`, `auth`, `invalid_request`, `provider_error`, `network`, `unknown`); absent for a cancellation |
+| `latency_ms` | the duration of the attempt |
 
 Three rules are worth spelling out:
 
-- **A zero count is no count.** A response without a usage object reaches the
-  callback as a usage object full of zeros, so the shim treats a zero count as
-  a missing count and sends no count at all. Nothing is stored as `0`. A
-  provider that really counted zero tokens is indistinguishable from a
-  response without a usage object, so that row carries no count either: the
+- **A zero count is no count.** A provider that returns a usage object full of
+  zeros is treated as a response without a usage object: nothing is stored as
+  `0`. A provider that really counted zero tokens is indistinguishable from
+  a response without a usage object, so that row carries no count either — the
   choice loses a real zero, and a missing count is never the wrong number.
-- **A stream's counts are the proxy's.** The pinned release does not say whether
-  the provider sent the final usage chunk or the proxy counted the tokens
-  itself, so a streamed row names the proxy as the channel and is not claimed as
-  `reported`.
-- **Whether output was delivered is a fact of the attempt's timing, not of its
-  counts.** A stream that broke after it delivered a chunk is a
-  `PARTIAL_STREAM` even when the attempt carries no usable counts: the counts
-  say how much arrived, the timing says whether anything arrived at all. The
-  shim reads the timing from the pinned release's own first-token measurement
-  (`completionStartTime`), which differs from the end of the attempt exactly
-  when a chunk was delivered before it ended — the rule LiteLLM's own proxy
-  uses. A broken stream without counts therefore stays a partial stream, and
-  its counts stay missing: they are never stored as zero.
+- **Whether output was delivered is a fact of the timing, not of the counts.**
+  A stream that broke after it delivered a chunk is a `PARTIAL_STREAM` even
+  when the attempt carries no usable counts: the counts say how much arrived,
+  the timing says whether anything arrived at all.
+- **A failure carries a normalized class and never the provider's message.** A
+  class is what an operator aggregates on, and a message is where a credential
+  would end up.
 
-The time to the first token is a measurement of a delivered token, so the shim
-reports `ttft_ms` only for a stream that delivered one. A whole answer has no
-first token: the proxy reports the end of the attempt as its completion time,
-so a `ttft_ms` there would be the request duration under the wrong name. A
-stream that broke keeps the measurement of the token it did deliver; a stream
-that delivered nothing has no `ttft_ms` either.
-
-A failure carries a normalized `error_class` (`rate_limited`, `auth`,
-`invalid_request`, `timeout`, `provider_error`, `network`, `unknown`) and never
-the provider's own message. A stream that broke is a `network` failure: the
-connection to the provider broke while the proxy read the answer — also when
-the proxy names no class of its own, since a stream that delivered output and
-then ended badly has only that explanation. A cancellation carries none: the
-caller stopped the attempt, so no failure class applies.
-
-The shim reports **no** `route_source`: the proxy never sees the routing
-decision, so it cannot say whether the route came from the controller or was a
-manual one, and the store accepts only those two values. The row says nothing
-rather than guessing.
-
-### What the shim never sends
+### What the gateway never sends
 
 The prompt, the messages and the response are never read, and the requester
-headers are never forwarded: the report carries the identity, the counts, the
-outcome and the timings, and nothing else. The `messages` of the request are
-never touched — the identity comes from the metadata alone.
+headers are never forwarded: the event carries the identity, the counts, the
+outcome and the timings, and nothing else.
 
 ### What happens when the controller is down
 
-The report leaves the request path: a background task posts it, with a five
-second deadline that covers the **whole** request — the connection, the
-answer and every piece of it. A socket timeout alone would not: a controller
-that dribbles its answer out faster than the timeout would keep a worker of
-the proxy busy for as long as it likes. The answer is read in pieces and may
-not be larger than 64 KiB, so a controller that streams a document cannot fill
-the memory of the proxy either. The connection is closed in every case. A
-controller that is down, slow or busy delays nothing and breaks nothing — the
-proxied request is answered as usual and the failure is logged. The proxy and
-the controller have no `depends_on` edge for the same reason.
+The event is committed to the durable spool of the gateway before it is
+delivered, so a controller that is down, slow or busy delays the rows and
+breaks nothing: the inference is answered as usual and the flusher retries.
+The delivery has its own deadline, the answer is read in pieces and may not be
+larger than 64 KiB, and the connection is closed in every case.
 
-A controller that **answers and refuses** the report is the same case: the
-report is not on record, so the refusal is logged — the status only, never the
-report itself and never the token. A `4xx` means the report will not be
-accepted as it stands (a wrong token, a report the controller does not
-accept, a conflict with a row it already holds); a `5xx` means the controller
-could not take it right now. The shim does not retry either: the report is
-best-effort, and a retry would need a backoff of its own.
+A controller that **answers and refuses** the event is the same case: the
+event stays in the spool and is delivered again later. A `4xx` means the
+event will not be accepted as it stands (a wrong token, an event the
+controller does not accept, a conflict with a row it already holds); a `5xx`
+means the controller could not take it right now.
 
-**The delivery is best-effort, and the guarantee stops there.** A report that
-could not be delivered is lost: the proxy holds no durable outbox, so a
-controller outage of any length loses the usage of the requests made during
-it. This is a deliberate trade-off — the alternative, a durable outbox in the
-proxy, is a storage, a retry policy and a replay path of its own — and the
-trade-off is stated here rather than left to be discovered:
-
-- the proxy never fails a request because a report was lost;
-- the loss is logged, so an outage is visible in the proxy's log;
-- a request whose usage was lost is not counted twice either: the report was
-  never accepted, so there is no row to reconcile.
-
-The queue of the reports that wait for the controller is **bounded**, so the
-memory of the proxy is bounded too: at most 64 reports wait at the same time
-(`QUOTA_ROUTER_MAX_PENDING_REPORTS`), a report above the limit is dropped and
-logged, and the inference it describes is served anyway. The limit is a whole
-number between 1 and 10000; a value that is not one is refused with an error
-that names the variable, and the default is used.
-
-A deployment that cannot afford to lose usage rows needs the durable outbox,
-and this build does not have one. Until it does, **an attempt with no row is an
-attempt of unknown usage, not an attempt that consumed nothing**: the absence of
-a row is the absence of an observation, and a report nobody read cannot be
-distinguished from a request nobody made.
+**The guarantee stops at the disk of the gateway.** An event that could not be
+committed is logged and lost, and the spool is the one place where the usage of
+the managed path lives between the dispatch and the controller. The operator
+tools of the gateway can list, export and archive the records of the spool
+(`outbox-admin`), so a record that never reached the controller is still
+visible.
 
 ### The tests
 
-`deploy/test_custom_callbacks.py` covers the mapping with the payloads the
-pinned image really produced: a repeated callback for one attempt, a retry
-pair, a cancelled stream, a response without a usage object, a failure before
-the first token and a broken stream — with counts and without them. It covers
-the identity rules too — a request without an attempt number, an attempt of
-`0`, an attempt that cannot be a number, an attempt too large for the
-controller to decode — and the refusals of the controller: a
-`400`, a `401` and a `500` are logged, and an accepted report is not. It covers
-the timings too: a whole answer carries no time to the first token, a stream
-carries the measured one, and a broken stream keeps the measurement of the
-token it did deliver. It covers the optional metadata as well: a task class
-outside the controller's vocabulary and a decision id too long for its column
-are left out instead of taking the whole report down. The proxy-origin channel
-has tests of its own: the channel closed, a request without metadata reported
-once under the proxy's call id, a client that named its request left alone, an
-alias nobody named a provider for left unreported, and the failure, the
-cancellation and the stream of that channel. The payloads belong to
-one release of the proxy, and a test ties them to the image the deployment
-pins: an upgrade of the image fails the test until the payloads are measured
-again. They are stdlib `unittest` tests and need nothing but Python:
+The tests of the ingestion side are the tests of the controller
+([internal/server/usage_test.go](../internal/server/usage_test.go)) and of the
+store ([internal/store/usage_test.go](../internal/store/usage_test.go)): the
+identity rules, the provenance rules, the outcomes, the idempotency on
+`(request_id, attempt)` and the conflict on a reused event id.
 
-```sh
-python3 -m unittest discover -s deploy -p 'test_*.py'
-```
-
-CI runs them as its own `shim` job. The smoke deployment runs the shim for
-real and asserts that its row is on record
-([deploy/e2e/e2e_test.go](../deploy/e2e/e2e_test.go)). It drives the two
-streaming cases for real as well: a provider stream that breaks after a chunk
-has to be on record as a `PARTIAL_STREAM`, and a caller that walks away in the
-middle of a stream has to be on record as a `CANCELLED` with no counts. The
-proxy-origin channel has a scenario of its own there: a request the proxy
-served without metadata is on record under the proxy's call id, with attempt 1,
-no decision and no route source — and a client that names its decision in the
-`x-quota-router-decision-id` header gets that name into its row, while the row
-stays exactly one per request.
-
-The agent's own channel is a different one, and the two do not overlap: the Go
-agent reports its attempts itself and sends no request metadata, so the shim
-stays silent for its requests
-([docs/agent-integration.md](./agent-integration.md)).
-
+The tests of the gateway channel are the tests of the embedded module and of
+the managed path proof, described above.
 
 ## Boundaries
 

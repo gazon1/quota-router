@@ -184,7 +184,7 @@ func operatorFromConfig(c config.Config) OperatorConfig {
 		v := string(mode)
 		op.Mode = &v
 	}
-	for id, m := range c.LiteLLM.ModelAliases {
+	for id, m := range c.Catalogue.Aliases {
 		op.Models[id] = m.Enabled == nil || *m.Enabled
 	}
 	for id, p := range c.Providers {
@@ -196,7 +196,7 @@ func operatorFromConfig(c config.Config) OperatorConfig {
 func configFromOperator(base config.Config, op OperatorConfig) config.Config {
 	c := cloneConfig(base)
 	c.Providers = copyProviderMap(c.Providers)
-	c.LiteLLM.ModelAliases = copyModelMap(c.LiteLLM.ModelAliases)
+	c.Catalogue.Aliases = copyModelMap(c.Catalogue.Aliases)
 	c.Routing.Providers = copyProviderRoutingMap(c.Routing.Providers)
 	if op.Mode != nil {
 		c.Routing.Mode = settings.RoutingMode(*op.Mode)
@@ -208,10 +208,10 @@ func configFromOperator(base config.Config, op OperatorConfig) config.Config {
 		c.Routing.ReserveFraction = *op.ReserveFraction
 	}
 	for id, enabled := range op.Models {
-		if m, ok := c.LiteLLM.ModelAliases[id]; ok {
+		if m, ok := c.Catalogue.Aliases[id]; ok {
 			v := enabled
 			m.Enabled = &v
-			c.LiteLLM.ModelAliases[id] = m
+			c.Catalogue.Aliases[id] = m
 		}
 	}
 	for id, enabled := range op.Providers {
@@ -310,7 +310,7 @@ func (s *Store) applyOperator(current OperatorConfig, patch OperatorConfig) Oper
 
 func (s *Store) validateOperator(op OperatorConfig) error {
 	knownModels := map[string]bool{}
-	for id := range s.base.LiteLLM.ModelAliases {
+	for id := range s.base.Catalogue.Aliases {
 		knownModels[id] = true
 	}
 	knownProviders := map[string]bool{}
@@ -527,12 +527,6 @@ type PreviewResponse struct {
 // ApplyResponse is the result of a persisted apply.
 type ApplyResponse = ConfigResponse
 
-// LiteLLMIntegrationResponse is the read-only LiteLLM integration descriptor.
-type LiteLLMIntegrationResponse struct {
-	Configured   bool   `json:"configured"`
-	DashboardURL string `json:"dashboard_url"`
-}
-
 // ProviderResponse is one provider view.
 type ProviderResponse struct {
 	ID      string `json:"id"`
@@ -587,7 +581,7 @@ func (s *Service) responseForRevision(rev Revision, active int, activeConfig con
 func configProvenance(base, current config.Config) map[string]string {
 	out := map[string]string{
 		"server":        "base",
-		"litellm":       "base",
+		"catalogue":     "base",
 		"providers":     "base",
 		"polling":       "base",
 		"routing":       "base",
@@ -600,8 +594,8 @@ func configProvenance(base, current config.Config) map[string]string {
 	if !reflect.DeepEqual(current.Routing, base.Routing) {
 		out["routing"] = "desired"
 	}
-	if !reflect.DeepEqual(current.LiteLLM.ModelAliases, base.LiteLLM.ModelAliases) {
-		out["litellm"] = "desired"
+	if !reflect.DeepEqual(current.Catalogue.Aliases, base.Catalogue.Aliases) {
+		out["catalogue"] = "desired"
 	}
 	if !reflect.DeepEqual(current.Providers, base.Providers) {
 		out["providers"] = "desired"
@@ -618,20 +612,12 @@ func configFingerprint(c config.Config) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (s *Service) LiteLLMIntegration() LiteLLMIntegrationResponse {
-	cfg := s.store.base
-	return LiteLLMIntegrationResponse{
-		Configured:   cfg.LiteLLM.BaseURL != "",
-		DashboardURL: cfg.LiteLLM.DashboardURL,
-	}
-}
-
 func (s *Service) Schema() SchemaResponse {
 	return SchemaResponse{Settings: []string{
 		"routing.mode",
 		"routing.low_quota_threshold",
 		"routing.reserve_fraction",
-		"litellm.model_aliases.<id>.enabled",
+		"catalogue.aliases.<id>.enabled",
 		"providers.<id>.enabled",
 	}}
 }

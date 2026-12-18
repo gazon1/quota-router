@@ -73,9 +73,8 @@ func TestSetupPreparesACleanCheckout(t *testing.T) {
 		t.Fatalf("the gateway configuration was not written: %v", err)
 	}
 	for _, name := range []string{
-		"QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY",
-		"QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY",
-		"COMMANDCODE_API_KEY_A",
+		"COMMANDCODE_API_KEY",
+		"MINIMAX_API_KEY",
 	} {
 		if !strings.Contains(stdout.String(), name) {
 			t.Fatalf("the report does not name the missing credential %s:\n%s", name, stdout.String())
@@ -83,11 +82,10 @@ func TestSetupPreparesACleanCheckout(t *testing.T) {
 	}
 }
 
-// The credential of a provider is reported under the name of the variable
-// the configuration loader reads: a hyphen inside the id of a provider is
-// written with the escape the loader decodes, so the report names the
-// variable that really holds the credential.
-func TestTheProviderCredentialIsNamedTheWayTheLoaderReadsIt(t *testing.T) {
+// The credential of a provider is reported under one canonical name: the
+// name the operator writes into the secrets file. The deployment maps it to
+// the name the configuration loader reads and to the name the gateway reads.
+func TestTheProviderCredentialIsNamedByItsCanonicalName(t *testing.T) {
 	cfg := config.Config{Providers: map[string]config.Provider{
 		"commandcode": {},
 		"foo-bar":     {},
@@ -97,16 +95,16 @@ func TestTheProviderCredentialIsNamedTheWayTheLoaderReadsIt(t *testing.T) {
 	for _, credential := range required {
 		names[credential.Provider] = credential.Variable
 	}
-	if names["commandcode"] != "QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY" {
+	if names["commandcode"] != "COMMANDCODE_API_KEY" {
 		t.Fatalf("the credential of commandcode is named %q", names["commandcode"])
 	}
-	if names["foo-bar"] != "QUOTA_ROUTER_PROVIDERS__FOO_H_BAR__API_KEY" {
+	if names["foo-bar"] != "FOO_BAR_API_KEY" {
 		t.Fatalf("the credential of foo-bar is named %q", names["foo-bar"])
 	}
 
-	// The variable the loader reads is the variable the report asks for: a
-	// credential that is set is not reported missing.
-	t.Setenv("QUOTA_ROUTER_PROVIDERS__FOO_H_BAR__API_KEY", "provider-secret")
+	// The canonical name is the name the report asks for: a credential that
+	// is set is not reported missing.
+	t.Setenv("FOO_BAR_API_KEY", "provider-secret")
 	for _, credential := range missingProviderCredentials(secretsFile{}, required) {
 		if credential.Provider == "foo-bar" {
 			t.Fatal("the credential of foo-bar was reported missing although the environment holds it")
@@ -237,12 +235,11 @@ func TestSetupDoesNotPrintTheCredentials(t *testing.T) {
 // has: setup reports nothing that is missing.
 func TestSetupAcceptsAProviderCredentialFromTheEnvironment(t *testing.T) {
 	secrets, out := setupPaths(t)
-	t.Setenv("QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY", "provider-key")
-	t.Setenv("QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY", "provider-key")
-	t.Setenv("COMMANDCODE_API_KEY_A", "account-key")
-	// The catalogue of the deployment names a MiniMax instance, and the
-	// gateway reads the key of the account of that instance.
-	t.Setenv("MINIMAX_API_KEY_A", "account-key")
+	// The canonical name of the credential of a provider is the name the
+	// operator writes into the secrets file: the controller and the gateway
+	// read the same key under their own names.
+	t.Setenv("MINIMAX_API_KEY", "provider-key")
+	t.Setenv("COMMANDCODE_API_KEY", "provider-key")
 	var stdout, stderr bytes.Buffer
 
 	code := setup([]string{"--secrets", secrets, "--source", canonicalSource(t), "--out", out}, &stdout, &stderr)

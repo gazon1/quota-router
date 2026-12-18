@@ -54,14 +54,14 @@ type Capabilities struct {
 // Model is one catalogue entry: the model an alias resolves to and what was
 // verified about it. Nothing in the entry is discovered at runtime — the model
 // id comes from the configuration and from the reference measured in
-// docs/litellm-provider-compatibility.md. Provider and alias are not duplicated
+// docs/provider-catalogue.md. Provider and alias are not duplicated
 // here: the provider is the prefix of Model and the alias is the map key.
 type Model struct {
-	// Model is LiteLLM's model_name, exactly "<provider>/<model>" as the proxy
+	// Model is the canonical model id, exactly "<provider>/<model>"
 	// lists and resolves it.
 	Model string
-	// Deployment is the exact LiteLLM deployment identity that appears in
-	// RoutingContext.candidate_models: the deployment's litellm_params.model.
+	// Deployment is the gateway deployment identity, exactly
+	// "<provider>-account-<account>/<model>".
 	// It is distinct from Model when the proxy serves the same deployment under
 	// a routing alias such as "fast" or "free-coding". The alias publisher
 	// rejects an enabled entry whose Deployment is empty.

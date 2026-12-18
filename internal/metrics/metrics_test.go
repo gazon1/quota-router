@@ -52,7 +52,7 @@ func (f *flakyState) fail(err error) {
 func testConfig() config.Config {
 	cfg := config.Default()
 	cfg.Providers = map[string]config.Provider{"minimax": {BaseURL: "https://api.minimax.example"}}
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"free-coding": {Model: "commandcode/stealth/glyph-cluster:free"},
 	}
 	return cfg

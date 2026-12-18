@@ -52,7 +52,7 @@ func main() {
 	cfg.Routing.Mode = settings.RoutingModeActive
 	cfg.Polling.Interval = 10 * time.Minute
 	on := true
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"free-coding": {
 			Model: deployment, Deployment: deployment, Enabled: &on,
 			Capabilities: config.Capabilities{

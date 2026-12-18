@@ -67,7 +67,7 @@ type Adapter struct {
 	Timeout time.Duration
 	// URL is the quota endpoint, for example
 	// https://www.minimax.io/v1/token_plan/remains. Build it from the provider's
-	// base URL, never from LiteLLM's api_base.
+	// base URL, never from the inference base URL.
 	URL string
 	// Key is the Token Plan subscription key. config.Secret keeps it out of logs
 	// and formatted output.
@@ -87,8 +87,8 @@ type Adapter struct {
 const path = "/token_plan/remains"
 
 // New builds the adapter from the configured provider. The quota URL comes from
-// providers.<name>.base_url (https://www.minimax.io/v1), never from LiteLLM's
-// api_base: MiniMax serves quota and inference from different hosts, so an
+// providers.<name>.base_url (https://www.minimax.io/v1), never from the
+// inference base URL: MiniMax serves quota and inference from different hosts, so an
 // adapter pointed at the inference host would poll nothing and report UNKNOWN
 // forever.
 //

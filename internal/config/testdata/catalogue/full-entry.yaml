@@ -1,6 +1,5 @@
-litellm:
-  base_url: http://127.0.0.1:4000
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: minimax/MiniMax-M2.7

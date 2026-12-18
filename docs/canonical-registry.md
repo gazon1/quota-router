@@ -1,22 +1,27 @@
 # The canonical provider and model registry
 
 Issues: [gazon1/quota-router#157](https://github.com/gazon1/quota-router/issues/157),
-[#15](https://github.com/gazon1/quota-router/issues/15)
+[#15](https://github.com/gazon1/quota-router/issues/15),
+[#271](https://github.com/gazon1/quota-router/issues/271)
 Code: [internal/config](../internal/config), [internal/settings](../internal/settings)
 Field table: [model-catalogue.md](./model-catalogue.md)
 
 ## One source
 
 There is exactly one place a provider or model identity comes from: the typed
-Go configuration, `litellm.model_aliases` plus the `providers` section. It is
+Go configuration, `catalogue.aliases` plus the `providers` section. It is
 loaded once, validated once and converted once into the runtime catalogue
 ([internal/settings.Catalogue](../internal/settings/catalogue.go)).
+
+The namespace is neutral on purpose. The proxy this deployment replaced had a
+namespace of its own, and it is gone: a configuration that still carries it
+does not start, and the loader says what to move where
+([internal/config/config.go](../internal/config/config.go)).
 
 Everything else is a projection of that catalogue:
 
 | Consumer | What it holds | Who owns it |
 |---|---|---|
-| LiteLLM `model_list` | the model names and deployment identities the proxy serves | LiteLLM, checked against the catalogue |
 | The routing decision | the alias, the provider and the deployment | Go |
 | The published deployment snapshot | the deployments a plugin may narrow | Go |
 | Local request budgets | the canonical provider and upstream model | Go |
@@ -56,9 +61,9 @@ catalogue keeps them apart, and the type system keeps them apart:
 
 | Name | Example | Where it lives |
 |---|---|---|
-| Client alias | `fast` | the key of `litellm.model_aliases` |
-| LiteLLM model name | `minimax/MiniMax-M2.7` | `model` in the catalogue entry |
-| LiteLLM deployment identity | `openai/MiniMax-M2.7` | `deployment` in the catalogue entry |
+| Client alias | `fast` | the key of `catalogue.aliases` |
+| Canonical model id | `minimax/MiniMax-M2.7` | `model` in the catalogue entry |
+| Deployment identity | `minimax-account-a/MiniMax-M2.7` | `deployment` in the catalogue entry |
 | Canonical provider id | `minimax` | the prefix of the model name |
 | Canonical upstream model id | `MiniMax-M2.7` | the rest of the model name |
 | Display name | whatever the provider calls it | nowhere: it is not an identity |
@@ -66,14 +71,34 @@ catalogue keeps them apart, and the type system keeps them apart:
 The canonical provider id and the canonical upstream model id are **derived**,
 not configured a second time. A provider id is the prefix of the model name and
 the upstream model id is the rest, so an entry cannot name two providers at
-once and cannot drift from the name LiteLLM serves.
+once and cannot drift from the name the gateway serves.
 [internal/settings.Identity](../internal/settings/identity.go) is that pair, and
 it is the key every local budget is counted against.
 
-The deployment identity is a separate namespace on purpose: it is
-`litellm_params.model`, and it carries the request path the proxy uses
-(`openai/`, `anthropic/`). It is compared with the decision the request-scoped
-alias handoff enforces, and it is not a quota identity.
+The deployment identity is a separate namespace on purpose: it is the model
+the gateway resolves a request by, it names the provider instance (the account)
+that serves it, and it is compared with the decision the request-scoped handoff
+enforces. It is not a quota identity.
+
+## The credentials are named once
+
+Every credential of the deployment has one canonical name, and the deployment
+maps it to the places that read it
+([internal/config.CanonicalProviderKeyName](../internal/config/config.go)):
+
+| Where | Name |
+|---|---|
+| The operator's file | `MINIMAX_API_KEY`, `COMMANDCODE_API_KEY` |
+| A second account | `MINIMAX_API_KEY_B`, `COMMANDCODE_API_KEY_B` |
+| The controller | `QUOTA_ROUTER_PROVIDERS__<PROVIDER>__API_KEY` |
+| The gateway | `<PROVIDER>_API_KEY_A`, `<PROVIDER>_API_KEY_B` |
+
+The name of the operator is the name of the provider in upper case, with the
+hyphens of the provider id written as underscores. A second account is
+explicit: it is the suffix `_B` for the operator and the instance letter
+(`A`, `B`) for the gateway. There is no third name for one credential, so
+the file of the operator, the controller and the gateway never disagree about
+which key is which.
 
 ## Capabilities stay conservative
 
@@ -90,7 +115,7 @@ it.
 
 ## Disabled state
 
-`providers.<id>.enabled` and `litellm.model_aliases.<alias>.enabled` both
+`providers.<id>.enabled` and `catalogue.aliases.<alias>.enabled` both
 default to `true` when they are absent, so an existing configuration keeps its
 behaviour. A disabled provider or model:
 
@@ -116,24 +141,24 @@ The loader refuses a configuration that would create two truths:
   whitespace in it;
 - a budget that names a provider or a model this installation does not have
   (see [daily-request-budgets.md](./daily-request-budgets.md));
-- a duplicate key in the YAML file, which the YAML parser reports as such.
+- a duplicate key in the YAML file, which the YAML parser reports as such;
+- a configuration that still carries the namespace of the removed proxy.
 
 Two aliases that resolve to the same upstream model are not an error: they are
 two names for one model, and they share one budget counter.
 
 ## Consumer projections
 
-### LiteLLM
+### Bifrost
 
-The proxy's `model_list` is a projection of the catalogue. The two are checked
+The gateway configuration is a projection of the catalogue. The two are checked
 against each other by a deterministic parity test
 ([internal/config/deployment_identity_test.go](../internal/config/deployment_identity_test.go)):
-every catalogue entry's model name must be served by the proxy, and the
-deployment identity must match `litellm_params.model` exactly. The proxy is not
-the source of truth: the Go catalogue is, and the parity test is what keeps the
-projection honest.
+every catalogue entry's model name must be served by the gateway, and the
+deployment identity must match exactly. The gateway is not the source of truth:
+the Go catalogue is, and the parity test is what keeps the projection honest.
 
-### Codex Router, Bifrost and anything else
+### Codex Router and anything else
 
 No projection is generated for them, and their registries are not mirrored
 here. Their registries also hold concerns that are not authoritative for this

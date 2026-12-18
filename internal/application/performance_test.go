@@ -72,7 +72,7 @@ func (f *fakePerformance) DeletePerformanceSession(_ context.Context, sessionID 
 func performanceConfig() config.Config {
 	cfg := testConfig()
 	on := true
-	cfg.LiteLLM.ModelAliases["cc-fast"] = config.Model{
+	cfg.Catalogue.Aliases["cc-fast"] = config.Model{
 		Model: "commandcode/fast:free", Deployment: "openai/fast:free", Enabled: &on,
 		Capabilities: config.Capabilities{Streaming: config.CapabilitySupported},
 	}
@@ -119,7 +119,7 @@ func performanceEvents(now time.Time) []store.UsageRecord {
 func TestPerformanceRecordsAreBuiltFromTheEvents(t *testing.T) {
 	cfg := performanceConfig()
 	now := time.Now().UTC()
-	records, groupsTruncated := performanceRecords(performanceEvents(now), cfg.Catalogue(), cfg.Catalogue().Performance, now)
+	records, groupsTruncated := performanceRecords(performanceEvents(now), cfg.RuntimeCatalogue(), cfg.RuntimeCatalogue().Performance, now)
 	assert.False(t, groupsTruncated, "a complete analysis was reported as truncated")
 
 	coding, ok := records[routing.PerformanceKey("cc-coding", "")]
@@ -141,7 +141,7 @@ func TestPerformanceRecordsAreBuiltFromTheEvents(t *testing.T) {
 	records, _ = performanceRecords([]store.UsageRecord{{
 		Source: "test", Provider: "commandcode", Model: "commandcode/glyph:free",
 		Outcome: store.OutcomeSuccess, LatencyMS: int64Ptr(10), ObservedAt: now,
-	}}, strict.Catalogue(), strict.Catalogue().Performance, now)
+	}}, strict.RuntimeCatalogue(), strict.RuntimeCatalogue().Performance, now)
 	assert.Empty(t, records, "a summary below the sample minimum became a record")
 }
 
@@ -339,7 +339,7 @@ func newTestServiceWith(cfg config.Config) (*RouteService, *fakeState, *fakeAffi
 	}
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, dec)
 	return svc, state, aff, dec
 }
 

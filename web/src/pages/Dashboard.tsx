@@ -4,7 +4,6 @@ import { api } from "../api";
 
 export default function Dashboard() {
   const config = useQuery({ queryKey: ["admin", "config"], queryFn: api.config });
-  const integrations = useQuery({ queryKey: ["admin", "litellm"], queryFn: api.litellm });
 
   if (config.isError) {
     return (
@@ -18,7 +17,7 @@ export default function Dashboard() {
   }
 
   const data = config.data;
-  const dashboardUrl = integrations.data?.dashboard_url ?? "";
+  const aliasCount = Object.keys(data.config.catalogue.aliases).length;
 
   return (
     <Card>
@@ -58,6 +57,10 @@ export default function Dashboard() {
             <Table.Td>{data.config.routing.mode}</Table.Td>
           </Table.Tr>
           <Table.Tr>
+            <Table.Td>Catalogue aliases</Table.Td>
+            <Table.Td>{aliasCount}</Table.Td>
+          </Table.Tr>
+          <Table.Tr>
             <Table.Td>Durable revisions</Table.Td>
             <Table.Td>{String(data.config.admin.durable_revisions)}</Table.Td>
           </Table.Tr>
@@ -67,17 +70,6 @@ export default function Dashboard() {
           </Table.Tr>
         </Table.Tbody>
       </Table>
-      {dashboardUrl ? (
-        <Text mt="md">
-          <a href={dashboardUrl} target="_blank" rel="noreferrer">
-            LiteLLM Dashboard
-          </a>
-        </Text>
-      ) : (
-        <Text mt="md" c="dimmed">
-          LiteLLM dashboard URL is not configured; no link is shown.
-        </Text>
-      )}
     </Card>
   );
 }

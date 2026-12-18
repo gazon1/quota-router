@@ -7,7 +7,7 @@ model listing. It is metadata synchronization, never a routing decision
 **A discovered model is not routable.** The discovery compares the listing of a
 provider with the catalogue of the operator and reports the difference. A
 model becomes routable when an operator puts it in the catalogue
-(`litellm.model_aliases`), and it then passes the same quota, account and
+(`catalogue.aliases`), and it then passes the same quota, account and
 capability checks as every other entry. The Controller stays the only
 authority for routing and quota.
 

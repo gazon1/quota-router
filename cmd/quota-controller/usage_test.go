@@ -37,7 +37,7 @@ func TestRunAcceptsUsageReports(t *testing.T) {
 
 	body := `{"request_id":"req-1","attempt":1,"provider":"minimax","model":"MiniMax-M2.7",
 		"input_tokens":100,"output_tokens":20,"provenance":"reported",
-		"source":"litellm.callback","outcome":"SUCCESS","decision_id":"dec-1"}`
+		"source":"bifrost.quota_decision","outcome":"SUCCESS","decision_id":"dec-1"}`
 	for i := 0; i < 2; i++ {
 		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/usage", strings.NewReader(body))
 		require.NoError(t, err, "new request")

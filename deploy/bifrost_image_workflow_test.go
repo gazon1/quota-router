@@ -1789,10 +1789,6 @@ func TestImageWorkflowRunsOnAChangeOfTheDeploymentPin(t *testing.T) {
 	// the proof as well.
 	for _, path := range []string{
 		"deploy/compose.yaml",
-		"deploy/compose.bifrost.override.yaml",
-		"deploy/litellm-config.yaml",
-		"deploy/custom_callbacks.py",
-		"deploy/litellm-alias-slice/plugin/**",
 	} {
 		assert.Contains(t, paths, path,
 			"a change of %s does not run the workflow", path)

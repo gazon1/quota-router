@@ -27,7 +27,6 @@ import (
 	"github.com/gazon1/quota-router/internal/server"
 	"github.com/gazon1/quota-router/internal/store"
 
-	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/budget"
 )
 
@@ -88,18 +87,6 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 	// shutdown stops polling and serving together.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// A configured alias the proxy does not serve cannot work at request time, so
-	// that is fatal. A proxy that is merely not answering is not: the two
-	// containers have no dependency edge and either may start first.
-	if err := cfg.VerifyCatalogue(ctx, nil); err != nil {
-		if errors.Is(err, config.ErrCatalogueUnavailable) {
-			log.Warn("model catalogue not verified; routing may hit an unknown alias", "error", err)
-		} else {
-			log.Error("model catalogue error", "error", err)
-			return 1
-		}
-	}
-
 	st, err := store.Open(store.Config{Path: cfg.SQLite.Path, BusyTimeout: cfg.SQLite.BusyTimeout}, log)
 	if err != nil {
 		log.Error("storage unavailable", "error", err)
@@ -168,33 +155,22 @@ func run(ctx context.Context, log *slog.Logger, level *slog.LevelVar) int {
 
 	// The server is closed before the store: the shadow writer it owns drains
 	// its queued evaluations while the database is still open.
-	// The published alias decision is persisted through the controller state
-	// table and restored here, so a restart does not empty GET /v1/alias/state
-	// while the doc is still within its max age. A stored doc that cannot be
-	// read or validated is fatal: starting with a reset version would republish
-	// version 1, which the plugin rejects as a rollback.
-	aliasPub := aliasstate.NewPublisher().WithStore(st)
-	if err := aliasPub.Rehydrate(ctx); err != nil {
-		log.Error("alias state rehydration failed", "error", err)
-		return 1
-	}
 	budgetSvc, err := budget.NewService(cfg.BudgetPolicy(), st)
 	if err != nil {
 		log.Error("budget service unavailable", "error", err)
 		return 1
 	}
 	srv := server.New(log, server.Options{
-		Usage:          st,
-		AuthToken:      string(cfg.Auth.Token),
-		Admin:          adminService,
-		AdminToken:     string(cfg.Admin.Token),
-		AdminPath:      cfg.Admin.ConfigPath,
-		Config:         cfg,
-		Store:          st,
-		Metrics:        obs,
-		AliasPublisher: aliasPub,
-		BudgetService:  budgetSvc,
-		Discovery:      discoveryService,
+		Usage:         st,
+		AuthToken:     string(cfg.Auth.Token),
+		Admin:         adminService,
+		AdminToken:    string(cfg.Admin.Token),
+		AdminPath:     cfg.Admin.ConfigPath,
+		Config:        cfg,
+		Store:         st,
+		Metrics:       obs,
+		BudgetService: budgetSvc,
+		Discovery:     discoveryService,
 	})
 	defer srv.Close()
 
@@ -570,7 +546,7 @@ func startDiscovery(ctx context.Context, cfg config.Config, log *slog.Logger, st
 		// of calling a method on nothing.
 		return nil, func() {}
 	}
-	service := discovery.NewService(st, log, cfg.Catalogue(), discovery.Options{
+	service := discovery.NewService(st, log, cfg.RuntimeCatalogue(), discovery.Options{
 		Interval:     cfg.ModelDiscovery.Interval,
 		Attempts:     cfg.ModelDiscovery.Attempts,
 		StaleAfter:   cfg.ModelDiscovery.StaleAfter,

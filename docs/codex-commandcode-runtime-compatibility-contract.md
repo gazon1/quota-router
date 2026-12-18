@@ -18,17 +18,17 @@ This PR closes the #167 investigation: it records compatibility evidence, locks 
 |---|---|---|
 | Codex Router revision | `eb47686d2a7304232b3a74913eeec271ee19beb7` (`0.6.0`, 2026-12-02T04:44:41Z) | `docs/fixtures/codex-router/codex-router-spike-report.json` |
 | Codex client | `0.174.0` | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| LiteLLM image | `ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3` | `deploy/compose.yaml`, spike reports |
+| Bifrost gateway image | `ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af` | `deploy/compose.yaml`, spike reports |
 | quota-router baseline | `main` @ `510ae0dff1f01539316881aba76b8d34783b80c9` (audit snapshot in #168) | issue #168 audit snapshot; local evidence is this repo state |
 | Controller config / catalogue | `config.example.yaml`, `cmd/quota-controller/templates/config.example.yaml` | repo files |
-| LiteLLM deployment config | `deploy/litellm-config.yaml` | repo file |
+| Gateway deployment config | `deploy/bifrost-config.source.yaml` | repo file |
 
 Selected managed models (the only models this matrix covers):
 
-| Alias | Provider | Public model ID | LiteLLM deployment identity (`litellm_params.model`) | Upstream base URL / protocol | Evidence |
+| Alias | Provider | Public model ID | Gateway deployment identity | Upstream base URL / protocol | Evidence |
 |---|---|---|---|---|---|
-| `fast` | `minimax` | `minimax/MiniMax-M2.7` | `openai/MiniMax-M2.7` | `https://api.minimax.io/v1` (OpenAI-compatible path via LiteLLM `openai/`) | `config.example.yaml`, `deploy/litellm-config.yaml`, `internal/config/deployment_identity_test.go` |
-| `free-coding` | `commandcode` | `commandcode/stealth/glyph-cluster:free` | `openai/stealth/glyph-cluster:free` | `https://api.commandcode.ai/provider/v1` (OpenAI-compatible path via LiteLLM `openai/`) | same + `docs/litellm-provider-compatibility.md` |
+| `fast` | `minimax` | `minimax/MiniMax-M2.7` | `minimax-account-a/MiniMax-M2.7` | `https://api.minimax.io/v1` (OpenAI-compatible path) | `config.example.yaml`, `deploy/bifrost-config.source.yaml`, `internal/config/deployment_identity_test.go` |
+| `free-coding` | `commandcode` | `commandcode/stealth/glyph-cluster:free` | `commandcode-account-a/stealth/glyph-cluster:free` | `https://api.commandcode.ai/provider/v1` (OpenAI-compatible path) | same + `docs/provider-catalogue.md` |
 
 Not covered: Anthropic-shaped CommandCode routes (`/v1/messages`), Coding Plan `/alpha/generate`, Ollama/LM Studio local runtimes, and any model not listed above.
 
@@ -83,6 +83,11 @@ Common contract: Go owns route/quota/lease/audit; one managed inference gateway;
 
 ## Adapter candidates (evaluated / to evaluate)
 
+> **History note (2026-12-17, #189).** The baseline proxy the evaluation
+> compared the candidates against was removed with the operator decision of
+> 2026-12-17. The rows that name it are the record of that evaluation, not a
+> candidate of the deployment.
+
 | Candidate | Protocol translation evidence | Go decision integration | Decision propagation hook | Cancellation/retry control | Upstream shape | Status | Notes |
 |---|---|---|---|---|---|---|---|
 | Codex Router (`openai-chat` custom endpoint) | Partial: Responses->Chat, streaming, tool call translation, multi-turn observed on synthetic upstream | Not proven | No public request-scoped `decision_id/session_id` hook found | Cancellation NO-GO; Codex-side retries observed | Extra translation hop (Codex Router LiteLLM gateway + API forwarder) before central gateway | **Evaluated: NO-GO as-is** | Keep as evaluated candidate only. Do not call reusable/selected. |
@@ -123,19 +128,19 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 
 | Feature ID | Feature | fast | free-coding | Upstream | Evidence |
 |---|---|---|---|---|---|
-| `provider_fast_chat_transport` | minimax_fast_transport_through_central_litellm | partial | unknown | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| `provider_freecoding_chat_transport` | commandcode_free_coding_transport_through_central_litellm | unknown | partial | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
-| `provider_deployment_identity` | deployment_identity_matches_litellm_candidate | supported | supported | config_test | `internal/config/deployment_identity_test.go`, `config.example.yaml`, `deploy/litellm-config.yaml` |
-| `provider_model_catalogue` | model_ids_endpoints_selected | supported | supported | config_docs | `config.example.yaml`, `docs/litellm-provider-compatibility.md` |
+| `provider_fast_chat_transport` | minimax_fast_transport_through_the_bifrost_gateway | partial | unknown | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `provider_freecoding_chat_transport` | commandcode_free_coding_transport_through_the_bifrost_gateway | unknown | partial | real | `docs/fixtures/codex-router/custom-endpoint-spike-report.json` |
+| `provider_deployment_identity` | deployment_identity_matches_the_gateway_instance | supported | supported | config_test | `internal/config/deployment_identity_test.go`, `config.example.yaml`, `deploy/bifrost-config.source.yaml` |
+| `provider_model_catalogue` | model_ids_endpoints_selected | supported | supported | config_docs | `config.example.yaml`, `docs/provider-catalogue.md` |
 
 ### 3. Go decision integration
 
 | Feature ID | Feature | fast | free-coding | Upstream | Evidence |
 |---|---|---|---|---|---|
-| `go_decision_request_scoped` | go_issues_request_scoped_decision_id_session_id | supported | supported | local_tests | `internal/agent/agent.go`, `deploy/litellm-alias-slice/e2e/request_scope_test.go`, `docs/litellm-alias-slice-handoff.md` |
-| `go_alias_slice_fail_closed` | gateway_enforces_fail_closed_decision_correlation | supported | supported | local_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `deploy/litellm-alias-slice/e2e/request_scope_test.go` |
+| `go_decision_request_scoped` | go_issues_request_scoped_decision_id_session_id | supported | supported | local_tests | `internal/agent/agent.go`, `deploy/bifrost-spike/embedded/quota_decision/decision.go`, `docs/agent-integration.md` |
+| `go_alias_slice_fail_closed` | gateway_enforces_fail_closed_decision_correlation | supported | supported | local_tests | `deploy/bifrost-spike/embedded/quota_decision/plugin.go`, `deploy/bifrost-spike/embedded/quota_decision/decision.go` |
 | `go_codex_router_metadata_propagation` | codex_router_propagates_decision_id_session_id | blocked | blocked | none | `docs/fixtures/codex-router/codex-router-spike-report.json`, `#168` |
-| `go_no_global_latest_fallback` | no_global_latest_or_session_only_fallback | supported | supported | code_tests | `deploy/litellm-alias-slice/plugin/alias_slice_plugin.py`, `docs/litellm-alias-slice-handoff.md` |
+| `go_no_global_latest_fallback` | no_global_latest_or_session_only_fallback | supported | supported | code_tests | `deploy/bifrost-spike/embedded/quota_decision/plugin.go`, `docs/agent-integration.md` |
 
 ### 4. Full managed-path compatibility
 
@@ -166,9 +171,9 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 | Issue | Role | Depends on | Notes |
 |---|---|---|---|
 | #167 | Compatibility contract / investigation (this PR) | existing evidence (#145/#154/#156/#168 context) | No implementation. |
-| #168 | Gateway decision (LiteLLM vs Bifrost vs keep current) | #145, #154, #156, #157, #167 evidence | **Not** blocked by #165/#166. #165/#166 are follow-up validations after a decision. |
+| #168 | Gateway decision (Bifrost was selected; the LiteLLM baseline was removed) | #145, #154, #156, #157, #167 evidence | **Not** blocked by #165/#166. #165/#166 are follow-up validations after a decision. |
 | Adapter decision (new issue or extension after #168; #165 is historical Codex Router hook-spike context only) | Select ready adapter or minimal own thin adapter | #167, #168 | Must pass full integration contract, not only protocol smoke. Do not reopen #165. |
-| #164 | LiteLLM native Responses comparison | #167 and LiteLLM selected | Conditional only; skip/close as not-planned if LiteLLM not selected. |
+| #164 | LiteLLM native Responses comparison | #167 and LiteLLM selected | Closed as not-planned: LiteLLM was not selected, and the baseline was removed with it. |
 | #168 follow-up | Adapter integration: request-scoped decision propagation on selected gateway | adapter decision, #168, #154, #145 | Implement hook/propagation; no routing move. #165 is historical Codex Router hook-spike context only. |
 | #166 | Final E2E gate (concurrency/cancel/no-bypass/no-replay) | adapter integration, selected gateway decision, #167 matrix | Production-readiness gate. |
 
@@ -179,7 +184,7 @@ Statuses are per evidence class. Do not read a protocol result as provider/go-pa
 - No Codex Router fork.
 - No existing Go agent rewrite.
 - No changes to `internal/routing`, `internal/quota`, `internal/store`.
-- No routing decisions moved into LiteLLM or Bifrost.
+- No routing decisions moved into the gateway.
 - No new decision ticket model.
 - No new model registry.
 - No production Compose/credential changes.

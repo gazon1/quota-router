@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/gazon1/quota-router/internal/aliasstate"
 	"github.com/gazon1/quota-router/internal/application"
 	"github.com/gazon1/quota-router/internal/budget"
 	"github.com/gazon1/quota-router/internal/config"
@@ -279,7 +278,7 @@ func (f *fakeStore) RoutingDecisionForSession(_ context.Context, decisionID, ses
 func testRoutingConfig() config.Config {
 	cfg := config.Default()
 	on := true
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
 		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
 	}
@@ -954,48 +953,6 @@ func TestFreshnessBoundCombinesAnchorAndObservation(t *testing.T) {
 	}
 }
 
-// The alias-state handoff carries routing decisions, so it is behind the
-// bearer token like every API route except /health: an unconfigured token
-// refuses it too, the same as the other routes.
-func TestAliasStateAuth(t *testing.T) {
-	pub := aliasstate.NewPublisher()
-	require.NoError(t, pub.Publish(context.Background(), aliasstate.DecisionDoc{Version: 1, ObservedAt: time.Now().UTC(), MaxAgeSeconds: 600, ChosenDeployment: "cc"}))
-
-	for _, tc := range []struct {
-		name   string
-		token  string
-		header string
-		want   int
-	}{
-		{"unconfigured refuses", "", "", http.StatusUnauthorized},
-		{"configured refuses missing", testRoutingToken, "", http.StatusUnauthorized},
-		{"configured refuses wrong", testRoutingToken, "Bearer wrong", http.StatusUnauthorized},
-		{"configured refuses another scheme", testRoutingToken, "Basic " + testRoutingToken, http.StatusUnauthorized},
-		{"configured accepts surrounding spaces", testRoutingToken, "Bearer  " + testRoutingToken + " ", http.StatusOK},
-		{"configured accepts valid", testRoutingToken, "Bearer " + testRoutingToken, http.StatusOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := New(nil, Options{AuthToken: tc.token, AliasPublisher: pub})
-			req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
-			if tc.header != "" {
-				req.Header.Set("Authorization", tc.header)
-			}
-			w := httptest.NewRecorder()
-			srv.Handler().ServeHTTP(w, req)
-			assert.Equal(t, tc.want, w.Code, "body=%s", w.Body.String())
-		})
-	}
-}
-
-func TestAliasStateUnavailableWithoutPublisher(t *testing.T) {
-	srv := New(nil, Options{AuthToken: testRoutingToken})
-	req := httptest.NewRequest(http.MethodGet, "/v1/alias/state", nil)
-	req.Header.Set("Authorization", "Bearer "+testRoutingToken)
-	w := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(w, req)
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
-}
-
 func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	now := time.Now().UTC()
 	st := &fakeStore{decisions: []store.RoutingDecisionRecord{
@@ -1015,7 +972,7 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 
 	w := get("/v1/alias/decisions/dec-a?session_id=session-a")
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
-	var doc aliasstate.DecisionDoc
+	var doc DecisionDoc
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	assert.Equal(t, "dec-a", doc.DecisionID)
 	assert.Equal(t, "session-a", doc.SessionID)
@@ -1035,33 +992,6 @@ func TestAliasDecisionIsBoundToItsSession(t *testing.T) {
 	// must not be resolved against today's catalogue.
 	w = get("/v1/alias/decisions/dec-legacy?session_id=session-a")
 	assert.Equal(t, http.StatusConflict, w.Code, "body=%s", w.Body.String())
-}
-
-// failingAliasStore is a controller_state surface whose writes always fail.
-type failingAliasStore struct{ aliasstate.Store }
-
-func (failingAliasStore) SaveControllerState(context.Context, string, string, time.Time) error {
-	return context.DeadlineExceeded
-}
-
-// When a publisher is attached and its write fails, the routing request fails:
-// the decision would otherwise be reported as success while LiteLLM keeps
-// enforcing the previous doc.
-func TestSelectFailsWhenAliasStateCannotBePublished(t *testing.T) {
-	cfg := testRoutingConfig()
-	st := &fakeStore{
-		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80)},
-		health: []store.HealthRecord{healthRec("commandcode", store.Healthy)},
-		lastAttempt: map[string]time.Time{
-			"commandcode": time.Now().UTC(),
-		},
-	}
-	pub := aliasstate.NewPublisher().WithStore(failingAliasStore{})
-	srv := New(nil, Options{Config: cfg, AuthToken: testRoutingToken, Store: st, Decisions: st, AliasPublisher: pub})
-
-	w := postSelect(t, srv, testRoutingToken, `{"version":1,"session_id":"s1","capabilities":{}}`)
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
-	assert.Nil(t, pub.Get(), "a failed publication must not be served")
 }
 
 func TestStatusRequiresAuth(t *testing.T) {
@@ -1369,9 +1299,9 @@ func TestSelectHonorsUnavailableWindow(t *testing.T) {
 		}
 	}
 	cfg := testRoutingConfig()
-	for alias, m := range cfg.LiteLLM.ModelAliases {
+	for alias, m := range cfg.Catalogue.Aliases {
 		m.Unavailable = window()
-		cfg.LiteLLM.ModelAliases[alias] = m
+		cfg.Catalogue.Aliases[alias] = m
 	}
 	st := &fakeStore{
 		snaps:  []store.QuotaSnapshot{quotaSnap("commandcode", store.QuotaAvailable, 80), quotaSnap("minimax", store.QuotaAvailable, 80)},

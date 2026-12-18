@@ -25,7 +25,7 @@ func TestGenerateProjectsTheCatalogue(t *testing.T) {
 			},
 		},
 	}
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"free-coding": {
 			Model:      "commandcode/stealth/glyph-cluster:free",
 			Deployment: "commandcode-account-a/stealth/glyph-cluster:free",
@@ -68,7 +68,7 @@ func TestGenerateRefusesAnEntryItCannotProject(t *testing.T) {
 	cfg.Providers = map[string]config.Provider{
 		"commandcode": {InferenceBaseURL: "https://api.example.test/provider"},
 	}
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
+	cfg.Catalogue.Aliases = map[string]config.Model{
 		"free-coding": {
 			Model:      "commandcode/stealth/glyph-cluster:free",
 			Deployment: "commandcode-account-a/stealth/glyph-cluster:free",

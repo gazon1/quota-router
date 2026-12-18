@@ -1,1070 +1,829 @@
 package agent_test
 
 import (
-	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gazon1/quota-router/internal/agent"
-	"github.com/gazon1/quota-router/internal/config"
-	"github.com/gazon1/quota-router/internal/routing"
-	"github.com/gazon1/quota-router/internal/server"
-	"github.com/gazon1/quota-router/internal/settings"
-	"github.com/gazon1/quota-router/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestAgentContract is the #20 contract test: route, call the proxy directly
-// with the returned alias, report the attempt, and prove the controller outage
-// behaviour. It runs against a real controller (server + SQLite), not a stub, so
-// the documented contract is what is exercised.
-func TestAgentContract(t *testing.T) {
-	h := newHarness(t)
-	h.seed(t, "commandcode", store.QuotaAvailable, 80)
-	h.seed(t, "minimax", store.QuotaAvailable, 80)
-
-	ctx := context.Background()
-	got, err := h.client.Route(ctx, routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{ToolCalling: true},
-		TaskClass:    routing.TaskCoding,
-	})
-	require.NoError(t, err, "Route")
-	assert.Equal(t, "cc-coding", got.Alias)
-	assert.Equal(t, "commandcode", got.Provider)
-	assert.NotEmpty(t, got.DecisionID, "correlation ids missing")
-	assert.NotEmpty(t, got.RequestID, "correlation ids missing")
-	assert.Equal(t, "session-1", got.SessionID, "session id missing from the routed decision")
-	// The controller persisted that exact decision, so the ids join up.
-	assert.Equal(t, got.DecisionID, h.decisionID(t), "persisted decision id")
-
-	const prompt = "the-secret-prompt-marker"
-	reply, err := h.client.Chat(ctx, got, []byte(`{"model":"ignored-by-agent","messages":[{"role":"user","content":"`+prompt+`"}]}`))
-	require.NoError(t, err, "Chat")
-	assert.Equal(t, http.StatusOK, reply.Status)
-	assert.Equal(t, agent.OutcomeSuccess, reply.Outcome)
-	// The proxy saw the routed alias and the same correlation id, and the
-	// controller never saw the prompt.
-	call := h.proxy.last()
-	assert.Equal(t, "cc-coding", call.model, "want the routed alias cc-coding")
-	assert.Equal(t, got.DecisionID, call.metadata["decision_id"], "the proxy request does not name the decision")
-	assert.Equal(t, "session-1", call.metadata["session_id"], "the proxy request does not name the session")
-	// This asserts what ProxyRequest sets, not that LiteLLM honours the header:
-	// on the pinned image it neither echoes nor forwards X-Request-Id, which is
-	// why correlation relies on request_id/attempt rather than this header.
-	assert.Equal(t, got.RequestID, call.requestID)
-	for _, body := range h.controllerBodies() {
-		assert.NotContains(t, body, prompt, "the controller received prompt content")
-	}
-
-	require.NoError(t, h.client.Report(ctx, got, reply.Attempt(1)), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, got.RequestID, row.RequestID, "usage row correlation")
-	assert.Equal(t, got.DecisionID, row.DecisionID, "usage row correlation")
-	assert.Equal(t, "commandcode", row.Provider, "usage row route")
-	assert.Equal(t, "cc-coding", row.Model, "usage row route")
-	require.NotNil(t, row.InputTokens)
-	assert.Equal(t, 1200, *row.InputTokens, "want the reported 1200/34")
-	require.NotNil(t, row.OutputTokens)
-	assert.Equal(t, 34, *row.OutputTokens, "want the reported 1200/34")
-	assert.Equal(t, store.OutcomeSuccess, row.Outcome, "usage row provenance")
-	assert.Equal(t, store.StreamNotStreamed, row.StreamState, "usage row stream state")
-	assert.Equal(t, store.TokenProxyReported, row.InputProvenance, "usage row provenance")
-	assert.Equal(t, agent.Source, row.Source, "usage row provenance")
-
-	// A repeated report writes nothing and still succeeds (idempotent).
-	require.NoError(t, h.client.Report(ctx, got, reply.Attempt(1)), "repeated Report")
-	assert.Equal(t, 1, h.usageCount(t), "usage rows after a repeated report")
+// controller is the stand-in of the controller: it answers the routing
+// request and the readback of the decision, and it counts the calls.
+type controller struct {
+	selectStatus int
+	readStatus   int
+	selects      int
+	readbacks    int
+	deployment   string
+	session      string
 }
 
-// TestAgentNoRouteIsNotAnOutage proves a policy answer is not turned into a
-// manual route: 409 means no eligible model, which a fallback would overrule.
-func TestAgentNoRouteIsNotAnOutage(t *testing.T) {
-	h := newHarness(t)
-	h.client.Manual = agent.ManualRoute{Alias: "mm-fast", Provider: "minimax"}
-	h.seed(t, "commandcode", store.QuotaExhausted, 0)
-	h.seed(t, "minimax", store.QuotaExhausted, 0)
-
-	_, err := h.client.Route(context.Background(), routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, agent.ErrNoRoute.Error())
-}
-
-// A controller in manual mode answers a request without an explicit route
-// with the no-route result. That is a policy answer, so the agent must not
-// replace it with its local manual route: the fallback belongs to a controller
-// outage, not to a refusal.
-func TestAgentManualModeIsNotAnOutage(t *testing.T) {
-	h := newHarnessInMode(t, settings.RoutingModeManual)
-	h.client.Manual = agent.ManualRoute{Alias: "mm-fast", Provider: "minimax"}
-	h.seed(t, "commandcode", store.QuotaAvailable, 80)
-	h.seed(t, "minimax", store.QuotaAvailable, 80)
-
-	_, err := h.client.Route(context.Background(), routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, agent.ErrNoRoute.Error())
-	assert.ErrorContains(t, err, "explicit route is required", "the agent lost the reason of the refusal")
-}
-
-// TestAgentReportsRouteTelemetry is the reporting-boundary half of the event
-// contract: the agent reports what it knows about the attempt, and what it
-// does not know stays absent.
-func TestAgentReportsRouteTelemetry(t *testing.T) {
-	h := newHarness(t)
-	h.seed(t, "commandcode", store.QuotaAvailable, 80)
-	h.seed(t, "minimax", store.QuotaAvailable, 80)
-
-	ctx := context.Background()
-	got, err := h.client.Route(ctx, routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-		TaskClass:    routing.TaskCoding,
-	})
-	require.NoError(t, err, "Route")
-	reply, err := h.client.Chat(ctx, got, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
-	require.NoError(t, err, "Chat")
-	require.NoError(t, h.client.Report(ctx, got, reply.Attempt(1)), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, string(routing.TaskCoding), row.TaskClass, "task class")
-	assert.Equal(t, store.RouteController, row.RouteSource, "route source")
-	require.NotNil(t, row.LatencyMS, "latency = %v, want the measured duration", row.LatencyMS)
-	assert.GreaterOrEqual(t, *row.LatencyMS, int64(0), "latency")
-}
-
-// TestAgentManualRouteIsReportedAsManual: the manual fallback is a route of
-// its own, and the event says so instead of pretending the controller chose
-// it.
-func TestAgentManualRouteIsReportedAsManual(t *testing.T) {
-	h := newHarness(t)
-	h.client.Manual = agent.ManualRoute{Alias: "cc-coding", Provider: "commandcode"}
-
-	down := *h.client
-	down.ControllerURL = "http://127.0.0.1:1"
-	got, err := down.Route(context.Background(), routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	})
-	require.NoError(t, err, "manual Route")
-	require.NoError(t, h.client.Report(context.Background(), got, agent.Attempt{Number: 1, Outcome: agent.OutcomeSuccess}), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, store.RouteManual, row.RouteSource, "route source")
-}
-
-// TestAgentReportFailureDoesNotChangeTheRequest is the non-invasion rule:
-// telemetry is best effort. A controller that cannot store the report must not
-// change the answer the caller already got.
-func TestAgentReportFailureDoesNotChangeTheRequest(t *testing.T) {
-	h := newHarness(t)
-
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failing.Close()
-	c := *h.client
-	c.ControllerURL = failing.URL
-
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-1"}
-	reply, err := c.Chat(context.Background(), routed, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
-	require.NoError(t, err, "Chat")
-	assert.Equal(t, http.StatusOK, reply.Status, "reply = %d %q, want the proxy answer unchanged", reply.Status, reply.Body)
-	assert.NotEmpty(t, reply.Body, "reply body")
-	require.Error(t, c.Report(context.Background(), routed, reply.Attempt(1)), "a failing usage report was reported as a success")
-}
-
-// TestAgentControllerDownFailsClosedAndManual is the documented outage rule:
-// with no manual route the call fails closed; with one it proceeds visibly and
-// reports usage with no decision id.
-func TestAgentControllerDownFailsClosedAndManual(t *testing.T) {
-	h := newHarness(t)
-	h.seed(t, "commandcode", store.QuotaAvailable, 80)
-	req := routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	}
-
-	down := *h.client
-	down.ControllerURL = "http://127.0.0.1:1" // nothing listens here
-	_, err := down.Route(context.Background(), req)
-	require.Error(t, err)
-	assert.ErrorContains(t, err, agent.ErrControllerUnavailable.Error())
-
-	down.Manual = agent.ManualRoute{Alias: "cc-coding", Provider: "commandcode"}
-	got, err := down.Route(context.Background(), req)
-	require.NoError(t, err, "manual Route")
-	assert.True(t, got.Manual, "want a visible manual route with no decision id")
-	assert.Equal(t, "cc-coding", got.Alias, "want a visible manual route with no decision id")
-	assert.Equal(t, "", got.DecisionID, "want a visible manual route with no decision id")
-
-	// A manual route still reports, and the row names no decision. A cancelled
-	// attempt carries no counts: missing is not zero.
-	require.NoError(t, h.client.Report(context.Background(), got, agent.Attempt{Number: 1, Outcome: agent.OutcomeCancelled}), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, "", row.DecisionID, "want no decision id and CANCELLED")
-	assert.Equal(t, store.OutcomeCancelled, row.Outcome, "want no decision id and CANCELLED")
-	assert.Nil(t, row.InputTokens, "cancelled attempt stored token counts")
-	assert.Nil(t, row.OutputTokens, "cancelled attempt stored token counts")
-}
-
-// A transport failure is an attempt too: the usage history must learn that
-// the call never reached the provider, and under which class, without the
-// transport error itself being stored.
-func TestAgentNamesTransportFailures(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
-
-	t.Run("connection refused", func(t *testing.T) {
-		c := *h.client
-		// Nothing listens there: the connection fails before the request is
-		// written.
-		c.ProxyURL = "http://127.0.0.1:1"
-		_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-		require.Error(t, err, "the failed call was reported as a success")
-		assert.Equal(t, agent.ErrorNetwork, attempt.ErrorClass, "a refused connection is a network failure")
-		assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome)
-		assert.NotNil(t, attempt.LatencyMS, "the failed attempt carries no measurement")
-	})
-
-	t.Run("transport timeout", func(t *testing.T) {
-		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			time.Sleep(2 * time.Second)
-		}))
-		defer slow.Close()
-		c := *h.client
-		c.ProxyURL = slow.URL
-		c.HTTP = &http.Client{Timeout: 50 * time.Millisecond}
-		_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-		require.Error(t, err, "the timed out call was reported as a success")
-		assert.Equal(t, agent.ErrorTimeout, attempt.ErrorClass, "a transport timeout is a timeout")
-	})
-
-	t.Run("cancellation", func(t *testing.T) {
-		c := *h.client
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
-		require.Error(t, err, "the cancelled call was reported as a success")
-		assert.Equal(t, agent.OutcomeCancelled, attempt.Outcome, "the caller abandoned the attempt")
-	})
-}
-
-// TestAgentRejectsInvalidRequest keeps validation at the contract boundary, so a
-// malformed request never reaches the controller.
-func TestAgentRejectsInvalidRequest(t *testing.T) {
-	h := newHarness(t)
-	_, err := h.client.Route(context.Background(), routing.RouteRequest{Version: 2, SessionID: "s", Capabilities: &routing.RequiredCapabilities{}})
-	assert.Error(t, err, "version 2 was accepted")
-	_, err = h.client.Route(context.Background(), routing.RouteRequest{Version: 1, SessionID: "s"})
-	assert.Error(t, err, "a request without capabilities was accepted")
-	assert.Empty(t, h.controllerBodies(), "an invalid request reached the controller")
-}
-
-// TestProxyRequestRejectsNonObjectBodies is a regression test: "null" unmarshals
-// into a nil map with no error, so an unguarded write to it panicked the agent.
-// Every case must return an ordinary error.
-func TestProxyRequestRejectsNonObjectBodies(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode"}
-	for _, body := range []string{"null", "[]", "", "{oops", `"str"`, "123", "   "} {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					t.Errorf("body %q panicked: %v", body, r)
-				}
-			}()
-			_, err := h.client.ProxyRequest(context.Background(), routed, []byte(body))
-			assert.Error(t, err, "body %q was accepted", body)
-		}()
-	}
-	// The valid empty object still works: nothing about the fix may narrow it.
-	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
-	require.NoError(t, err, "empty object rejected")
-	assert.Empty(t, req.Header.Get("X-Request-Id"), "on an unrouted request")
-}
-
-// TestProxyRequestDeclaresThatTheAgentReportsTheAttempt keeps the proxy from
-// adding a row of its own for an attempt the agent reports: the two rows
-// would be one attempt on record twice (docs/request-usage.md).
-func TestProxyRequestDeclaresThatTheAgentReportsTheAttempt(t *testing.T) {
-	h := newHarness(t)
-	h.client.SelfReportedSecret = settings.Secret("e2e-self-reported-secret")
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-1"}
-	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
-	require.NoError(t, err, "the request was refused")
-	assert.Equal(t, "e2e-self-reported-secret", req.Header.Get("X-Quota-Router-Self-Reported"),
-		"the proxy is not told that this client reports the attempt itself")
-}
-
-func TestProxyRequestAddsTheRequestScopedHandoffMetadata(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{
-		Alias: "cc-coding", Provider: "commandcode", SessionID: "session-1", DecisionID: "dec-1",
-	}
-	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{"metadata":{"trace":"keep"}}`))
-	require.NoError(t, err)
-	body, err := io.ReadAll(req.Body)
-	require.NoError(t, err)
-	var payload struct {
-		Metadata map[string]string `json:"metadata"`
-	}
-	require.NoError(t, json.Unmarshal(body, &payload))
-	assert.Equal(t, "keep", payload.Metadata["trace"])
-	assert.Equal(t, "dec-1", payload.Metadata["decision_id"])
-	assert.Equal(t, "session-1", payload.Metadata["session_id"])
-
-	_, err = h.client.ProxyRequest(context.Background(), routed, []byte(`{"metadata":[]}`))
-	assert.Error(t, err, "non-object metadata must not be silently replaced")
-}
-
-func TestProxyRequestRemovesHandoffKeysFromAManualRoute(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", Manual: true}
-	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(
-		`{"metadata":{"trace":"keep","decision_id":"stale","session_id":"stale"}}`))
-	require.NoError(t, err)
-	body, err := io.ReadAll(req.Body)
-	require.NoError(t, err)
-	var payload struct {
-		Metadata map[string]string `json:"metadata"`
-	}
-	require.NoError(t, json.Unmarshal(body, &payload))
-	assert.Equal(t, "keep", payload.Metadata["trace"])
-	assert.NotContains(t, payload.Metadata, "decision_id")
-	assert.NotContains(t, payload.Metadata, "session_id")
-
-	routed.SessionID = "session-without-decision"
-	_, err = h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
-	assert.Error(t, err, "a half-set handoff identity must be refused")
-}
-
-// A client without the deployment's credential must not claim the attempt:
-// the header is a claim, and the proxy believes it only when it names the
-// secret it holds.
-func TestProxyRequestWithoutTheCredentialClaimsNothing(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-1"}
-	req, err := h.client.ProxyRequest(context.Background(), routed, []byte(`{}`))
-	require.NoError(t, err, "the request was refused")
-	assert.Empty(t, req.Header.Get("X-Quota-Router-Self-Reported"),
-		"a client without the credential claims nothing")
-}
-
-// TestManualFallbackIgnoresCancellation is a regression test: a cancelled or
-// timed-out caller must not be turned into a manual route, because the abandoned
-// request would then continue down another path.
-func TestManualFallbackIgnoresCancellation(t *testing.T) {
-	h := newHarness(t)
-	h.client.Manual = agent.ManualRoute{Alias: "cc-coding", Provider: "commandcode"}
-	req := routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	}
-
-	// A slow controller so the caller's own deadline is what expires.
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(2 * time.Second):
-		}
-	}))
-	defer slow.Close()
-
-	for _, tc := range []struct {
-		name string
-		ctx  func() (context.Context, context.CancelFunc)
-		want error
-	}{
-		{name: "cancelled", want: context.Canceled, ctx: func() (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel() // cancelled before the call, so no fallback is reachable
-			return ctx, cancel
-		}},
-		{name: "deadline", want: context.DeadlineExceeded, ctx: func() (context.Context, context.CancelFunc) {
-			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := *h.client
-			c.ControllerURL = slow.URL
-			ctx, cancel := tc.ctx()
-			defer cancel()
-			got, err := c.Route(ctx, req)
-			require.Error(t, err, "route succeeded with manual %+v; a %s must not fall back", got, tc.name)
-			assert.ErrorIs(t, err, tc.want)
-			assert.NotErrorIs(t, err, agent.ErrControllerUnavailable, "err also claims the controller was unavailable")
-		})
-	}
-
-	// A real connection failure still falls back, so the fix did not disable it.
-	down := *h.client
-	down.ControllerURL = "http://127.0.0.1:1"
-	got, err := down.Route(context.Background(), req)
-	require.NoError(t, err, "connection failure did not fall back")
-	assert.True(t, got.Manual, "want the manual route")
-	assert.Equal(t, "cc-coding", got.Alias, "want the manual route")
-}
-
-// TestRouteRejectsDecisionWithoutProvider: an alias with no provider cannot be
-// reported, so it must fail at route time rather than at report time.
-func TestRouteRejectsDecisionWithoutProvider(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"decision":{"decision_id":"dec-1","selected_alias":"cc-coding","policy_version":"routing.v1"}}`)
-	}))
-	defer srv.Close()
-
-	c := &agent.Client{ControllerURL: srv.URL, Token: contractToken}
-	_, err := c.Route(context.Background(), routing.RouteRequest{
-		Version:      routing.RouteRequestVersionV1,
-		SessionID:    "session-1",
-		Capabilities: &routing.RequiredCapabilities{},
-	})
-	require.Error(t, err, "want a missing-provider error")
-	assert.ErrorContains(t, err, "without a provider")
-}
-
-// --- harness ---------------------------------------------------------------
-
-type harness struct {
-	client *agent.Client
-	store  *store.Store
-	path   string
-	proxy  *proxyStub
-
-	mu       sync.Mutex
-	received []string
-}
-
-// proxyStub is the LiteLLM stand-in: it records what the agent sent and answers
-// one OpenAI-shaped completion with a usage object.
-type proxyStub struct {
-	srv *httptest.Server
-
-	mu    sync.Mutex
-	calls []proxyCall
-}
-
-type proxyCall struct {
-	model     string
-	requestID string
-	prompt    string
-	metadata  map[string]any
-}
-
-func (p *proxyStub) last() proxyCall {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.calls) == 0 {
-		return proxyCall{}
-	}
-	return p.calls[len(p.calls)-1]
-}
-
-func newHarness(t *testing.T) *harness {
-	t.Helper()
-	return newHarnessInMode(t, settings.RoutingModeActive)
-}
-
-// newHarnessInMode builds the harness with the controller in the given routing
-// mode. The mode decides whether the controller routes automatically, so a
-// test about the agent's own behaviour needs a controller that answers the way
-// the deployment does.
-func newHarnessInMode(t *testing.T, mode settings.RoutingMode) *harness {
-	t.Helper()
-	ctx := context.Background()
-
-	path := filepath.Join(t.TempDir(), "test.db")
-	st, err := store.Open(store.Config{Path: path, BusyTimeout: 5 * time.Second}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	require.NoError(t, err, "store.Open")
-	t.Cleanup(func() { st.Close() })
-	require.NoError(t, st.Migrate(ctx), "Migrate")
-
-	h := &harness{
-		store: st,
-		path:  path,
-		proxy: &proxyStub{},
-	}
-	h.proxy.srv = httptest.NewServer(http.HandlerFunc(h.proxy.handle))
-	t.Cleanup(h.proxy.srv.Close)
-
-	cfg := contractConfig()
-	cfg.Routing.Mode = mode
-	ctl := server.New(nil, server.Options{
-		Config:    cfg,
-		AuthToken: contractToken,
-		Store:     st,
-		Usage:     st,
-	})
-	// The recorder proves the criterion the hard way: whatever body reaches the
-	// controller, the test can look for prompt content in it.
-	recorder := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		h.mu.Lock()
-		h.received = append(h.received, string(body))
-		h.mu.Unlock()
-		r.Body = io.NopCloser(strings.NewReader(string(body)))
-		ctl.Handler().ServeHTTP(w, r)
-	})
-	ctlSrv := httptest.NewServer(recorder)
-	t.Cleanup(ctlSrv.Close)
-
-	h.client = &agent.Client{
-		ControllerURL: ctlSrv.URL,
-		ProxyURL:      h.proxy.srv.URL,
-		Token:         contractToken,
-		ProxyKey:      "proxy-key",
-		HTTP:          &http.Client{Timeout: 5 * time.Second},
-	}
-	return h
-}
-
-func (h *harness) controllerBodies() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]string(nil), h.received...)
-}
-
-const contractToken = "contract-token"
-
-func contractConfig() config.Config {
-	cfg := config.Default()
-	on := true
-	cfg.LiteLLM.ModelAliases = map[string]config.Model{
-		"cc-coding": {Model: "commandcode/glyph:free", Deployment: "openai/glyph:free", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported, ToolCalling: config.CapabilitySupported}, Tasks: []string{"coding"}},
-		"mm-fast":   {Model: "minimax/MiniMax-M2.7", Deployment: "openai/MiniMax-M2.7", Enabled: &on, Capabilities: config.Capabilities{Streaming: config.CapabilitySupported}},
-	}
-	cfg.Routing.Providers = map[string]config.ProviderRouting{
-		"commandcode": {Priority: 1, Models: map[string]int{"cc-coding": 1}},
-		"minimax":     {Priority: 2, Models: map[string]int{"mm-fast": 1}},
-	}
-	// The contract test exercises the policy route, so the deployment asks for
-	// it explicitly: the safe default is manual.
-	cfg.Routing.Mode = settings.RoutingModeActive
-	return cfg
-}
-
-func (p *proxyStub) handle(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	var req struct {
-		Model    string         `json:"model"`
-		Metadata map[string]any `json:"metadata"`
-		Messages []struct {
-			Content string `json:"content"`
-		} `json:"messages"`
-	}
-	_ = json.Unmarshal(body, &req)
-	prompt := ""
-	if len(req.Messages) > 0 {
-		prompt = req.Messages[0].Content
-	}
-	p.mu.Lock()
-	p.calls = append(p.calls, proxyCall{
-		model: req.Model, requestID: r.Header.Get("X-Request-Id"), prompt: prompt, metadata: req.Metadata,
-	})
-	p.mu.Unlock()
-
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1200,"completion_tokens":34}}`)
-}
-
-// seed makes one provider routable and fresh, the way polling would.
-func (h *harness) seed(t *testing.T, provider string, state store.QuotaState, remaining float64) {
-	t.Helper()
-	limit := 100.0
-	used := limit - remaining
-	reset := time.Now().Add(time.Hour).UTC()
-	now := time.Now().UTC()
-	require.NoError(t, h.store.SavePollResult(context.Background(), store.PollResult{
-		Provider: provider,
-		Snapshot: store.QuotaSnapshot{
-			Provider: provider, State: state, Source: "test", Confidence: store.Reported,
-			ObservedAt: now,
-			Windows:    []store.QuotaWindow{{Window: "5h", Limit: &limit, Used: &used, Remaining: &remaining, ResetAt: &reset}},
-		},
-		Health: store.HealthRecord{
-			Provider: provider, State: store.Healthy, ObservedAt: now,
-		},
-		AttemptedAt: now,
-		SuccessAt:   &now,
-	}), "SavePollResult")
-}
-
-func (h *harness) decisionID(t *testing.T) string {
-	t.Helper()
-	recs, err := h.store.LatestRoutingDecisions(context.Background(), 1)
-	require.NoError(t, err, "LatestRoutingDecisions")
-	require.NotEmpty(t, recs, "LatestRoutingDecisions")
-	return recs[0].DecisionID
-}
-
-func (h *harness) usageRow(t *testing.T) store.UsageRecord {
-	t.Helper()
-	rows := h.usageRows(t)
-	require.NotEmpty(t, rows, "no usage row was stored")
-	return rows[len(rows)-1]
-}
-
-func (h *harness) usageCount(t *testing.T) int {
-	t.Helper()
-	return len(h.usageRows(t))
-}
-
-// usageRows reads the table through its own connection, so the test observes
-// what was persisted rather than what the handler returned.
-func (h *harness) usageRows(t *testing.T) []store.UsageRecord {
-	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+h.path+"?mode=ro")
-	require.NoError(t, err, "open read-only")
-	defer db.Close()
-	rows, err := db.Query(`SELECT request_id, attempt, provider, model, input_tokens, output_tokens, input_provenance, output_provenance, source, outcome, error_class, stream_state, decision_id, task_class, route_source, latency_ms FROM usage_records ORDER BY id`)
-	require.NoError(t, err, "query usage_records")
-	defer rows.Close()
-	var out []store.UsageRecord
-	for rows.Next() {
-		var u store.UsageRecord
-		var reqID, model, inProv, outProv, source, outcome, errorClass, streamState, decisionID, taskClass, routeSource *string
-		require.NoError(t, rows.Scan(&reqID, &u.Attempt, &u.Provider, &model, &u.InputTokens, &u.OutputTokens, &inProv, &outProv, &source, &outcome, &errorClass, &streamState, &decisionID, &taskClass, &routeSource, &u.LatencyMS), "scan usage row")
-		u.RequestID = deref(reqID)
-		u.Model = deref(model)
-		u.InputProvenance = store.TokenProvenance(deref(inProv))
-		u.OutputProvenance = store.TokenProvenance(deref(outProv))
-		u.Source = deref(source)
-		u.Outcome = store.Outcome(deref(outcome))
-		u.ErrorClass = store.ErrorClass(deref(errorClass))
-		u.StreamState = store.StreamState(deref(streamState))
-		u.DecisionID = deref(decisionID)
-		u.TaskClass = deref(taskClass)
-		u.RouteSource = store.RouteSource(deref(routeSource))
-		out = append(out, u)
-	}
-	require.NoError(t, rows.Err(), "iterate usage rows")
-	return out
-}
-
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
-// A call that failed on the wire is still an attempt: without it the usage
-// history would show a request that apparently never happened, while the
-// provider may well have served it. The attempt says so, and it is reportable.
-func TestFailedCallAfterDispatchIsAmbiguousAndReportable(t *testing.T) {
-	h := newHarness(t)
-	// A proxy that takes the request and then drops the connection: nothing
-	// says whether the provider answered it.
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
+func (c *controller) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/routing/select", func(w http.ResponseWriter, r *http.Request) {
+		c.selects++
+		if c.selectStatus != 0 && c.selectStatus != http.StatusOK {
+			w.WriteHeader(c.selectStatus)
+			_, _ = w.Write([]byte(`{"error":{"code":"refused","message":"no route"}}`))
 			return
 		}
-		conn.Close()
-	}))
-	defer broken.Close()
-
-	c := *h.client
-	c.ProxyURL = broken.URL
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-1"}
-	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
-	if err == nil {
-		t.Fatal("the failed call was reported as a success")
-	}
-	if attempt.Outcome != agent.OutcomeAmbiguous {
-		t.Fatalf("outcome = %q, want %q", attempt.Outcome, agent.OutcomeAmbiguous)
-	}
-	if attempt.ErrorClass != agent.ErrorNetwork {
-		t.Fatalf("error class = %q, want %q", attempt.ErrorClass, agent.ErrorNetwork)
-	}
-	if attempt.LatencyMS == nil {
-		t.Fatal("the failed attempt carries no measurement")
-	}
-
-	// The attempt is reportable, and the stored event says what happened.
-	if err := c.Report(context.Background(), routed, attempt); err != nil {
-		t.Fatalf("Report: %v", err)
-	}
-	if row := h.usageRow(t); row.Outcome != store.OutcomeAmbiguous {
-		t.Fatalf("outcome = %q, want %q", row.Outcome, store.OutcomeAmbiguous)
-	}
-}
-
-// A request that was only partly written is a maybe: the provider saw the
-// request line and the headers, so it may have acted on them. The
-// classification stays conservative.
-func TestPartiallyWrittenRequestIsAmbiguous(t *testing.T) {
-	h := newHarness(t)
-	// The proxy takes the request line and the headers and then closes: the
-	// body never arrives.
-	partial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		c.session, _ = req["session_id"].(string)
+		_, _ = w.Write([]byte(`{"decision":{"decision_id":"dec-1","selected_alias":"fast","selected_provider":"minimax"}}`))
+	})
+	mux.HandleFunc("GET /v1/alias/decisions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		c.readbacks++
+		if c.readStatus != 0 && c.readStatus != http.StatusOK {
+			w.WriteHeader(c.readStatus)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"decision not found for this session"}}`))
 			return
 		}
-		conn.Close()
-	}))
-	defer partial.Close()
-
-	c := *h.client
-	c.ProxyURL = partial.URL
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-4"}
-	// A body larger than the socket buffers, so the write cannot finish.
-	body := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("x", 4<<20) + `"}]}`)
-	_, attempt, err := c.ChatAttempt(context.Background(), routed, body)
-	if err == nil {
-		t.Fatal("the failed call was reported as a success")
-	}
-	if attempt.Outcome != agent.OutcomeAmbiguous {
-		t.Fatalf("outcome = %q, want %q", attempt.Outcome, agent.OutcomeAmbiguous)
-	}
+		_, _ = w.Write([]byte(`{"document_version":1,"chosen_deployment":"` + c.deployment + `","decision_id":"dec-1","session_id":"` + c.session + `"}`))
+	})
+	return mux
 }
 
-// A failure that happened before the request was sent is not a maybe: nothing
-// was dispatched, so the attempt failed.
-func TestFailureBeforeDispatchIsNotAmbiguous(t *testing.T) {
-	h := newHarness(t)
-	c := *h.client
-	// Nothing listens there: the connection fails before the request is
-	// written.
-	c.ProxyURL = "http://127.0.0.1:1"
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-2"}
-	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-	if err == nil {
-		t.Fatal("the failed call was reported as a success")
-	}
-	if attempt.Outcome == agent.OutcomeAmbiguous {
-		t.Fatal("a failure before the request was sent was called ambiguous")
-	}
-	if attempt.Outcome != agent.OutcomeFailedBeforeFirstToken {
-		t.Fatalf("outcome = %q, want %q", attempt.Outcome, agent.OutcomeFailedBeforeFirstToken)
-	}
-
-	// A request that was never built fails the same way: nothing was sent.
-	unconfigured := *h.client
-	unconfigured.ProxyURL = ""
-	_, attempt, err = unconfigured.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-	if err == nil {
-		t.Fatal("the unconfigured proxy was reported as a success")
-	}
-	if attempt.Outcome != agent.OutcomeFailedBeforeFirstToken {
-		t.Fatalf("outcome = %q, want %q", attempt.Outcome, agent.OutcomeFailedBeforeFirstToken)
-	}
-	if attempt.ErrorClass != agent.ErrorInvalidRequest {
-		t.Fatalf("error class = %q, want %q", attempt.ErrorClass, agent.ErrorInvalidRequest)
-	}
+// gateway is the stand-in of the gateway: it records what the injector sent
+// and answers with a fixed body.
+type gateway struct {
+	calls   int
+	headers http.Header
+	model   string
 }
 
-// A failed report must not replace the reason the call failed: the caller has
-// to learn both.
-func TestReportFailureDoesNotReplaceTheProxyError(t *testing.T) {
-	h := newHarness(t)
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failing.Close()
-
-	c := *h.client
-	c.ControllerURL = failing.URL
-	c.ProxyURL = "http://127.0.0.1:1"
-
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-3"}
-	_, attempt, callErr := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-	if callErr == nil {
-		t.Fatal("the failed call was reported as a success")
-	}
-	err := c.ReportAttempt(context.Background(), routed, attempt, callErr)
-	if err == nil {
-		t.Fatal("the failed report was reported as a success")
-	}
-	if !errors.Is(err, callErr) {
-		t.Fatalf("err = %v, want the proxy error to survive it", err)
-	}
+func (g *gateway) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.calls++
+		g.headers = r.Header.Clone()
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		g.model = body.Model
+		_, _ = w.Write([]byte(`{"id":"chat-1"}`))
+	})
 }
 
-// A provider that answers with an error status is a failed attempt with a
-// known reason: the status says why, and the attempt says so in the same
-// bounded vocabulary a transport failure uses. The provider's own message is
-// never read and never stored.
-func TestHTTPFailuresAreClassified(t *testing.T) {
-	h := newHarness(t)
-	for _, tc := range []struct {
-		status int
-		want   string
-	}{
-		{http.StatusTooManyRequests, agent.ErrorRateLimited},
-		{http.StatusUnauthorized, agent.ErrorAuth},
-		{http.StatusForbidden, agent.ErrorAuth},
-		{http.StatusInternalServerError, agent.ErrorProvider},
-		{http.StatusServiceUnavailable, agent.ErrorProvider},
-	} {
-		t.Run(tc.want, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, `{"error":{"code":"provider_code","message":"sk-secret-key"}}`)
-			}))
-			defer srv.Close()
+// fixture starts the two stand-ins and returns the injector that talks to
+// them.
+func fixture(t *testing.T, c *controller) (*agent.Injector, *gateway) {
+	t.Helper()
+	ctrl := httptest.NewServer(c.handler())
+	t.Cleanup(ctrl.Close)
+	gw := &gateway{}
+	server := httptest.NewServer(gw.handler())
+	t.Cleanup(server.Close)
+	return &agent.Injector{
+		ControllerURL: ctrl.URL,
+		GatewayURL:    server.URL,
+		VirtualKey:    "vk-1",
+		SessionID:     "session-1",
+	}, gw
+}
 
-			c := *h.client
-			c.ProxyURL = srv.URL
-			routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-" + strconv.Itoa(tc.status)}
-			reply, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-			require.NoError(t, err, "an error status is an answer, not a transport failure")
-			assert.Equal(t, tc.want, attempt.ErrorClass, "want the class of the status")
-			assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome, "want the existing outcome")
-			assert.Equal(t, tc.want, reply.ErrorClass, "want the class on the reply too")
+// The request the client sent, with the model the client named.
+const chatBody = `{"model":"fast","messages":[{"role":"user","content":"ping"}]}`
 
-			// The report carries the class, and nothing of the message.
-			require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
-			row := h.usageRow(t)
-			assert.Equal(t, store.ErrorClass(tc.want), row.ErrorClass, "want the class stored")
+// The injector asks for one decision, reads it back and hands the request to
+// the gateway with the identity of the decision and the virtual key.
+func TestInjectCarriesTheDecisionAndTheVirtualKey(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, gw := fixture(t, c)
+
+	req, err := injector.Inject(context.Background(), []byte(chatBody), "")
+	require.NoError(t, err)
+
+	assert.Equal(t, "dec-1", req.Header.Get(agent.DecisionHeader))
+	assert.Equal(t, "session-1", req.Header.Get(agent.SessionHeader))
+	assert.Equal(t, "vk-1", req.Header.Get(agent.VirtualKeyHeader))
+	assert.Equal(t, 1, c.selects)
+	assert.Equal(t, 1, c.readbacks)
+
+	// The model of the request is the deployment the decision names: the
+	// gateway resolves the provider and the model from it.
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, 1, gw.calls)
+	assert.Equal(t, "minimax-account-a/MiniMax-M2.7", gw.model)
+}
+
+// The client may name its own session; the decision is bound to it.
+func TestInjectUsesTheSessionOfTheClient(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	_, err := injector.Inject(context.Background(), []byte(chatBody), "session-of-the-client")
+	require.NoError(t, err)
+	assert.Equal(t, "session-of-the-client", c.session)
+}
+
+// A controller that refuses the request fails closed: no decision, no
+// dispatch.
+func TestInjectFailsClosedWhenTheControllerRefuses(t *testing.T) {
+	for _, status := range []int{http.StatusConflict, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			c := &controller{selectStatus: status, deployment: "minimax-account-a/MiniMax-M2.7"}
+			injector, gw := fixture(t, c)
+			_, err := injector.Inject(context.Background(), []byte(chatBody), "")
+			require.Error(t, err)
+			assert.Equal(t, 0, gw.calls, "a refused request reached the gateway")
 		})
 	}
 }
 
-// The counts of one attempt can come from two different channels: the store
-// keeps them apart, and the agent must be able to say so.
-func TestMixedProvenanceSurvivesTheReport(t *testing.T) {
-	h := newHarness(t)
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-mixed"}
-	in, out := 11, 7
-
-	// One channel per count.
-	require.NoError(t, h.client.Report(context.Background(), routed, agent.Attempt{
-		Number: 1, Outcome: agent.OutcomeSuccess,
-		InputTokens: &in, OutputTokens: &out,
-		InputProvenance:  agent.ProvenanceProviderReported,
-		OutputProvenance: agent.ProvenanceProxyReported,
-	}), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, store.TokenProviderReported, row.InputProvenance, "want the input channel kept")
-	assert.Equal(t, store.TokenProxyReported, row.OutputProvenance, "want the output channel kept")
-
-	// One channel for the whole attempt is still the simple case.
-	require.NoError(t, h.client.Report(context.Background(),
-		agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-common"},
-		agent.Attempt{
-			Number: 1, Outcome: agent.OutcomeSuccess,
-			InputTokens: &in, OutputTokens: &out,
-			Provenance: agent.ProvenanceProxyReported,
-		}), "Report")
-	rows := h.usageRows(t)
-	last := rows[len(rows)-1]
-	assert.Equal(t, store.TokenProxyReported, last.InputProvenance, "want the common channel on the input count")
-	assert.Equal(t, store.TokenProxyReported, last.OutputProvenance, "want the common channel on the output count")
+// A decision that cannot be read back fails closed: the injector has no
+// registry of its own that could name the deployment.
+func TestInjectFailsClosedWhenTheDecisionCannotBeReadBack(t *testing.T) {
+	c := &controller{readStatus: http.StatusNotFound, deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, gw := fixture(t, c)
+	_, err := injector.Inject(context.Background(), []byte(chatBody), "")
+	require.Error(t, err)
+	assert.Equal(t, 0, gw.calls, "an unreadable decision reached the gateway")
 }
 
-// A response that stops before its end is not a maybe: the provider answered
-// the request, so nobody has to guess whether it was served. Only the
-// completeness of the answer is missing, and that is what the attempt says.
-func TestTruncatedResponseIsServedButIncomplete(t *testing.T) {
-	h := newHarness(t)
-	// A proxy that answers 200 and then cuts the body off.
-	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", "128")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"he`)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+// A body without a model names no route: the request is refused before the
+// controller is asked.
+func TestInjectRefusesARequestWithoutAModel(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, gw := fixture(t, c)
+	_, err := injector.Inject(context.Background(), []byte(`{"messages":[]}`), "")
+	require.Error(t, err)
+	assert.Equal(t, 0, c.selects)
+	assert.Equal(t, 0, gw.calls)
+}
+
+// The local endpoint answers the client: the answer of the gateway is passed
+// on, and a request that cannot carry a decision never reaches the gateway.
+func TestServeHTTPForwardsTheAnswerOfTheGateway(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, gw := fixture(t, c)
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1, gw.calls)
+}
+
+func TestServeHTTPRefusesWithoutADecision(t *testing.T) {
+	c := &controller{selectStatus: http.StatusConflict, deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, gw := fixture(t, c)
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	assert.Equal(t, 0, gw.calls, "a refused request reached the gateway")
+}
+
+// The capabilities of the request are the ones the client describes: they
+// are the hard requirements of the selection.
+func TestInjectDescribesTheCapabilitiesOfTheRequest(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/routing/select", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Capabilities struct {
+				Streaming     bool `json:"streaming"`
+				ToolCalling   bool `json:"tool_calling"`
+				StructuredOut bool `json:"structured_output"`
+			} `json:"capabilities"`
 		}
-		conn, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			return
-		}
-		conn.Close()
-	}))
-	defer cut.Close()
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		assert.True(t, req.Capabilities.Streaming)
+		assert.True(t, req.Capabilities.ToolCalling)
+		assert.True(t, req.Capabilities.StructuredOut)
+		_, _ = w.Write([]byte(`{"decision":{"decision_id":"dec-1","selected_alias":"fast"}}`))
+	})
+	mux.HandleFunc("GET /v1/alias/decisions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"document_version":1,"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`))
+	})
+	ctrl := httptest.NewServer(mux)
+	defer ctrl.Close()
+	gw := &gateway{}
+	server := httptest.NewServer(gw.handler())
+	defer server.Close()
+	injector := &agent.Injector{ControllerURL: ctrl.URL, GatewayURL: server.URL, SessionID: "session-1"}
 
-	c := *h.client
-	c.ProxyURL = cut.URL
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-cut"}
-	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-	require.Error(t, err, "a cut body is a failed call")
-	assert.NotEqual(t, agent.OutcomeAmbiguous, attempt.Outcome, "the provider answered, so the attempt is not a maybe")
-	assert.Equal(t, agent.OutcomePartialStream, attempt.Outcome, "want the outcome for an answer that stopped")
-	assert.Equal(t, agent.StreamInterrupted, attempt.StreamState, "want the stream state of a stopped response")
-	assert.Equal(t, agent.ErrorNetwork, attempt.ErrorClass, "want the class of a broken connection")
-	require.NotNil(t, attempt.LatencyMS, "the failed attempt carries no measurement")
-
-	// The report keeps that meaning.
-	require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, store.OutcomePartialStream, row.Outcome, "want the outcome stored")
-	assert.Equal(t, store.StreamInterrupted, row.StreamState, "want the stream state stored")
+	body := `{"model":"fast","stream":true,"tools":[{"type":"function"}],"response_format":{"type":"json_object"}}`
+	_, err := injector.Inject(context.Background(), []byte(body), "")
+	require.NoError(t, err)
 }
 
-// A reply is a non-streaming response, so the attempt knows it: the state is
-// not a guess, and an empty state stays reserved for reporters that really do
-// not know.
-func TestReplyKnowsItDidNotStream(t *testing.T) {
-	reply := agent.Reply{Status: http.StatusOK, Outcome: agent.OutcomeSuccess}
-	assert.Equal(t, agent.StreamNotStreamed, reply.Attempt(1).StreamState, "want the known state")
+// ---------------------------------------------------------------------------
+// The lifecycle of the transport: the control plane of the injector is
+// bounded, and the inference hop is free to stream.
+// ---------------------------------------------------------------------------
+
+// observedDeadline is what the injector asked of one request: the deadline it
+// carries, if it carries one.
+type observedDeadline struct {
+	path string
+	has  bool
+	// until is the time left on the deadline. It is meaningless when the
+	// request carries no deadline.
+	until time.Duration
 }
 
-// bodySignal reports when the client starts reading a response body, so a test
-// can act at a known point instead of guessing how long the header round trip
-// takes.
-type bodySignal struct {
-	base http.RoundTripper
-	read chan struct{}
-	once sync.Once
+// observingTransport watches the requests of the injector: the deadline every
+// request carries, and the response bodies that were opened and closed.
+type observingTransport struct {
+	base      http.RoundTripper
+	deadlines chan observedDeadline
+	// closed reports every body that was closed, so a test can wait for the
+	// close instead of guessing when it happened.
+	closed chan struct{}
+	opens  atomic.Int32
+	closes atomic.Int32
 }
 
-func (t *bodySignal) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
+// countingBody counts the bodies that were closed.
+type countingBody struct {
+	io.ReadCloser
+	closes *atomic.Int32
+	closed chan struct{}
+}
+
+func (b *countingBody) Close() error {
+	b.closes.Add(1)
+	select {
+	case b.closed <- struct{}{}:
+	default:
+	}
+	return b.ReadCloser.Close()
+}
+
+func (t *observingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	deadline, ok := r.Context().Deadline()
+	observed := observedDeadline{path: r.URL.Path, has: ok}
+	if ok {
+		observed.until = time.Until(deadline)
+	}
+	select {
+	case t.deadlines <- observed:
+	default:
+	}
+	resp, err := t.base.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = &signalBody{ReadCloser: resp.Body, signal: t}
+	t.opens.Add(1)
+	resp.Body = &countingBody{ReadCloser: resp.Body, closes: &t.closes, closed: t.closed}
 	return resp, nil
 }
 
-type signalBody struct {
-	io.ReadCloser
-	signal *bodySignal
-}
-
-func (b *signalBody) Read(p []byte) (int, error) {
-	b.signal.once.Do(func() { close(b.signal.read) })
-	return b.ReadCloser.Read(p)
-}
-
-// A caller that walks away while the body is still arriving cancelled the
-// call: that is not an interrupted response, and it carries no failure class.
-func TestCancelledBodyReadIsCancelled(t *testing.T) {
-	h := newHarness(t)
-	release := make(chan struct{})
-	// The proxy answers and then stops, so the body never arrives.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "64")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer srv.Close()
-	defer close(release)
-
-	read := make(chan struct{})
-	c := *h.client
-	c.ProxyURL = srv.URL
-	c.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: &bodySignal{base: http.DefaultTransport, read: read}}
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-cancel"}
-	ctx, cancel := context.WithCancel(context.Background())
-	type result struct {
-		attempt agent.Attempt
-		err     error
+// newObservingTransport returns a transport that watches the requests and the
+// bodies of the injector.
+func newObservingTransport() *observingTransport {
+	return &observingTransport{
+		base:      http.DefaultTransport,
+		deadlines: make(chan observedDeadline, 16),
+		closed:    make(chan struct{}, 16),
 	}
-	done := make(chan result, 1)
-	go func() {
-		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
-		done <- result{attempt: attempt, err: err}
-	}()
-	// The client has the headers and is waiting for the body: now the caller
-	// walks away.
-	<-read
-	cancel()
-	got := <-done
-
-	require.Error(t, got.err, "a cancelled call is a failed call")
-	assert.Equal(t, agent.OutcomeCancelled, got.attempt.Outcome, "want the cancellation, not an interrupted response")
-	assert.Equal(t, agent.StreamInterrupted, got.attempt.StreamState, "want the state of a response that stopped")
-	assert.Empty(t, got.attempt.ErrorClass, "a cancellation carries no failure class")
-
-	require.NoError(t, c.Report(context.Background(), routed, got.attempt), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, store.OutcomeCancelled, row.Outcome, "want the outcome stored")
-	assert.Empty(t, string(row.ErrorClass), "want no class stored")
 }
 
-// A deadline that expires while the body is arriving cuts the answer short,
-// and the reason is the deadline rather than the network.
-func TestDeadlineDuringBodyReadIsATimeout(t *testing.T) {
-	h := newHarness(t)
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "64")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer srv.Close()
-	defer close(release)
+// streamingGateway is the stand-in of a gateway that answers with a body that
+// arrives in parts: the first part is written as soon as the request arrives,
+// the second one only when the test releases it. A test can therefore observe
+// the stream while the answer is still open.
+type streamingGateway struct {
+	calls atomic.Int32
+	// firstSent is closed when the first part was written.
+	firstSent chan struct{}
+	// release is closed by the test to let the second part go.
+	release chan struct{}
+	// cancelled is closed when the caller went away.
+	cancelled chan struct{}
+	// fail makes the answer die after the first part.
+	fail       atomic.Bool
+	once       sync.Once
+	cancelOnce sync.Once
+}
 
-	read := make(chan struct{})
-	c := *h.client
-	c.ProxyURL = srv.URL
-	c.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: &bodySignal{base: http.DefaultTransport, read: read}}
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-deadline"}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+func newStreamingGateway() *streamingGateway {
+	return &streamingGateway{
+		firstSent: make(chan struct{}),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}),
+	}
+}
+
+func (g *streamingGateway) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.calls.Add(1)
+		// The body is read first: a server that never reads the body of the
+		// request cannot see that the client went away.
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flush, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: one\n\n"))
+		if flush != nil {
+			flush.Flush()
+		}
+		g.once.Do(func() { close(g.firstSent) })
+		if !g.fail.Load() {
+			select {
+			case <-g.release:
+			case <-r.Context().Done():
+				g.cancelOnce.Do(func() { close(g.cancelled) })
+				return
+			}
+		}
+		if g.fail.Load() {
+			// The answer dies in the middle: the connection is closed under
+			// the client, so the client sees a truncated answer.
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte("data: two\n\n"))
+		if flush != nil {
+			flush.Flush()
+		}
+	})
+}
+
+// readChunks reads the body of an answer in parts and reports every part, so
+// a test can observe a stream while the answer is still open.
+func readChunks(r io.Reader) <-chan []byte {
+	chunks := make(chan []byte, 16)
+	go func() {
+		defer close(chunks)
+		buf := make([]byte, 64)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				chunks <- append([]byte(nil), buf[:n]...)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return chunks
+}
+
+// The control requests of the injector carry a deadline of their own, and the
+// inference hop carries none: a deadline there would cut a streamed answer in
+// the middle.
+func TestTheControlRequestsAreBoundedAndTheInferenceHopIsNot(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	observed := newObservingTransport()
+	injector.HTTP = &http.Client{Transport: observed}
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	seen := map[string]observedDeadline{}
+	for i := 0; i < 3; i++ {
+		select {
+		case observation := <-observed.deadlines:
+			seen[observation.path] = observation
+		case <-time.After(5 * time.Second):
+			t.Fatal("the injector did not make three requests")
+		}
+	}
+	select_, ok := seen["/v1/routing/select"]
+	require.True(t, ok, "the injector did not ask for a decision")
+	assert.True(t, select_.has, "the routing request carries no deadline of its own")
+	assert.LessOrEqual(t, select_.until, 90*time.Second, "the routing request is bounded too loosely")
+
+	readback, ok := seen["/v1/alias/decisions/dec-1"]
+	require.True(t, ok, "the injector did not read the decision back")
+	assert.True(t, readback.has, "the readback carries no deadline of its own")
+	assert.LessOrEqual(t, readback.until, 90*time.Second, "the readback is bounded too loosely")
+
+	inference, ok := seen["/v1/chat/completions"]
+	require.True(t, ok, "the injector did not dispatch to the gateway")
+	assert.False(t, inference.has, "the inference hop carries a deadline that would cut a stream")
+}
+
+// A controller that does not answer fails closed: the control request is
+// bounded, and no request reaches the gateway.
+func TestTheControlRequestFailsClosedWhenTheControllerDoesNotAnswer(t *testing.T) {
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/routing/select", func(w http.ResponseWriter, r *http.Request) {
+		// The controller never answers: the injector must not wait forever.
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	ctrl := httptest.NewServer(mux)
+	defer ctrl.Close()
+	defer close(release)
+	gw := &gateway{}
+	server := httptest.NewServer(gw.handler())
+	defer server.Close()
+	injector := &agent.Injector{ControllerURL: ctrl.URL, GatewayURL: server.URL, SessionID: "session-1"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	type result struct {
-		attempt agent.Attempt
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, attempt, err := c.ChatAttempt(ctx, routed, []byte(`{"messages":[]}`))
-		done <- result{attempt: attempt, err: err}
-	}()
-	<-read
-	got := <-done
-
-	require.Error(t, got.err, "an expired deadline is a failed call")
-	assert.Equal(t, agent.OutcomePartialStream, got.attempt.Outcome, "want the outcome for an answer that stopped")
-	assert.Equal(t, agent.StreamInterrupted, got.attempt.StreamState, "want the state of a response that stopped")
-	assert.Equal(t, agent.ErrorTimeout, got.attempt.ErrorClass, "want the class of the deadline")
+	_, err := injector.Inject(ctx, []byte(chatBody), "")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, agent.ErrControllerUnavailable), "error = %v", err)
+	assert.Equal(t, 0, gw.calls, "a request without a decision reached the gateway")
 }
 
-// A response this client refuses to read is not an interrupted upstream
-// response: the provider answered, and the attempt produced no output.
-func TestOversizedResponseIsRefusedNotInterrupted(t *testing.T) {
-	h := newHarness(t)
-	big := bytes.Repeat([]byte("x"), 9<<20)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(big)
+// The answer of the gateway arrives in parts, and the client sees the first
+// part while the answer is still open: the injector does not read the whole
+// answer before it writes it.
+func TestTheStreamArrivesIncrementally(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	gw := newStreamingGateway()
+	upstream := httptest.NewServer(gw.handler())
+	defer upstream.Close()
+	injector.GatewayURL = upstream.URL
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	chunks := readChunks(resp.Body)
+	select {
+	case chunk := <-chunks:
+		assert.Contains(t, string(chunk), "data: one", "the first part of the answer is not the one the gateway wrote")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first part of the answer did not arrive")
+	}
+	// The second part is still held by the gateway: the answer is open, and
+	// the client already has the first part.
+	select {
+	case chunk := <-chunks:
+		t.Fatalf("the answer was written whole before the client read it: %q", chunk)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(gw.release)
+	select {
+	case chunk := <-chunks:
+		assert.Contains(t, string(chunk), "data: two")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second part of the answer did not arrive")
+	}
+}
+
+// The absolute timeout of the client does not cut a streamed answer: it
+// bounds the reading of the body, and a stream lives longer than any fixed
+// limit.
+func TestALongStreamIsNotCutByTheClientTimeout(t *testing.T) {
+	const clientTimeout = 500 * time.Millisecond
+
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	// The client of the injector carries a short timeout: the inference hop
+	// must not inherit it.
+	injector.HTTP = &http.Client{Timeout: clientTimeout}
+	gw := newStreamingGateway()
+	upstream := httptest.NewServer(gw.handler())
+	defer upstream.Close()
+	injector.GatewayURL = upstream.URL
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	chunks := readChunks(resp.Body)
+	select {
+	case chunk := <-chunks:
+		require.Contains(t, string(chunk), "data: one")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first part of the answer did not arrive")
+	}
+	// The answer outlives the timeout of the client: the gateway holds the
+	// second part until the timeout has passed.
+	select {
+	case chunk, ok := <-chunks:
+		if !ok {
+			t.Fatal("the stream was cut by the timeout of the client")
+		}
+		t.Fatalf("the answer arrived before the timeout of the client: %q", chunk)
+	case <-time.After(3 * clientTimeout):
+	}
+
+	close(gw.release)
+	select {
+	case chunk, ok := <-chunks:
+		require.True(t, ok, "the stream was cut by the timeout of the client")
+		assert.Contains(t, string(chunk), "data: two")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second part of the answer did not arrive")
+	}
+}
+
+// The cancellation of the client reaches the gateway before the answer
+// arrived: the request of the gateway ends with the request of the client.
+func TestTheCancellationReachesTheGatewayBeforeTheAnswer(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	gw := newStreamingGateway()
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gw.calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		<-r.Context().Done()
+		gw.cancelOnce.Do(func() { close(gw.cancelled) })
 	}))
-	defer srv.Close()
+	defer upstream.Close()
+	injector.GatewayURL = upstream.URL
+	server := httptest.NewServer(injector)
+	defer server.Close()
 
-	c := *h.client
-	c.ProxyURL = srv.URL
-	routed := agent.Routed{Alias: "cc-coding", Provider: "commandcode", RequestID: "req-big"}
-	_, attempt, err := c.ChatAttempt(context.Background(), routed, []byte(`{"messages":[]}`))
-	require.Error(t, err, "a refused response is a failed call")
-	assert.Equal(t, agent.OutcomeFailedBeforeFirstToken, attempt.Outcome, "want the outcome of an attempt that produced no output")
-	assert.Equal(t, agent.StreamNotStreamed, attempt.StreamState, "want the state of a non-streaming response")
-	assert.Equal(t, agent.ErrorUnknown, attempt.ErrorClass, "want the class of a refusal of our own")
+	ctx, cancel := context.WithCancel(context.Background())
+	// The answer of the gateway never comes, so the request of the client
+	// is made in the background: the test cancels it while it waits.
+	done := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			server.URL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			done <- err
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
 
-	require.NoError(t, c.Report(context.Background(), routed, attempt), "Report")
-	row := h.usageRow(t)
-	assert.Equal(t, store.OutcomeFailedBeforeFirstToken, row.Outcome, "want the outcome stored")
-	assert.Equal(t, store.StreamNotStreamed, row.StreamState, "want the stream state stored")
-	assert.Equal(t, store.ErrorUnknown, row.ErrorClass, "want the class stored")
+	<-started
+	cancel()
+	select {
+	case <-gw.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellation of the client did not reach the gateway")
+	}
+	assert.Equal(t, int32(1), gw.calls.Load(), "the request was sent again")
+	select {
+	case err := <-done:
+		assert.Error(t, err, "the request of the client was not cancelled")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request of the client did not end")
+	}
+}
+
+// The cancellation of the client reaches the gateway while the stream is
+// open: the stream ends with the request of the client.
+func TestTheCancellationReachesTheGatewayWhileTheStreamIsOpen(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	gw := newStreamingGateway()
+	upstream := httptest.NewServer(gw.handler())
+	defer upstream.Close()
+	injector.GatewayURL = upstream.URL
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		server.URL+"/v1/chat/completions", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	chunks := readChunks(resp.Body)
+	select {
+	case chunk := <-chunks:
+		require.Contains(t, string(chunk), "data: one")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first part of the answer did not arrive")
+	}
+
+	cancel()
+	select {
+	case <-gw.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellation of the client did not reach the gateway")
+	}
+}
+
+// A gateway that dies in the middle of the answer does not get a second
+// request: the answer is truncated and the dispatch is not repeated.
+func TestAGatewayFailureAfterAPartialAnswerIsNotRetried(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	gw := newStreamingGateway()
+	gw.fail.Store(true)
+	upstream := httptest.NewServer(gw.handler())
+	defer upstream.Close()
+	injector.GatewayURL = upstream.URL
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "data: one")
+	assert.NotContains(t, string(body), "data: two", "the dead answer was completed")
+	assert.Equal(t, int32(1), gw.calls.Load(), "the request was sent again")
+}
+
+// Every body of the injector is closed: the control answers and the answer of
+// the gateway.
+func TestEveryResponseBodyIsClosed(t *testing.T) {
+	c := &controller{deployment: "minimax-account-a/MiniMax-M2.7"}
+	injector, _ := fixture(t, c)
+	observed := newObservingTransport()
+	injector.HTTP = &http.Client{Transport: observed}
+	server := httptest.NewServer(injector)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	assert.Equal(t, int32(3), observed.opens.Load(), "the injector did not make three requests")
+	// The answer of the gateway is closed when the handler of the injector
+	// is over, and the handler is over a moment after the client read the
+	// last part of the answer: the test waits for the close instead of
+	// racing it.
+	for i := 0; i < 3; i++ {
+		select {
+		case <-observed.closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a response body was left open: %d of %d were closed",
+				observed.closes.Load(), observed.opens.Load())
+		}
+	}
+	assert.Equal(t, observed.opens.Load(), observed.closes.Load(), "a response body was left open")
+}
+
+// ---------------------------------------------------------------------------
+// The version of the decision document and the shape of the request.
+// ---------------------------------------------------------------------------
+
+// decisionController is a stand-in of the controller that serves a decision
+// document of its own: the tests need documents that differ in the version
+// and in the fields they carry.
+func decisionController(t *testing.T, document string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/routing/select", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"decision":{"decision_id":"dec-1","selected_alias":"fast","selected_provider":"minimax"}}`))
+	})
+	mux.HandleFunc("GET /v1/alias/decisions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(document))
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// The decision document carries the version of its schema. The injector
+// understands one version only: a document of another version describes a
+// contract the injector does not know, and dispatching on it would be a
+// guess. Such a document is refused before the gateway is asked.
+func TestTheDecisionDocumentMustCarryTheSupportedVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		document string
+		wantErr  bool
+	}{
+		{
+			name:     "the supported version",
+			document: `{"document_version":1,"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`,
+			wantErr:  false,
+		},
+		{
+			name:     "no version at all",
+			document: `{"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`,
+			wantErr:  true,
+		},
+		{
+			name:     "the version zero",
+			document: `{"document_version":0,"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`,
+			wantErr:  true,
+		},
+		{
+			name:     "an unknown version",
+			document: `{"document_version":2,"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`,
+			wantErr:  true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := decisionController(t, test.document)
+			gw := &gateway{}
+			server := httptest.NewServer(gw.handler())
+			defer server.Close()
+			injector := &agent.Injector{
+				ControllerURL: ctrl.URL,
+				GatewayURL:    server.URL,
+				VirtualKey:    "vk-1",
+				SessionID:     "session-1",
+			}
+
+			req, err := injector.Inject(context.Background(), []byte(chatBody), "")
+			if test.wantErr {
+				require.Error(t, err, "a document of an unknown version was accepted")
+				assert.Equal(t, 0, gw.calls, "a document of an unknown version reached the gateway")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			assert.Equal(t, 0, gw.calls, "the request was sent to the gateway by itself")
+		})
+	}
+}
+
+// The streaming capability of a request is the one the client describes: a
+// boolean, or nothing at all. A value of another shape is not a request the
+// injector may guess about, so it is refused before the controller is asked.
+func TestTheRequestDescribesTheStreamingCapability(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		streaming bool
+		wantErr   bool
+	}{
+		{name: "stream true", body: `{"model":"fast","stream":true}`, streaming: true},
+		{name: "stream false", body: `{"model":"fast","stream":false}`, streaming: false},
+		{name: "no stream at all", body: `{"model":"fast"}`, streaming: false},
+		{name: "stream as a string", body: `{"model":"fast","stream":"true"}`, wantErr: true},
+		{name: "stream as a number", body: `{"model":"fast","stream":1}`, wantErr: true},
+		{name: "stream as an object", body: `{"model":"fast","stream":{}}`, wantErr: true},
+		{name: "stream as an array", body: `{"model":"fast","stream":[]}`, wantErr: true},
+		{name: "stream as null", body: `{"model":"fast","stream":null}`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			selects := 0
+			var described struct {
+				Streaming bool `json:"streaming"`
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /v1/routing/select", func(w http.ResponseWriter, r *http.Request) {
+				selects++
+				var req struct {
+					Capabilities struct {
+						Streaming bool `json:"streaming"`
+					} `json:"capabilities"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				described.Streaming = req.Capabilities.Streaming
+				_, _ = w.Write([]byte(`{"decision":{"decision_id":"dec-1","selected_alias":"fast"}}`))
+			})
+			mux.HandleFunc("GET /v1/alias/decisions/{id}", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"document_version":1,"chosen_deployment":"minimax-account-a/MiniMax-M2.7","decision_id":"dec-1","session_id":"session-1"}`))
+			})
+			ctrl := httptest.NewServer(mux)
+			defer ctrl.Close()
+			gw := &gateway{}
+			server := httptest.NewServer(gw.handler())
+			defer server.Close()
+			injector := &agent.Injector{ControllerURL: ctrl.URL, GatewayURL: server.URL, SessionID: "session-1"}
+
+			_, err := injector.Inject(context.Background(), []byte(test.body), "")
+			if test.wantErr {
+				require.Error(t, err, "a request with a broken stream field was accepted")
+				assert.Equal(t, 0, selects, "a broken request reached the controller")
+				assert.Equal(t, 0, gw.calls, "a broken request reached the gateway")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 1, selects)
+			assert.Equal(t, test.streaming, described.Streaming, "the controller was asked for the wrong capabilities")
+		})
+	}
 }

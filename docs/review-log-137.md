@@ -11,6 +11,12 @@ Roles: **A** = correctness, regressions, security, edge cases. **B** =
 architecture, maintainability, compatibility, scope discipline. Each role runs in
 a fresh conversation and never sees the other's answers.
 
+> **History note (2026-12-17, #189).** This log is the record of a past review
+> of the spike of the proxy baseline. The spike, the harness it names and the
+> decision record it cites were removed with the operator decision of 2026-12-17;
+> see the git history and #189. The names below are the record of that review,
+> not a part of the deployment.
+
 Target: PR #143 - `https://github.com/gazon1/quota-router/pull/143`, base
 `efc1568` (`main`), branch `137`. Each round below names the head it
 reviewed. The rounds are cumulative: a round that produced findings was folded

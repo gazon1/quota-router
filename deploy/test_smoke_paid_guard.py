@@ -64,7 +64,6 @@ class PaidCaseGuardTest(unittest.TestCase):
         for model in (
             "CC_ANTHROPIC_MODEL",
             "CC_MESSAGES_ONLY_MODEL",
-            "CC_LITELLM_MESSAGES_MODEL",
             "CC_OPENAI_MODEL",
         ):
             self.assertIn(f"paid_refusal({model})", self.source, model)

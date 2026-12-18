@@ -75,7 +75,7 @@ func TestRouteReportsProviderSwitch(t *testing.T) {
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{
 		"s1": {SessionID: "s1", Alias: "mm-fast", CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()},
 	}}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, state, aff, &fakeDecisions{})
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, state, aff, &fakeDecisions{})
 	obs := &fakeObserver{}
 	svc.SetObserver(obs)
 
@@ -93,8 +93,8 @@ func TestProviderSwitchIsCountedByProvider(t *testing.T) {
 	cfg := testConfig()
 	// A second alias of the same provider, so an alias change that keeps the
 	// provider can be told apart from a failover.
-	cfg.LiteLLM.ModelAliases["cc-writing"] = config.Model{Model: "commandcode/glyph:free", Deployment: "openai/glyph:free"}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, &fakeState{}, &fakeAffinity{}, &fakeDecisions{})
+	cfg.Catalogue.Aliases["cc-writing"] = config.Model{Model: "commandcode/glyph:free", Deployment: "openai/glyph:free"}
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, &fakeState{}, &fakeAffinity{}, &fakeDecisions{})
 
 	cases := []struct {
 		name       string

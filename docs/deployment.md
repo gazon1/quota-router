@@ -1,51 +1,48 @@
 # Home-host deployment (Docker Compose)
 
-Issue: [gazon1/quota-router#6](https://github.com/gazon1/quota-router/issues/6)
+Issues: [gazon1/quota-router#6](https://github.com/gazon1/quota-router/issues/6),
+[#189](https://github.com/gazon1/quota-router/issues/189)
 
-Two containers on one host: the **LiteLLM Proxy** serves model traffic, the **Go
-Quota Controller** is a separate service that owns the quota state, polls the
-providers and answers the routing decisions. There is no
-`depends_on` edge between them — LiteLLM starts and serves on its own, and keeps
-serving when the Controller is stopped.
+Two containers on one host: the **Go Quota Controller** owns the quota state,
+polls the providers and answers the routing decisions; the **Bifrost gateway**
+serves the model traffic and executes the decision the controller made. The
+gateway asks the controller for a decision before every dispatch, so it starts
+after the controller is healthy and it **fails closed** when the controller
+cannot answer: a request without a decision never reaches a provider.
 
-The **target managed gateway is Bifrost**, and it is an **opt-in overlay**
-that adds a third container beside these two
-([deploy/compose.bifrost.override.yaml](../deploy/compose.bifrost.override.yaml)).
-LiteLLM
-stays the **baseline and the rollback target**: the overlay changes no
-routing mode and no traffic of its own, and a request that is not pointed at
-the gateway goes to LiteLLM exactly as before. The controller owns the route,
-the quota, the freshness, the budgets, the leases and the audit in both
-deployments; the gateway executes the decision the controller made. The
-runbook is [bifrost-rollout.md](./bifrost-rollout.md), the activation gates
-and the decision tree are [bifrost-activation.md](./bifrost-activation.md),
-and the verdict of the managed path is
+The controller owns the route, the quota, the freshness, the budgets, the leases
+and the audit; the gateway owns the enforcement and the dispatch. The runbook
+is [bifrost-rollout.md](./bifrost-rollout.md), the activation gates and the
+decision tree are [bifrost-activation.md](./bifrost-activation.md), and the
+verdict of the managed path is
 [bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md).
 
 ## Files
 
 | Path | Purpose |
 |---|---|
-| `compose.yaml` | Compose stack: `litellm`, `quota-controller` |
-| `compose.bifrost.override.yaml` | The **opt-in** overlay of the Bifrost gateway; the target managed gateway. It adds one service and changes nothing else. See [bifrost-rollout.md](./bifrost-rollout.md) |
-| `bifrost-config.source.yaml` | The canonical catalogue of the controller, in the shape the Bifrost projection reads |
+| `compose.yaml` | Compose stack: `quota-controller`, `bifrost` |
+| `bifrost-config.source.yaml` | The canonical catalogue of the controller, in the shape the Bifrost projection reads. The controller reads it as its own configuration file. |
 | `bifrost-config.json` | The **generated** configuration of the gateway; a projection of the catalogue, never edited by hand |
 | `Dockerfile.controller` | Builds the controller (static Go binary on Alpine, non-root) |
-| `litellm-config.yaml` | LiteLLM model list and master key |
-| `custom_callbacks.py` | LiteLLM callback shim: reports the proxy's attempts to `/v1/usage` (issue #69) |
-| `test_custom_callbacks.py` | Unit tests for the shim (stdlib `unittest`, no dependencies) |
+| `injector.example.yaml` | The configuration of the decision injector ([docs/agent-integration.md](./agent-integration.md)) |
 | `.env.example` | Template for `.env` (secrets; `deploy/.gitignore` excludes it) |
 | `backup.sh` | Takes a consistent snapshot of the controller database and verifies it |
 | `restore.sh` | Restores a backup into the `controller-db` volume with the controller stopped |
+| `backup-deployment.sh` | Takes the backup of the whole deployment: the database and the spool of the gateway, with one manifest |
+| `restore-deployment.sh` | Restores the backup of the whole deployment |
+| `rehearse-deployment-restore.sh` | Runs the two scripts against a deployment of its own |
 | `compose_test.go` | Contract test for the acceptance criteria below |
 | `../.dockerignore` | Keeps `.git`, `deploy/.env` and `config.yaml` out of the controller's build context |
 | `../config.example.yaml` | Placeholder controller config; see [Configuration](../README.md#configuration) |
 
 ## Controller configuration in containers
 
-The controller takes no config file here, so none is baked into the image; the
-compose stack overrides two defaults explicitly: the SQLite path
-(`QUOTA_ROUTER_SQLITE__PATH`) and the routing mode
+The controller reads the canonical configuration of the deployment from the
+file `bifrost-config.source.yaml`, mounted read-only at
+`/etc/quota-router/config.yaml` and named by
+`QUOTA_ROUTER_CONFIG_FILE`. The compose stack overrides two defaults
+explicitly: the SQLite path (`QUOTA_ROUTER_SQLITE__PATH`) and the routing mode
 (`QUOTA_ROUTER_ROUTING__MODE`). To change a setting, pass it as an environment
 variable and to inject a credential, mount it as a secret file:
 
@@ -59,27 +56,28 @@ variable and to inject a credential, mount it as a secret file:
 ```
 
 Secrets reach the container at runtime and never enter the image or the build
-context. `.env` is loaded by Compose for LiteLLM only; the controller ignores it.
-
-A secret file must be readable by the container user (`65532:65532`, `nonroot`)
-and should be owned by it with mode `0600`; `0644` root-owned is the loosest
-setting to use. The controller checks only readability, not the mode, so the
-permission is a deployment responsibility — a world-readable secret is accepted
-without a warning. Compose bind-mounted files inherit host permissions, so
-`install -m 600 -o 65532` the file before `up`. An explicit
-`QUOTA_ROUTER_..._API_KEY` wins over its `..._API_KEY_FILE` counterpart.
+context. The environment of Compose overrides the file, so a value in `.env`
+wins over the file. A secret file must be readable by the container user
+(`65532:65532`, `nonroot`) and should be owned by it with mode `0600`;
+`0644` root-owned is the loosest setting to use. The controller checks only
+readability, not the mode, so the permission is a deployment responsibility —
+a world-readable secret is accepted without a warning. Compose bind-mounted
+files inherit host permissions, so `install -m 600 -o 65532` the file before
+`up`. An explicit `QUOTA_ROUTER_..._API_KEY` wins over its
+`..._API_KEY_FILE` counterpart.
 
 ## Prerequisites
 
 Docker Engine **28.0.0 or newer**. Docker documents that in releases older than
-28.0.0, hosts on the same L2 segment can reach ports published to localhost — so
-the `127.0.0.1:4000:4000` and `127.0.0.1:8080:8080` bindings in `compose.yaml`
-are only loopback-only on 28+. See
+28.0.0, hosts on the same L2 segment can reach ports published to localhost —
+so the `127.0.0.1:8080:8080` and `127.0.0.1:8081:8080` bindings in
+`compose.yaml` are only loopback-only on 28+. See
 [port publishing](https://docs.docker.com/engine/network/port-publishing/)
 and [moby/moby#45610](https://github.com/moby/moby/issues/45610). On an older
 Engine, do not rely on the binding: keep the host off untrusted networks or add a
-host firewall rule that drops inbound `tcp/4000` and `tcp/8080` — the second
-one carries the routing API, so it must not stay open.
+host firewall rule that drops inbound `tcp/8080` and `tcp/8081` — the first
+one carries the routing API and the second one the inference endpoint, so
+neither of them may stay open.
 
 ## Bootstrap
 
@@ -115,14 +113,13 @@ The command does four things, and each of them is safe to repeat:
    rename — so a write that fails leaves the credentials that were there
    alone. Two setup runs at the same time are refused: the second one finds
    the lock of the first one.
-3. **It reports the missing provider credentials by name** — the key of every
-   account instance of the generated configuration
-   (`COMMANDCODE_API_KEY_A`) and the key of every provider of the canonical
-   configuration (`QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY`,
-   `QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY`) — without echoing a value.
-   The list is derived from the configuration, so a provider the operator
-   adds is reported like a built-in one. The command fails when one is
-   missing: a deployment with a missing credential is not ready.
+3. **It reports the missing provider credentials by name** — the canonical
+   name of every provider of the deployment (`MINIMAX_API_KEY`,
+   `COMMANDCODE_API_KEY`) and of every second account the catalogue names
+   (`MINIMAX_API_KEY_B`, `COMMANDCODE_API_KEY_B`) — without echoing a
+   value. The list is derived from the configuration, so a provider the
+   operator adds is reported like a built-in one. The command fails when one
+   is missing: a deployment with a missing credential is not ready.
    `--allow-missing` reports them and succeeds, for a deployment that is
    prepared in two steps. The id of a provider is a segment of the name of
    that variable, so it holds lowercase letters, digits and a hyphen and
@@ -188,16 +185,16 @@ credential for is not verified.
 The setup never rotates anything. To rotate, edit the value in
 `deploy/.env` yourself and restart the services:
 
-- `QUOTA_ROUTER_AUTH__TOKEN` is read by the Controller and by the LiteLLM
-  plugin, so both sides change together. The clients that call the API need
-  the new value.
+- `QUOTA_ROUTER_AUTH__TOKEN` is read by the Controller and by the gateway,
+  so both sides change together. The clients that call the API need the new
+  value.
 - `BIFROST_VIRTUAL_KEY` is the key the gateway is reached with. The clients
   of the gateway need the new value.
 
 ### Backup and restore
 
 The database is backed up with `quota-controller backup` and restored with
-`deploy/restore.sh`; see [Backup and recovery](#backup-and-recovery). The
+`deploy/restore.sh`; see [Backup and restore](#backup-and-restore). The
 secrets file is not part of that backup: it holds the credentials, so keep it
 with the backup of the host, or keep the credentials in a secret store and
 write them into `deploy/.env` after a restore.
@@ -214,9 +211,13 @@ rehearsal of the procedure.
 
 ### Teardown
 
-`docker compose down -v` removes the containers and the database volume. The
-secrets file stays on the host: delete `deploy/.env` by hand when the
-credentials should go with it.
+`docker compose down` removes the containers and keeps the volumes: the
+database of the controller and the spool of the gateway survive, and the next
+start finds the state of the deployment again. `docker compose down -v` removes
+the volumes as well, and that is the explicit deletion of the state of the
+deployment — do it only when the state should go. The secrets file stays on the
+host either way: delete `deploy/.env` by hand when the credentials should go
+with it.
 
 ## Setup
 
@@ -227,17 +228,17 @@ repository root's `deploy/`.
 ```sh
 cd deploy
 test -f .env || install -m 600 .env.example .env   # only on first setup
-grep -q '^LITELLM_MASTER_KEY=.\+' .env || \
-  sed -i "s/^LITELLM_MASTER_KEY=/LITELLM_MASTER_KEY=$(openssl rand -hex 24)/" .env
-grep -q '^QUOTA_ROUTER_AUTH__TOKEN=.\+' .env || \
+grep -q '^QUOTA_ROUTER_AUTH__TOKEN=.+' .env || \
   sed -i "s/^QUOTA_ROUTER_AUTH__TOKEN=/QUOTA_ROUTER_AUTH__TOKEN=$(openssl rand -hex 24)/" .env
-$EDITOR .env                            # set MINIMAX_TOKEN_PLAN_KEY and COMMAND_CODE_API_KEY
+grep -q '^BIFROST_VIRTUAL_KEY=.+' .env || \
+  sed -i "s/^BIFROST_VIRTUAL_KEY=/BIFROST_VIRTUAL_KEY=$(openssl rand -hex 24)/" .env
+$EDITOR .env                            # set MINIMAX_API_KEY and COMMANDCODE_API_KEY
 docker compose up -d --build --wait
 ```
 
 Both commands are idempotent on purpose: re-running setup must not overwrite an
-existing `.env`. A plain copy would blank the provider keys and rotate the master
-key, breaking every client that already holds it.
+existing `.env`. A plain copy would blank the provider keys and rotate the
+virtual key, breaking every client that already holds it.
 
 The API examples in this file call the controller with a bearer token. The
 token is generated into `.env` above, and the shell of the operator does not
@@ -253,22 +254,40 @@ The token never reaches the terminal: the command reads the file, the variable
 holds the value, and only its presence is checked. The history of the shell
 holds the command, not the token.
 
-`LITELLM_MASTER_KEY` must not be empty: LiteLLM refuses to start without it
-rather than accept unauthenticated requests. `.env.example` ships it empty on
+`BIFROST_VIRTUAL_KEY` must not be empty: the gateway refuses a request without
+it rather than accept an unauthenticated one. `.env.example` ships it empty on
 purpose — a placeholder like `sk-change-me` is a *working* credential, so a
 forgotten replacement would silently authenticate anyone who guessed it.
 
-`.env` holds secrets only and is git-ignored (`deploy/.gitignore`); it is read
-by LiteLLM, not by the controller. The provider keys in it are placeholders
-until they are replaced with real ones — the controller's own credentials come
-from the environment or from a mounted secret file.
+`.env` holds secrets only and is git-ignored (`deploy/.gitignore`). The
+provider keys in it are placeholders until they are replaced with real ones —
+the controller's own credentials come from the environment or from a mounted
+secret file.
+
+### The names of the credentials
+
+Every credential of the deployment has **one canonical name** in `deploy/.env`,
+and the deployment maps it to the name each container reads:
+
+| In `deploy/.env` | The controller reads | The gateway reads |
+|---|---|---|
+| `QUOTA_ROUTER_AUTH__TOKEN` | the same name | the same name |
+| `BIFROST_VIRTUAL_KEY` | — | the same name |
+| `MINIMAX_API_KEY` | `QUOTA_ROUTER_PROVIDERS__MINIMAX__API_KEY` | `MINIMAX_API_KEY_A` |
+| `COMMANDCODE_API_KEY` | `QUOTA_ROUTER_PROVIDERS__COMMANDCODE__API_KEY` | `COMMANDCODE_API_KEY_A` |
+| `MINIMAX_API_KEY_B` | — | `MINIMAX_API_KEY_B` |
+| `COMMANDCODE_API_KEY_B` | — | `COMMANDCODE_API_KEY_B` |
+
+A second account is explicit: the suffix `_B` for the operator and the
+instance letter for the gateway. The rules are in
+[docs/canonical-registry.md](./canonical-registry.md#the-credentials-are-named-once).
 
 ### Controller configuration
 
-The controller takes no configuration file in this deployment; every setting
-comes from the environment or from the built-in defaults. Precedence is
-defaults < YAML file < environment, and the full list of keys, defaults and
-the `QUOTA_ROUTER_…` naming is in
+The controller reads the canonical configuration file of the deployment; every
+other setting comes from the environment or from the built-in defaults.
+Precedence is defaults < YAML file < environment, and the full list of keys,
+defaults and the `QUOTA_ROUTER_…` naming is in
 [README.md](../README.md#configuration). A configuration file can be created
 with `quota-controller init-config`, which never overwrites an existing file.
 
@@ -283,7 +302,7 @@ that:
 ```sh
 docker compose ps                                # both services "healthy"
 curl -sS http://127.0.0.1:8080/health            # {"status":"ok"}
-curl -sS http://127.0.0.1:4000/health/liveliness # the proxy answers
+curl -sS http://127.0.0.1:8081/health            # the gateway answers
 docker compose logs quota-controller | grep "routing mode in effect"
 ```
 
@@ -320,19 +339,18 @@ docker compose logs quota-controller | grep "routing mode in effect"
 # Status and health
 docker compose ps                                   # services, state, health
 curl -sS http://127.0.0.1:8080/health               # controller liveness, no auth
-curl -sS http://127.0.0.1:4000/health/liveliness    # proxy liveness
-curl -sS http://127.0.0.1:4000/health/readiness     # proxy readiness
+curl -sS http://127.0.0.1:8081/health               # gateway liveness
 curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
   http://127.0.0.1:8080/v1/status | jq .            # mode, quota and health per provider
 
 # Logs
 docker compose logs -f quota-controller
-docker compose logs -f litellm
+docker compose logs -f bifrost
 docker compose logs --since 1h quota-controller     # the last hour
 
 # Restart one service without touching the other
 docker compose restart quota-controller
-docker compose stop litellm                        # the controller keeps routing state
+docker compose stop bifrost                         # the requests fail closed
 ```
 
 The `/v1/status` payload is the quota and health view: `routing_mode`, and per
@@ -360,15 +378,15 @@ the value:
 
 ```sh
 test -n "$QUOTA_ROUTER_AUTH__TOKEN" && echo "controller token set"
-test -n "$(sed -n 's/^MINIMAX_TOKEN_PLAN_KEY=//p' .env)" && echo "provider key set"
-grep -c '^LITELLM_MASTER_KEY=.\+' .env            # 1 = a key is present
+test -n "$(sed -n 's/^MINIMAX_API_KEY=//p' .env)" && echo "provider key set"
+grep -c '^BIFROST_VIRTUAL_KEY=.+' .env            # 1 = a key is present
 ```
 
 A diagnostic bundle for a bug report: the version, the status view, the
 routing configuration fingerprint and the recent logs. The **controller's** log
 carries no prompt, transcript, tool argument or credential — the controller logs
-request metadata and reason codes only. The **proxy's** log is written by
-LiteLLM, not by the controller: the controller's guarantees do not extend to
+request metadata and reason codes only. The **gateway's** log is written by the
+gateway, not by the controller: the controller's guarantees do not extend to
 it, so the bundle as a whole is not sanitized. Read both logs before
 attaching them, and redact what you did not expect to see.
 
@@ -386,8 +404,8 @@ routing mode and the settings you changed in the report itself.
   docker compose images
   echo "== controller log (last 200 lines) =="
   docker compose logs --tail 200 quota-controller
-  echo "== proxy log (last 100 lines) =="
-  docker compose logs --tail 100 litellm
+  echo "== gateway log (last 100 lines) =="
+  docker compose logs --tail 100 bifrost
   echo "== status =="
   curl -sS -H "Authorization: Bearer $QUOTA_ROUTER_AUTH__TOKEN" \
     http://127.0.0.1:8080/v1/status
@@ -406,10 +424,10 @@ anything.
 ```sh
 docker compose up -d --wait           # start both and block until healthy
 docker compose ps                     # status incl. health
-docker compose logs -f litellm        # follow proxy logs
+docker compose logs -f bifrost        # follow the gateway logs
 docker compose logs -f quota-controller
 docker compose restart quota-controller
-docker compose stop quota-controller  # proxy keeps serving; this is intentional
+docker compose stop bifrost           # the requests fail closed; this is intentional
 docker compose down                   # stop and remove containers + network
 ```
 
@@ -420,26 +438,22 @@ host reboot or a Docker daemon restart until you explicitly stop them.
 
 | Service | Published | Notes |
 |---|---|---|
-| `litellm` | `127.0.0.1:4000` | The proxy's inference API port. `127.0.0.1` prefix keeps it off the LAN; use `"4000:4000"` to serve the LAN, and put a TLS terminator in front before you do. |
-| `quota-controller` | `127.0.0.1:8080` | The routing API, for an agent that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
+| `quota-controller` | `127.0.0.1:8080` | The routing API, for a client that runs on the host (issue #76). `127.0.0.1` keeps it off the LAN; inside the network it is `http://quota-controller:8080`. `/health` needs no auth; the `/v1/*` API requires `QUOTA_ROUTER_AUTH__TOKEN` ([docs/api.md](./api.md)). |
+| `bifrost` | `127.0.0.1:8081` | The inference endpoint of the gateway. It is authenticated with the virtual key, so a process on the host still needs `BIFROST_VIRTUAL_KEY`. Inside the network it is `http://bifrost:8080`. |
 
-The controller API now exists: `/health`, `/v1/status`, `/v1/route`,
+The controller API exists: `/health`, `/v1/status`, `/v1/route`,
 `/v1/routing/select`, `/v1/routing/decisions`, `/v1/routing/shadow/report`,
-`/v1/usage` and `/v1/sessions/{id}/release` all require the bearer token except
-`/health`.
+`/v1/usage`, `/v1/alias/decisions/{id}` and `/v1/sessions/{id}/release` all
+require the bearer token except `/health`.
 
-A usage reporter running on the same compose network posts to
-`http://quota-controller:8080/v1/usage`; that reporter needs no published
-port, the compose service address is enough. Set
-`QUOTA_ROUTER_AUTH__TOKEN` (or its `_FILE` form) before enabling reports:
-with no token the route refuses every report, which is the intended default.
+The gateway reaches the controller by the name of the service inside the
+compose network (`http://quota-controller:8080`), so it needs no published
+port.
 
-An agent on the host posts to `http://127.0.0.1:8080` instead. The binding is
-loopback only, so the API stays off the LAN; a consumer that needs it from
-another machine needs a TLS terminator in front of it, exactly like the proxy.
-
-LiteLLM's admin UI lives on the same port under `/ui`. It is not a separate
-port, so the `127.0.0.1` binding covers it too.
+A client on the host posts to `http://127.0.0.1:8080` and dispatches to
+`http://127.0.0.1:8081`. The bindings are loopback only, so the API stays off
+the LAN; a consumer that needs it from another machine needs a TLS terminator
+in front of it.
 
 ### Security boundaries
 
@@ -448,21 +462,20 @@ port, so the `127.0.0.1` binding covers it too.
 | `/v1/*` on the controller | Bearer token (`QUOTA_ROUTER_AUTH__TOKEN` or its `_FILE` form). An unset token refuses every request — the intended default. The comparison is constant time. |
 | `GET /health` on the controller | Unauthenticated on purpose: it is the container health check. It returns `{"status":"ok"}` and nothing else — no quota, no provider names, no configuration. |
 | `GET /metrics` | Unauthenticated on purpose, and therefore bound to the container's loopback. A non-loopback address is logged as a warning at startup. |
-| LiteLLM inference and admin ports | The proxy's master key. `LITELLM_MASTER_KEY` must not be empty. |
+| The inference endpoint of the gateway | The virtual key (`BIFROST_VIRTUAL_KEY`), carried in the header `x-bf-vk`. A request without it never reaches a provider. |
+| The decisions of the gateway | The plugin of the gateway asks the controller for the decision of the request and consumes it. A request without a decision, with a stale one, with a foreign one or with a consumed one is refused before the dispatch. |
 
 The routing API answers route decisions and takes usage reports, so publishing
 it beyond loopback means exposing an API that can steer traffic. If it has to
 be reachable from another machine, put a TLS terminator in front of it and
 restrict it with a firewall rule — the bearer token is a shared secret, not a
-transport. The same applies to the proxy's port: `127.0.0.1` keeps it off the
-LAN, and `"4000:4000"` serves the LAN, so a TLS terminator and a firewall rule
-come with it.
+transport. The same applies to the port of the gateway.
 
 The controller's own logs and diagnostic output carry operational metadata
 only — provider names, reason codes, error text — never prompts, conversation
 history, model responses, tool arguments, authorization headers or raw
-provider payloads. Credentials print as `[REDACTED]`. LiteLLM writes its own
-proxy log, and that log is not covered by these guarantees: it has its own
+provider payloads. Credentials print as `[REDACTED]`. The gateway writes its
+own log, and that log is not covered by these guarantees: it has its own
 redaction behaviour, so read it before you share it — and read a diagnostic
 bundle, which carries it, before you attach the bundle to a bug report.
 
@@ -473,45 +486,34 @@ token and is not published. A scraper inside the container reaches it through
 `QUOTA_ROUTER_OBSERVABILITY__METRICS_ADDR=0.0.0.0:9100`; keep that port on the
 internal network. See [docs/metrics.md](./metrics.md).
 
-## The proxy reports its own attempts
+## The gateway reports the usage of every attempt
 
-The proxy can be a usage reporter itself: `custom_callbacks.py` is mounted into
-it as `/app/custom_callbacks.py` and named by `litellm-config.yaml`
-(`litellm_settings.callbacks: ["custom_callbacks.quota_router_usage"]`), so the
-proxy posts one usage row per attempt to the controller. The contract, the
-outcome mapping and the privacy boundary are in
-[docs/request-usage.md](./request-usage.md#the-proxy-channel-the-litellm-callback-shim).
+The gateway is the **only** writer of the usage of the managed path. Its plugin
+writes the record of every attempt into the durable spool on the request path,
+and a background flusher delivers it to `POST /v1/usage` of the controller. The
+contract, the outcome mapping and the privacy boundary are in
+[docs/request-usage.md](./request-usage.md#the-gateway-channel-the-durable-outbox).
 
-Two settings make it work, and both are already in `compose.yaml`:
+The delivery leaves the request path, so a controller that is down, slow or
+busy delays the rows and breaks nothing: the request is answered as usual and
+the event stays on the disk of the gateway until the controller takes it. The
+identity of the event is `(request_id, attempt)`, so a redelivery writes
+nothing.
 
-| Setting | Where | Meaning |
-|---|---|---|
-| `QUOTA_ROUTER_AUTH__TOKEN` | both services, from `.env` | The controller's bearer token. The controller refuses a report without it, and the shim sends no report without it. |
-| `QUOTA_ROUTER_USAGE_URL` | the proxy | Where the shim posts. Defaults to `http://quota-controller:8080/v1/usage`, the controller service of this deployment. |
-
-So both services read the same token from the same `.env` — the setup above
-generates it.
-
-The shim is **opt-in per request**: it reports only a request whose `metadata`
-carries a `request_id`. A request without one is served normally and reported
-by nobody — the agent channel and the proxy channel are alternatives for the
-same attempt, never both.
-
-The report leaves the request path (a background task, five second timeout),
-so a controller that is down, slow or busy delays nothing and breaks nothing:
-the proxied request is answered as usual and the failure is logged in the
-proxy. That is the same reason there is no `depends_on` edge between the two
-services.
+There is no second writer: a client that reports its own usage as well would
+put the same attempt on record twice.
 
 ## Health checks
 
 | Service | Probe | Start period |
 |---|---|---|
 | `quota-controller` | `wget -qO- http://127.0.0.1:8080/health` | 5s |
-| `litellm` | `GET /health/liveliness` via `urllib` | 40s |
+| `bifrost` | `wget -qO- http://127.0.0.1:8080/health` plus the state of the spool of the usage events | 20s |
 
-LiteLLM's probe calls `/health/liveliness`, not `/health`: the latter sends a real
-request to every configured model and would spend tokens on each probe.
+The probe of the gateway is the aggregated state of the spool: no backlog, no
+dead letter, no quarantined file, no error of the file system of the spool, a
+fresh state file and no marker of a failed write. A gateway that lost its
+accounting must not report itself healthy.
 
 ## Resource limits (measured, not assumed)
 
@@ -520,14 +522,13 @@ Measured on this host with `docker stats` and `/proc/1/status` `VmHWM`:
 | Service | Limit | Measured |
 |---|---:|---|
 | `quota-controller` | 128 MiB | 10.2 MiB idle with SQLite persistence (5.8 MiB before it), 14 MiB peak after 5000 `/health` requests at 5.5k req/s |
-| `litellm` | 1 GiB | 666 MiB idle (VmHWM), one model configured; started fine under a 512 MiB cap but sat at the cap |
+| `bifrost` | 1 GiB | 2 CPUs and 1 GiB are a starting point, not a measurement under model load: re-measure before relying on the number |
 
 The 128 MiB controller limit is the measurement target from issue #6. SQLite
 persistence (issue #12) raised idle VmHWM from 5.8 to **10.2 MiB**, so the limit
 keeps ~12x headroom for the `/health`-only workload. **The 128 MiB figure was
 measured without quota polling enabled** — polling adds in-memory state and a
-request path, so re-measure before relying on the number. Likewise, 1 GiB is a starting point for LiteLLM,
-not a measurement of it under model load.
+request path, so re-measure before relying on the number.
 
 Check current values with:
 
@@ -599,85 +600,51 @@ set from an environment variable, so it lives in the configuration file and
 the error names the budget field to edit rather than an environment variable.
 See [daily-request-budgets.md](./daily-request-budgets.md).
 
-### LiteLLM
+### The gateway
 
-LiteLLM is pinned by tag **and** digest:
+The image of the gateway is pinned by tag **and** digest:
 
 ```
-ghcr.io/berriai/litellm:v1.110.0@sha256:4295b064b22eb88f9530e616afc812edd47048891ba64896bfc3fa74e2b883c3
+ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded@sha256:6db00cc0ea3016de15a77e7866c0d0b82188045fbf34d9dd2d63f9d53f76d4af
 ```
 
-Never switch that to `latest` or `stable`. Bumping it is a deliberate edit:
+Never switch that to `latest` or to a moving tag. The digest is recorded in
+`deploy/bifrost-image.env`, and the publication workflow of
+[#180](https://github.com/gazon1/quota-router/issues/180) writes it there and in
+the deployment file. Bumping it is a deliberate edit:
 
 ```sh
-# 1. Read the release notes and confirm the new digest
-curl -s https://api.github.com/repos/BerriAI/litellm/releases/tags/vX.Y.Z | head -20
-docker buildx imagetools inspect ghcr.io/berriai/litellm:vX.Y.Z
+# 1. Read the release notes of the upstream gateway and confirm the new digest
+docker buildx imagetools inspect ghcr.io/gazon1/quota-router-bifrost:vX.Y.Z
 
 # 2. Edit the image line in deploy/compose.yaml (tag + digest)
+#    and the line in deploy/bifrost-image.env
 
 # 3. Pull, restart, verify
-docker compose pull litellm
-docker compose up -d --wait litellm
-curl -s http://127.0.0.1:4000/health/readiness
+docker compose pull bifrost
+docker compose up -d --wait bifrost
+curl -s http://127.0.0.1:8081/health
 
 # 4. Roll back by restoring the previous image line and re-running step 3
 ```
 
-The controller is built locally from this checkout, so upgrading it is
-`git pull && docker compose up -d --build --wait quota-controller`.
-
-## Compatibility note: what is Rust in v1.110.0, and what is not
-
-Issue #6 asks for the Rust Router candidate to be evaluated rather than assumed.
-Measured in the pinned image `@sha256:4295b064…b883c3` (2026-11-26):
-
-- The proxy is **Python 3.13.18** (`/app/.venv/bin/litellm --version` → `1.110.0`).
-- It **does** ship compiled Rust: `litellm/rust_bridge/_native.abi3.so`, a 45 MB
-  native extension (1100+ `rustc`/`/rust/` symbols) importing cleanly and
-  exporting `RouterCoreHandle`, `NativeDatabase`, `NativeRedisClient`,
-  `NativeRateLimits`, `TokenCounter` and `acompletion`/`amessages`/`aresponses`.
-- **Which route runs on Rust is a per-route decision**, not a global switch.
-  `litellm.rust_bridge.catalog.RULES` in this image:
-
-  | Route | Rollout | Meaning |
-  |---|---|---|
-  | `chat_completions` | `PYTHON_ONLY` | always Python |
-  | `embeddings`, `responses`, `token_counter`, `tokenizer` | `PYTHON_ONLY` | always Python |
-  | `messages` (non-Anthropic) | `PYTHON_ONLY` | always Python |
-  | `messages` (provider `anthropic`) | `RUST_OPT_IN` | Rust if enabled |
-  | `ocr` | `RUST_REQUIRED` | always Rust |
-  | `transcription` (provider `bedrock`) | `RUST_REQUIRED` | always Rust |
-
-- `RUST_OPT_IN` is driven by `LITELLM_RUST`, measured in the image:
-
-  | `LITELLM_RUST` | `rust_enabled()` | decision |
-  |---|---|---|
-  | unset | `False` | `PYTHON` |
-  | `true` | `True` | `RUST_WITH_FALLBACK` |
-  | `false` | `False` | `PYTHON` |
-
-  `RUST_WITH_FALLBACK` still falls back to Python when the native call declines.
-
-So for **this** deployment — chat completions through `openai/MiniMax-M2.7` —
-the request path is **Python regardless of `LITELLM_RUST`**, because the route is
-`PYTHON_ONLY`. Rust is load-bearing only for `ocr` and Bedrock `transcription`.
-Setting `LITELLM_RUST=true` adds Rust to Anthropic `messages`; that is untested
-here and should be measured before adoption.
+The runbook of the rollout and of the rollback is
+[bifrost-rollout.md](./bifrost-rollout.md).
 
 `Dockerfile.controller` builds against the `go 1.24.0` / `toolchain go1.27.5`
 directive in `go.mod` and pins `golang:1.27.5-alpine`.
 
 ## Backup and recovery
 
-The only stateful data is the controller's SQLite database, in the
-`controller-db` named volume. LiteLLM has no database here. Recovering the stack
-means pulling the pinned LiteLLM image, rebuilding the controller from this
-checkout, restoring `.env`, and restoring the database volume.
+The stateful data of the deployment is the controller's SQLite database, in the
+`controller-db` named volume, and the durable spool of the usage events of
+the gateway, in the `bifrost-data` named volume. Recovering the stack means
+pulling the pinned image of the gateway, rebuilding the controller from this
+checkout, restoring `.env`, and restoring the two volumes.
 
-A backup must be taken with `VACUUM INTO` — a plain copy of the file misses
-rows still in `-wal`. The controller ships the procedure, so no `sqlite3` CLI
-is needed on the host:
+A backup of the database must be taken with `VACUUM INTO` — a plain copy of
+the file misses rows still in `-wal`. The controller ships the procedure, so no
+`sqlite3` CLI is needed on the host:
 
 ```sh
 cd deploy
@@ -698,6 +665,11 @@ with one atomic move. A copy that fails half-way leaves the live database as it
 was. It removes the stale `-wal`/`-shm` sidecars, hands the file back to the
 container user and starts the controller again.
 
+The backup of the **whole deployment** — the database and the spool of the
+gateway, with one manifest and one procedure — is in
+[deployment-backup-restore.md](./deployment-backup-restore.md):
+`deploy/backup-deployment.sh` and `deploy/restore-deployment.sh`.
+
 The full procedure, the sidecar rules and the manual equivalents are in
 [storage.md](./storage.md#backup-and-restore).
 
@@ -706,13 +678,13 @@ The full procedure, the sidecar rules and the manual equivalents are in
 | Symptom | What to check |
 |---|---|
 | **Controller does not start** | Read the first log line: `configuration error` names the setting (`invalid configuration: …`), `storage unavailable` names the SQLite path and its permissions, `database migration failed` means the schema could not be migrated — restore a backup, because a migration failure is fatal at startup and is not retried. A port that cannot be bound shows up as `http server failed`; the shipped binding is `127.0.0.1:8080`. |
-| **LiteLLM does not start** | `LITELLM_MASTER_KEY` must be non-empty — the proxy refuses to start without it. A syntax error in `litellm-config.yaml` is reported by the proxy itself. The image is pinned by tag **and** digest; a changed digest means the deployment file and the tested version disagree. A missing provider credential is reported by the proxy when it loads the model list. |
+| **Gateway does not start** | It starts after the controller is healthy, so a controller that is not healthy keeps the gateway down. `BIFROST_VIRTUAL_KEY` must not be empty. The image is pinned by tag **and** digest; a changed digest means the deployment file and the tested version disagree. The gateway needs a writable `/tmp`: the root filesystem is read-only, so the temporary files live in a tmpfs. |
 | **Provider authentication failure** | Distinguish it from an exhausted quota: the quota row reads `UNKNOWN` with `AUTHENTICATION_OR_PERMISSION_FAILURE`, while an exhausted plan reads `EXHAUSTED` with a remaining of zero. Rotate the key in the environment (or its `_FILE` secret) and restart the controller; never put the key in the configuration file — a `Secret` there is a startup error. |
 | **HTTP 429 from a provider** | A 429 is rate limiting, not proof that the subscription quota is gone. Two of the Command Code models are free-tier with a daily request cap, so a 429 there is the plan signal. The routing policy treats a rate-limited provider as cooled down (`provider_cooldown`) and routes around it; the controller never retries a request on its own. |
 | **Quota is UNKNOWN or stale** | `/v1/status` shows the source, `observed_at` and the `unknown_reason` (`UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`, `TRANSIENT_FETCH_FAILURE`, `STALE_OBSERVATION`, `MALFORMED_RESPONSE`, `AUTHENTICATION_OR_PERMISSION_FAILURE`, `NOT_YET_OBSERVED`). A provider without a documented, permitted quota source stays UNKNOWN — local usage, a successful inference request and provider health never prove subscription quota. |
-| **Both providers unavailable / no route** | The controller fails closed: the route request answers `409` with `no_route_reason_code: "no_eligible_candidate"` and the decision lists every candidate with the stage that eliminated it. There is no implicit third-party fallback. The way out is an explicit route: a per-request override, or the agent's own manual route. |
-| **Controller unavailable** | LiteLLM keeps serving — there is no dependency edge. An agent that cannot reach the controller uses its operator-configured manual route, or fails closed if none is configured ([agent-integration.md](./agent-integration.md)). A controller `409` is *not* an outage: it is a no-route answer, and it never triggers the manual fallback. |
-| **LiteLLM unavailable** | A proxy transport outage is separate from route selection: the controller still answers route requests, but the agent's call to the proxy fails. Check `docker compose logs litellm` and the proxy's `/health/liveliness`. |
+| **Both providers unavailable / no route** | The controller fails closed: the route request answers `409` with `no_route_reason_code: "no_eligible_candidate"` and the decision lists every candidate with the stage that eliminated it. There is no implicit third-party fallback. The way out is an explicit route: a per-request override. |
+| **Controller unavailable** | The gateway fails closed as well: a request without a decision never reaches a provider. A controller `409` is *not* an outage: it is a no-route answer, and it never turns into another route ([agent-integration.md](./agent-integration.md)). |
+| **A request is refused by the gateway** | The gateway refuses a request without a decision, with a decision of another session, with a consumed decision and without the virtual key. Check the headers of the request (`x-qr-did`, `x-qr-sid`, `x-bf-vk`) and the log of the gateway. |
 | **SQLite busy / full disk / corruption** | `ErrBusy` is retryable and changes nothing; `ErrFull` means the disk or the database is full and the write did not happen — free space, then the retention bounds (`sqlite.retention.*`). A corrupt file is not repairable in place: restore the last verified backup. Stop the writes (stop the controller) before restoring. |
 | **Wrong model or route selected** | Read the decision: `selected_reason_code`, the `rejected` list with its stage and code, `configured_priority`, `affinity_influenced` and `routing_mode` say why the route was chosen. Check the mode first: in `manual` mode the controller selects nothing. |
 | **Active routing regression** | Switch back to the safe mode (`routing.mode: manual`) and restart — nothing is deleted, and the decisions, evaluations and leases stay. Release a session lease only at a safe turn boundary (`POST /v1/sessions/{id}/release`); never switch a model mid-stream and never replay a partially streamed answer ([turn-boundary-migration.md](./turn-boundary-migration.md), [routing-modes.md](./routing-modes.md)). |
@@ -723,15 +695,17 @@ readiness — have their own matrix in
 
 ## Known gaps
 
-- The controller API now exists (issue #18 added `/v1/status`, `/v1/route`,
-  `/v1/routing/select`, `/v1/routing/decisions`, `/v1/usage` and
-  `/v1/sessions/{id}/release`); the stack exercises the full local contract.
-  The proxy does not call the controller and is not meant to: a client asks the
-  controller for a route and then calls the gateway or the proxy itself, so
-  the controller stays outside the streaming path
-  ([docs/agent-integration.md](./agent-integration.md)). What is left for the
-  operator is running such a client and pointing it at the routing API and at
-  the proxy.
+- The managed path of the gateway is **not production-ready yet**: the verdict
+  is a NO-GO with gates still open, and the gates of the activation are in
+  [bifrost-activation.md](./bifrost-activation.md) and the verdict in
+  [bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md). The
+  decision of the operator of 2026-12-17 and the residual risks are written
+  down in [bifrost-activation.md](./bifrost-activation.md#the-operator-decision-of-2026-12-17).
+- The **Codex Router hook** is not released
+  ([#186](https://github.com/gazon1/quota-router/issues/186)), so the clients
+  that are not the Codex Router reach the gateway through the **decision
+  injector** ([#275](https://github.com/gazon1/quota-router/issues/275),
+  [agent-integration.md](./agent-integration.md)).
 - Four models configured: MiniMax `MiniMax-M2.7` and three Command Code
   models. Two of the Command Code models are free-tier and hit a daily request
   cap, so a `429` from them is the plan signal, not a routing fault. Quota
@@ -743,12 +717,4 @@ readiness — have their own matrix in
   `UNSUPPORTED_NO_DOCUMENTED_QUOTA_API`, so it is never selectable as if its
   quota were known. See
   [docs/commandcode-quota-adapter.md](./commandcode-quota-adapter.md) and
-  [docs/litellm-provider-compatibility.md](./litellm-provider-compatibility.md).
-- The **Bifrost gateway** is an opt-in overlay and it is **not
-  production-ready yet**: the verdict of the managed path is a NO-GO with two
-  gates still open, and the gates of the activation are in
-  [bifrost-activation.md](./bifrost-activation.md) and the verdict in
-  [bifrost-managed-path-go-nogo.md](./bifrost-managed-path-go-nogo.md). The
-  supported state of a deployment today is the base Compose file, with the
-  routing mode `manual` and LiteLLM serving the traffic. That is a supported
-  state, not a fault.
+  [docs/bifrost-provider-conformance.md](./bifrost-provider-conformance.md).

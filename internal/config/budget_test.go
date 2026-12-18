@@ -26,8 +26,8 @@ func TestBudgetsDefaultToUnlimited(t *testing.T) {
 func TestBudgetsAreLoaded(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -61,8 +61,8 @@ budgets:
 func TestBudgetOfZeroIsNotUnlimited(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -147,8 +147,8 @@ func TestBudgetProviderKeyTheContractAcceptsIsAccepted(t *testing.T) {
 func TestBudgetForAnUnknownModelIsRefused(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -168,8 +168,8 @@ budgets:
 func TestBudgetForADisabledModelStaysConfigured(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     retired:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -202,8 +202,8 @@ budgets:
 func TestBudgetLimitMustNotBeNegative(t *testing.T) {
 	cleanEnv(t)
 	t.Setenv(ConfigFileEnv, writeConfig(t, `
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     fast:
       model: minimax/MiniMax-M2.7
       deployment: openai/MiniMax-M2.7
@@ -259,7 +259,7 @@ func TestBudgetTimezoneComesFromTheEnvironment(t *testing.T) {
 // catalogueIdentity returns the canonical identity of a catalogue alias.
 func catalogueIdentity(t *testing.T, cfg Config, alias string) settings.Identity {
 	t.Helper()
-	entry, ok := cfg.Catalogue().Model(alias)
+	entry, ok := cfg.RuntimeCatalogue().Model(alias)
 	require.True(t, ok, "the catalogue has no alias %q", alias)
 	return entry.Identity()
 }

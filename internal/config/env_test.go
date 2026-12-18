@@ -11,7 +11,7 @@ import (
 // The catalogue entry and the provider the environment declares in most of
 // these tests, spelled with the documented _H_ escape.
 const (
-	envAliasFreeCoding = "QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free"
+	envAliasFreeCoding = "QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free"
 	envProviderRank    = "QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__PRIORITY=1"
 )
 
@@ -54,7 +54,7 @@ func withDeploymentEnv(vars []string) []string {
 	}
 	for _, entry := range vars {
 		key, value, ok := strings.Cut(entry, "=")
-		if !ok || !strings.HasSuffix(key, "__MODEL") || !strings.Contains(key, "QUOTA_ROUTER_LITELLM__MODEL_ALIASES__") {
+		if !ok || !strings.HasSuffix(key, "__MODEL") || !strings.Contains(key, "QUOTA_ROUTER_CATALOGUE__ALIASES__") {
 			continue
 		}
 		deploymentKey := strings.TrimSuffix(key, "__MODEL") + "__DEPLOYMENT"
@@ -75,7 +75,7 @@ func TestEnvEncoding(t *testing.T) {
 	t.Run("literal hyphen", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE-CODING__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE-CODING__MODEL=commandcode/stealth/glyph-cluster:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE-CODING=1",
 		)
@@ -89,13 +89,13 @@ func TestEnvEncoding(t *testing.T) {
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_H_CODING=1")
 		require.NoError(t, err)
 		assert.Equal(t, map[string]int{"free-coding": 1}, cfg.Routing.Providers["commandcode"].Models)
-		assert.Contains(t, cfg.LiteLLM.ModelAliases, "free-coding")
+		assert.Contains(t, cfg.Catalogue.Aliases, "free-coding")
 	})
 
 	t.Run("case is folded", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__Free_H_Coding__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__Free_H_Coding__MODEL=commandcode/stealth/glyph-cluster:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__Free_H_Coding=1",
 		)
@@ -113,7 +113,7 @@ func TestEnvEncoding(t *testing.T) {
 	t.Run("literal underscore alias", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_CODING=1",
 		)
@@ -126,13 +126,13 @@ func TestEnvEncoding(t *testing.T) {
 		// "_h_" always decodes, so the alias free_h_coding is out of reach
 		// from the environment: the name addresses free-coding instead.
 		cfg, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_H_CODING=1",
 		)
 		require.NoError(t, err)
-		assert.Contains(t, cfg.LiteLLM.ModelAliases, "free-coding")
-		assert.NotContains(t, cfg.LiteLLM.ModelAliases, "free_h_coding")
+		assert.Contains(t, cfg.Catalogue.Aliases, "free-coding")
+		assert.NotContains(t, cfg.Catalogue.Aliases, "free_h_coding")
 	})
 }
 
@@ -142,8 +142,8 @@ func TestDecodeEnvHyphens(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, []string{"routing", "providers", "p", "models", "free-coding"},
 		decodeEnvHyphens("routing__providers__p__models__free_h_coding"))
-	assert.Equal(t, []string{"litellm", "model_aliases", "free-h_coding"},
-		decodeEnvHyphens("litellm__model_aliases__free_h_h_coding"))
+	assert.Equal(t, []string{"catalogue", "aliases", "free-h_coding"},
+		decodeEnvHyphens("catalogue__aliases__free_h_h_coding"))
 	assert.Equal(t, []string{"h"}, decodeEnvHyphens("h"))
 	assert.Equal(t, []string{"server", "read_header_timeout"},
 		decodeEnvHyphens("server__read_header_timeout"))
@@ -176,8 +176,8 @@ func TestEnvAliasResolution(t *testing.T) {
 	t.Run("the exact alias wins when both forms exist", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_CODING__MODEL=commandcode/other:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_CODING__MODEL=commandcode/other:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_H_CODING=2",
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__FREE_CODING=1",
@@ -192,7 +192,7 @@ func TestEnvAliasResolution(t *testing.T) {
 	t.Run("an unknown alias reaches validation", func(t *testing.T) {
 		t.Parallel()
 		_, err := loadEnvOnly(t,
-			"QUOTA_ROUTER_LITELLM__MODEL_ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
+			"QUOTA_ROUTER_CATALOGUE__ALIASES__FREE_H_CODING__MODEL=commandcode/stealth/glyph-cluster:free",
 			envProviderRank,
 			"QUOTA_ROUTER_ROUTING__PROVIDERS__COMMANDCODE__MODELS__NOPE=1",
 		)

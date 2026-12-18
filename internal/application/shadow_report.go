@@ -451,7 +451,7 @@ func NewShadowReportService(cfg config.Config, shadow ShadowReader, usage UsageR
 		cfg:                cfg,
 		shadow:             shadow,
 		usage:              usage,
-		currentFingerprint: routing.ConfigFingerprint(cfg.Catalogue()),
+		currentFingerprint: routing.ConfigFingerprint(cfg.RuntimeCatalogue()),
 	}
 }
 

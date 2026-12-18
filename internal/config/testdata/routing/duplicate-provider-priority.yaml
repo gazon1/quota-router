@@ -1,5 +1,5 @@
-litellm:
-  model_aliases:
+catalogue:
+  aliases:
     a1:
       model: p1/m1
       deployment: p1/m1

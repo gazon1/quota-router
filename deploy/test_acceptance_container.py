@@ -199,7 +199,7 @@ class ContainerOwnershipTest(unittest.TestCase):
         self.assertIn("quota-router", message)
 
     def test_a_container_of_another_service_is_refused(self):
-        self.write_state({"other": self.acceptance_container(service="litellm")})
+        self.write_state({"other": self.acceptance_container(service="proxy")})
         code, message = self.check("other")
         self.assertEqual(code, 1, message)
 

@@ -212,7 +212,7 @@ func configuredProviders(cfg config.Config) map[string]bool {
 	for name := range cfg.Routing.Providers {
 		out[name] = true
 	}
-	for _, m := range cfg.Catalogue().ModelAliases {
+	for _, m := range cfg.RuntimeCatalogue().ModelAliases {
 		if p := m.Provider(); p != "" {
 			out[p] = true
 		}
@@ -223,10 +223,10 @@ func configuredProviders(cfg config.Config) map[string]bool {
 // configuredAliases is the set of catalogue aliases a label may carry.
 func configuredAliases(cfg config.Config) map[string]bool {
 	out := map[string]bool{}
-	for alias := range cfg.LiteLLM.ModelAliases {
+	for alias := range cfg.Catalogue.Aliases {
 		out[alias] = true
 	}
-	for alias := range cfg.Catalogue().ModelAliases {
+	for alias := range cfg.RuntimeCatalogue().ModelAliases {
 		out[alias] = true
 	}
 	return out

@@ -21,7 +21,7 @@ The writers are stopped for the duration of the backup:
 
 ```sh
 cd deploy
-docker compose -f compose.yaml -f compose.bifrost.override.yaml stop quota-controller bifrost
+docker compose -f compose.yaml stop quota-controller bifrost
 ```
 
 Nothing is written while the backup is taken, so the two halves of the

@@ -44,7 +44,7 @@ func TestRouteOnRealStoreIgnoresProvidersWithoutACommittedCycle(t *testing.T) {
 	cfg := testConfig()
 	aff := &fakeAffinity{m: map[string]store.SessionAffinity{}}
 	dec := &fakeDecisions{}
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st, aff, dec)
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, st, aff, dec)
 
 	state, err := svc.loadSelectState(ctx, "s1", "")
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestRouteOnRealStoreTreatsFutureCycleAsStale(t *testing.T) {
 	}))
 
 	cfg := testConfig()
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, st,
 		&fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
 	state, err := svc.loadSelectState(ctx, "s1", "")
@@ -106,7 +106,7 @@ func TestRouteOnRealStoreTreatsFutureObservationAsStale(t *testing.T) {
 	require.Contains(t, cycles, "commandcode", "the cycle was not committed")
 
 	cfg := testConfig()
-	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.Catalogue()}, st,
+	svc := NewRouteService(cfg, routing.Selector{Catalogue: cfg.RuntimeCatalogue()}, st,
 		&fakeAffinity{m: map[string]store.SessionAffinity{}}, &fakeDecisions{})
 
 	state, err := svc.loadSelectState(ctx, "s1", "")

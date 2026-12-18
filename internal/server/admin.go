@@ -30,10 +30,6 @@ type adminModelPatchRequest struct {
 	ExpectedRevision *int `json:"expected_revision"`
 }
 
-func (s *Server) handleAdminLiteLLMIntegration(w http.ResponseWriter, r *http.Request) {
-	s.writeJSON(w, http.StatusOK, s.admin.LiteLLMIntegration())
-}
-
 func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.admin.Effective()
 	if err != nil {
@@ -152,7 +148,7 @@ func (s *Server) handleAdminModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]admin.ModelResponse{}
-	for id, m := range cfg.Config.LiteLLM.ModelAliases {
+	for id, m := range cfg.Config.Catalogue.Aliases {
 		out[id] = admin.ModelResponse{ID: id, Enabled: m.Enabled}
 	}
 	s.writeJSON(w, http.StatusOK, out)

@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.yaml.in/yaml/v3"
 )
 
 // TestComposeContract guards the #6 acceptance criteria that would otherwise
@@ -21,35 +20,42 @@ import (
 func TestComposeContract(t *testing.T) {
 	document := renderedCompose(t, "compose.yaml")
 	controller := serviceOf(t, document, "quota-controller")
-	litellm := serviceOf(t, document, "litellm")
+	gateway := serviceOf(t, document, "bifrost")
 
 	// Values are asserted, not just field presence: issue #6 names 128 MiB for
 	// the controller, so a silent raise or drop must fail the build.
 	assert.Equal(t, "unless-stopped", controller["restart"], "compose.yaml: the controller restart policy")
 	assert.Equal(t, "134217728", fmt.Sprint(controller["mem_limit"]), "compose.yaml: the controller memory limit")
 	assert.Equal(t, "0.5", fmt.Sprint(controller["cpus"]), "compose.yaml: the controller cpu limit")
-	assert.Equal(t, "unless-stopped", litellm["restart"], "compose.yaml: the litellm restart policy")
-	assert.Equal(t, "1073741824", fmt.Sprint(litellm["mem_limit"]), "compose.yaml: the litellm memory limit")
-	assert.Equal(t, "2", fmt.Sprint(litellm["cpus"]), "compose.yaml: the litellm cpu limit")
+	assert.Equal(t, "unless-stopped", gateway["restart"], "compose.yaml: the gateway restart policy")
+	assert.Equal(t, "1073741824", fmt.Sprint(gateway["mem_limit"]), "compose.yaml: the gateway memory limit")
+	assert.Equal(t, "2", fmt.Sprint(gateway["cpus"]), "compose.yaml: the gateway cpu limit")
 	assert.Contains(t, fmt.Sprint(controller["healthcheck"]), "127.0.0.1:8080/health",
 		"compose.yaml: the controller does not probe /health")
-	assert.Contains(t, fmt.Sprint(litellm["healthcheck"]), "127.0.0.1:4000/health/liveliness",
-		"compose.yaml: litellm does not probe the liveliness of the proxy")
+	assert.Contains(t, fmt.Sprint(gateway["healthcheck"]), "127.0.0.1:8080/health",
+		"compose.yaml: the gateway does not probe its own health")
 
-	// Issue #6 forbids one edge specifically: LiteLLM must not wait on the
-	// controller. Other edges (a future database) stay legal.
-	assert.NotContains(t, fmt.Sprint(litellm["depends_on"]), "quota-controller",
-		"compose.yaml: litellm must start with the controller down")
+	// The gateway asks the controller for a decision before every dispatch, so
+	// it must not serve a request before the controller answers.
+	depends := fmt.Sprint(gateway["depends_on"])
+	assert.Contains(t, depends, "quota-controller",
+		"compose.yaml: the gateway does not depend on the controller")
+	assert.Contains(t, depends, "service_healthy",
+		"compose.yaml: the gateway does not wait for a healthy controller")
+	// The proxy of the old baseline is gone: the deployment is the controller
+	// and the gateway, and nothing else.
+	assert.NotContains(t, document["services"], "litellm",
+		"compose.yaml: the deployment still brings the LiteLLM proxy up")
 	// A complete digest, not just the "sha256:" prefix: a truncated digest is
 	// an invalid reference that would only fail at run time.
-	digest := regexp.MustCompile(`litellm:v1\.110\.0@sha256:[0-9a-f]{64}\b`)
-	assert.True(t, digest.MatchString(fmt.Sprint(litellm["image"])),
-		"compose.yaml: litellm image is not pinned by a full v1.110.0 tag@sha256:<64 hex> digest")
-	ports := listOf(litellm["ports"])
-	require.Len(t, ports, 1, "compose.yaml: litellm must publish exactly one host port")
+	digest := regexp.MustCompile(`quota-router-bifrost:[^@]+@sha256:[0-9a-f]{64}\b`)
+	assert.True(t, digest.MatchString(fmt.Sprint(gateway["image"])),
+		"compose.yaml: the gateway image is not pinned by a full tag@sha256:<64 hex> digest")
+	ports := listOf(gateway["ports"])
+	require.Len(t, ports, 1, "compose.yaml: the gateway must publish exactly one host port")
 	port := mapOf(ports[0])
-	assert.Equal(t, "127.0.0.1", port["host_ip"], "compose.yaml: litellm must publish on the loopback")
-	assert.Equal(t, "4000", port["published"], "compose.yaml: litellm must publish exactly 127.0.0.1:4000:4000")
+	assert.Equal(t, "127.0.0.1", port["host_ip"], "compose.yaml: the gateway must publish on the loopback")
+	assert.Equal(t, "8081", port["published"], "compose.yaml: the gateway must publish exactly 127.0.0.1:8081:8080")
 	// The controller publishes the routing API for an agent on the host
 	// (issue #76), and only on loopback: the API answers route decisions and
 	// takes usage reports. A published "8080:8080" would expose both to the
@@ -59,6 +65,42 @@ func TestComposeContract(t *testing.T) {
 	port = mapOf(ports[0])
 	assert.Equal(t, "127.0.0.1", port["host_ip"], "compose.yaml: quota-controller must publish on the loopback")
 	assert.Equal(t, "8080", port["published"], "compose.yaml: quota-controller must publish 127.0.0.1:8080:8080")
+
+	// The two stores of the deployment survive a restart of the containers:
+	// the database of the controller and the spool of the usage events.
+	assert.Contains(t, fmt.Sprint(controller["volumes"]), "controller-db",
+		"compose.yaml: the controller has no durable volume")
+	assert.Contains(t, fmt.Sprint(gateway["volumes"]), "bifrost-data",
+		"compose.yaml: the gateway has no durable volume")
+	// The root filesystem of the gateway is read-only, so it needs a writable
+	// temporary directory of its own.
+	assert.Contains(t, fmt.Sprint(gateway["tmpfs"]), "/tmp",
+		"compose.yaml: the gateway has no writable temporary directory")
+}
+
+// TestComposeMapsTheCanonicalCredentials guards the one canonical name per
+// provider (issue #269): the operator writes one name into the secrets file
+// and the deployment maps it to the name each container reads.
+func TestComposeMapsTheCanonicalCredentials(t *testing.T) {
+	raw, err := os.ReadFile("compose.yaml")
+	require.NoError(t, err, "read compose.yaml")
+	compose := string(raw)
+
+	for _, provider := range []string{"MINIMAX", "COMMANDCODE"} {
+		canonical := fmt.Sprintf("${%s_API_KEY:-}", provider)
+		assert.Contains(t, compose, fmt.Sprintf("QUOTA_ROUTER_PROVIDERS__%s__API_KEY: %s", provider, canonical),
+			"compose.yaml: the controller does not read the canonical credential of %s", provider)
+		assert.Contains(t, compose, fmt.Sprintf("%s_API_KEY_A: %s", provider, canonical),
+			"compose.yaml: the gateway does not read the canonical credential of %s", provider)
+		// A second account is named explicitly: the suffix is part of the name.
+		assert.Contains(t, compose, fmt.Sprintf("%s_API_KEY_B: ${%s_API_KEY_B:-}", provider, provider),
+			"compose.yaml: the gateway does not read the second account of %s", provider)
+	}
+
+	// The controller reads the catalogue of the deployment from the same file
+	// the gateway configuration is projected from.
+	assert.Contains(t, compose, "QUOTA_ROUTER_CONFIG_FILE: /etc/quota-router/config.yaml",
+		"compose.yaml: the controller does not read the canonical configuration")
 }
 
 // TestComposeNamesTheRoutingMode requires the deployment to state which
@@ -569,217 +611,11 @@ func stripComments(doc string) string {
 	return strings.Join(lines, "\n")
 }
 
-// TestLiteLLMConfigContract guards the provider wiring verified in issue #8.
-// Each assertion encodes a failure measured against the pinned image, so a
-// regression fails here instead of surfacing as a confusing runtime error.
-func TestLiteLLMConfigContract(t *testing.T) {
-	cfg := readLiteLLMConfig(t)
-
-	// The full tuple per model, decoded rather than matched as text: quoting a
-	// value is legal YAML and must not fail the build, while a changed upstream
-	// provider, base URL or credential name must.
-	want := map[string]struct{ model, apiBase, apiKey string }{
-		"minimax/MiniMax-M2.7": {
-			model:   "openai/MiniMax-M2.7",
-			apiBase: "https://api.minimax.io/v1",
-			apiKey:  "os.environ/MINIMAX_TOKEN_PLAN_KEY",
-		},
-		// The routing alias of that model: the agent calls the proxy with the
-		// alias, so the proxy serves it under that name as well. The alias
-		// entries are added below, derived from the catalogue.
-		"commandcode/recursive/flint-v1.0:free": {
-			model:   "openai/recursive/flint-v1.0:free",
-			apiBase: "https://api.commandcode.ai/provider/v1",
-			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
-		},
-		"commandcode/stealth/glyph-cluster:free": {
-			model:   "openai/stealth/glyph-cluster:free",
-			apiBase: "https://api.commandcode.ai/provider/v1",
-			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
-		},
-		"commandcode/deepseek-v4.1-flash": {
-			model: "anthropic/deepseek/deepseek-v4.1-flash",
-			// LiteLLM appends /v1/messages to an anthropic api_base, so a trailing
-			// /v1 produces .../v1/v1/messages and a 404. Verified on the image.
-			apiBase: "https://api.commandcode.ai/provider",
-			apiKey:  "os.environ/COMMAND_CODE_API_KEY",
-		},
-	}
-	// The routing aliases of the catalogue are entries of their own: the same
-	// upstream model under the name the agent calls with. Their names come
-	// from the catalogue, so the alias list is written down once.
-	for _, alias := range catalogueAliases(t) {
-		if !alias.enabled {
-			continue
-		}
-		base, ok := want[alias.model]
-		if !ok {
-			assert.Fail(t, "unknown catalogue model",
-				"config.example.yaml: alias %q names %q, which this contract does not pin", alias.name, alias.model)
-			continue
-		}
-		want[alias.name] = base
-	}
-	assert.Equal(t, len(want), len(cfg.models), "litellm-config.yaml: models configured")
-	// A duplicate would otherwise pay for a missing model in the count check.
-	seen := map[string]int{}
-	for _, m := range cfg.models {
-		seen[m.name]++
-	}
-	for name, n := range seen {
-		assert.Equal(t, 1, n, "litellm-config.yaml: model %q is configured %d times", name, n)
-	}
-	for _, m := range cfg.models {
-		exp, ok := want[m.name]
-		if !ok {
-			assert.Fail(t, "unexpected model", "litellm-config.yaml: unexpected model %q", m.name)
-			continue
-		}
-		assert.Equal(t, exp.model, m.model, "litellm-config.yaml: %s model", m.name)
-		assert.Equal(t, exp.apiBase, m.apiBase, "litellm-config.yaml: %s api_base", m.name)
-		assert.Equal(t, exp.apiKey, m.apiKey, "litellm-config.yaml: %s api_key (never a literal)", m.name)
-		// An anthropic provider with no api_base would fall through to the vendor's
-		// default host, which is not this account's provider.
-		if strings.HasPrefix(m.model, "anthropic/") {
-			assert.NotEmpty(t, m.apiBase, "litellm-config.yaml: %s needs an explicit api_base", m.name)
-		}
-	}
-
-	// Inference and quota are different hosts. A quota host used as api_base
-	// would make every model request a quota lookup.
-	for _, m := range cfg.models {
-		assert.NotContains(t, m.apiBase, "www.minimax.io",
-			"litellm-config.yaml: %s api_base uses the quota host, not the inference host", m.name)
-	}
-	// Verified: without disable_cooldowns, one rejected provider key marks the
-	// deployment unhealthy and the next request answers 429, which reads as rate
-	// limiting; num_retries must stay 0 so a retry cannot repeat a tool call.
-	assert.True(t, cfg.router.DisableCooldowns, "litellm-config.yaml: router_settings.disable_cooldowns must be true")
-	assert.Equal(t, 0, cfg.router.NumRetries, "litellm-config.yaml: router_settings.num_retries")
-}
-
-// liteLLMConfig is the slice of the proxy config these tests assert on.
-type liteLLMConfig struct {
-	raw    string
-	models []liteLLMModel
-	router struct {
-		DisableCooldowns bool `yaml:"disable_cooldowns"`
-		NumRetries       int  `yaml:"num_retries"`
-	}
-	settings struct {
-		Callbacks []string `yaml:"callbacks"`
-	}
-}
-
-type liteLLMModel struct {
-	name    string
-	model   string
-	apiBase string
-	apiKey  string
-}
-
-// readLiteLLMConfig decodes litellm-config.yaml with the YAML parser the project
-// already depends on through koanf, so a quoted or reflowed value is judged by
-// meaning rather than by spelling.
-func readLiteLLMConfig(t *testing.T) liteLLMConfig {
-	t.Helper()
-	raw, err := os.ReadFile("litellm-config.yaml")
-	require.NoError(t, err, "read litellm-config.yaml")
-	var doc struct {
-		ModelList []struct {
-			ModelName  string `yaml:"model_name"`
-			Parameters struct {
-				Model   string `yaml:"model"`
-				APIBase string `yaml:"api_base"`
-				APIKey  string `yaml:"api_key"`
-			} `yaml:"litellm_params"`
-		} `yaml:"model_list"`
-		Router struct {
-			DisableCooldowns bool `yaml:"disable_cooldowns"`
-			NumRetries       int  `yaml:"num_retries"`
-		} `yaml:"router_settings"`
-		Settings struct {
-			Callbacks []string `yaml:"callbacks"`
-		} `yaml:"litellm_settings"`
-	}
-	require.NoError(t, yaml.Unmarshal(raw, &doc), "parse litellm-config.yaml")
-	cfg := liteLLMConfig{raw: string(raw), router: doc.Router}
-	cfg.settings.Callbacks = doc.Settings.Callbacks
-	for _, m := range doc.ModelList {
-		cfg.models = append(cfg.models, liteLLMModel{
-			name: m.ModelName, model: m.Parameters.Model,
-			apiBase: m.Parameters.APIBase, apiKey: m.Parameters.APIKey,
-		})
-	}
-	return cfg
-}
-
-// TestUsageCallbackWiring guards the wiring of the usage callback shim
-// (issue #69). The proxy loads the shim from the file next to its config, so
-// three things have to hold together: the file is mounted under the name the
-// config names it by, the config names the instance, and both services hold
-// the token the reports are sent with.
-func TestUsageCallbackWiring(t *testing.T) {
-	const callback = "custom_callbacks.quota_router_usage"
-
-	compose, err := os.ReadFile("compose.yaml")
-	require.NoError(t, err, "read compose.yaml")
-	assert.Contains(t, string(compose), "./custom_callbacks.py:/app/custom_callbacks.py:ro",
-		"compose.yaml: the shim is not mounted next to the proxy's config")
-	// The controller refuses every report without a token, so the proxy has
-	// to hold the same one the controller holds.
-	assert.Contains(t, string(compose), "QUOTA_ROUTER_AUTH__TOKEN",
-		"compose.yaml: the proxy has no controller token, so the shim's reports are refused")
-
-	cfg := readLiteLLMConfig(t)
-	assert.Equal(t, []string{callback}, cfg.settings.Callbacks,
-		"litellm-config.yaml: litellm_settings.callbacks")
-
-	// The smoke deployment runs the same shim, so its config names it too.
-	e2e, err := os.ReadFile("e2e/litellm-config.yaml")
-	require.NoError(t, err, "read e2e/litellm-config.yaml")
-	assert.Contains(t, string(e2e), callback,
-		"e2e/litellm-config.yaml: the smoke deployment does not load the shim")
-
-	env, err := os.ReadFile(".env.example")
-	require.NoError(t, err, "read .env.example")
-	assert.Contains(t, string(env), "QUOTA_ROUTER_AUTH__TOKEN=",
-		".env.example does not declare the controller token the shim reports with")
-}
-
-// TestClientHeadersAreNotForwardedUpstream guards the one hop that could leak a
-// credential: the proxy's own header X-Quota-Router-Self-Reported carries the
-// deployment's secret (docs/request-usage.md). LiteLLM forwards client headers
-// to the provider when forward_client_headers_to_llm_api is on, so the setting
-// has to stay off in every config the deployment ships.
-func TestClientHeadersAreNotForwardedUpstream(t *testing.T) {
-	for _, path := range []string{"litellm-config.yaml", "e2e/litellm-config.yaml"} {
-		raw, err := os.ReadFile(path)
-		require.NoError(t, err, "read %s", path)
-		var doc struct {
-			General map[string]any `yaml:"general_settings"`
-			LLM     map[string]any `yaml:"litellm_settings"`
-		}
-		require.NoError(t, yaml.Unmarshal(raw, &doc), "parse %s", path)
-		for name, section := range map[string]map[string]any{
-			"general_settings": doc.General,
-			"litellm_settings": doc.LLM,
-		} {
-			value, ok := section["forward_client_headers_to_llm_api"]
-			if !ok {
-				continue
-			}
-			assert.NotEqual(t, true, value,
-				"%s: %s.forward_client_headers_to_llm_api forwards the client's headers - and the self-reported secret - to the provider", path, name)
-		}
-	}
-}
-
-// TestEnvExampleCoversConfig reads the variables litellm-config.yaml injects and
-// requires each to be declared in .env.example, so setup cannot miss one.
-func TestEnvExampleCoversConfig(t *testing.T) {
-	cfg, err := os.ReadFile("litellm-config.yaml")
-	require.NoError(t, err, "read litellm-config.yaml")
+// TestEnvExampleCoversTheDeployment requires the secrets file to declare every
+// credential the deployment reads, and to name only canonical ones: the name
+// the operator writes is the name the deployment maps to the names the
+// containers read (issue #269).
+func TestEnvExampleCoversTheDeployment(t *testing.T) {
 	env, err := os.ReadFile(".env.example")
 	require.NoError(t, err, "read .env.example")
 	declared := map[string]bool{}
@@ -788,166 +624,27 @@ func TestEnvExampleCoversConfig(t *testing.T) {
 			declared[name] = true
 		}
 	}
-	for _, line := range strings.Split(string(cfg), "\n") {
-		name, ok := strings.CutPrefix(strings.TrimSpace(line), "api_key: os.environ/")
-		if !ok {
-			continue
-		}
-		assert.True(t, declared[name], ".env.example does not declare %q, which litellm-config.yaml requires", name)
+	for _, name := range []string{
+		"QUOTA_ROUTER_AUTH__TOKEN",
+		"BIFROST_VIRTUAL_KEY",
+		"MINIMAX_API_KEY",
+		"COMMANDCODE_API_KEY",
+		"MINIMAX_API_KEY_B",
+		"COMMANDCODE_API_KEY_B",
+	} {
+		assert.True(t, declared[name], ".env.example does not declare %q, which the deployment reads", name)
 	}
-}
-
-// catalogueAlias is one entry of the shipped catalogue's model_aliases.
-type catalogueAlias struct {
-	// name is the routing alias the controller returns.
-	name string
-	// model is the LiteLLM model id the alias names.
-	model string
-	// enabled reports whether the alias is in routing. A disabled alias is
-	// configured but never selected, so the proxy need not serve it.
-	enabled bool
-}
-
-// catalogueAliases reads the aliases of the shipped example catalogue. The
-// alias list lives in that file and nowhere else, so the tests that need it
-// read it from there instead of writing it down a second time.
-func catalogueAliases(t *testing.T) []catalogueAlias {
-	t.Helper()
-	raw, err := os.ReadFile("../config.example.yaml")
-	require.NoError(t, err, "read ../config.example.yaml")
-	var doc struct {
-		LiteLLM struct {
-			// Both catalogue forms are legal: `fast: minimax/MiniMax-M2.7` and
-			// `fast: {model: minimax/MiniMax-M2.7}`.
-			ModelAliases map[string]any `yaml:"model_aliases"`
-		} `yaml:"litellm"`
-	}
-	require.NoError(t, yaml.Unmarshal(raw, &doc), "parse ../config.example.yaml")
-	require.NotEmpty(t, doc.LiteLLM.ModelAliases, "config.example.yaml: no model_aliases to check")
-	var out []catalogueAlias
-	for name, entry := range doc.LiteLLM.ModelAliases {
-		alias := catalogueAlias{name: name, enabled: true}
-		if model, ok := entry.(string); ok {
-			alias.model = model
-		} else {
-			full, _ := entry.(map[string]any)
-			alias.model, _ = full["model"].(string)
-			if off, present := full["enabled"].(bool); present {
-				alias.enabled = off
-			}
-		}
-		out = append(out, alias)
-	}
-	return out
-}
-
-// TestSmokeRunKeepsTheProductionImageTag guards the image tags of the
-// production deployment. The smoke run builds the controller image itself, and
-// writing it under the tag the production deployment uses would change what
-// the next production deployment starts: the running container keeps its
-// image, but the tag behind it would no longer be the one that was deployed.
-func TestSmokeRunKeepsTheProductionImageTag(t *testing.T) {
-	const productionTag = "quota-controller:local"
-
-	raw, err := os.ReadFile("compose.yaml")
-	require.NoError(t, err, "read compose.yaml")
-	assert.Contains(t, string(raw), productionTag,
-		"compose.yaml: the production image tag changed; this test has to follow it")
-
-	for _, file := range []string{"e2e/Dockerfile.controller", "e2e/run-e2e.sh"} {
-		body, err := os.ReadFile(file)
-		require.NoError(t, err, "read %s", file)
-		for _, line := range strings.Split(string(body), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "#") {
-				continue // a comment may name the tag to explain the difference
-			}
-			if !strings.Contains(trimmed, productionTag) {
-				continue
-			}
-			// Only the lines that build or base an image matter; a file may
-			// mention the tag to say why it does not use it.
-			if file == "e2e/Dockerfile.controller" && !strings.HasPrefix(trimmed, "FROM") {
-				continue
-			}
-			if file == "e2e/run-e2e.sh" && !strings.Contains(trimmed, "docker build") {
-				continue
-			}
-			assert.Fail(t, "the production image tag is used",
-				"%s builds under the production image tag %q; the smoke run must use a tag of its own", file, productionTag)
-		}
-	}
-
-	// The override file names the tag the smoke deployment is built under, and
-	// "compose build" writes it: a tag of the production deployment's there
-	// would put the smoke image behind the production tag.
-	override, err := os.ReadFile("e2e/compose.e2e.yaml")
-	require.NoError(t, err, "read e2e/compose.e2e.yaml")
-	for _, line := range strings.Split(string(override), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
-			continue // a comment may name the tag to explain the difference
-		}
-		if !strings.HasPrefix(trimmed, "image:") {
-			continue
-		}
-		tag := strings.TrimSpace(strings.TrimPrefix(trimmed, "image:"))
-		assert.NotEqual(t, productionTag, tag,
-			"e2e/compose.e2e.yaml builds the smoke image under the production image tag %q; the smoke run must use a tag of its own", productionTag)
-	}
-}
-
-// TestCatalogueMatchesLiteLLMConfig is the offline half of issue #15's "validate
-// aliases against the LiteLLM configuration": the shipped example catalogue and
-// the proxy config are two files that must name the same models, and nothing else
-// ever compares them. The runtime half is cfg.VerifyCatalogue in internal/config.
-func TestCatalogueMatchesLiteLLMConfig(t *testing.T) {
-	// A name configured twice is ambiguous: which entry the proxy serves is then
-	// an accident of file order, so a duplicate fails here even when one of the
-	// entries happens to be the right one.
-	served := map[string]liteLLMModel{}
-	for _, m := range readLiteLLMConfig(t).models {
-		// An entry with no model_name is not a name the proxy can serve, and an
-		// empty string would otherwise pass for one key.
-		assert.NotEmpty(t, m.name, "litellm-config.yaml: a model_list entry has no model_name")
-		_, dup := served[m.name]
-		assert.False(t, dup,
-			"litellm-config.yaml: model %q is configured more than once, so the entry the proxy serves is ambiguous", m.name)
-		served[m.name] = m
-	}
-
-	for _, alias := range catalogueAliases(t) {
-		_, ok := served[alias.model]
-		assert.True(t, ok,
-			"config.example.yaml: alias %q names %q, which litellm-config.yaml does not serve", alias.name, alias.model)
-		// The agent calls the proxy with the alias the controller returned, and
-		// LiteLLM resolves a request by model_name alone. A proxy that serves
-		// only the model id answers 400 "Invalid model name" to the alias. A
-		// disabled alias is out of routing, so the controller never selects it
-		// and the proxy need not serve it.
-		if !alias.enabled {
-			continue
-		}
-		aliasEntry, ok := served[alias.name]
-		assert.True(t, ok,
-			"config.example.yaml: alias %q is not served by litellm-config.yaml; the agent calls the proxy with the alias", alias.name)
-		if !ok {
-			continue
-		}
-		// The alias is one model under a second name, so it must name the same
-		// upstream model, base URL and credential as the entry the catalogue
-		// points at. Otherwise the agent would talk to another model than the
-		// catalogue names, at another price and with other capabilities.
-		modelEntry, ok := served[alias.model]
-		if !ok {
-			continue
-		}
-		assert.Equal(t, modelEntry.model, aliasEntry.model,
-			"config.example.yaml: alias %q names a different upstream model than %q", alias.name, alias.model)
-		assert.Equal(t, modelEntry.apiBase, aliasEntry.apiBase,
-			"config.example.yaml: alias %q names a different api_base than %q", alias.name, alias.model)
-		assert.Equal(t, modelEntry.apiKey, aliasEntry.apiKey,
-			"config.example.yaml: alias %q names a different api_key than %q", alias.name, alias.model)
+	// The variables of the removed proxy are gone: a name the deployment does
+	// not read is a secret an operator maintains for nothing.
+	for _, name := range []string{
+		"LITELLM_MASTER_KEY",
+		"MINIMAX_TOKEN_PLAN_KEY",
+		"COMMAND_CODE_API_KEY",
+		"QUOTA_ROUTER_PROXY_ORIGIN",
+		"MINIMAX_API_KEY_A",
+		"COMMANDCODE_API_KEY_A",
+	} {
+		assert.False(t, declared[name], ".env.example still declares %q, which the deployment does not read", name)
 	}
 }
 

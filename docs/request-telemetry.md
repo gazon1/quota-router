@@ -43,7 +43,7 @@ is `store.UsageRecord`.
 | `input_provenance` | text | Channel that produced `input_tokens`. | Absent exactly when `input_tokens` is absent. |
 | `output_tokens` | int | Completion tokens. | Absent when not reported — never `0`. |
 | `output_provenance` | text | Channel that produced `output_tokens`. | Absent exactly when `output_tokens` is absent. |
-| `source` | text | Channel that reported the row (`agent.usage_report`, `litellm.callback`, …). | Required. |
+| `source` | text | Channel that reported the row (`agent.usage_report`, `bifrost.quota_decision`, …). | Required. |
 | `outcome` | text | How the attempt ended (see below). | `UNKNOWN` when the reporter did not say. |
 | `error_class` | text | Normalized failure reason (see below). | Absent for an attempt that did not fail, and for a failure with no class. |
 | `stream_state` | text | `not_streamed`, `complete` or `interrupted`. | Absent when the reporter did not say. |
@@ -98,7 +98,7 @@ Every count says which channel produced it:
 | Value | Meaning |
 |---|---|
 | `provider_reported` | The provider's own accounting (the response's usage object). |
-| `proxy_reported` | The proxy (LiteLLM) reported it. |
+| `proxy_reported` | The gateway reported it. |
 | `agent_reported` | The agent reported it; the agent does not know the upstream channel. |
 | `estimated` | This installation derived it (for example by counting tokens itself). |
 | `reported` | Legacy rows written before per-count provenance existed: the exact channel was never recorded, so it stays ambiguous. |
@@ -140,7 +140,7 @@ Rules:
   channel of the usage callback names the request by the proxy's own call id
   (`proxy-<call id>`), because that client named nothing and the call is the
   attempt. See
-  [docs/request-usage.md](./request-usage.md#the-proxy-origin-channel).
+  [docs/request-usage.md](./request-usage.md#the-gateway-channel-the-durable-outbox).
 - The **schema version belongs to the store**: a report cannot put an event under
   a version this build does not speak. Two events of one identity that carry
   different versions are not the same event, so a report that meets a stored

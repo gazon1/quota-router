@@ -169,7 +169,7 @@ func TestUsageRecordsOutcomeAndDecision(t *testing.T) {
 	s, _ := openMigrated(t)
 
 	require.NoError(t, s.SaveUsageRecord(ctx, UsageRecord{
-		RequestID: "req-1", Provider: "minimax", Source: "litellm.callback",
+		RequestID: "req-1", Provider: "minimax", Source: "bifrost.quota_decision",
 		InputTokens: intPtr(30), OutputTokens: intPtr(4),
 		InputProvenance: TokenProviderReported, OutputProvenance: TokenProviderReported,
 		Outcome: OutcomePartialStream, DecisionID: "dec-42", ObservedAt: time.Now(),

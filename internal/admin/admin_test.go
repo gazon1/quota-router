@@ -154,21 +154,6 @@ func TestServiceSetProviderAdvancesRevision(t *testing.T) {
 	assert.False(t, resp.Config.Providers["p"].Enabled)
 }
 
-func TestLiteLLMIntegrationDescriptor(t *testing.T) {
-	svc, err := NewService(config.Default(), "")
-	require.NoError(t, err)
-	resp := svc.LiteLLMIntegration()
-	assert.True(t, resp.Configured)
-	assert.Empty(t, resp.DashboardURL)
-
-	cfg := config.Default()
-	cfg.LiteLLM.DashboardURL = "https://litellm.example.com"
-	svc, err = NewService(cfg, "")
-	require.NoError(t, err)
-	resp = svc.LiteLLMIntegration()
-	assert.Equal(t, "https://litellm.example.com", resp.DashboardURL)
-}
-
 func TestPreviewAndValidateDoNotPersistOrChangeRevision(t *testing.T) {
 	svc := durableService(t, baseConfigWithProvider())
 	before, err := svc.Effective()

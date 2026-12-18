@@ -72,19 +72,6 @@ def test_runtime_bindings_must_match_every_resolved_publication(overlay):
     assert not overlay.Proof.bindings_match(expected, extra)[0]
 
 
-@pytest.mark.parametrize("status,body,expected", [
-    (0, b"", "no_answer"),
-    (200, b"{}", "served"),
-    (429, b"{}", "refused_by_the_provider"),
-    (400, b'{"error":{"type":"rate_limit_error"}}', "refused_by_the_provider"),
-    (400, b'{"error":{"message":"routing-plugin filtering"}}', "refused_by_the_routing_contract"),
-    (400, b'{"error":{"message":"something else"}}', "unknown"),
-    (400, b"not json", "unknown"),
-])
-def test_the_class_of_the_answer_of_the_baseline(overlay, status, body, expected):
-    assert overlay.classify_baseline(status, body) == expected
-
-
 async def test_the_overlay_times_out_waiting_for_a_provider_call(overlay):
     """A provider that never calls back is a timeout, not a stale state."""
     proof = object.__new__(overlay.Proof)
@@ -124,15 +111,15 @@ def test_redact_removes_every_credential_format(overlay):
 
 def test_redact_keeps_the_diagnostic_context(overlay):
     text = (
-        'docker compose up -d failed: Image ghcr.io/berriai/litellm:v1.110.0 '
+        'docker compose up -d failed: Image ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded '
         'pull access denied for the repository; manifest unknown; HTTP 403; '
-        'registry answer https://ghcr.io/v2/berriai/litellm/manifests/sha256:abc'
+        'registry answer https://ghcr.io/v2/gazon1/quota-router-bifrost/manifests/sha256:abc'
         '?token=secrettok999 and Authorization: Bearer beartok888'
     )
     out = overlay.Proof.redact(text)
     for secret in ("secrettok999", "beartok888"):
         assert secret not in out, out
-    for useful in ("ghcr.io", "berriai/litellm", "v1.110.0", "pull access denied",
+    for useful in ("ghcr.io", "gazon1/quota-router-bifrost", "v2.9.0-embedded", "pull access denied",
                    "manifest unknown", "403"):
         assert useful in out, (useful, out)
 
@@ -145,9 +132,9 @@ def test_redact_keeps_the_diagnostic_context(overlay):
 def test_combined_output_keeps_stderr_when_stdout_is_nonempty(overlay):
     result = overlay.process.Result(
         returncode=1,
-        stdout="Image ghcr.io/berriai/litellm:v1.110.0 Pulling\ncompose normal output\n",
+        stdout="Image ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded Pulling\ncompose normal output\n",
         stderr=("Error response from daemon: pull access denied for "
-                "ghcr.io/berriai/litellm; manifest unknown"),
+                "ghcr.io/gazon1/quota-router-bifrost; manifest unknown"),
     )
     merged = overlay.combined_output(result)
     assert "compose normal output" in merged
@@ -256,9 +243,9 @@ async def test_start_project_persistent_failure_raises_with_redacted_cause(
         # are in stderr. Losing stderr would lose the root cause.
         return _failed_up(
             overlay,
-            "Image ghcr.io/berriai/litellm:v1.110.0 Pulling\n",
+            "Image ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded Pulling\n",
             ("Error response from daemon: pull access denied for "
-             "ghcr.io/berriai/litellm; manifest unknown; "
+             "ghcr.io/gazon1/quota-router-bifrost; manifest unknown; "
              "Authorization: Bearer " + bearer_secret +
              "; registry: https://u:" + pw_secret + "@ghcr.io/v2/"),
         )
@@ -373,7 +360,7 @@ async def test_start_project_cancellation_is_not_retried_or_swallowed(
     ("GITHUB_TOKEN=secret-value", "secret-value"),
     ("AWS_ACCESS_KEY_ID=secret-value", "secret-value"),
     ("AWS_SECRET_ACCESS_KEY=secret-value", "secret-value"),
-    ("LITELLM_MASTER_KEY=secret-value", "secret-value"),
+    ("GITHUB_TOKEN=secret-value", "secret-value"),
     ("BIFROST_VIRTUAL_KEY=secret-value", "secret-value"),
     ("QUOTA_ROUTER_AUTH__TOKEN=secret-value", "secret-value"),
     ("GOOGLE_APPLICATION_CREDENTIALS=secret-value", "secret-value"),
@@ -390,7 +377,7 @@ async def test_start_project_cancellation_is_not_retried_or_swallowed(
     ("X-Amz-Signature=secret-value", "secret-value"),
     ("X-Amz-Credential=secret-value", "secret-value"),
     ("X-Amz-Security-Token=secret-value", "secret-value"),
-    ("https://ghcr.io/v2/berriai/litellm?token=secret-value", "secret-value"),
+    ("https://ghcr.io/v2/gazon1/quota-router-bifrost?token=secret-value", "secret-value"),
 ])
 def test_redact_removes_the_credential_of_a_compound_name(overlay, text, secret):
     redacted = overlay.Proof.redact(text)
@@ -400,11 +387,11 @@ def test_redact_removes_the_credential_of_a_compound_name(overlay, text, secret)
 
 def test_redact_keeps_the_context_of_a_compound_name(overlay):
     text = ("Error response from daemon: pull access denied for "
-            "ghcr.io/berriai/litellm:v1.110.0; manifest unknown; HTTP 403; "
+            "ghcr.io/gazon1/quota-router-bifrost:v2.9.0-embedded; manifest unknown; HTTP 403; "
             "COMMANDCODE_API_KEY=secret-value")
     out = overlay.Proof.redact(text)
     assert "secret-value" not in out, out
-    for useful in ("ghcr.io", "berriai/litellm", "v1.110.0", "pull access denied",
+    for useful in ("ghcr.io", "gazon1/quota-router-bifrost", "v2.9.0-embedded", "pull access denied",
                    "manifest unknown", "403", "COMMANDCODE_API_KEY"):
         assert useful in out, (useful, out)
 
@@ -579,7 +566,7 @@ async def test_an_attempt_without_a_budget_is_not_started(overlay, monkeypatch):
 
 @pytest.mark.parametrize("name", [
     "COMMANDCODE_API_KEY", "MINIMAX_TOKEN_PLAN_KEY", "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "LITELLM_MASTER_KEY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN",
     "BIFROST_VIRTUAL_KEY", "QUOTA_ROUTER_AUTH__TOKEN", "X-Amz-Signature",
     "X-Amz-Security-Token", "GOOGLE_APPLICATION_CREDENTIALS", "MYTOKEN",
     "token", "sig", "password", "apikey",
